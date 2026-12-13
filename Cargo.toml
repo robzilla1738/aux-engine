@@ -54,6 +54,7 @@ members = [
     "crates/ae-embed-ffi",
     "crates/ae-shell",
     "crates/ae-shell-headless",
+    "crates/ae-appkit",
     "xtask",
 ]
 
@@ -116,6 +117,7 @@ ae-devtools = { path = "crates/ae-devtools" }
 ae-wasm = { path = "crates/ae-wasm" }
 ae-embed = { path = "crates/ae-embed" }
 ae-embed-ffi = { path = "crates/ae-embed-ffi" }
+ae-appkit = { path = "crates/ae-appkit" }
 unicode-ident = "=1.0.27"
 encoding_rs = "0.8.44"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }

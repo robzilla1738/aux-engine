@@ -14,7 +14,10 @@
 //! - `replay` executes the canonical multi-process interactive browser journey
 //!   (site assignment, rendering, input, selection, stitched OOPIF accessibility
 //!   bounds, session history + `BFCache`, and child renderer crash/restart) with
-//!   startup, frame-time, and memory telemetry.
+//!   startup, frame-time, and memory telemetry, and
+//! - `window` (macOS arm64 only) opens a real native window presenting the
+//!   headless CPU raster as pixels; display-only v1 (input beyond the close
+//!   button is not wired). Other platforms refuse with a typed error.
 //!
 //! Headed painting means selecting the session's [`HostSurface`](ae_embed::sdk::HostSurface)
 //! through `WAYLAND_DISPLAY` on Linux (Wayland) or the native layer path on
@@ -35,6 +38,7 @@ use ae_shell::{ProcessLauncher, locate_renderer_binary, replay_canonical_journey
 
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
+                     window <html-file> [--timeout-ms N] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] [--json]]";
 
 fn main() -> ExitCode {
@@ -65,6 +69,7 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, Str
         "demo-tabs" => command_demo_tabs(args),
         "eval" => command_eval(args),
         "snapshot" => command_snapshot(args),
+        "window" => command_window(args),
         "replay" => command_replay(args),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
@@ -391,6 +396,129 @@ fn command_snapshot(args: impl IntoIterator<Item = std::ffi::OsString>) -> Resul
     Ok(visible_names(tabs.active_view()).join("\n"))
 }
 
+/// Parsed `window` arguments.
+#[derive(Debug, PartialEq, Eq)]
+struct WindowArgs {
+    /// HTML file position argument, as given.
+    file: String,
+    /// Optional run bound in milliseconds; absent means run until closed.
+    timeout_ms: Option<u64>,
+}
+
+/// Parses `window <html-file> [--timeout-ms N]` arguments.
+///
+/// # Errors
+/// No file argument, a second positional argument, an unknown flag, or a
+/// `--timeout-ms` value that is missing or not a non-negative integer.
+fn parse_window_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<WindowArgs, String> {
+    let mut file: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        let text = raw
+            .into_string()
+            .map_err(|_| "argument is not utf-8".to_owned())?;
+        if text == "--timeout-ms" {
+            let value = iter
+                .next()
+                .ok_or_else(|| format!("--timeout-ms needs a value\n{USAGE}"))?
+                .into_string()
+                .map_err(|_| "--timeout-ms value is not utf-8".to_owned())?;
+            timeout_ms = Some(parse_timeout_ms(&value)?);
+        } else if let Some(value) = text.strip_prefix("--timeout-ms=") {
+            timeout_ms = Some(parse_timeout_ms(value)?);
+        } else if text.starts_with('-') {
+            return Err(format!("unexpected window argument {text:?}\n{USAGE}"));
+        } else if file.is_none() {
+            file = Some(text);
+        } else {
+            return Err(format!("unexpected window argument {text:?}\n{USAGE}"));
+        }
+    }
+    let Some(file) = file else {
+        return Err(format!("window needs an .html file\n{USAGE}"));
+    };
+    Ok(WindowArgs { file, timeout_ms })
+}
+
+/// Parses one `--timeout-ms` value.
+///
+/// # Errors
+/// The value is not a non-negative integer.
+fn parse_timeout_ms(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("--timeout-ms needs a non-negative integer, got {value:?}\n{USAGE}"))
+}
+
+/// `window <file.html> [--timeout-ms N]`: render the file with the headless
+/// CPU pipeline and present it in a real native window (display-only v1:
+/// input beyond the close button is not wired, and resize re-presents the
+/// same texture without re-rendering).
+///
+/// Spec: Aux Engine SPEC §21 (`ae-shell` headed reference browser).
+///
+/// # Errors
+/// Bad arguments, an unreadable/non-HTML file, a render failure, or — off
+/// macOS arm64 — the honest unsupported-platform message. This command never
+/// pretends a text-only run presented a window.
+fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
+    let parsed = parse_window_args(args)?;
+    let Address::File(path) = parse_address(&parsed.file)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        run_native_window(&path, parsed.timeout_ms)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = &path;
+        Err("native window unsupported here; use replay/headless".to_owned())
+    }
+}
+
+/// Renders `path` and presents it in a native window, returning receipt
+/// lines (`window=created ...`, `frames_presented=...`, `close_reason=...`).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<String, String> {
+    use std::time::Duration;
+
+    let html = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {display}: {error}", display = path.display()))?;
+    let mut options = ae_shell_headless::render::RenderOptions::new(1024.0);
+    options.viewport_height = 768.0;
+    options.canvas_covers_viewport = true;
+    options.document_dir = path.parent().map(std::path::PathBuf::from);
+    let page = ae_shell_headless::render::render_html(&html, &options)
+        .map_err(|error| error.to_string())?;
+    // The headless pipeline's seam is a PNG; decode it back to the exact CPU
+    // RGBA raster it just produced so the window presents identical pixels.
+    let image = ae_codec::decode_png(&page.png).map_err(|error| error.to_string())?;
+    let title = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let mut window = ae_appkit::Window::open(image.width(), image.height(), &title)
+        .map_err(|error| error.to_string())?;
+    window
+        .present_rgba(image.rgba(), image.width(), image.height())
+        .map_err(|error| error.to_string())?;
+    let receipt = window
+        .run_until_closed(timeout_ms.map(Duration::from_millis))
+        .map_err(|error| error.to_string())?;
+    Ok([
+        format!(
+            "window=created {}x{} title={title}",
+            image.width(),
+            image.height()
+        ),
+        format!("frames_presented={}", receipt.frames_presented),
+        format!("close_reason={}", receipt.close_reason),
+    ]
+    .join("\n"))
+}
+
 fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let mut surface = HostSurface::detect_or_headless(1024, 768);
     let mut renderer_override: Option<PathBuf> = None;
@@ -514,7 +642,7 @@ fn write_stderr(text: &str) -> Result<(), io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Address, ShellTabs, parse_address, report, run};
+    use super::{Address, ShellTabs, parse_address, parse_window_args, report, run};
     use ae_embed::sdk::{Engine, EngineConfig, HostSurface, PartitionSpec};
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -642,6 +770,59 @@ mod tests {
         ])?;
         assert!(json.contains("\"bfcache_round_trip\": true"), "{json}");
         assert!(json.contains("\"startup_us\":"), "{json}");
+        Ok(())
+    }
+
+    #[test]
+    fn window_args_parse_file_and_timeout() -> Result<(), String> {
+        let plain = parse_window_args([OsString::from("page.html")])?;
+        assert_eq!(plain.file, "page.html");
+        assert_eq!(plain.timeout_ms, None);
+        let spaced = parse_window_args([
+            OsString::from("page.html"),
+            OsString::from("--timeout-ms"),
+            OsString::from("250"),
+        ])?;
+        assert_eq!(spaced.timeout_ms, Some(250));
+        let equals = parse_window_args([
+            OsString::from("--timeout-ms=2000"),
+            OsString::from("page.html"),
+        ])?;
+        assert_eq!(equals.file, "page.html");
+        assert_eq!(equals.timeout_ms, Some(2000));
+        assert!(parse_window_args([OsString::from("--timeout-ms")]).is_err());
+        assert!(
+            parse_window_args([
+                OsString::from("page.html"),
+                OsString::from("--timeout-ms"),
+                OsString::from("abc"),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_window_args([
+                OsString::from("page.html"),
+                OsString::from("--timeout-ms"),
+                OsString::from("-1"),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_window_args([OsString::from("page.html"), OsString::from("other.html"),])
+                .is_err()
+        );
+        assert!(parse_window_args([OsString::from("--bogus")]).is_err());
+        assert!(parse_window_args([] as [OsString; 0]).is_err());
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn window_refuses_honestly_off_macos() -> Result<(), String> {
+        let path = temp_html("<p>hi</p>")?;
+        let result = run([OsString::from("window"), path.into_os_string()]);
+        let error = result.unwrap_err();
+        assert_eq!(error, "native window unsupported here; use replay/headless");
         Ok(())
     }
 

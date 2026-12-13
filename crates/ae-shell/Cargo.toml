@@ -26,5 +26,8 @@ ae-style = { workspace = true }
 ae-text = { workspace = true }
 ae-url = { workspace = true }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ae-appkit = { path = "../ae-appkit" }
+
 [lints]
 workspace = true

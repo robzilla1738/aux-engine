@@ -74,3 +74,10 @@ tier = 1
 max_unsafe_blocks = 5
 justification = "C ABI for libaux_engine. Two unsafe no_mangle exports, one validated read of the expression bytes, one write of the caller length, and one write of the result bytes. Null pointers, short buffers, and invalid UTF-8 return status codes."
 evidence = ["Rust ABI tests for version, integer eval, null, UTF-8, truncation, and length", "Python ctypes smoke test of the cdylib", "SAFETY review"]
+
+[[crate]]
+name = "ae-appkit"
+tier = 1
+max_unsafe_blocks = 25
+justification = "Display-only native macOS window (SPEC S21 headed ae-shell, S1 window requirement): exact non-variadic arm64 Objective-C sends for NSApplication/NSWindow/NSThread/NSDate, the NSApp and NSDefaultRunLoopMode anchor globals, and CoreGraphics CGImage upload from copied CFData. Five extern blocks and twenty single-operation wrappers; every result null-checked into typed AppKitError before use."
+evidence = ["ae-appkit unit tests (validation, typed errors, off-main-thread rejection)", "manual macOS GUI smoke via ae-shell window --timeout-ms (ignored cli test)", "SAFETY review"]

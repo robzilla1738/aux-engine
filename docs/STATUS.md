@@ -20,6 +20,15 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-13 [`475846544`](https://github.com/robzilla1738/aux-engine/commit/475846544a1fb3718504e03232e06906aff25b7f) passed `cargo xtask verify` on macOS
+arm64 with Rust 1.99.0. The workspace reported 3,864 passed, 0 failed across 203
+test suites. Dependency and unsafe-code audits passed.
+The recursive rendering lanes measure 663/678 pairs with every case of the
+former 482-pair baselines still passing and byte-identical artifact hashes on
+repeated runs. The `display` animation lanes pass 67/67 subtests; the recursive
+`testharness.js` scans measure css-display 712/714, css-nesting 126/126 and
+css-shadow 403/407; the top-level lanes measure 645/648.
+
 On 2026-12-12 [`2a568cc7f`](https://github.com/robzilla1738/aux-engine/commit/2a568cc7f9d36b9413409202a754fd8c18dfc343) passed `cargo xtask verify` on macOS
 arm64 with Rust 1.99.0. The workspace reported 3,812 passed (including
 eight documentation tests), 0 failed and 6 ignored. Dependency and

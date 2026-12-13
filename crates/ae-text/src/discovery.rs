@@ -218,6 +218,7 @@ fn stretch_gap(font: &SystemFont, query: &FontQuery) -> f64 {
 ///
 /// The anchors are the Core Text trait samples `WebKit` uses (−0.8 → 100 through
 /// 0.62 → 900). Values between anchors are linear. The result is clamped.
+#[cfg(any(target_vendor = "apple", test))]
 #[must_use]
 pub(crate) fn weight_from_trait(trait_value: f64) -> u16 {
     const STOPS: [(f64, f64); 9] = [
@@ -256,11 +257,13 @@ pub(crate) fn weight_from_trait(trait_value: f64) -> u16 {
 }
 
 /// Maps a Core Text width trait onto a CSS stretch percentage, clamped to 50..=200.
+#[cfg(any(target_vendor = "apple", test))]
 #[must_use]
 pub(crate) fn stretch_from_trait(trait_value: f64) -> f64 {
     (100.0 + trait_value * 100.0).clamp(50.0, 200.0)
 }
 
+#[cfg(any(target_vendor = "apple", test))]
 fn lerp_edge(x0: f64, y0: f64, x1: f64, y1: f64, x: f64) -> f64 {
     let span = x1 - x0;
     if span.abs() <= f64::EPSILON {
@@ -269,6 +272,7 @@ fn lerp_edge(x0: f64, y0: f64, x1: f64, y1: f64, x: f64) -> f64 {
     y0 + (y1 - y0) * ((x - x0) / span)
 }
 
+#[cfg(any(target_vendor = "apple", test))]
 fn round_weight(value: f64) -> u16 {
     let mut whole = 0u16;
     let mut rest = value;

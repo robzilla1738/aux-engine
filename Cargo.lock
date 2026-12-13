@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-appkit"
+version = "0.1.0"
+
+[[package]]
 name = "ae-audio"
 version = "0.1.0"
 
@@ -344,6 +348,7 @@ name = "ae-shell"
 version = "0.1.0"
 dependencies = [
  "ae-a11y",
+ "ae-appkit",
  "ae-base",
  "ae-codec",
  "ae-compositor",

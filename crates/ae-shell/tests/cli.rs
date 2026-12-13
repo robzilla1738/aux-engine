@@ -120,3 +120,42 @@ fn binary_replays_canonical_journey_across_surfaces() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Native-window smoke gate (manual): needs a macOS `WindowServer` session, so
+/// it is ignored in CI. Run with:
+/// `cargo test -p ae-shell --test cli binary_opens_native_window -- --ignored`
+#[test]
+#[ignore = "needs a macOS WindowServer session"]
+fn binary_opens_native_window() -> Result<(), String> {
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        Err("native window smoke only runs on macOS aarch64".to_owned())
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let path = temp_html(
+            "<div style=\"background:#ff0000;width:200px;height:100px\"></div>\
+             <div style=\"background:#0000ff;width:200px;height:100px\"></div>",
+        )?;
+        let text = run(&["window", &path.to_string_lossy(), "--timeout-ms", "2000"]);
+        let _ = std::fs::remove_file(&path);
+        let text = text?;
+        if !text.contains("window=created ") {
+            return Err(text);
+        }
+        let frames = text
+            .lines()
+            .find_map(|line| line.strip_prefix("frames_presented="))
+            .ok_or_else(|| format!("missing frames_presented receipt: {text}"))?;
+        let frames: u64 = frames
+            .parse()
+            .map_err(|_| format!("bad frames_presented receipt: {text}"))?;
+        if frames < 1 {
+            return Err(text);
+        }
+        if !text.contains("close_reason=timeout") {
+            return Err(text);
+        }
+        Ok(())
+    }
+}

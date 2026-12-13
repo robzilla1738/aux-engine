@@ -816,6 +816,7 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use crate::cpu::CpuRasterizer;
 
     #[test]

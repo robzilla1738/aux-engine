@@ -63,7 +63,7 @@ use ae_js_vm::{
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 mod hit_test;
-pub use hit_test::{DocumentView, FileDocumentView, OfflineView};
+pub use hit_test::{AdoptedSheetMap, DocumentView, FileDocumentView, OfflineView};
 pub mod layout_tree;
 pub mod replaced;
 mod selectors;
@@ -130,6 +130,13 @@ pub(crate) struct SharedDocuments {
     meta: Vec<DocumentMeta>,
     /// Nested browsing contexts (`iframe`, `object`): `(parent_doc, host_slot) -> (source, child_doc)`.
     nested: std::collections::HashMap<(usize, NodeSlot), (String, usize)>,
+    /// Active CSSOM rule overrides for `<style>`/`<link>` owners: `(doc_idx, owner_slot) -> css_text`.
+    cssom_sheet_overrides: std::collections::HashMap<(usize, NodeSlot), String>,
+    /// Active `adoptedStyleSheets` per tree scope: `(doc_idx, shadow_host) -> parsed_sheets`.
+    adopted_sheets: std::collections::HashMap<
+        (usize, Option<NodeSlot>),
+        Vec<std::sync::Arc<ae_css::stylesheet::Stylesheet>>,
+    >,
 }
 
 pub(crate) type SharedDocumentsRef = Rc<RefCell<SharedDocuments>>;
@@ -184,6 +191,8 @@ impl RuntimeDomHost {
             documents: vec![Rc::clone(&document)],
             meta: vec![DocumentMeta::html()],
             nested: std::collections::HashMap::new(),
+            cssom_sheet_overrides: std::collections::HashMap::new(),
+            adopted_sheets: std::collections::HashMap::new(),
         }));
         Ok((
             Self {
@@ -209,6 +218,9 @@ pub(crate) fn pack_primary(slot: NodeSlot) -> u64 {
 impl SharedDocuments {
     pub(crate) fn clear_primary_nested(&mut self) {
         self.nested.retain(|&(parent_doc, _), _| parent_doc != 0);
+        self.cssom_sheet_overrides
+            .retain(|&(doc_idx, _), _| doc_idx != 0);
+        self.adopted_sheets.retain(|&(doc_idx, _), _| doc_idx != 0);
     }
 
     pub(crate) fn has_nested_source(&self, host_slot: NodeSlot, source: &str) -> bool {
@@ -258,6 +270,41 @@ impl RuntimeDomHost {
         shared.documents.push(Rc::new(RefCell::new(document)));
         shared.meta.push(meta);
         Ok(pack_in(index, root))
+    }
+
+    fn clear_sheet_override(&self, index: usize, slot: NodeSlot) {
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared.cssom_sheet_overrides.remove(&(index, slot));
+        }
+    }
+
+    fn cssom_state_for_doc(
+        &self,
+        index: usize,
+    ) -> Result<
+        (
+            std::collections::HashMap<NodeSlot, String>,
+            hit_test::AdoptedSheetMap,
+        ),
+        DomHostError,
+    > {
+        let shared = self
+            .shared
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        let mut overrides = std::collections::HashMap::new();
+        for (&(doc_idx, slot), css) in &shared.cssom_sheet_overrides {
+            if doc_idx == index {
+                overrides.insert(slot, css.clone());
+            }
+        }
+        let mut adopted = std::collections::HashMap::new();
+        for (&(doc_idx, scope), sheets) in &shared.adopted_sheets {
+            if doc_idx == index {
+                adopted.insert(scope, sheets.clone());
+            }
+        }
+        Ok((overrides, adopted))
     }
 
     /// Metadata for the document at `index`, or `NotFoundError`.
@@ -860,7 +907,9 @@ impl DomHost for RuntimeDomHost {
         }
         self.with_at(index, |document| {
             document.append_child(parent_slot, child_slot).map(|_| ())
-        })
+        })?;
+        self.clear_sheet_override(index, parent_slot);
+        Ok(())
     }
 
     fn insert_before(
@@ -884,11 +933,12 @@ impl DomHost for RuntimeDomHost {
             }
             None => None,
         };
-        self.with_at(index, |document| match child_slot {
+        let inserted = self.with_at(index, |document| match child_slot {
             Some(child) => document.insert_before(parent_slot, node_slot, child),
             None => document.append_child(parent_slot, node_slot),
-        })
-        .map(|slot| pack_in(index, slot))
+        })?;
+        self.clear_sheet_override(index, parent_slot);
+        Ok(pack_in(index, inserted))
     }
 
     fn replace_child(&mut self, parent: u64, node: u64, child: u64) -> Result<u64, DomHostError> {
@@ -898,10 +948,11 @@ impl DomHost for RuntimeDomHost {
         if node_document != index || child_document != index {
             return Err(cross_document());
         }
-        self.with_at(index, |document| {
+        let replaced = self.with_at(index, |document| {
             document.replace_child(parent_slot, node_slot, child_slot)
-        })
-        .map(|slot| pack_in(index, slot))
+        })?;
+        self.clear_sheet_override(index, parent_slot);
+        Ok(pack_in(index, replaced))
     }
 
     fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError> {
@@ -1259,7 +1310,9 @@ impl DomHost for RuntimeDomHost {
 
     fn set_inner_html(&mut self, handle: u64, html: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.set_inner_html(slot, html))
+        self.with_at(index, |document| document.set_inner_html(slot, html))?;
+        self.clear_sheet_override(index, slot);
+        Ok(())
     }
 
     fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError> {
@@ -1274,7 +1327,13 @@ impl DomHost for RuntimeDomHost {
 
     fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.set_text_content(slot, text))
+        let parent = self.read_at(index, |document| document.parent(slot))?;
+        self.with_at(index, |document| document.set_text_content(slot, text))?;
+        self.clear_sheet_override(index, slot);
+        if let Some(parent_slot) = parent {
+            self.clear_sheet_override(index, parent_slot);
+        }
+        Ok(())
     }
 
     fn split_text(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
@@ -1296,7 +1355,10 @@ impl DomHost for RuntimeDomHost {
         }
         self.with_at(index, |document| {
             document.remove_child(parent_slot, child_slot).map(|_| ())
-        })
+        })?;
+        self.clear_sheet_override(index, parent_slot);
+        self.clear_sheet_override(index, child_slot);
+        Ok(())
     }
 
     fn node_type(&mut self, handle: u64) -> Result<u16, DomHostError> {
@@ -2103,8 +2165,16 @@ impl DomHost for RuntimeDomHost {
         if index != 0 {
             return Ok(None);
         }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |document| {
-            let slot = hit_test::element_from_point(self.view.as_ref(), document, x, y)?;
+            let slot = hit_test::element_from_point(
+                self.view.as_ref(),
+                document,
+                &overrides,
+                &adopted,
+                x,
+                y,
+            )?;
             Ok(slot.map(|slot| pack_in(index, slot)))
         })
     }
@@ -2114,11 +2184,12 @@ impl DomHost for RuntimeDomHost {
         if index != 0 {
             return Ok(String::new());
         }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(String::new());
             }
-            let styles = self.view.styles(doc)?;
+            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
             Ok(styles
                 .style(slot)
                 .map_or_else(String::new, |style| style.list_image_css_text()))
@@ -2139,8 +2210,9 @@ impl DomHost for RuntimeDomHost {
         if index != 0 {
             return Ok(String::new());
         }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            hit_test::display(self.view.as_ref(), doc, slot)
+            hit_test::display(self.view.as_ref(), doc, &overrides, &adopted, slot)
         })
     }
 
@@ -2149,8 +2221,9 @@ impl DomHost for RuntimeDomHost {
         if index != 0 {
             return Ok(ae_js_vm::ElementOffsets::EMPTY);
         }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            hit_test::offsets(self.view.as_ref(), doc, slot)
+            hit_test::offsets(self.view.as_ref(), doc, &overrides, &adopted, slot)
         })
     }
 
@@ -2159,11 +2232,14 @@ impl DomHost for RuntimeDomHost {
         if index != 0 {
             return Ok(Vec::new());
         }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            Ok(hit_test::boxes(self.view.as_ref(), doc, slot)?
-                .into_iter()
-                .map(hit_test::client_rect)
-                .collect())
+            Ok(
+                hit_test::boxes(self.view.as_ref(), doc, &overrides, &adopted, slot)?
+                    .into_iter()
+                    .map(hit_test::client_rect)
+                    .collect(),
+            )
         })
     }
 
@@ -2172,13 +2248,153 @@ impl DomHost for RuntimeDomHost {
         if index != 0 {
             return Ok(ClientRect::EMPTY);
         }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |document| {
             Ok(hit_test::union_border_boxes(&hit_test::boxes(
                 self.view.as_ref(),
                 document,
+                &overrides,
+                &adopted,
                 slot,
             )?))
         })
+    }
+
+    fn computed_property_value(
+        &mut self,
+        element: u64,
+        pseudo: Option<&str>,
+        property: &str,
+    ) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(String::new());
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |doc| {
+            if !doc.is_connected(slot).map_err(dom_host_error)? {
+                return Ok(String::new());
+            }
+            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            let Some(style) = styles.cssom_style(slot, pseudo) else {
+                return Ok(String::new());
+            };
+            let viewport = self.view.viewport();
+            let root_font_px = element_child(doc, doc.root())
+                .ok()
+                .flatten()
+                .and_then(|root| styles.style(root))
+                .map_or(16.0, |rs| rs.computed_font_size_px(16.0, viewport));
+            Ok(style.cssom_property_value(property, root_font_px, viewport))
+        })
+    }
+
+    fn computed_property_names(
+        &mut self,
+        element: u64,
+        pseudo: Option<&str>,
+    ) -> Result<Vec<String>, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(Vec::new());
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |doc| {
+            if !doc.is_connected(slot).map_err(dom_host_error)? {
+                return Ok(Vec::new());
+            }
+            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            let Some(style) = styles.cssom_style(slot, pseudo) else {
+                return Ok(Vec::new());
+            };
+            Ok(style.cssom_property_names())
+        })
+    }
+
+    fn css_supports_condition(&mut self, condition: &str) -> bool {
+        ae_style::supports_condition_text(condition)
+    }
+
+    fn css_supports_declaration(&mut self, property: &str, value: &str) -> bool {
+        ae_style::supports_declaration_text(property, value)
+    }
+
+    fn media_query_matches(&mut self, query: &str) -> (String, bool) {
+        let tokens = ae_css::parser::parse_component_values_str(query);
+        let list = ae_css::media::parse_media_query_list(&tokens);
+        let env = hit_test::media_environment(self.view.viewport());
+        let serialized = if list.queries.is_empty() {
+            String::new()
+        } else {
+            list.queries
+                .iter()
+                .map(|q| match q {
+                    ae_css::media::MediaQuery::NeverMatching => "not all".to_owned(),
+                    _ => query.trim().to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        (serialized, list.matches(&env))
+    }
+
+    fn style_sheet_css_text(&mut self, owner: u64) -> Result<Option<String>, DomHostError> {
+        let (index, slot) = unpack(owner);
+        let (overrides, _) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |doc| self.view.sheet_css_text(doc, slot, &overrides))
+    }
+
+    fn set_style_sheet_css_text(
+        &mut self,
+        owner: u64,
+        css_text: &str,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(owner);
+        let is_owner = self.read_at(index, |doc| {
+            Ok(doc.is_connected(slot)? && stylesheets::is_sheet_owner(doc, slot)?)
+        })?;
+        if !is_owner {
+            return Ok(());
+        }
+        let mut shared = self
+            .shared
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        shared
+            .cssom_sheet_overrides
+            .insert((index, slot), css_text.to_owned());
+        Ok(())
+    }
+
+    fn set_adopted_style_sheets(
+        &mut self,
+        root: u64,
+        sheets: Vec<String>,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(root);
+        let scope = self.read_at(index, |doc| {
+            if slot == doc.root() {
+                Ok(None)
+            } else if let Some(host_slot) = doc.shadow_host(slot)? {
+                Ok(Some(host_slot))
+            } else {
+                Err(DomError::TypeMismatch)
+            }
+        })?;
+        let parsed: Vec<std::sync::Arc<ae_css::stylesheet::Stylesheet>> = sheets
+            .iter()
+            .map(|css| ae_css::stylesheet::Stylesheet::parse(css))
+            .collect();
+        let mut shared = self
+            .shared
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        if parsed.is_empty() {
+            shared.adopted_sheets.remove(&(index, scope));
+        } else {
+            shared.adopted_sheets.insert((index, scope), parsed);
+        }
+        Ok(())
     }
 }
 

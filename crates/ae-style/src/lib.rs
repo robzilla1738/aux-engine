@@ -10,6 +10,7 @@ pub mod bloom;
 pub mod cascade;
 pub mod computed;
 pub mod container;
+pub mod cssom;
 pub mod dark_mode;
 pub mod element;
 pub mod invalidation;
@@ -40,6 +41,7 @@ pub use container::{
     ContainerBox, ContainerCapabilities, ElementQueryContainers, QueryContainerProvider,
     QueryContainerSnapshot, ScrollState, query_matches_with,
 };
+pub use cssom::CSSOM_COMPUTED_PROPERTIES;
 pub use element::{Element, ElementState, TestElement, TestTree};
 pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_stylesheet};
 pub use logical::{
@@ -47,7 +49,9 @@ pub use logical::{
     physical_longhands,
 };
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
-pub use resolver::{StyleResolver, SupportsEvaluator};
+pub use resolver::{
+    StyleResolver, SupportsEvaluator, supports_condition_text, supports_declaration_text,
+};
 pub use rule_tree::{RuleNode, RuleTree};
 pub use scroll_timeline::{
     AnimationRange, AnimationTimeline, AttachmentRange, RangeBound, ScrollAxis, ScrollTimeline,

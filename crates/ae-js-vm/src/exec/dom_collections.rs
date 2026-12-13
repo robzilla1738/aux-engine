@@ -39,8 +39,8 @@ use super::dom::HTML_NAMESPACE_URI;
 use super::exec_run::{fail_gc, parse_key};
 use super::{Fail, Interp, OwnProperty, PKey, PropertyDesc, Val, host};
 use crate::cell::{
-    JsCell, KIND_DOM_ATTR_MAP, KIND_DOM_COLLECTION, KIND_DOM_STRING_MAP, KIND_DOM_STYLE,
-    KIND_DOM_TOKEN_LIST,
+    JsCell, KIND_CSS_RULE_LIST, KIND_DOM_ATTR_MAP, KIND_DOM_COLLECTION, KIND_DOM_STRING_MAP,
+    KIND_DOM_STYLE, KIND_DOM_TOKEN_LIST,
 };
 use crate::native::{DOM_CACHE_ROOT, DOM_STRING_MAP_PROTO_ROOT};
 
@@ -56,23 +56,21 @@ pub(crate) enum LegacyShape {
     AttributeMap,
     /// `DOMStringMap`: `data-*` named properties with a setter and deleter.
     StringMap,
-    /// `CSSStyleDeclaration`: inline declarations with a named setter and deleter.
+    /// `CSSStyleDeclaration`: mutable inline/rule declarations with a named setter and deleter.
     Style,
+    /// Read-only computed `CSSStyleDeclaration` (`Window.getComputedStyle`).
+    ComputedStyle,
 }
 
 impl LegacyShape {
     /// Whether the object has a named property setter (Web IDL §3.9.2).
-    /// `DOMStringMap` and `CSSStyleDeclaration` do, which makes their named
-    /// properties writable.
     const fn named_properties_writable(self) -> bool {
         matches!(self, Self::StringMap | Self::Style)
     }
 
     /// Whether the object implements `[LegacyUnenumerableNamedProperties]`.
-    /// `DOMStringMap` and `CSSStyleDeclaration` do not, so their named
-    /// properties are enumerable.
     const fn named_properties_enumerable(self) -> bool {
-        matches!(self, Self::StringMap | Self::Style)
+        matches!(self, Self::StringMap | Self::Style | Self::ComputedStyle)
     }
 
     /// Whether the object implements `[LegacyOverrideBuiltIns]`, which makes a
@@ -142,7 +140,13 @@ impl<'gc> Interp<'gc> {
             }
             KIND_DOM_ATTR_MAP => Ok(Some(LegacyShape::AttributeMap)),
             KIND_DOM_STRING_MAP => Ok(Some(LegacyShape::StringMap)),
-            KIND_DOM_STYLE => Ok(Some(LegacyShape::Style)),
+            KIND_DOM_STYLE => {
+                if self.style_mode(cell)? == super::css_style::STYLE_COMPUTED {
+                    Ok(Some(LegacyShape::ComputedStyle))
+                } else {
+                    Ok(Some(LegacyShape::Style))
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -163,19 +167,12 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Whether `cell` exposes indexed properties through Web IDL §3.9.
-    ///
-    /// A live `NodeList` or `HTMLCollection` and a `NamedNodeMap` all have an
-    /// indexed property getter; a `querySelectorAll` snapshot keeps its fixed
-    /// own index properties instead, and a `DOMStringMap` has none.
     fn dom_has_indexed_properties(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
         match self.kind(cell)? {
             KIND_DOM_COLLECTION => self.dom_collection_is_live(cell),
-            KIND_DOM_ATTR_MAP => Ok(true),
-            // WHATWG DOM §7.1 and Web IDL §3.9.1: `DOMTokenList` has
-            // supported property indices (`0 <= index < length`), which
-            // `Array.prototype` generics (`forEach`, iterators shared by
-            // identity) probe with `HasProperty`.
-            KIND_DOM_TOKEN_LIST | KIND_DOM_STYLE => Ok(true),
+            KIND_DOM_ATTR_MAP | KIND_DOM_TOKEN_LIST | KIND_DOM_STYLE | KIND_CSS_RULE_LIST => {
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -198,6 +195,10 @@ impl<'gc> Interp<'gc> {
             KIND_DOM_STYLE => {
                 let len = self.style_len(cell)?;
                 Ok(usize::try_from(index).is_ok_and(|i| i < len))
+            }
+            KIND_CSS_RULE_LIST => {
+                let len = self.css_rule_list_len(cell)?;
+                Ok(index < len)
             }
             _ => Ok(false),
         }
@@ -276,7 +277,9 @@ impl<'gc> Interp<'gc> {
                     }
                 }
             }
-            LegacyShape::Style => names.extend(self.style_supported_names(cell)?),
+            LegacyShape::Style | LegacyShape::ComputedStyle => {
+                names.extend(self.style_supported_names(cell)?);
+            }
         }
         Ok(names)
     }
@@ -345,7 +348,10 @@ impl<'gc> Interp<'gc> {
         let Some(shape) = self.dom_legacy_shape(cell)? else {
             return Ok(false);
         };
-        if matches!(shape, LegacyShape::StringMap | LegacyShape::Style) {
+        if matches!(
+            shape,
+            LegacyShape::StringMap | LegacyShape::Style | LegacyShape::ComputedStyle
+        ) {
             return Ok(false);
         }
         self.dom_legacy_named_visible(cell, shape, name)
@@ -395,7 +401,7 @@ impl<'gc> Interp<'gc> {
                     None => Ok(None),
                 }
             }
-            LegacyShape::Style => {
+            LegacyShape::Style | LegacyShape::ComputedStyle => {
                 let Some(value) = self.style_named_value(cell, name)? else {
                     return Ok(None);
                 };
@@ -418,6 +424,7 @@ impl<'gc> Interp<'gc> {
                 };
                 Ok(Some(self.new_string(&name)?))
             }
+            KIND_CSS_RULE_LIST => self.css_rule_list_index(cell, index),
             _ => Ok(None),
         }
     }
@@ -597,7 +604,7 @@ impl<'gc> Interp<'gc> {
             // An interface member (`cssText`, `setProperty`, …) is not a named
             // property, so the prototype setter runs. Any other name is the
             // CSS property setter, including a property that is not declared yet.
-            LegacyShape::Style => {
+            LegacyShape::Style | LegacyShape::ComputedStyle => {
                 let value = self.to_string(value)?;
                 Ok(self.style_assign(cell, &name, &value)?)
             }
@@ -701,7 +708,9 @@ impl<'gc> Interp<'gc> {
                 Ok(Some(self.style_delete_named(cell, &name)?))
             }
             // A named property with no deleter is not deletable.
-            LegacyShape::Collection | LegacyShape::AttributeMap => Ok(Some(false)),
+            LegacyShape::Collection | LegacyShape::AttributeMap | LegacyShape::ComputedStyle => {
+                Ok(Some(false))
+            }
         }
     }
 

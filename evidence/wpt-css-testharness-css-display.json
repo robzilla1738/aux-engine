@@ -2,19 +2,19 @@
   "directories": {
     ".": {
       "error": 1,
-      "fail": 14,
+      "fail": 1,
       "files": 24,
-      "pass": 24,
+      "pass": 47,
       "subtests": 53,
-      "unsupported": 14
+      "unsupported": 4
     }
   },
   "files": [
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 3,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 3,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -36,30 +36,27 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Grid child should get blockified: expected \"block\" but got \"inline\"",
+          "message": "",
           "name": "Dynamic changes to `display` causing blockification of children are handled correctly",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Item should have been blockified: expected \"block\" but got \"inline-block\"",
+          "message": "",
           "name": "Dynamic changes to `display` from `grid` to `block` should cause children to get de-blockified despite being children of `display: contents` elements",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Item should get blockified: expected \"block\" but got \"inline-block\"",
+          "message": "",
           "name": "Dynamic changes to `display` from `block` to `grid` should cause children to get blockified despite being children of `display: contents` elements",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 3,
-        "PASS": 2,
+        "FAIL": 0,
+        "PASS": 5,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -86,22 +83,19 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "display:contents element as inherit parent - explicit inheritance",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "display:contents element as inherit parent - implicit inheritance",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"auto\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Resolved value should be computed value, not used value, for display:contents",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -114,8 +108,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -136,10 +130,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "element with display:contents is focusable",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -147,8 +140,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -169,10 +162,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -456,8 +448,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -479,18 +471,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"inline\" but got \"block\"",
+          "message": "",
           "name": "display of first-letter",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -512,10 +503,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"inline\" but got \"block\"",
+          "message": "",
           "name": "display of first-line",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -523,8 +513,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 6
+        "PASS": 6,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -545,40 +535,34 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Sanity check",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Initial value of display",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherit value of display",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Unset value of display",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Revert value of display",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Revert-layer value of display",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -694,8 +678,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 5,
-        "PASS": 1,
+        "FAIL": 0,
+        "PASS": 6,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -722,34 +706,29 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"block\" but got \"block math\"",
+          "message": "",
           "name": "computed display on ::before and ::after for <math class=\"block\">",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"block\" but got \"math\"",
+          "message": "",
           "name": "computed display on ::before and ::after for <mrow class=\"block\">",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"inline\" but got \"block\"",
+          "message": "",
           "name": "computed display on ::before and ::after for <div class=\"inline\">",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"inline\" but got \"block math\"",
+          "message": "",
           "name": "computed display on ::before and ::after for <math class=\"inline\">",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"inline\" but got \"math\"",
+          "message": "",
           "name": "computed display on ::before and ::after for <mrow class=\"inline\">",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -757,8 +736,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -779,10 +758,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "computed style for float",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -790,8 +768,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -812,10 +790,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "computed style for float",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -982,14 +959,14 @@
   "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-display",
   "totals": {
     "error": 1,
-    "fail": 14,
+    "fail": 1,
     "files_executed": 24,
     "files_selected": 24,
     "files_with_subtests": 24,
-    "pass": 24,
+    "pass": 47,
     "skipped_by_extension": 2,
     "subtests": 53,
-    "unresolved_unsupported": 14,
-    "unsupported": 14
+    "unresolved_unsupported": 4,
+    "unsupported": 4
   }
 }

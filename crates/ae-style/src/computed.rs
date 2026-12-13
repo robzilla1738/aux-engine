@@ -109,10 +109,11 @@ pub fn generated_string_content(style: &ComputedStyle) -> Option<String> {
 }
 
 /// Resolves a parsed color to its computed value: colors that reference
-/// `currentcolor` stay dynamic so the resolver can supply the element's own
-/// computed `color` in Pass 4; every other color resolves immediately.
+/// `currentcolor` or `light-dark()` stay dynamic so the resolver can supply
+/// the element's own computed `color` and `color-scheme` in Pass 4; every
+/// other color resolves immediately.
 fn finish_color(color: CssColor) -> PropertyValue {
-    if color.uses_currentcolor() {
+    if color.uses_currentcolor() || color.uses_light_dark() {
         PropertyValue::DynamicColor(color)
     } else {
         PropertyValue::Color(color.resolve(Rgba::from_u8(0, 0, 0, 255), false))
@@ -380,6 +381,10 @@ pub struct ComputedStyle {
     pub properties: HashMap<String, PropertyValue>,
     /// Custom properties after substitution (inherited or registered-initial values included).
     pub custom_properties: HashMap<String, Vec<ComponentValue>>,
+    /// Post-`var()`-substitution color token streams retained for CSS Color 4/5 CSSOM serialization.
+    pub cssom_color_tokens: HashMap<String, Vec<ComponentValue>>,
+    /// Effective dark `color-scheme` resolved on this element (CSS Color Adjustment 1 §3.1).
+    pub dark_color_scheme: bool,
     /// Typed color comparisons coexist with the substitution token streams.
     pub registered_colors: Option<Arc<RegisteredColors>>,
     /// Whether any `var()` reference was invalid at computed-value time for at least one
@@ -946,7 +951,7 @@ fn display_keyword(values: &[ComponentValue]) -> Option<String> {
     Some(canonical.to_owned())
 }
 
-fn is_color_property(name: &str) -> bool {
+pub(crate) fn is_color_property(name: &str) -> bool {
     matches!(
         name,
         "color"

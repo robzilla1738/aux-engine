@@ -1,12 +1,14 @@
-//! `CSSStyleDeclaration` for an element's inline style (CSSOM §2.1).
+//! `CSSStyleDeclaration` for inline, computed, and CSSOM rule styles (CSSOM §6.5–§6.7).
 //!
-//! The declaration block is the element's `style` attribute. Reads parse it
-//! with `ae-css` and writes replace it with the serialization of the
-//! declarations the parser kept. Invalid values and priorities are a no-op:
-//! this object does not invent a property grammar the cascade would drop.
+//! Three backing modes share [`KIND_DOM_STYLE`] via `cell.primitive_id`:
+//! - [`STYLE_INLINE`] (`0`): live inline `style` attribute of an element (`cell.text` = decimal handle).
+//! - [`STYLE_COMPUTED`] (`1`): read-only live computed style of `(element, pseudoElt)` (`cell.text` =
+//!   decimal handle, `cell.keys` = `[pseudo]` when `pseudoElt` is non-empty).
+//! - [`STYLE_RULE`] (`2`): live declaration block of a `CSSStyleRule` or `CSSNestedDeclarations`
+//!   (`cell.target` = owning [`crate::cell::KIND_CSS_RULE`] cell).
 //!
-//! Named properties are the declared CSS properties in IDL form, plus the raw
-//! name when it contains `-` or is `float`. Interface members (`cssText`,
+//! Named properties expose CSS properties in camelCase IDL form plus kebab-case,
+//! `float`, and `--*` custom property names. Interface members (`cssText`,
 //! `setProperty`, `cssFloat`, and the rest) are not named properties, so their
 //! prototype accessors run. `[LegacyOverrideBuiltIns]` is not set.
 
@@ -16,9 +18,19 @@ use ae_gc::Gc;
 
 use super::exec_run::fail_gc;
 use super::{Fail, Interp, Val, host};
+use crate::DomHostError;
 use crate::cell::{JsCell, KIND_DOM_STYLE};
 use crate::native::{DOM_CACHE_ROOT, DOM_STYLE_PROTO_ROOT};
 use crate::value;
+
+/// Element inline `style` attribute (`HTMLElement.style`).
+pub(crate) const STYLE_INLINE: u32 = 0;
+/// Read-only live `Window.getComputedStyle(element, pseudoElt)`.
+pub(crate) const STYLE_COMPUTED: u32 = 1;
+/// CSSOM rule `style` declaration block (`CSSStyleRule.style` / `CSSNestedDeclarations.style`).
+pub(crate) const STYLE_RULE: u32 = 2;
+
+const NODE_ELEMENT: u16 = 1;
 
 /// Interface members. A named set of one of these names falls through to the
 /// prototype instead of becoming a CSS property.
@@ -34,11 +46,37 @@ const INTERFACE_MEMBERS: [&str; 9] = [
     "removeProperty",
 ];
 
+/// Shorthand CSS property names additionally exposed as named properties on
+/// computed `CSSStyleDeclaration` objects so `'border-color' in getComputedStyle(el)`
+/// and `getComputedStyle(el).borderColor` match CSSOM §6.5.
+const COMPUTED_SHORTHAND_PROPERTIES: &[&str] = &[
+    "background",
+    "border",
+    "border-color",
+    "border-radius",
+    "border-style",
+    "border-width",
+    "column-rule",
+    "flex",
+    "font",
+    "gap",
+    "inset",
+    "list-style",
+    "margin",
+    "outline",
+    "overflow",
+    "padding",
+    "place-content",
+    "place-items",
+    "place-self",
+    "text-decoration",
+];
+
 /// One declaration stored in document order.
-struct StyleDecl {
-    name: String,
-    value: String,
-    important: bool,
+pub(crate) struct StyleDecl {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) important: bool,
 }
 
 /// Whether `id` is a `CSSStyleDeclaration` or `HTMLElement.style` native.
@@ -70,10 +108,7 @@ pub(crate) fn call<'gc>(
         crate::native::N_STYLE_REMOVE_PROPERTY => vm.style_remove_property(this, arg(0)),
         crate::native::N_STYLE_CSS_FLOAT => vm.style_css_float(this),
         crate::native::N_STYLE_CSS_FLOAT_SET => vm.style_set_css_float(this, arg(0)),
-        crate::native::N_STYLE_PARENT_RULE => {
-            vm.style_cell(this)?;
-            Ok(Val::null())
-        }
+        crate::native::N_STYLE_PARENT_RULE => vm.style_parent_rule(this),
         crate::native::N_STYLE_GET_PROPERTY_PRIORITY => {
             vm.style_get_property_priority(this, arg(0))
         }
@@ -92,6 +127,19 @@ fn js_name_to_css(name: &str) -> Option<String> {
     }
     if name.contains('-') {
         return Some(name.to_ascii_lowercase());
+    }
+    if name.starts_with("webkit") && name.as_bytes().get(6).is_some_and(u8::is_ascii_uppercase) {
+        let mut property = String::with_capacity(name.len() + 2);
+        property.push('-');
+        for unit in name.chars() {
+            if unit.is_ascii_uppercase() {
+                property.push('-');
+                property.push(unit.to_ascii_lowercase());
+            } else {
+                property.push(unit);
+            }
+        }
+        return Some(property);
     }
     let mut property = String::with_capacity(name.len());
     for unit in name.chars() {
@@ -113,8 +161,9 @@ fn css_to_idl(property: &str) -> Option<String> {
     if property == "float" || property.starts_with("--") {
         return None;
     }
-    let mut name = String::with_capacity(property.len());
-    let mut units = property.chars();
+    let trimmed = property.strip_prefix('-').unwrap_or(property);
+    let mut name = String::with_capacity(trimmed.len());
+    let mut units = trimmed.chars();
     while let Some(unit) = units.next() {
         if unit == '-' {
             if let Some(next) = units.next() {
@@ -153,7 +202,7 @@ fn push_unique(names: &mut Vec<String>, name: String) {
     }
 }
 
-fn from_raw(decl: &RawDeclaration) -> StyleDecl {
+pub(crate) fn from_raw(decl: &RawDeclaration) -> StyleDecl {
     StyleDecl {
         name: canonical_property(&decl.name),
         value: serialize_component_values(&decl.value).trim().to_owned(),
@@ -161,11 +210,11 @@ fn from_raw(decl: &RawDeclaration) -> StyleDecl {
     }
 }
 
-fn parse_block(text: &str) -> Vec<StyleDecl> {
+pub(crate) fn parse_block(text: &str) -> Vec<StyleDecl> {
     parse_declaration_list(text).iter().map(from_raw).collect()
 }
 
-fn serialize_block(decls: &[StyleDecl]) -> String {
+pub(crate) fn serialize_block(decls: &[StyleDecl]) -> String {
     decls
         .iter()
         .map(|decl| {
@@ -191,44 +240,6 @@ fn priority_flag(priority: &str) -> Option<bool> {
     }
 }
 
-/// Applies one `setProperty`. `None` means the arguments were rejected and the
-/// list is unchanged.
-fn apply_set(
-    decls: &mut Vec<StyleDecl>,
-    property: &str,
-    value: &str,
-    priority: &str,
-) -> Option<()> {
-    let important = priority_flag(priority)?;
-    let property = canonical_property(property);
-    if value.is_empty() {
-        decls.retain(|decl| !names_equal(&decl.name, &property));
-        return Some(());
-    }
-    let mut source = format!("{property}: {value}");
-    if important {
-        source.push_str(" !important");
-    }
-    let parsed = parse_declaration_list(&source);
-    if parsed.len() != 1 {
-        return None;
-    }
-    let decl = &parsed[0];
-    if !names_equal(&decl.name, &property) || decl.important != important {
-        return None;
-    }
-    let next = from_raw(decl);
-    if let Some(existing) = decls
-        .iter_mut()
-        .find(|decl| names_equal(&decl.name, &property))
-    {
-        *existing = next;
-    } else {
-        decls.push(next);
-    }
-    Some(())
-}
-
 fn supported_names(decls: &[StyleDecl]) -> Vec<String> {
     let mut names = Vec::new();
     for decl in decls {
@@ -237,6 +248,29 @@ fn supported_names(decls: &[StyleDecl]) -> Vec<String> {
         }
         if decl.name.contains('-') || decl.name == "float" || decl.name.starts_with("--") {
             push_unique(&mut names, decl.name.clone());
+        }
+    }
+    names
+}
+
+fn supported_names_from_properties(props: &[String], include_shorthands: bool) -> Vec<String> {
+    let mut names = Vec::with_capacity(props.len() * 2 + 40);
+    for prop in props {
+        if let Some(idl) = css_to_idl(prop) {
+            push_unique(&mut names, idl);
+        }
+        if prop.contains('-') || prop == "float" || prop.starts_with("--") {
+            push_unique(&mut names, prop.clone());
+        }
+    }
+    if include_shorthands {
+        for &prop in COMPUTED_SHORTHAND_PROPERTIES {
+            if let Some(idl) = css_to_idl(prop) {
+                push_unique(&mut names, idl);
+            }
+            if prop.contains('-') {
+                push_unique(&mut names, (*prop).to_owned());
+            }
         }
     }
     names
@@ -260,25 +294,292 @@ impl<'gc> Interp<'gc> {
         Ok(cell)
     }
 
+    pub(crate) fn style_mode(&mut self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id)
+    }
+
+    fn ensure_style_writable(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            return Err(self.dom_exception(
+                "NoModificationAllowedError",
+                "Computed CSSStyleDeclaration is read-only",
+            ));
+        }
+        Ok(())
+    }
+
     fn style_element(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
         let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
         text.parse::<u64>()
             .map_err(|_| host("CSSStyleDeclaration holds a corrupt element handle"))
     }
 
+    fn style_pseudo(&mut self, cell: Gc<'gc, JsCell>) -> Result<Option<String>, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.keys.first().cloned())
+    }
+
+    fn style_owner_rule(&mut self, cell: Gc<'gc, JsCell>) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let raw = self.scope.get(cell).map_err(fail_gc)?.target.raw();
+        if raw.is_null() {
+            Ok(None)
+        } else {
+            self.scope.handle_from_live(raw).map(Some).map_err(fail_gc)
+        }
+    }
+
+    fn validate_style_declaration(
+        &mut self,
+        property: &str,
+        value: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        if property.starts_with("--") {
+            return Ok(property.len() > 2);
+        }
+        if self.dom_host.is_none() {
+            let source = format!("{property}: {value}");
+            return Ok(parse_declaration_list(&source).len() == 1);
+        }
+        self.dom_host_call_raw(|host| Ok(host.css_supports_declaration(property, value)))
+    }
+
+    fn parse_validated_block(&mut self, text: &str) -> Result<Vec<StyleDecl>, Fail<'gc>> {
+        let raw = parse_declaration_list(text);
+        let mut kept: Vec<StyleDecl> = Vec::new();
+        for decl in &raw {
+            let entry = from_raw(decl);
+            if !self.validate_style_declaration(&entry.name, &entry.value)? {
+                continue;
+            }
+            if let Some(existing) = kept.iter_mut().find(|d| names_equal(&d.name, &entry.name)) {
+                if existing.important && !entry.important {
+                    continue;
+                }
+                *existing = entry;
+            } else {
+                kept.push(entry);
+            }
+        }
+        Ok(kept)
+    }
+
+    fn apply_validated_set(
+        &mut self,
+        decls: &mut Vec<StyleDecl>,
+        property: &str,
+        value: &str,
+        priority: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(important) = priority_flag(priority) else {
+            return Ok(false);
+        };
+        let property = canonical_property(property);
+        if value.trim().is_empty() {
+            let before = decls.len();
+            decls.retain(|decl| !names_equal(&decl.name, &property));
+            return Ok(decls.len() != before);
+        }
+        let mut source = format!("{property}: {value}");
+        if important {
+            source.push_str(" !important");
+        }
+        let parsed = parse_declaration_list(&source);
+        if parsed.len() != 1 {
+            return Ok(false);
+        }
+        let decl = &parsed[0];
+        if !names_equal(&decl.name, &property) || decl.important != important {
+            return Ok(false);
+        }
+        let next = from_raw(decl);
+        if !self.validate_style_declaration(&next.name, &next.value)? {
+            return Ok(false);
+        }
+        if let Some(existing) = decls
+            .iter_mut()
+            .find(|d| names_equal(&d.name, &property))
+        {
+            *existing = next;
+        } else {
+            decls.push(next);
+        }
+        Ok(true)
+    }
+
     fn read_style(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<StyleDecl>, Fail<'gc>> {
-        let element = self.style_element(cell)?;
-        let text = self
-            .dom_host_call_raw(|host| host.get_attribute(element, "style"))?
-            .unwrap_or_default();
-        Ok(parse_block(&text))
+        match self.style_mode(cell)? {
+            STYLE_INLINE => {
+                let element = self.style_element(cell)?;
+                let text = self
+                    .dom_host_call_raw(|host| host.get_attribute(element, "style"))?
+                    .unwrap_or_default();
+                self.parse_validated_block(&text)
+            }
+            STYLE_RULE => {
+                let Some(rule) = self.style_owner_rule(cell)? else {
+                    return Ok(Vec::new());
+                };
+                let text = self.scope.get(rule).map_err(fail_gc)?.text.clone();
+                self.parse_validated_block(&text)
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 
     fn write_style(&mut self, cell: Gc<'gc, JsCell>, decls: &[StyleDecl]) -> Result<(), Fail<'gc>> {
-        let element = self.style_element(cell)?;
         let text = serialize_block(decls);
-        self.dom_host_call(|host| host.set_attribute(element, "style", &text))?;
-        Ok(())
+        match self.style_mode(cell)? {
+            STYLE_INLINE => {
+                let element = self.style_element(cell)?;
+                self.dom_host_call(|host| host.set_attribute(element, "style", &text))?;
+                Ok(())
+            }
+            STYLE_RULE => {
+                let Some(rule) = self.style_owner_rule(cell)? else {
+                    return Ok(());
+                };
+                self.scope
+                    .mutate_cell(rule, |r, _| {
+                        text.clone_into(&mut r.text);
+                    })
+                    .map_err(fail_gc)?;
+                self.cssom_flush_rule_mutation(rule)
+            }
+            _ => Err(self.dom_exception(
+                "NoModificationAllowedError",
+                "Computed CSSStyleDeclaration is read-only",
+            )),
+        }
+    }
+
+    fn computed_property_value_for(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        property: &str,
+    ) -> Result<String, Fail<'gc>> {
+        self.cssom_sync_all_adopted_sheets()?;
+        let element = self.style_element(cell)?;
+        let pseudo = self.style_pseudo(cell)?;
+        if pseudo.is_none() && property == "background-color" {
+            if let Some(animated) = self.waapi_active_background(element)? {
+                return Ok(animated);
+            }
+        }
+        if pseudo.is_none() && property == "list-style-image" {
+            if let Ok(image) = self.dom_host_call_raw(|host| host.computed_list_image(element))
+                && !image.is_empty()
+            {
+                return Ok(image);
+            }
+        }
+        match self.dom_host_call_raw(|host| {
+            host.computed_property_value(element, pseudo.as_deref(), property)
+        }) {
+            Ok(value) => Ok(value),
+            Err(Fail::Throw(_)) | Err(Fail::Host(_)) => {
+                // Check whether the host simply lacks a style resolver (e.g. unit-test mock host).
+                let raw_result = match self.dom_host.as_mut() {
+                    Some(host) => host.computed_property_value(element, pseudo.as_deref(), property),
+                    None => Err(DomHostError::NotSupported("no dom".to_owned())),
+                };
+                if matches!(raw_result, Err(DomHostError::NotSupported(_))) {
+                    let inline_text = self
+                        .dom_host_call_raw(|host| host.get_attribute(element, "style"))?
+                        .unwrap_or_default();
+                    let decls = parse_block(&inline_text);
+                    if let Some(val) = find_value(&decls, property) {
+                        return Ok(val.to_owned());
+                    }
+                    if property == "background-color" {
+                        return Ok("rgba(0, 0, 0, 0)".to_owned());
+                    }
+                    return Ok(String::new());
+                }
+                Ok(String::new())
+            }
+        }
+    }
+
+    fn computed_names_for(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<String>, Fail<'gc>> {
+        self.cssom_sync_all_adopted_sheets()?;
+        let element = self.style_element(cell)?;
+        let pseudo = self.style_pseudo(cell)?;
+        let raw_result = match self.dom_host.as_mut() {
+            Some(host) => host.computed_property_names(element, pseudo.as_deref()),
+            None => Err(DomHostError::NotSupported("no dom".to_owned())),
+        };
+        match raw_result {
+            Ok(names) => Ok(names),
+            Err(DomHostError::NotSupported(_)) => {
+                let inline_text = self
+                    .dom_host_call_raw(|host| host.get_attribute(element, "style"))?
+                    .unwrap_or_default();
+                let mut names: Vec<String> = parse_block(&inline_text)
+                    .into_iter()
+                    .map(|d| d.name)
+                    .collect();
+                for base in ["background-color", "color", "display", "list-style-image"] {
+                    push_unique(&mut names, base.to_owned());
+                }
+                Ok(names)
+            }
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// `Window.getComputedStyle(elt, pseudoElt)` (CSSOM §6.5).
+    pub(crate) fn window_get_computed_style(
+        &mut self,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(&element) = args.first() else {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        };
+        let handle = self.dom_node_argument(element)?;
+        if self.dom_host_call_raw(|host| host.node_type(handle))? != NODE_ELEMENT {
+            return Err(self.type_error("parameter 1 is not of type 'Element'"));
+        }
+        let pseudo = if let Some(&raw_pseudo) = args.get(1)
+            && !self.is_undefined(raw_pseudo)
+            && !self.is_null(raw_pseudo)
+        {
+            let text = self.to_string(raw_pseudo)?;
+            if text.is_empty() { None } else { Some(text) }
+        } else {
+            None
+        };
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_STYLE_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_STYLE);
+            cell.proto = token.field(proto);
+            cell.primitive_id = STYLE_COMPUTED;
+            cell.text = handle.to_string();
+            if let Some(pseudo) = pseudo {
+                cell.keys.push(pseudo);
+            }
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Allocates a `[SameObject]` `CSSStyleDeclaration` owned by `rule_cell` (`STYLE_RULE`).
+    pub(crate) fn alloc_rule_style_declaration(
+        &mut self,
+        rule_cell: Gc<'gc, JsCell>,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_STYLE_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_STYLE);
+            cell.proto = token.field(proto);
+            cell.primitive_id = STYLE_RULE;
+            cell.target = token.field(rule_cell);
+            cell
+        })
     }
 
     fn dom_string(&mut self, value: Val<'gc>) -> Result<String, Fail<'gc>> {
@@ -308,6 +609,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STYLE);
             cell.proto = token.field(proto);
+            cell.primitive_id = STYLE_INLINE;
             cell.text = element.to_string();
             cell
         })?;
@@ -326,26 +628,41 @@ impl<'gc> Interp<'gc> {
         self.style_set_css_text(style, value)
     }
 
-    fn style_css_text(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    fn style_parent_rule(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
+        if self.style_mode(cell)? == STYLE_RULE
+            && let Some(rule) = self.style_owner_rule(cell)?
+        {
+            return Ok(Val::from_cell(rule));
+        }
+        Ok(Val::null())
+    }
+
+    pub(crate) fn style_css_text(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            return self.new_string("");
+        }
         let decls = self.read_style(cell)?;
         self.new_string(&serialize_block(&decls))
     }
 
-    fn style_set_css_text(
+    pub(crate) fn style_set_css_text(
         &mut self,
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
+        self.ensure_style_writable(cell)?;
         let text = self.dom_string(value)?;
-        self.write_style(cell, &parse_block(&text))?;
+        let decls = self.parse_validated_block(&text)?;
+        self.write_style(cell, &decls)?;
         Ok(Val::undef())
     }
 
     fn style_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
-        let len = self.read_style(cell)?.len();
+        let len = self.style_len(cell)?;
         let len = u32::try_from(len).unwrap_or(u32::MAX);
         Ok(Val::number(f64::from(len)))
     }
@@ -353,11 +670,7 @@ impl<'gc> Interp<'gc> {
     fn style_item(&mut self, this: Val<'gc>, index: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
         let index = value::to_uint32(self.to_number(index)?);
-        let name = self
-            .read_style(cell)?
-            .get(usize::try_from(index).unwrap_or(usize::MAX))
-            .map(|decl| decl.name.clone())
-            .unwrap_or_default();
+        let name = self.style_item_name(cell, index)?.unwrap_or_default();
         self.new_string(&name)
     }
 
@@ -368,6 +681,10 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
         let property = canonical_property(&self.to_string(property)?);
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            let val = self.computed_property_value_for(cell, &property)?;
+            return self.new_string(&val);
+        }
         let decls = self.read_style(cell)?;
         self.new_string(find_value(&decls, &property).unwrap_or(""))
     }
@@ -378,6 +695,10 @@ impl<'gc> Interp<'gc> {
         property: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
+        let _ = self.to_string(property)?;
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            return self.new_string("");
+        }
         let property = canonical_property(&self.to_string(property)?);
         let decls = self.read_style(cell)?;
         let priority = decls
@@ -396,6 +717,7 @@ impl<'gc> Interp<'gc> {
         argc: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
+        self.ensure_style_writable(cell)?;
         let property = self.to_string(property)?;
         let value = self.dom_string(value)?;
         let priority = if argc >= 3 {
@@ -404,7 +726,7 @@ impl<'gc> Interp<'gc> {
             String::new()
         };
         let mut decls = self.read_style(cell)?;
-        if apply_set(&mut decls, &property, &value, &priority).is_some() {
+        if self.apply_validated_set(&mut decls, &property, &value, &priority)? {
             self.write_style(cell, &decls)?;
         }
         Ok(Val::undef())
@@ -416,6 +738,7 @@ impl<'gc> Interp<'gc> {
         property: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
+        self.ensure_style_writable(cell)?;
         let property = canonical_property(&self.to_string(property)?);
         let mut decls = self.read_style(cell)?;
         let removed = decls
@@ -433,6 +756,10 @@ impl<'gc> Interp<'gc> {
 
     fn style_css_float(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            let val = self.computed_property_value_for(cell, "float")?;
+            return self.new_string(&val);
+        }
         let decls = self.read_style(cell)?;
         self.new_string(find_value(&decls, "float").unwrap_or(""))
     }
@@ -443,19 +770,24 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.style_cell(this)?;
+        self.ensure_style_writable(cell)?;
         let value = self.dom_string(value)?;
         let mut decls = self.read_style(cell)?;
-        if apply_set(&mut decls, "float", &value, "").is_some() {
+        if self.apply_validated_set(&mut decls, "float", &value, "")? {
             self.write_style(cell, &decls)?;
         }
         Ok(Val::undef())
     }
 
-    /// Declared property names exposed as Web IDL named properties.
+    /// Declared or computed property names exposed as Web IDL named properties.
     pub(crate) fn style_supported_names(
         &mut self,
         cell: Gc<'gc, JsCell>,
     ) -> Result<Vec<String>, Fail<'gc>> {
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            let names = self.computed_names_for(cell)?;
+            return Ok(supported_names_from_properties(&names, true));
+        }
         let decls = self.read_style(cell)?;
         Ok(supported_names(&decls))
     }
@@ -469,6 +801,9 @@ impl<'gc> Interp<'gc> {
         let Some(property) = js_name_to_css(name) else {
             return Ok(None);
         };
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            return self.computed_property_value_for(cell, &property).map(Some);
+        }
         let decls = self.read_style(cell)?;
         Ok(find_value(&decls, &property).map(str::to_owned))
     }
@@ -485,8 +820,9 @@ impl<'gc> Interp<'gc> {
         let Some(property) = js_name_to_css(name) else {
             return Ok(false);
         };
+        self.ensure_style_writable(cell)?;
         let mut decls = self.read_style(cell)?;
-        if apply_set(&mut decls, &property, value, "").is_some() {
+        if self.apply_validated_set(&mut decls, &property, value, "")? {
             self.write_style(cell, &decls)?;
         }
         Ok(true)
@@ -501,6 +837,9 @@ impl<'gc> Interp<'gc> {
         let Some(property) = js_name_to_css(name) else {
             return Ok(false);
         };
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            return Ok(false);
+        }
         let mut decls = self.read_style(cell)?;
         let before = decls.len();
         decls.retain(|decl| !names_equal(&decl.name, &property));
@@ -512,6 +851,9 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn style_len(&mut self, cell: Gc<'gc, JsCell>) -> Result<usize, Fail<'gc>> {
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            return Ok(self.computed_names_for(cell)?.len());
+        }
         Ok(self.read_style(cell)?.len())
     }
 
@@ -521,10 +863,12 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         index: u32,
     ) -> Result<Option<String>, Fail<'gc>> {
+        let idx = usize::try_from(index).ok();
+        if self.style_mode(cell)? == STYLE_COMPUTED {
+            let names = self.computed_names_for(cell)?;
+            return Ok(idx.and_then(|i| names.get(i).cloned()));
+        }
         let decls = self.read_style(cell)?;
-        Ok(usize::try_from(index)
-            .ok()
-            .and_then(|index| decls.get(index))
-            .map(|decl| decl.name.clone()))
+        Ok(idx.and_then(|i| decls.get(i)).map(|decl| decl.name.clone()))
     }
 }

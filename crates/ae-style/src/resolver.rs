@@ -306,6 +306,10 @@ pub struct ElementStyles {
     pub before: Option<Arc<ComputedStyle>>,
     /// Generated trailing box.
     pub after: Option<Arc<ComputedStyle>>,
+    /// Cascaded `::before` style for CSSOM even when `content` does not generate a box.
+    pub before_cssom: Option<Arc<ComputedStyle>>,
+    /// Cascaded `::after` style for CSSOM even when `content` does not generate a box.
+    pub after_cssom: Option<Arc<ComputedStyle>>,
     /// The content pseudo of a disclosure or form control.
     pub content_box: Option<Arc<ComputedStyle>>,
 }
@@ -656,7 +660,7 @@ impl StyleResolver {
                 assignments,
             )
         });
-        let mut generated = |pseudo| {
+        let mut resolve_pseudo = |pseudo| {
             let computed = self.resolve_at(
                 element,
                 Some(pseudo),
@@ -665,11 +669,25 @@ impl StyleResolver {
                 shadow,
                 assignments,
             );
-            crate::computed::generated_string_content(&computed).map(|_| computed)
+            let box_style = crate::computed::generated_string_content(&computed)
+                .map(|_| Arc::clone(&computed));
+            (box_style, Some(computed))
+        };
+        let (before_box, before_cssom) = if before {
+            resolve_pseudo(&BEFORE)
+        } else {
+            (None, None)
+        };
+        let (after_box, after_cssom) = if after {
+            resolve_pseudo(&AFTER)
+        } else {
+            (None, None)
         };
         ElementStyles {
-            before: if before { generated(&BEFORE) } else { None },
-            after: if after { generated(&AFTER) } else { None },
+            before: before_box,
+            after: after_box,
+            before_cssom,
+            after_cssom,
             first_line,
             first_letter,
             content_box,
@@ -1192,6 +1210,11 @@ impl StyleResolver {
                     if name == "list-style-type" {
                         style.marker_binding.clone_from(&parent.marker_binding);
                     }
+                    if let Some(tokens) = parent.cssom_color_tokens.get(name) {
+                        style
+                            .cssom_color_tokens
+                            .insert(name.clone(), tokens.clone());
+                    }
                     style.properties.insert(name.clone(), value.clone());
                 }
             }
@@ -1207,6 +1230,7 @@ impl StyleResolver {
                 && (self.media.prefers_color_scheme.eq_ignore_ascii_case("dark")
                     || !scheme.split_ascii_whitespace().any(|s| s == "light"))
         });
+        style.dark_color_scheme = dark;
         if let Some(crate::computed::PropertyValue::Tokens(values)) = style.get("list-style-image")
             && let Some(image) = ae_css::property::list_style_image(values, dark)
         {
@@ -1215,15 +1239,14 @@ impl StyleResolver {
                 crate::computed::PropertyValue::Tokens(vec![image]),
             );
         }
-        // Pass 4: `currentcolor` resolution. CSS Color 4 §4.4 + Color 5 §3/§4:
+        // Pass 4: `currentcolor` and `light-dark()` resolution. CSS Color 4 §4.4 + Color 5 §3–§5:
         // `currentcolor` (bare or nested in `color-mix()`, `color-layers()`,
         // `light-dark()`, `contrast-color()`, or relative syntax) resolves against the
         // element's own used `color` at used-value time. Only the `color`
-        // property itself can freeze here (against the inherited color, where
-        // `currentcolor` behaves as `inherit`); every other dynamic value
-        // stays live so that `inherit` and property inheritance re-resolve
-        // it against the inheriting element's own color (WPT
-        // `*-currentcolor-*` reftests).
+        // property itself (and `light-dark()` expressions without `currentcolor`)
+        // freeze here; every `currentcolor`-dependent property stays live so that
+        // `inherit` and property inheritance re-resolve it against the inheriting
+        // element's own color (WPT `*-currentcolor-*` reftests).
         let inherited = parent_style
             .and_then(|parent| parent.properties.get("color"))
             .and_then(|value| match value {
@@ -1234,17 +1257,70 @@ impl StyleResolver {
         if let Some(value) = style.properties.get_mut("color")
             && let crate::computed::PropertyValue::DynamicColor(dynamic) = value
         {
-            let resolved = dynamic.resolve(inherited, false);
+            let resolved = dynamic.resolve(inherited, dark);
             *value = crate::computed::PropertyValue::Color(resolved);
         }
+        if let Some(tokens) = style.cssom_color_tokens.get("color")
+            && let [ComponentValue::PreservedToken(Token::Ident(ident))] =
+                ae_css::parser::trim_whitespace_slice(tokens)
+            && let Some(sys) =
+                ae_css::color::lookup_system_color_for_scheme(&ident.to_ascii_lowercase(), dark)
+        {
+            style
+                .properties
+                .insert("color".to_owned(), crate::computed::PropertyValue::Color(sys));
+            style.cssom_color_tokens.remove("color");
+        }
+        let own_current = style.current_color();
+        let mut resolved_sys_props = Vec::new();
         for (name, value) in &mut style.properties {
-            if name != "color"
-                && matches!(value, crate::computed::PropertyValue::Keyword(keyword) if keyword == "currentcolor")
+            if name == "color" {
+                continue;
+            }
+            if matches!(value, crate::computed::PropertyValue::Keyword(keyword) if keyword == "currentcolor")
             {
                 *value = crate::computed::PropertyValue::DynamicColor(
                     ae_css::color::CssColor::CurrentColor,
                 );
+            } else if let crate::computed::PropertyValue::DynamicColor(dynamic) = value
+                && !dynamic.uses_currentcolor()
+            {
+                *value = crate::computed::PropertyValue::Color(dynamic.resolve(own_current, dark));
+            } else if let Some(tokens) = style.cssom_color_tokens.get(name)
+                && let [ComponentValue::PreservedToken(Token::Ident(ident))] =
+                    ae_css::parser::trim_whitespace_slice(tokens)
+                && let Some(sys) =
+                    ae_css::color::lookup_system_color_for_scheme(&ident.to_ascii_lowercase(), dark)
+            {
+                *value = crate::computed::PropertyValue::Color(sys);
+                resolved_sys_props.push(name.clone());
+            } else if matches!(name.as_str(), "box-shadow" | "text-shadow")
+                && let crate::computed::PropertyValue::Tokens(tokens) = value
+            {
+                let mut rewritten = Vec::with_capacity(tokens.len());
+                let mut changed = false;
+                for cv in tokens.iter() {
+                    if let ComponentValue::PreservedToken(Token::Ident(ident)) = cv
+                        && let Some(sys) = ae_css::color::lookup_system_color_for_scheme(
+                            &ident.to_ascii_lowercase(),
+                            dark,
+                        )
+                    {
+                        rewritten.extend(ae_css::parser::parse_component_values_str(
+                            &ae_css::color::serialize_cssom_rgba(sys),
+                        ));
+                        changed = true;
+                    } else {
+                        rewritten.push(cv.clone());
+                    }
+                }
+                if changed {
+                    *tokens = rewritten;
+                }
             }
+        }
+        for prop in resolved_sys_props {
+            style.cssom_color_tokens.remove(&prop);
         }
         style.registered_colors =
             crate::computed::RegisteredColors::compute(&style, registry, dark);
@@ -1479,6 +1555,11 @@ impl StyleResolver {
             }
             let value = compute_value(name, &resolved_tokens);
             style.properties.insert(name.to_owned(), value);
+            if crate::computed::is_color_property(name) {
+                style
+                    .cssom_color_tokens
+                    .insert(name.to_owned(), resolved_tokens);
+            }
             if name == "list-style-type" {
                 scopes
                     .0
@@ -1514,9 +1595,17 @@ impl StyleResolver {
             if name == "list-style-type" {
                 style.marker_binding.clone_from(&parent.marker_binding);
             }
+            if let Some(tokens) = parent.cssom_color_tokens.get(name) {
+                style
+                    .cssom_color_tokens
+                    .insert(name.to_owned(), tokens.clone());
+            } else {
+                style.cssom_color_tokens.remove(name);
+            }
             style.properties.insert(name.to_owned(), value.clone());
             return;
         }
+        style.cssom_color_tokens.remove(name);
         if let Some(value) = initial_value(name) {
             style.properties.insert(name.to_owned(), value);
         }
@@ -1824,7 +1913,11 @@ fn eval_supports_with(condition: &SupportsCondition, evaluator: &impl SupportsEv
         SupportsCondition::And(parts) => parts.iter().all(|c| eval_supports_with(c, evaluator)),
         SupportsCondition::Or(parts) => parts.iter().any(|c| eval_supports_with(c, evaluator)),
         SupportsCondition::Declaration(decl) => {
-            evaluator.supports_declaration(&decl.name.to_ascii_lowercase(), &decl.value)
+            if decl.name.starts_with("--") {
+                decl.name.len() > 2
+            } else {
+                evaluator.supports_declaration(&decl.name.to_ascii_lowercase(), &decl.value)
+            }
         }
         SupportsCondition::Selector(list) => {
             // CSS Conditional 5 §2.2: true only when every feature used by the selector is
@@ -1835,6 +1928,49 @@ fn eval_supports_with(condition: &SupportsCondition, evaluator: &impl SupportsEv
         SupportsCondition::FontFormat(format) => evaluator.supports_font_format(format),
         SupportsCondition::AtRule(name) => evaluator.supports_at_rule(name),
         SupportsCondition::GeneralEnclosed => false,
+    }
+}
+
+/// Evaluates `CSS.supports(conditionText)` against [`DefaultSupportsEvaluator`].
+///
+/// Spec: CSS Conditional Rules Level 3 §7.1 (`CSS.supports(conditionText)`).
+#[must_use]
+pub fn supports_condition_text(condition_text: &str) -> bool {
+    let tokens = ae_css::parser::parse_component_values_str(condition_text);
+    if let Ok(condition) = ae_css::conditional::parse_supports_condition(&tokens) {
+        return eval_supports_with(&condition, &DefaultSupportsEvaluator);
+    }
+    // CSS Conditional Rules Level 3 §7.1: single-argument `CSS.supports(conditionText)`
+    // also accepts an unparenthesized declaration (`property: value`) by wrapping in `(...)`.
+    let wrapped = [ComponentValue::SimpleBlock {
+        kind: ae_css::parser::BlockKind::Paren,
+        value: tokens,
+    }];
+    ae_css::conditional::parse_supports_condition(&wrapped)
+        .is_ok_and(|condition| eval_supports_with(&condition, &DefaultSupportsEvaluator))
+}
+
+/// Evaluates `CSS.supports(property, value)` against [`DefaultSupportsEvaluator`].
+///
+/// Spec: CSS Conditional Rules Level 3 §7.1 (`CSS.supports(property, value)`).
+#[must_use]
+pub fn supports_declaration_text(property: &str, value_text: &str) -> bool {
+    let prop_tokens = ae_css::parser::parse_component_values_str(property);
+    let [ComponentValue::PreservedToken(Token::Ident(ident))] = prop_tokens.as_slice() else {
+        return false;
+    };
+    let source = format!("{ident}: {value_text}");
+    let parsed = parse_declaration_list(&source);
+    if parsed.len() != 1 {
+        return false;
+    }
+    let decl = &parsed[0];
+    if ident.starts_with("--") {
+        ident.len() > 2 && decl.name == *ident
+    } else {
+        let lower = ident.to_ascii_lowercase();
+        decl.name.eq_ignore_ascii_case(&lower)
+            && DefaultSupportsEvaluator.supports_declaration(&lower, &decl.value)
     }
 }
 

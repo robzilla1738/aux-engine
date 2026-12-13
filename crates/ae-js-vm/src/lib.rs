@@ -1668,6 +1668,95 @@ pub trait DomHost {
     fn bounding_client_rect(&mut self, _element: u64) -> Result<ClientRect, DomHostError> {
         Ok(ClientRect::EMPTY)
     }
+
+    /// Resolved CSSOM property value for `Window.getComputedStyle(element, pseudoElt)` (CSSOM §6.5).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no style resolver.
+    fn computed_property_value(
+        &mut self,
+        _element: u64,
+        _pseudo: Option<&str>,
+        _property: &str,
+    ) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported("no style resolver".to_owned()))
+    }
+
+    /// Canonical property names exposed by `Window.getComputedStyle(element, pseudoElt)` (CSSOM §6.5).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no style resolver.
+    fn computed_property_names(
+        &mut self,
+        _element: u64,
+        _pseudo: Option<&str>,
+    ) -> Result<Vec<String>, DomHostError> {
+        Err(DomHostError::NotSupported("no style resolver".to_owned()))
+    }
+
+    /// `CSS.supports(conditionText)` (CSS Conditional Rules 3 §7.1).
+    fn css_supports_condition(&mut self, condition: &str) -> bool {
+        let tokens = ae_css::parser::parse_component_values_str(condition);
+        ae_css::conditional::parse_supports_condition(&tokens).is_ok()
+    }
+
+    /// `CSS.supports(property, value)` (CSS Conditional Rules 3 §7.1).
+    fn css_supports_declaration(&mut self, property: &str, value: &str) -> bool {
+        let prop_tokens = ae_css::parser::parse_component_values_str(property);
+        if !matches!(
+            prop_tokens.as_slice(),
+            [ae_css::parser::ComponentValue::PreservedToken(
+                ae_css::tokenizer::Token::Ident(_)
+            )]
+        ) {
+            return false;
+        }
+        let source = format!("{property}: {value}");
+        ae_css::parser::parse_declaration_list(&source).len() == 1
+    }
+
+    /// `Window.matchMedia(query)` (CSSOM View §4.2): returns `(serialized_media, matches)`.
+    fn media_query_matches(&mut self, query: &str) -> (String, bool) {
+        let tokens = ae_css::parser::parse_component_values_str(query);
+        let parsed = ae_css::media::parse_media_query_list(&tokens);
+        let env = ae_css::media::MediaEnvironment::default();
+        (query.trim().to_owned(), parsed.matches(&env))
+    }
+
+    /// Current CSS source text of a DOM-owned `<style>` or `<link rel=stylesheet>` sheet,
+    /// including any active CSSOM rule mutations (`insertRule`, `deleteRule`, `style` edits).
+    ///
+    /// # Errors
+    /// Returns a host error if `owner` cannot be inspected.
+    fn style_sheet_css_text(&mut self, _owner: u64) -> Result<Option<String>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Replaces the effective CSSOM stylesheet text of a DOM-owned sheet (`owner`),
+    /// leaving DOM text children untouched per CSSOM §6.4.
+    ///
+    /// # Errors
+    /// Returns a host error if `owner` is not a valid sheet owner.
+    fn set_style_sheet_css_text(
+        &mut self,
+        _owner: u64,
+        _css_text: &str,
+    ) -> Result<(), DomHostError> {
+        Ok(())
+    }
+
+    /// Replaces `Document.adoptedStyleSheets` or `ShadowRoot.adoptedStyleSheets`
+    /// with the active (non-disabled) CSS text of each adopted `CSSStyleSheet`.
+    ///
+    /// # Errors
+    /// Returns a host error if `root` is not a `Document` or `ShadowRoot`.
+    fn set_adopted_style_sheets(
+        &mut self,
+        _root: u64,
+        _sheets: Vec<String>,
+    ) -> Result<(), DomHostError> {
+        Ok(())
+    }
 }
 
 /// Small cage for tests. Two nursery chunks hold the expanded intrinsic surface;

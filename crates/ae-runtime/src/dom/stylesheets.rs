@@ -564,6 +564,36 @@ pub(super) fn is_sheet_owner(document: &Document, node: NodeSlot) -> Result<bool
         }))
 }
 
+/// Effective CSS source text for a connected `<style>` or `<link rel=stylesheet>` owner,
+/// honoring any active CSSOM rule override (`insertRule`, `deleteRule`, `style` edits).
+pub(crate) fn effective_sheet_text(
+    document: &Document,
+    owner: NodeSlot,
+    loader: &mut dyn StylesheetLoader,
+    overrides: &std::collections::HashMap<NodeSlot, String>,
+) -> Result<Option<String>, DomError> {
+    if !document.is_connected(owner)? || !is_sheet_owner(document, owner)? {
+        return Ok(None);
+    }
+    if let Some(text) = overrides.get(&owner) {
+        return Ok(Some(text.clone()));
+    }
+    if document.element_local_name(owner)? == "style" {
+        return child_text_content(document, owner).map(Some);
+    }
+    let Some(href) = document.attribute(owner, "href")? else {
+        return Ok(None);
+    };
+    let request = LinkRequest {
+        element: owner,
+        href: href.to_owned(),
+        type_hint: document.attribute(owner, "type")?.map(str::to_owned),
+        media: media_attribute(document, owner)?,
+        title: document.attribute(owner, "title")?.map(str::to_owned),
+    };
+    Ok(Some(loader.load(&request).unwrap_or_default()))
+}
+
 /// Collects every styling element of `document` in tree order.
 ///
 /// Spec: WHATWG HTML §4.2.4 and §4.2.6, CSS Cascade Level 5 §6.4.4, CSS Style Attributes
@@ -579,6 +609,19 @@ pub(super) fn is_sheet_owner(document: &Document, node: NodeSlot) -> Result<bool
 pub fn collect_stylesheets(
     document: &Document,
     loader: &mut dyn StylesheetLoader,
+) -> Result<CollectedStyles, DomError> {
+    collect_stylesheets_with_overrides(document, loader, &std::collections::HashMap::new())
+}
+
+/// Collects every styling element of `document` in tree order, substituting CSSOM
+/// rule-list overrides from `overrides` when present (CSSOM §6.4).
+///
+/// # Errors
+/// Returns [`DomError`] when a tree or attribute read fails.
+pub fn collect_stylesheets_with_overrides(
+    document: &Document,
+    loader: &mut dyn StylesheetLoader,
+    overrides: &std::collections::HashMap<NodeSlot, String>,
 ) -> Result<CollectedStyles, DomError> {
     let mut collected = CollectedStyles::default();
     document.visit_shadow_including_elements(|node, host| {
@@ -610,9 +653,9 @@ pub fn collect_stylesheets(
             return Ok(());
         }
         if local_name == "style" {
-            collect_style_element(document, node, host, &mut collected)
+            collect_style_element(document, node, host, overrides, &mut collected)
         } else {
-            collect_link_element(document, node, host, loader, &mut collected)
+            collect_link_element(document, node, host, loader, overrides, &mut collected)
         }
     })?;
     imports::expand(document, loader, &mut collected)?;
@@ -621,13 +664,14 @@ pub fn collect_stylesheets(
 
 /// Collects one HTML `<style>` element.
 ///
-/// The sheet text is the element's child text content, so a nested element's text (reached
-/// only through DOM manipulation, never the parser's RAWTEXT tokenization) is not part of
-/// the sheet.
+/// The sheet text is the element's child text content (or its active CSSOM override), so a
+/// nested element's text (reached only through DOM manipulation, never the parser's RAWTEXT
+/// tokenization) is not part of the sheet.
 fn collect_style_element(
     document: &Document,
     element: NodeSlot,
     host: Option<NodeSlot>,
+    overrides: &std::collections::HashMap<NodeSlot, String>,
     collected: &mut CollectedStyles,
 ) -> Result<(), DomError> {
     let type_hint = document.attribute(element, "type")?.map(str::to_owned);
@@ -643,13 +687,17 @@ fn collect_style_element(
         )?);
         return Ok(());
     }
+    let css_text = match overrides.get(&element) {
+        Some(override_text) => override_text.clone(),
+        None => child_text_content(document, element)?,
+    };
     collected.sheets.push(CollectedSheet {
         host,
         element,
         source: SheetSource::StyleElement,
         ancestor_media: Vec::new(),
         media: media_attribute(document, element)?,
-        sheet: Stylesheet::parse(&child_text_content(document, element)?),
+        sheet: Stylesheet::parse(&css_text),
     });
     Ok(())
 }
@@ -664,6 +712,7 @@ fn collect_link_element(
     element: NodeSlot,
     host: Option<NodeSlot>,
     loader: &mut dyn StylesheetLoader,
+    overrides: &std::collections::HashMap<NodeSlot, String>,
     collected: &mut CollectedStyles,
 ) -> Result<(), DomError> {
     let Some(rel) = document.attribute(element, "rel")? else {
@@ -713,6 +762,17 @@ fn collect_link_element(
         return Ok(());
     };
     let media = media_attribute(document, element)?;
+    if let Some(override_text) = overrides.get(&element) {
+        collected.sheets.push(CollectedSheet {
+            host,
+            element,
+            source: SheetSource::LinkElement,
+            ancestor_media: Vec::new(),
+            media,
+            sheet: Stylesheet::parse(override_text),
+        });
+        return Ok(());
+    }
     let request = LinkRequest {
         element,
         href: href.to_owned(),

@@ -433,10 +433,18 @@ impl Element for StyleElement<'_> {
 
     fn parent_element(&self) -> Option<Self> {
         let parent = self.document.parent(self.slot).ok().flatten()?;
-        (self.document.node_type(parent) == Ok(NODE_TYPE_ELEMENT)).then_some(Self {
-            slot: parent,
-            ..*self
-        })
+        if self.document.node_type(parent) == Ok(NODE_TYPE_ELEMENT) {
+            Some(Self {
+                slot: parent,
+                ..*self
+            })
+        } else {
+            let host = self.document.shadow_host(parent).ok().flatten()?;
+            Some(Self {
+                slot: host,
+                ..*self
+            })
+        }
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {

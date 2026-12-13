@@ -954,6 +954,13 @@ impl StylesheetBuilder {
     ) -> Option<CssRule> {
         let trimmed = trim_whitespace_slice(&at.prelude);
         if at.block.is_none() {
+            if parent.is_some() {
+                self.diagnostic(
+                    "@layer statement is invalid inside a style rule; rule dropped",
+                    "@layer",
+                );
+                return None;
+            }
             if trimmed.is_empty() {
                 self.diagnostic("empty @layer statement; rule dropped", "@layer");
                 return None;

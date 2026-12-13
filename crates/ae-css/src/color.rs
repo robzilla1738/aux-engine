@@ -608,6 +608,19 @@ impl CssColor {
         }
     }
 
+    /// Whether resolving this color depends on the element's `color-scheme` (`light-dark()`).
+    #[must_use]
+    pub fn uses_light_dark(&self) -> bool {
+        match self {
+            Self::Srgb(_) | Self::Space { .. } | Self::CurrentColor => false,
+            Self::LightDark { .. } => true,
+            Self::ColorMix { c1, c2, .. } => c1.uses_light_dark() || c2.uses_light_dark(),
+            Self::ColorLayers { layers, .. } => layers.iter().any(Self::uses_light_dark),
+            Self::ContrastColor { base } => base.uses_light_dark(),
+            Self::Relative { origin, .. } => origin.uses_light_dark(),
+        }
+    }
+
     /// Resolves this color to XYZ-D65 + alpha for exact wide-gamut interpolation.
     #[must_use]
     pub fn to_xyz_d65(&self, current_color: Rgba, is_dark: bool) -> ([f64; 3], f64) {
@@ -2619,6 +2632,330 @@ fn deprecated_system_alias(lower_name: &str) -> Option<&'static str> {
         "buttonhighlight" | "threedface" | "buttonshadow" => Some("buttonface"),
         "captiontext" | "infotext" | "menutext" | "windowtext" => Some("canvastext"),
         "inactivecaptiontext" => Some("graytext"),
+        _ => None,
+    }
+}
+
+/// Looks up a CSS Color Level 4 system color in either the light or dark color scheme.
+///
+/// Spec: W3C CSS Color Module Level 4 §6.2–§6.3 & CSS Color Adjustment Level 1 §3.1.
+#[must_use]
+pub fn lookup_system_color_for_scheme(lower_name: &str, is_dark: bool) -> Option<Rgba> {
+    let canonical = deprecated_system_alias(lower_name).unwrap_or(lower_name);
+    if !is_dark {
+        return lookup_system_color(canonical);
+    }
+    let dark = match canonical {
+        "canvas" | "field" => Rgba::BLACK,
+        "canvastext" | "buttontext" | "fieldtext" | "marktext" | "highlighttext"
+        | "selecteditemtext" | "accentcolortext" => Rgba::WHITE,
+        "linktext" => Rgba::from_u8(158, 158, 255, 255),
+        "visitedtext" => Rgba::from_u8(208, 173, 240, 255),
+        "activetext" => Rgba::from_u8(255, 110, 110, 255),
+        "buttonface" => Rgba::from_u8(43, 43, 43, 255),
+        "buttonborder" => Rgba::from_u8(133, 133, 133, 255),
+        "highlight" | "accentcolor" => Rgba::from_u8(26, 115, 232, 255),
+        "selecteditem" => Rgba::from_u8(0, 102, 204, 255),
+        "mark" => Rgba::from_u8(255, 255, 0, 255),
+        "graytext" | "greytext" => Rgba::from_u8(166, 166, 166, 255),
+        _ => return None,
+    };
+    Some(dark)
+}
+
+fn format_cssom_float(value: f64) -> String {
+    if !value.is_finite() || value.abs() < 1e-7 {
+        return "0".to_owned();
+    }
+    let rounded = (value * 1_000_000.0).round() / 1_000_000.0;
+    if rounded.abs() < 1e-7 {
+        return "0".to_owned();
+    }
+    let mut text = format!("{rounded:.6}");
+    while text.contains('.') && (text.ends_with('0') || text.ends_with('.')) {
+        text.pop();
+    }
+    text
+}
+
+/// Serializes an sRGB [`Rgba`] value per CSS Color Level 4 §15.1 (`rgb()` / `rgba()`).
+#[must_use]
+pub fn serialize_cssom_rgba(rgba: Rgba) -> String {
+    let clamped = rgba.clamp();
+    let [r, g, b, a_u8] = clamped.to_u8_rgba();
+    let a = f64::from(clamped.a);
+    if (a - 1.0).abs() < 1e-5 {
+        return format!("rgb({r}, {g}, {b})");
+    }
+    if a <= 1e-6 {
+        return format!("rgba({r}, {g}, {b}, 0)");
+    }
+    let alpha_str = if (a * 255.0 - f64::from(a_u8)).abs() < 1e-3 {
+        let two_dp = (f64::from(a_u8) / 255.0 * 100.0).round() / 100.0;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let round_trip = (two_dp.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if round_trip == a_u8 {
+            format_cssom_float(two_dp)
+        } else {
+            let three_dp = (f64::from(a_u8) / 255.0 * 1000.0).round() / 1000.0;
+            format_cssom_float(three_dp)
+        }
+    } else {
+        format_cssom_float(a)
+    };
+    format!("rgba({r}, {g}, {b}, {alpha_str})")
+}
+
+fn predefined_space_css_name(space: PredefinedColorSpace) -> &'static str {
+    match space {
+        PredefinedColorSpace::Srgb => "srgb",
+        PredefinedColorSpace::SrgbLinear => "srgb-linear",
+        PredefinedColorSpace::DisplayP3 => "display-p3",
+        PredefinedColorSpace::DisplayP3Linear => "display-p3-linear",
+        PredefinedColorSpace::A98Rgb => "a98-rgb",
+        PredefinedColorSpace::ProphotoRgb => "prophoto-rgb",
+        PredefinedColorSpace::Rec2020 => "rec2020",
+        PredefinedColorSpace::XyzD50 => "xyz-d50",
+        PredefinedColorSpace::XyzD65 => "xyz-d65",
+    }
+}
+
+fn serialize_predefined_space_color(
+    space: PredefinedColorSpace,
+    xyz: [f64; 3],
+    alpha: f64,
+) -> String {
+    let [c1, c2, c3] = xyz_d65_to_space(space, xyz);
+    let name = predefined_space_css_name(space);
+    let s1 = format_cssom_float(c1);
+    let s2 = format_cssom_float(c2);
+    let s3 = format_cssom_float(c3);
+    let a = alpha.clamp(0.0, 1.0);
+    if (a - 1.0).abs() < 1e-6 {
+        format!("color({name} {s1} {s2} {s3})")
+    } else {
+        format!("color({name} {s1} {s2} {s3} / {})", format_cssom_float(a))
+    }
+}
+
+fn serialize_perceptual_space_color(
+    fn_name: &str,
+    rel_space: RelativeSpace,
+    xyz: [f64; 3],
+    alpha: f64,
+) -> String {
+    let [c1, c2, c3] = xyz_to_relative_channels(rel_space, xyz);
+    let s1 = format_cssom_float(c1);
+    let s2 = format_cssom_float(c2);
+    let s3 = format_cssom_float(c3);
+    let a = alpha.clamp(0.0, 1.0);
+    if (a - 1.0).abs() < 1e-6 {
+        format!("{fn_name}({s1} {s2} {s3})")
+    } else {
+        format!("{fn_name}({s1} {s2} {s3} / {})", format_cssom_float(a))
+    }
+}
+
+/// Serializes a post-`var()`-substitution CSS color token stream into its canonical
+/// CSSOM computed-value string.
+///
+/// Spec: W3C CSS Color Module Level 4 §15 & Level 5 §3–§6.
+#[must_use]
+pub fn serialize_cssom_color(
+    tokens: &[ComponentValue],
+    current_color: Rgba,
+    current_tokens: Option<&[ComponentValue]>,
+    is_dark: bool,
+) -> Option<String> {
+    let trimmed = trim_whitespace_slice(tokens);
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Ident(ident))] => {
+            let lower = ident.to_ascii_lowercase();
+            if lower == "currentcolor" {
+                if let Some(ct) = current_tokens {
+                    let ct_trimmed = trim_whitespace_slice(ct);
+                    if !matches!(
+                        ct_trimmed,
+                        [ComponentValue::PreservedToken(Token::Ident(i))] if i.eq_ignore_ascii_case("currentcolor")
+                    ) {
+                        return serialize_cssom_color(ct_trimmed, current_color, None, is_dark);
+                    }
+                }
+                return Some(serialize_cssom_rgba(current_color));
+            }
+            if lower == "transparent" {
+                return Some("rgba(0, 0, 0, 0)".to_owned());
+            }
+            if let Some(sys) = lookup_system_color_for_scheme(&lower, is_dark) {
+                return Some(serialize_cssom_rgba(sys));
+            }
+            lookup_named_color(&lower).map(serialize_cssom_rgba)
+        }
+        [ComponentValue::PreservedToken(Token::Hash { .. })] => {
+            let parsed = parse_color_from_values(trimmed).ok()?;
+            Some(serialize_cssom_rgba(parsed.resolve(current_color, is_dark)))
+        }
+        [ComponentValue::Function { name, value }] => {
+            let lower = name.to_ascii_lowercase();
+            if lower == "light-dark" {
+                let parts = split_top_level_commas(value);
+                if parts.len() == 2 {
+                    let branch = if is_dark { parts[1] } else { parts[0] };
+                    return serialize_cssom_color(branch, current_color, current_tokens, is_dark);
+                }
+            }
+            let parsed = parse_color_from_values(trimmed).ok()?;
+            match lower.as_str() {
+                "rgb" | "rgba" | "hsl" | "hsla" | "hwb" => {
+                    if matches!(parsed, CssColor::Relative { .. }) {
+                        let (xyz, alpha) = parsed.to_xyz_d65(current_color, is_dark);
+                        Some(serialize_predefined_space_color(
+                            PredefinedColorSpace::Srgb,
+                            xyz,
+                            alpha,
+                        ))
+                    } else {
+                        Some(serialize_cssom_rgba(parsed.resolve(current_color, is_dark)))
+                    }
+                }
+                "lab" => {
+                    let (xyz, alpha) = parsed.to_xyz_d65(current_color, is_dark);
+                    Some(serialize_perceptual_space_color(
+                        "lab",
+                        RelativeSpace::Lab,
+                        xyz,
+                        alpha,
+                    ))
+                }
+                "lch" => {
+                    let (xyz, alpha) = parsed.to_xyz_d65(current_color, is_dark);
+                    Some(serialize_perceptual_space_color(
+                        "lch",
+                        RelativeSpace::Lch,
+                        xyz,
+                        alpha,
+                    ))
+                }
+                "oklab" => {
+                    let (xyz, alpha) = parsed.to_xyz_d65(current_color, is_dark);
+                    Some(serialize_perceptual_space_color(
+                        "oklab",
+                        RelativeSpace::Oklab,
+                        xyz,
+                        alpha,
+                    ))
+                }
+                "oklch" => {
+                    let (xyz, alpha) = parsed.to_xyz_d65(current_color, is_dark);
+                    Some(serialize_perceptual_space_color(
+                        "oklch",
+                        RelativeSpace::Oklch,
+                        xyz,
+                        alpha,
+                    ))
+                }
+                "color" => {
+                    let space = match &parsed {
+                        CssColor::Space { space, .. }
+                        | CssColor::Relative {
+                            space: RelativeSpace::Color(space),
+                            ..
+                        } => *space,
+                        _ => PredefinedColorSpace::Srgb,
+                    };
+                    let (xyz, alpha) = parsed.to_xyz_d65(current_color, is_dark);
+                    Some(serialize_predefined_space_color(space, xyz, alpha))
+                }
+                "color-mix" => {
+                    let (xyz, alpha) = parsed.to_xyz_d65(current_color, is_dark);
+                    if let CssColor::ColorMix { space, .. } = &parsed {
+                        let serialized = match space {
+                            InterpolationColorSpace::Srgb
+                            | InterpolationColorSpace::Hsl
+                            | InterpolationColorSpace::Hwb => serialize_predefined_space_color(
+                                PredefinedColorSpace::Srgb,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::SrgbLinear => {
+                                serialize_predefined_space_color(
+                                    PredefinedColorSpace::SrgbLinear,
+                                    xyz,
+                                    alpha,
+                                )
+                            }
+                            InterpolationColorSpace::DisplayP3 => serialize_predefined_space_color(
+                                PredefinedColorSpace::DisplayP3,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::DisplayP3Linear => {
+                                serialize_predefined_space_color(
+                                    PredefinedColorSpace::DisplayP3Linear,
+                                    xyz,
+                                    alpha,
+                                )
+                            }
+                            InterpolationColorSpace::A98Rgb => serialize_predefined_space_color(
+                                PredefinedColorSpace::A98Rgb,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::ProphotoRgb => {
+                                serialize_predefined_space_color(
+                                    PredefinedColorSpace::ProphotoRgb,
+                                    xyz,
+                                    alpha,
+                                )
+                            }
+                            InterpolationColorSpace::Rec2020 => serialize_predefined_space_color(
+                                PredefinedColorSpace::Rec2020,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::XyzD50 => serialize_predefined_space_color(
+                                PredefinedColorSpace::XyzD50,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::XyzD65 => serialize_predefined_space_color(
+                                PredefinedColorSpace::XyzD65,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::Lab => serialize_perceptual_space_color(
+                                "lab",
+                                RelativeSpace::Lab,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::Lch => serialize_perceptual_space_color(
+                                "lch",
+                                RelativeSpace::Lch,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::Oklab => serialize_perceptual_space_color(
+                                "oklab",
+                                RelativeSpace::Oklab,
+                                xyz,
+                                alpha,
+                            ),
+                            InterpolationColorSpace::Oklch => serialize_perceptual_space_color(
+                                "oklch",
+                                RelativeSpace::Oklch,
+                                xyz,
+                                alpha,
+                            ),
+                        };
+                        Some(serialized)
+                    } else {
+                        Some(serialize_cssom_rgba(parsed.resolve(current_color, is_dark)))
+                    }
+                }
+                _ => Some(serialize_cssom_rgba(parsed.resolve(current_color, is_dark))),
+            }
+        }
         _ => None,
     }
 }

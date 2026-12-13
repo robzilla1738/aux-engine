@@ -18,9 +18,16 @@ use ae_render_tree::{RenderTree, StyleMap};
 use ae_style::PropertyValue;
 use ae_text::FontSet;
 
+use std::collections::HashMap;
+
+use ae_css::stylesheet::Stylesheet;
+
 use super::dom_host_error;
 use super::layout_tree::LayoutArena;
-use super::stylesheets::{FileLoader, NoLoader, StylesheetLoader, collect_stylesheets};
+use super::stylesheets::{
+    FileLoader, NoLoader, StylesheetLoader, collect_stylesheets_with_overrides,
+    effective_sheet_text,
+};
 
 /// Layout viewport width, in CSS pixels.
 ///
@@ -32,6 +39,9 @@ const VIEWPORT_HEIGHT: f64 = 768.0;
 
 /// Supplies the current rendering environment for synchronous CSSOM reads.
 /// Embedders can share stylesheets, fonts, and replaced content with paint.
+/// Per-tree-scope adopted stylesheet map (`None` for the `Document`, `Some(host)` for a shadow root).
+pub type AdoptedSheetMap = HashMap<Option<NodeSlot>, Vec<Arc<Stylesheet>>>;
+
 pub trait DocumentView {
     /// CSS viewport size, width then height.
     fn viewport(&self) -> (f64, f64);
@@ -42,11 +52,51 @@ pub trait DocumentView {
     /// Returns the host's resource or cascade failure.
     fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError>;
 
+    /// Recompute style including CSSOM rule overrides and `adoptedStyleSheets`.
+    ///
+    /// # Errors
+    /// Returns the host's resource or cascade failure.
+    fn styles_with_cssom(
+        &self,
+        document: &Document,
+        _sheet_overrides: &HashMap<NodeSlot, String>,
+        _adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
+        self.styles(document)
+    }
+
+    /// Effective CSS source text of a DOM-owned `<style>` or `<link rel=stylesheet>` node.
+    ///
+    /// # Errors
+    /// Returns a DOM host error if the node cannot be inspected.
+    fn sheet_css_text(
+        &self,
+        document: &Document,
+        owner: NodeSlot,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+    ) -> Result<Option<String>, DomHostError> {
+        let mut loader = NoLoader;
+        effective_sheet_text(document, owner, &mut loader, sheet_overrides).map_err(dom_host_error)
+    }
+
     /// Lay out the current DOM, retaining the cascade used to build the boxes.
     ///
     /// # Errors
     /// Returns the host's resource, cascade or layout failure.
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError>;
+
+    /// Lay out the current DOM including CSSOM rule overrides and `adoptedStyleSheets`.
+    ///
+    /// # Errors
+    /// Returns the host's resource, cascade or layout failure.
+    fn layout_with_cssom(
+        &self,
+        document: &Document,
+        _sheet_overrides: &HashMap<NodeSlot, String>,
+        _adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        self.layout(document)
+    }
 }
 
 impl std::fmt::Debug for dyn DocumentView {
@@ -92,16 +142,28 @@ impl FileDocumentView {
 ///
 /// # Errors
 /// Returns a host error when styles or layout reject the document.
+pub(super) fn media_environment((width, height): (f64, f64)) -> MediaEnvironment {
+    MediaEnvironment {
+        width,
+        height,
+        device_width: width,
+        device_height: height,
+        ..MediaEnvironment::default()
+    }
+}
+
 pub(super) fn element_from_point(
     view: &dyn DocumentView,
     document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, DomHostError> {
     if !in_viewport(view.viewport(), x, y) {
         return Ok(None);
     }
-    let (styles, root) = view.layout(document)?;
+    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut hit = None;
     visit(&root, x, y, &styles, &mut hit);
     // CSSOM View §5 and WHATWG DOM §2.9. A document hit must never
@@ -116,12 +178,14 @@ pub(super) fn element_from_point(
 pub(super) fn boxes(
     view: &dyn DocumentView,
     document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
     element: NodeSlot,
 ) -> Result<Vec<PhysicalRect>, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(Vec::new());
     }
-    let (_, root) = view.layout(document)?;
+    let (_, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut boxes = Vec::new();
     collect(&root, element, &mut boxes);
     Ok(boxes)
@@ -131,12 +195,14 @@ pub(super) fn boxes(
 pub(super) fn display(
     view: &dyn DocumentView,
     document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
     element: NodeSlot,
 ) -> Result<String, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(String::new());
     }
-    let styles = view.styles(document)?;
+    let styles = view.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let Some(style) = styles.style(element) else {
         return Ok(String::new());
     };
@@ -154,12 +220,14 @@ pub(super) fn display(
 pub(super) fn offsets(
     view: &dyn DocumentView,
     document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
     element: NodeSlot,
 ) -> Result<ElementOffsets, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(ElementOffsets::EMPTY);
     }
-    let (styles, root) = view.layout(document)?;
+    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut boxes = Vec::new();
     collect(&root, element, &mut boxes);
     let Some(first) = boxes.first() else {
@@ -247,20 +315,28 @@ fn styles_with_loader(
     document: &Document,
     loader: &mut dyn StylesheetLoader,
     color_profile_fetch: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
 ) -> Result<StyleMap, DomHostError> {
-    let mut collected = collect_stylesheets(document, loader).map_err(dom_host_error)?;
+    let mut collected =
+        collect_stylesheets_with_overrides(document, loader, sheet_overrides).map_err(dom_host_error)?;
     if let Some(fetch) = color_profile_fetch {
         collected.apply_color_profiles(fetch);
     }
-    let media = MediaEnvironment {
-        width: VIEWPORT_WIDTH,
-        height: VIEWPORT_HEIGHT,
-        device_width: VIEWPORT_WIDTH,
-        device_height: VIEWPORT_HEIGHT,
-        ..MediaEnvironment::default()
-    };
-    let sheets = collected.sheets_matching(&media);
-    let shadow_sheets = collected.shadow_sheets_matching(&media);
+    let media = media_environment((VIEWPORT_WIDTH, VIEWPORT_HEIGHT));
+    let mut sheets = collected.sheets_matching(&media);
+    if let Some(adopted) = adopted_sheets.get(&None) {
+        sheets.extend(adopted.iter().cloned());
+    }
+    let mut shadow_sheets = collected.shadow_sheets_matching(&media);
+    for (scope, extra) in adopted_sheets {
+        if let Some(host) = *scope {
+            shadow_sheets
+                .entry(host)
+                .or_default()
+                .extend(extra.iter().cloned());
+        }
+    }
     RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media).map_err(dom_host_error)
 }
 
@@ -284,12 +360,31 @@ impl DocumentView for OfflineView {
     }
 
     fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
+        self.styles_with_cssom(document, &HashMap::new(), &HashMap::new())
+    }
+
+    fn styles_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
         let mut loader = NoLoader;
-        styles_with_loader(document, &mut loader, None)
+        styles_with_loader(document, &mut loader, None, sheet_overrides, adopted_sheets)
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles(document)?;
+        layout_with_styles(styles, document)
+    }
+
+    fn layout_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let styles = self.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
         layout_with_styles(styles, document)
     }
 }
@@ -300,17 +395,48 @@ impl DocumentView for FileDocumentView {
     }
 
     fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
+        self.styles_with_cssom(document, &HashMap::new(), &HashMap::new())
+    }
+
+    fn styles_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
         let mut loader = self.loader.clone();
         let profile_loader = self.loader.clone();
         styles_with_loader(
             document,
             &mut loader,
             Some(&|href| profile_loader.read_bytes(href)),
+            sheet_overrides,
+            adopted_sheets,
         )
+    }
+
+    fn sheet_css_text(
+        &self,
+        document: &Document,
+        owner: NodeSlot,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+    ) -> Result<Option<String>, DomHostError> {
+        let mut loader = self.loader.clone();
+        effective_sheet_text(document, owner, &mut loader, sheet_overrides).map_err(dom_host_error)
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles(document)?;
+        layout_with_styles(styles, document)
+    }
+
+    fn layout_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
+        let styles = self.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
         layout_with_styles(styles, document)
     }
 }

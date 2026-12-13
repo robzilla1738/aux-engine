@@ -5,6 +5,7 @@ use super::{
     Val, fail_gc,
 };
 use crate::cell::KIND_DOM_STYLE_SHEET;
+use crate::exec::cssom::SHEET_CONSTRUCTED;
 use crate::native::{DOM_STYLE_SHEET_LIST_PROTO_ROOT, DOM_STYLE_SHEET_PROTO_ROOT};
 
 impl<'gc> Interp<'gc> {
@@ -39,14 +40,17 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn dom_sheet_wrap(&mut self, owner: u64) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn dom_sheet_wrap(&mut self, owner: u64) -> Result<Val<'gc>, Fail<'gc>> {
         let cache = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
             .map_err(fail_gc)?;
         let key = format!("sheet{owner}");
         let cached = self.get_str(Val::from_cell(cache), &key)?;
-        if !self.is_undefined(cached) {
+        if let Some(existing_cell) = cached.cell
+            && !self.is_undefined(cached)
+        {
+            self.cssom_ensure_dom_sheet_initialized(existing_cell, owner)?;
             return Ok(cached);
         }
         let proto = self
@@ -59,26 +63,37 @@ impl<'gc> Interp<'gc> {
             cell.text = owner.to_string();
             cell
         })?;
+        self.cssom_ensure_dom_sheet_initialized(cell, owner)?;
         let value = Val::from_cell(cell);
-        self.def_val(cache, &PKey::Str(key), value, true, false, false)?;
+        self.def_val(cache, &PKey::Str(key), value, true, false, true)?;
         Ok(value)
     }
 
-    fn dom_sheet_owner_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    fn dom_sheet_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_STYLE_SHEET {
             return Err(self.type_error("Illegal invocation"));
         }
-        self.dom_cell_handle(cell)
+        Ok(cell)
     }
 
     /// Spec: CSSOM §6.2.1. Disabling a sheet preserves its list position.
     pub(crate) fn dom_sheet_disabled(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let owner = self.dom_sheet_owner_handle(this)?;
-        let flag = self.dom_host_call(|host| host.style_sheet_disabled(owner))?;
-        Ok(Val::bool(flag.unwrap_or(false)))
+        let cell = self.dom_sheet_cell(this)?;
+        let (mode, local_disabled) = {
+            let view = self.scope.get(cell).map_err(fail_gc)?;
+            (view.primitive_id, view.iter_done)
+        };
+        if mode == SHEET_CONSTRUCTED {
+            return Ok(Val::bool(local_disabled));
+        }
+        let owner = self.dom_cell_handle(cell)?;
+        match self.dom_host_call(|host| host.style_sheet_disabled(owner))? {
+            Some(flag) => Ok(Val::bool(flag)),
+            None => Ok(Val::bool(local_disabled)),
+        }
     }
 
     pub(crate) fn dom_set_sheet_disabled(
@@ -86,14 +101,40 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let owner = self.dom_sheet_owner_handle(this)?;
+        let cell = self.dom_sheet_cell(this)?;
         let disabled = self.to_boolean(value)?;
-        self.dom_host_call(|host| host.set_style_sheet_disabled(owner, disabled))?;
+        let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        self.scope
+            .mutate_cell(cell, |c, _| {
+                c.iter_done = disabled;
+            })
+            .map_err(fail_gc)?;
+        if mode == SHEET_CONSTRUCTED {
+            self.cssom_sync_all_adopted_sheets()?;
+            return Ok(Val::undef());
+        }
+        let owner = self.dom_cell_handle(cell)?;
+        if self
+            .dom_host_call(|host| host.style_sheet_disabled(owner))?
+            .is_some()
+        {
+            self.dom_host_call(|host| host.set_style_sheet_disabled(owner, disabled))?;
+        }
         Ok(Val::undef())
     }
 
     pub(crate) fn dom_sheet_owner_node(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let owner = self.dom_sheet_owner_handle(this)?;
+        let cell = self.dom_sheet_cell(this)?;
+        if self.scope.get(cell).map_err(fail_gc)?.primitive_id == SHEET_CONSTRUCTED {
+            return Ok(Val::null());
+        }
+        let owner = self.dom_cell_handle(cell)?;
+        if self
+            .dom_host_call(|host| host.style_sheet_disabled(owner))?
+            .is_none()
+        {
+            return Ok(Val::null());
+        }
         self.dom_wrap(owner)
     }
 

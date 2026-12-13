@@ -1,20 +1,20 @@
 {
   "directories": {
     ".": {
-      "error": 1,
-      "fail": 160,
+      "error": 0,
+      "fail": 28,
       "files": 56,
-      "pass": 3,
-      "subtests": 212,
-      "unsupported": 48
+      "pass": 162,
+      "subtests": 211,
+      "unsupported": 21
     }
   },
   "files": [
     {
       "counts": {
-        "ERROR": 1,
-        "FAIL": 1,
-        "PASS": 0,
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -36,15 +36,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "message": "",
           "name": "Invalidation of style data while ShadowRoot is disconnected.",
-          "status": "FAIL"
-        },
-        {
-          "message": "AssertionError: assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
-          "name": "<script #3 line 10>",
-          "status": "ERROR"
+          "status": "PASS"
         }
       ]
     },
@@ -349,8 +343,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 5
+        "PASS": 5,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -387,34 +381,29 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "empty node is blue",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "setting innerHTML to whitespace invalidates and becomes green, then empty string becomes blue",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "calling replaceChildren invalidates and becomes green, emptying with replaceChildren becomes blue",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "calling append invalidates and becomes green",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "calling replaceChildren(textnode) invalidates and becomes green",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -422,8 +411,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 3
+        "PASS": 1,
+        "UNSUPPORTED": 2
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -460,10 +449,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "empty node is blue",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "error_name": "TypeError",
@@ -482,8 +470,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 4,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 4,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -505,37 +493,33 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: initially empty: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": ":has-slotted invalidates across two nested shadow roots without reading assignedNodes()",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: initially empty: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": ":has-slotted invalidates when nested slot fallback content changes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: unmatched named child leaves inner :has-slotted false: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": ":has-slotted invalidates when nested slot is renamed",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: initially empty: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": ":has-slotted invalidates across three nested shadow roots",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 0,
+        "FAIL": 1,
         "PASS": 0,
-        "UNSUPPORTED": 1
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -572,19 +556,19 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 0,
+        "FAIL": 1,
         "PASS": 0,
-        "UNSUPPORTED": 1
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -621,19 +605,19 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 0,
+        "FAIL": 1,
         "PASS": 0,
-        "UNSUPPORTED": 1
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -670,19 +654,19 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 0,
+        "FAIL": 1,
         "PASS": 0,
-        "UNSUPPORTED": 1
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -719,10 +703,10 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(0, 255, 0)\" but got \"rgb(255, 0, 255)\"",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "FAIL"
         }
       ]
     },
@@ -855,9 +839,9 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 5,
-        "PASS": 0,
-        "UNSUPPORTED": 2
+        "FAIL": 0,
+        "PASS": 7,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -884,54 +868,47 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\":host-context(.a)\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\":host-context(div.a)\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host-context\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host-context\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host-context()\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host-context()\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host-context(.a, .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host-context(.a, .b)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host-context(.a + .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host-context(.a + .b)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host-context(.a + .b, #c > #d)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host-context(.a + .b, #c > #d)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -953,10 +930,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -996,8 +972,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1019,10 +995,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -1030,8 +1005,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1052,10 +1027,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1063,8 +1037,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1085,10 +1059,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1096,8 +1069,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1118,19 +1091,18 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 4,
-        "PASS": 0,
-        "UNSUPPORTED": 3
+        "FAIL": 0,
+        "PASS": 7,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -1157,55 +1129,48 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\":host\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\":host(.a)\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\":host(div.a)\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host()\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host()\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host(.a, .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host(.a, .b)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host(.a + .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host(.a + .b)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \":host(.a + .b, #c > #d)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\":host(.a + .b, #c > #d)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
+        "FAIL": 0,
         "PASS": 0,
-        "UNSUPPORTED": 0
+        "UNSUPPORTED": 1
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -1242,10 +1207,10 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: content is red before any hover: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "error_name": "TypeError",
+          "message": "TypeError: test_driver_internal.action_sequence is not a function",
           "name": "Ancestor :hover invalidates a descendant slotted into a shadow tree",
-          "status": "FAIL"
+          "status": "UNSUPPORTED"
         }
       ]
     },
@@ -1489,7 +1454,7 @@
       "subtests": [
         {
           "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgb(0, 0, 255)\"",
           "name": "@keyframes applies to the shadow host",
           "status": "FAIL"
         }
@@ -1498,8 +1463,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 5,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 5,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1521,42 +1486,37 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "light DOM siblings (control)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "host children in one slot (control)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "later sibling in another slot, with flush",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "later sibling in another slot, without flush",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: 3rd of .sel after the class change: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "later sibling in another slot, class removed, with flush",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1578,18 +1538,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": ":scope does not match in shadow root",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 64,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 64,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1611,396 +1570,332 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A1. document vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A1. document vs ::slotted, document rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A2. document vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A2. document vs :host, document rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A3. document vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A3. document vs inline, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A4. ::slotted vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A4. ::slotted vs :host, earlier in tree-of-trees rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A5. ::slotted vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A5. ::slotted vs inline, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A6. :host vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A6. :host vs inline, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B1. document with !important vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B1. document with !important vs ::slotted, document rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B2. document with !important vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B2. document with !important vs :host, document rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B3. document vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B3. document vs inline with !important, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B5. ::slotted vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B5. ::slotted vs inline with !important, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B6. :host vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B6. :host vs inline with !important, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C1. document vs ::slotted with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C1. document vs ::slotted with !important, ::slotted rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C2. document vs :host with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C2. document vs :host with !important, :host rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C3. document with !important vs inline, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C3. document with !important vs inline, document rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C4. ::slotted vs :host with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C4. ::slotted vs :host with !important, later in tree-of-trees rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C5. ::slotted with !important vs inline, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C5. ::slotted with !important vs inline, ::slotted rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C6. :host with !important vs inline, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C6. :host with !important vs inline, :host rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D1. document vs ::slotted both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D1. document vs ::slotted both with !important, ::slotted rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D2. document vs :host both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D2. document vs :host both with !important, :host rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D3. document vs inline both with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D3. document vs inline both with !important, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D5. ::slotted vs inline both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D5. ::slotted vs inline both with !important, ::slotted rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D6. :host vs inline both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D6. :host vs inline both with !important, :host rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: E1. all style applied, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "E1. all style applied, inline rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: E2. all styles with !important applied, rule in the last tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "E2. all styles with !important applied, rule in the last tree-of-trees should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A1. document vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A1. document vs ::slotted, document rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A2. document vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A2. document vs :host, document rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A3. document vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A3. document vs inline, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A4. ::slotted vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A4. ::slotted vs :host, earlier in tree-of-trees rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A5. ::slotted vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A5. ::slotted vs inline, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: A6. :host vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "A6. :host vs inline, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B1. document with !important vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B1. document with !important vs ::slotted, document rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B2. document with !important vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B2. document with !important vs :host, document rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B3. document vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B3. document vs inline with !important, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B5. ::slotted vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B5. ::slotted vs inline with !important, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: B6. :host vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "B6. :host vs inline with !important, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C1. document vs ::slotted with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C1. document vs ::slotted with !important, ::slotted rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C2. document vs :host with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C2. document vs :host with !important, :host rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C3. document with !important vs inline, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C3. document with !important vs inline, document rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C4. ::slotted vs :host with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C4. ::slotted vs :host with !important, later in tree-of-trees rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C5. ::slotted with !important vs inline, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C5. ::slotted with !important vs inline, ::slotted rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: C6. :host with !important vs inline, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "C6. :host with !important vs inline, :host rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D1. document vs ::slotted both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D1. document vs ::slotted both with !important, ::slotted rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D2. document vs :host both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D2. document vs :host both with !important, :host rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D3. document vs inline both with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D3. document vs inline both with !important, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D5. ::slotted vs inline both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D5. ::slotted vs inline both with !important, ::slotted rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: D6. :host vs inline both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "D6. :host vs inline both with !important, :host rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: E1. all style applied, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "E1. all style applied, inline rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: E2. all styles with !important applied, rule in the last tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "E2. all styles with !important applied, rule in the last tree-of-trees should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F1. document vs others, document (the first rule in tree-of-trees order) rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F1. document vs others, document (the first rule in tree-of-trees order) rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F2. document with !important vs others, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F2. document with !important vs others, document rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F3. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F3. document vs ::slotted with !important, important rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F4. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F4. document vs ::slotted with !important, important rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F5. document vs :host with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F5. document vs :host with !important, important rule should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F6. all rules with !important, the last rule in tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F6. all rules with !important, the last rule in tree-of-trees should win for open mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F1. document vs others, document (the first rule in tree-of-trees order) rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F1. document vs others, document (the first rule in tree-of-trees order) rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F2. document with !important vs others, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F2. document with !important vs others, document rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F3. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F3. document vs ::slotted with !important, important rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F4. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F4. document vs ::slotted with !important, important rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F5. document vs :host with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F5. document vs :host with !important, important rule should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: F6. all rules with !important, the last rule in tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "F6. all rules with !important, the last rule in tree-of-trees should win for closed mode.",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2022,18 +1917,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": ":host rules are properly invalidated when stylesheets are removed",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 6,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 6,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2055,40 +1949,34 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Different CascadeData must block sharing despite being same element type",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Same :host rules but different inherited styles",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": ":host with class selector should not share across different classes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": ":host with attribute selector should not share across different attributes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Same CascadeData but different inline styles should not share",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Same :host rules but different CascadeData should prevent sharing",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -2127,8 +2015,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 2,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 2,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2150,24 +2038,22 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Initial computed color.",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Computed color after re-slotting.",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2189,18 +2075,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Common style should apply to helper: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 13,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 13,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2222,82 +2107,69 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of next sibling in a different slot",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Next sibling in a different slot",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of next sibling in a slot deeper in the shadow tree",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of subsequent sibling, with an element in a third slot in between",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of next sibling in a different slot, via :has()",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Next sibling in a different slot, via :has()",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of next sibling in a different slot, with other pending style changes outside the host",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of next sibling in a different slot, with other pending style changes in the same slot",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Next sibling in the same slot, via :has(), removing the :has() subject",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Next sibling in the same slot, via :has() with a sibling in a different slot",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Next sibling in a different slot, without a layout flush",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of next sibling in a different slot, through nested slots, with other pending style changes in the same slot",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Descendant of next sibling in a different slot, with other pending style changes in the shadow tree",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -2337,8 +2209,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2360,18 +2232,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: initial ::slotted(details)::details-content style applies: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "Stylesheet rule mutation invalidates ::slotted(details)::details-content",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2393,18 +2264,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: initial ::slotted(details)::details-content style applies: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "Reassigning a slotted <details> invalidates ::slotted(details)::details-content",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2426,18 +2296,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2459,10 +2328,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Unvisited link should be green.: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Check that we match :link and not :visited for slotted anchor.",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -2501,8 +2369,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2524,18 +2392,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: initial nested ::slotted(*) style applies: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "Reassigning an intermediate <slot> invalidates ::slotted() on its assigned element",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 1,
+        "FAIL": 0,
+        "PASS": 2,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2557,10 +2424,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Slotted matches rules against the slot in the right tree",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -2572,9 +2438,9 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 29,
-        "PASS": 0,
-        "UNSUPPORTED": 10
+        "FAIL": 12,
+        "PASS": 27,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -2601,106 +2467,89 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted()\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted()\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*).class\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*).class\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*)#id {}\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*)#id {}\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*)[attr]\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*)[attr]\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*):host\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*):host\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*):host(div)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*):host(div)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*):has(span)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*):has(span)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*):hover\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*):hover\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*):read-only\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*):read-only\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*)::slotted(*)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*)::slotted(*)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*)::before::slotted(*)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*)::before::slotted(*)\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*) span\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*) span\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(*)\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(div)\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted([attr]:hover)\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(:not(.a))\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "error_name": "SyntaxError",
@@ -2745,40 +2594,34 @@
           "status": "FAIL"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(*)::before\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(*)::after\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(*)::details-content\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(*)::file-selector-button\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(*)::placeholder\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "\"::slotted(*)::marker\" should be a valid selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "error_name": "SyntaxError",
@@ -2811,36 +2654,32 @@
           "status": "FAIL"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*)::first-line\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*)::first-line\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*)::first-letter\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*)::first-letter\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(*)::selection\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(*)::selection\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: \"::slotted(select)::picker\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "\"::slotted(select)::picker\" should be an invalid selector",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2862,18 +2701,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Check that ::slotted does not match slot elements",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2895,18 +2733,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: initial ::slotted(details)::details-content style applies: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2928,10 +2765,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Sheet outside of the document generates no setter: expected (\"object\") null but got (\"undefined\") undefined",
+          "message": "",
           "name": "Title attribute in stylesheets not in the document tree is ignored",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     }
@@ -2953,20 +2789,27 @@
       ],
       "name": "styles",
       "occurrences": 1
+    },
+    {
+      "files": [
+        "hover-invalidates-slotted-descendant.html"
+      ],
+      "name": "test_driver_internal.action_sequence",
+      "occurrences": 1
     }
   ],
   "schema": 1,
   "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-shadow",
   "totals": {
-    "error": 1,
-    "fail": 160,
+    "error": 0,
+    "fail": 28,
     "files_executed": 56,
     "files_selected": 56,
     "files_with_subtests": 56,
-    "pass": 3,
+    "pass": 162,
     "skipped_by_extension": 2,
-    "subtests": 212,
-    "unresolved_unsupported": 46,
-    "unsupported": 48
+    "subtests": 211,
+    "unresolved_unsupported": 18,
+    "unsupported": 21
   }
 }

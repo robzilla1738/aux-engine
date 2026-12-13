@@ -142,7 +142,7 @@ pub(crate) fn call<'gc>(
         N_WAAPI_CANCEL => vm.animation_cancel(this),
         N_WAAPI_CURRENT_TIME => vm.animation_current_time(this),
         N_WAAPI_CURRENT_TIME_SET => vm.animation_set_current_time(this, arg(0)),
-        N_WAAPI_GET_COMPUTED_STYLE => vm.get_computed_style(arg(0), args.len()),
+        N_WAAPI_GET_COMPUTED_STYLE => vm.window_get_computed_style(args),
         N_WAAPI_BACKGROUND_COLOR => vm.computed_background_color(this),
         N_COMPUTED_LIST_IMAGE => {
             let element = vm.computed_style_element(this)?;
@@ -479,29 +479,6 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    fn get_computed_style(
-        &mut self,
-        element: Val<'gc>,
-        argc: usize,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
-        if argc == 0 {
-            return Err(self.type_error("1 argument required, but only 0 present"));
-        }
-        let handle = self.dom_node_argument(element)?;
-        if self.dom_host_call(|host| host.node_type(handle))? != NODE_ELEMENT {
-            return Err(self.type_error("parameter 1 is not of type 'Element'"));
-        }
-        let proto = self.proto_named(COMPUTED_PROTO)?;
-        let cell = self.alloc_with(|token| {
-            let mut cell = JsCell::blank(KIND_ORDINARY);
-            cell.proto = token.field(proto);
-            BRAND_COMPUTED.clone_into(&mut cell.name);
-            cell.text = handle.to_string();
-            cell
-        })?;
-        Ok(Val::from_cell(cell))
-    }
-
     fn computed_style_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
@@ -523,7 +500,12 @@ impl<'gc> Interp<'gc> {
         self.new_string(&color)
     }
 
-    fn used_background(&mut self, element: u64) -> Result<String, Fail<'gc>> {
+    /// Returns the active paused seeked Web Animations `background-color` sample
+    /// on `element`, if any.
+    pub(crate) fn waapi_active_background(
+        &mut self,
+        element: u64,
+    ) -> Result<Option<String>, Fail<'gc>> {
         let cache = self.dom_cache()?;
         let stored = self.get_str(cache, &animation_key(element, 0))?;
         if let Some(effect) = self.read_effect(stored)?
@@ -532,15 +514,20 @@ impl<'gc> Interp<'gc> {
             && effect.flags & TIME_SET != 0
         {
             let (current, current_spec) = self.current_color(element)?;
-            if let Some(color) = interpolate(
+            return Ok(interpolate(
                 &effect.from,
                 &effect.to,
                 effect.progress(),
                 current,
                 &current_spec,
-            ) {
-                return Ok(color);
-            }
+            ));
+        }
+        Ok(None)
+    }
+
+    fn used_background(&mut self, element: u64) -> Result<String, Fail<'gc>> {
+        if let Some(color) = self.waapi_active_background(element)? {
+            return Ok(color);
         }
         let style = self
             .dom_host_call(|host| host.get_attribute(element, "style"))?

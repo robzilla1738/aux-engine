@@ -4977,6 +4977,9 @@ pub(crate) fn call<'gc>(
             crate::exec::subtle_crypto::call(vm, id, this, args, construct)
         }
         id if crate::exec::css_style::owns(id) => crate::exec::css_style::call(vm, id, this, args),
+        id if crate::exec::cssom::owns(id) => {
+            crate::exec::cssom::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::web_animation::owns(id) => {
             crate::exec::web_animation::call(vm, id, this, args)
         }
@@ -15981,9 +15984,11 @@ pub(crate) fn install_dom(
     )?;
     let style_sheet_proto = ordinary(scope)?;
     set_proto(scope, style_sheet_proto, style_sheet_base_proto)?;
-    let style_sheet_ctor = def_interface(
+    let style_sheet_ctor = def_constructible_interface(
         scope,
         "CSSStyleSheet",
+        0,
+        crate::exec::cssom::N_CSS_STYLE_SHEET_CTOR,
         style_sheet_proto,
         function_proto,
         Some(style_sheet_base_ctor),
@@ -17731,6 +17736,22 @@ pub(crate) fn install_dom(
     // `DOMParser` is constructible, so it is registered separately from the
     // host-created interfaces above.
     def_gc(scope, global, "DOMParser", parser_ctor, true, false, true)?;
+    crate::exec::cssom::install_globals(
+        scope,
+        &crate::exec::cssom::CssomInstall {
+            global,
+            cache,
+            object_proto,
+            function_proto,
+            event_target_proto,
+            event_target_ctor,
+            style_sheet_base_proto,
+            style_sheet_proto,
+            document_proto,
+            shadow_root_proto,
+            html_element_proto,
+        },
+    )?;
     Ok(InstalledDom {
         document: scope.root(document)?,
         cache: scope.root(cache)?,

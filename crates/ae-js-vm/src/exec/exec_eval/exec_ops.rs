@@ -1397,11 +1397,17 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_PROXY {
             return self.proxy_own_keys(cell);
         }
-        // WHATWG Web IDL §3.9.7: a live `NodeList`/`HTMLCollection` exposes its
-        // supported property indices as own properties, followed by any own
-        // string properties and symbols.
-        if kind == crate::cell::KIND_DOM_COLLECTION && self.dom_collection_is_live(cell)? {
-            let count = self.dom_collection_member_count(cell)?;
+        // WHATWG Web IDL §3.9.7: a live `NodeList`/`HTMLCollection`/`CSSRuleList`
+        // exposes its supported property indices as own properties, followed by
+        // any own string properties and symbols.
+        if (kind == crate::cell::KIND_DOM_COLLECTION && self.dom_collection_is_live(cell)?)
+            || kind == crate::cell::KIND_CSS_RULE_LIST
+        {
+            let count = if kind == crate::cell::KIND_CSS_RULE_LIST {
+                self.css_rule_list_len(cell)?
+            } else {
+                self.dom_collection_member_count(cell)?
+            };
             let mut indexed: Vec<u32> = (0..count).collect();
             let mut named = Vec::new();
             for text in self.string_keys(cell, false)? {
@@ -1527,6 +1533,21 @@ impl<'gc> Interp<'gc> {
             && self.prop_at(cell, key)?.is_none()
             && let Some(index) = Self::key_index(key)
             && let Some(value) = self.dom_collection_index(cell, index)?
+        {
+            return Ok(Some(OwnProperty {
+                value,
+                getter: None,
+                setter: None,
+                writable: false,
+                enumerable: true,
+                configurable: true,
+                accessor: false,
+            }));
+        }
+        if kind == crate::cell::KIND_CSS_RULE_LIST
+            && self.prop_at(cell, key)?.is_none()
+            && let Some(index) = Self::key_index(key)
+            && let Some(value) = self.css_rule_list_index(cell, index)?
         {
             return Ok(Some(OwnProperty {
                 value,
@@ -10442,9 +10463,14 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         receiver: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        let global_raw = self.global.compressed().raw();
+        let mut saw_global = false;
         let mut seen = ChainSeen::new();
         while let Some(cell) = current {
             let raw = cell.compressed().raw();
+            if raw == global_raw {
+                saw_global = true;
+            }
             if seen.visit(raw) {
                 return Ok(Val::undef());
             }
@@ -10452,6 +10478,16 @@ impl<'gc> Interp<'gc> {
                 return Ok(value);
             }
             current = self.proto_of(cell)?;
+        }
+        // WHATWG HTML §7.3.3 (`WindowProperties` / `NamedPropertiesObject`):
+        // live document `[id]` lookup sits below `Window` own properties and
+        // prototype members on the global object.
+        if saw_global
+            && self.dom_host.is_some()
+            && let PKey::Str(name) = key
+            && let Some(found) = self.dom_window_named_element(name)?
+        {
+            return Ok(found);
         }
         Ok(Val::undef())
     }
@@ -10751,9 +10787,14 @@ impl<'gc> Interp<'gc> {
         mut current: Option<Gc<'gc, JsCell>>,
         key: &PKey,
     ) -> Result<bool, Fail<'gc>> {
+        let global_raw = self.global.compressed().raw();
+        let mut saw_global = false;
         let mut seen = ChainSeen::new();
         while let Some(cell) = current {
             let raw = cell.compressed().raw();
+            if raw == global_raw {
+                saw_global = true;
+            }
             if seen.visit(raw) {
                 return Ok(false);
             }
@@ -10772,6 +10813,13 @@ impl<'gc> Interp<'gc> {
                 return Ok(true);
             }
             current = self.proto_of(cell)?;
+        }
+        if saw_global
+            && self.dom_host.is_some()
+            && let PKey::Str(name) = key
+            && self.dom_window_named_element(name)?.is_some()
+        {
+            return Ok(true);
         }
         Ok(false)
     }

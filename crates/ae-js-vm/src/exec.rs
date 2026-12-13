@@ -2033,6 +2033,7 @@ mod animation_frame;
 pub(crate) mod canvas2d;
 mod console;
 pub(crate) mod css_style;
+pub(crate) mod cssom;
 mod custom_elements;
 mod dom;
 mod dom_attr;

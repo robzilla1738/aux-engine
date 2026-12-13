@@ -99,6 +99,10 @@ pub struct StyleMap {
     befores: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// `::after` styles whose `content` is a string, including the empty string.
     afters: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// Cascaded `::before` styles for CSSOM (`getComputedStyle`), regardless of `content`.
+    before_cssom: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// Cascaded `::after` styles for CSSOM (`getComputedStyle`), regardless of `content`.
+    after_cssom: HashMap<NodeSlot, Arc<ComputedStyle>>,
     content_boxes: HashMap<NodeSlot, Arc<ComputedStyle>>,
     traversal_errors: usize,
     shadow_roots_skipped: usize,
@@ -155,6 +159,56 @@ impl StyleMap {
                     .filter(|style| style.box_pseudo == Some(pseudo))
             }
         }
+    }
+
+    /// Resolves the computed style exposed by `Window.getComputedStyle(element, pseudoElt)`.
+    ///
+    /// Spec: CSSOM §6.5. An empty or omitted `pseudo` selects `element` itself.
+    /// Recognized pseudo-elements return their cascaded pseudo style (or an
+    /// inherited-only projection of the originating element when no rule matched
+    /// that pseudo-element). Unrecognized pseudo-element selectors return `None`,
+    /// yielding an empty `CSSStyleDeclaration`.
+    #[must_use]
+    pub fn cssom_style(&self, node: NodeSlot, pseudo: Option<&str>) -> Option<Arc<ComputedStyle>> {
+        let orig = self.style(node)?;
+        let Some(raw) = pseudo else {
+            return Some(Arc::clone(orig));
+        };
+        if raw.is_empty() {
+            return Some(Arc::clone(orig));
+        }
+        let lower = raw.trim_ascii().to_ascii_lowercase();
+        let found = match lower.as_str() {
+            "::before" | ":before" => self
+                .before_cssom
+                .get(&node)
+                .or_else(|| self.befores.get(&node)),
+            "::after" | ":after" => self
+                .after_cssom
+                .get(&node)
+                .or_else(|| self.afters.get(&node)),
+            "::first-line" | ":first-line" => self.first_lines.get(&node),
+            "::first-letter" | ":first-letter" => self.first_letters.get(&node),
+            "::details-content" => self
+                .content_boxes
+                .get(&node)
+                .filter(|s| s.box_pseudo == Some(BoxPseudo::DetailsContent)),
+            "::placeholder" => self
+                .content_boxes
+                .get(&node)
+                .filter(|s| s.box_pseudo == Some(BoxPseudo::Placeholder)),
+            "::file-selector-button" => self
+                .content_boxes
+                .get(&node)
+                .filter(|s| s.box_pseudo == Some(BoxPseudo::FileSelectorButton)),
+            "::backdrop" | "::marker" | "::selection" => None,
+            _ => return None,
+        };
+        if let Some(style) = found {
+            return Some(blockify_cssom_pseudo_style(orig, style, &lower));
+        }
+        let synth = Arc::new(inherited_only_from_originating(orig));
+        Some(blockify_cssom_pseudo_style(orig, &synth, &lower))
     }
 
     /// Every resolved `::before` style, keyed by the originating element.
@@ -271,6 +325,12 @@ impl StyleBuilder {
         if let Some(style) = resolved.after {
             self.map.afters.insert(node, style);
         }
+        if let Some(style) = resolved.before_cssom {
+            self.map.before_cssom.insert(node, style);
+        }
+        if let Some(style) = resolved.after_cssom {
+            self.map.after_cssom.insert(node, style);
+        }
         self.map.styles.insert(node, resolved.element);
         Ok(())
     }
@@ -285,8 +345,139 @@ impl StyleBuilder {
                 *style = RenderTree::apply_table_cellpadding_hint(document, node, with_spans);
             }
         }
+        self.apply_computed_display_blockification(document);
         self.resolve_first_letter_inheritance(document);
         self.map
+    }
+
+    /// Spec: CSS Display 3 §2.7, CSS 2.2 §9.7, CSS Flexbox 1 §4, CSS Grid 2 §6 —
+    /// out-of-flow, floated, and in-flow flex/grid child boxes (walking up the flat
+    /// tree through `display: contents` and `<slot>` elements) blockify their
+    /// computed `display` value.
+    fn apply_computed_display_blockification(&mut self, document: &Document) {
+        use ae_style::computed::PropertyValue;
+
+        let mut assigned_to: HashMap<NodeSlot, NodeSlot> = HashMap::new();
+        for (&slot_el, assigned_children) in &self.map.assignments {
+            for &child in assigned_children {
+                assigned_to.insert(child, slot_el);
+            }
+        }
+
+        let flat_parent = |node: NodeSlot| -> Option<NodeSlot> {
+            if let Some(&slot_el) = assigned_to.get(&node) {
+                return Some(slot_el);
+            }
+            let parent = document.parent(node).ok().flatten()?;
+            if parent == document.root() {
+                return None;
+            }
+            if let Some(host) = document.shadow_host(parent).ok().flatten() {
+                return Some(host);
+            }
+            (document.node_type(parent).ok() == Some(1)).then_some(parent)
+        };
+
+        let display_of = |map: &StyleMap, node: NodeSlot| -> String {
+            match map.style(node).and_then(|s| s.get("display")) {
+                Some(PropertyValue::Keyword(d)) => d.clone(),
+                _ => "inline".to_owned(),
+            }
+        };
+
+        let nodes: Vec<NodeSlot> = self.map.styles.keys().copied().collect();
+        let mut updates: Vec<(NodeSlot, &'static str, bool)> = Vec::new();
+
+        for node in nodes {
+            let Some(style) = self.map.styles.get(&node) else {
+                continue;
+            };
+            let own_display = match style.get("display") {
+                Some(PropertyValue::Keyword(d)) => d.as_str(),
+                _ => "inline",
+            };
+            if matches!(own_display, "none" | "contents") {
+                continue;
+            }
+            let out_of_flow = matches!(
+                style.get("position"),
+                Some(PropertyValue::Keyword(p)) if matches!(p.as_str(), "absolute" | "fixed")
+            );
+            let floated = matches!(
+                style.get("float"),
+                Some(PropertyValue::Keyword(f))
+                    if matches!(f.as_str(), "left" | "right" | "inline-start" | "inline-end")
+            );
+
+            let mut in_flex_or_grid = false;
+            if !out_of_flow {
+                let mut ancestor = flat_parent(node);
+                let mut hops = 0usize;
+                while let Some(anc) = ancestor {
+                    if hops >= 256 {
+                        break;
+                    }
+                    hops += 1;
+                    let anc_display = display_of(&self.map, anc);
+                    if anc_display == "contents" {
+                        ancestor = flat_parent(anc);
+                        continue;
+                    }
+                    in_flex_or_grid = matches!(
+                        anc_display.as_str(),
+                        "flex" | "inline-flex" | "grid" | "inline-grid"
+                    );
+                    break;
+                }
+            }
+
+            if out_of_flow || floated || in_flex_or_grid {
+                let blockified = match own_display {
+                    "inline-flex" => Some("flex"),
+                    "inline-grid" => Some("grid"),
+                    "inline-table" => Some("table"),
+                    "inline math" => Some("block math"),
+                    "inline"
+                    | "inline-block"
+                    | "table-row"
+                    | "table-row-group"
+                    | "table-header-group"
+                    | "table-footer-group"
+                    | "table-cell"
+                    | "table-caption"
+                    | "table-column"
+                    | "table-column-group"
+                    | "ruby"
+                    | "ruby-base"
+                    | "ruby-text"
+                    | "ruby-base-container"
+                    | "ruby-text-container" => Some("block"),
+                    _ => None,
+                };
+                if blockified.is_some() || (out_of_flow && floated) {
+                    updates.push((node, blockified.unwrap_or(""), out_of_flow && floated));
+                }
+            }
+        }
+
+        for (node, new_display, clear_float) in updates {
+            if let Some(entry) = self.map.styles.get_mut(&node) {
+                let mut owned = (**entry).clone();
+                if !new_display.is_empty() {
+                    owned.properties.insert(
+                        "display".to_owned(),
+                        PropertyValue::Keyword(new_display.to_owned()),
+                    );
+                }
+                if clear_float {
+                    owned.properties.insert(
+                        "float".to_owned(),
+                        PropertyValue::Keyword("none".to_owned()),
+                    );
+                }
+                *entry = Arc::new(owned);
+            }
+        }
     }
 
     /// Spec: CSS Pseudo-Elements 4 §2.2 and §3.7 — `::first-letter` is nested inside
@@ -770,6 +961,111 @@ impl RenderTree {
             |element| element.slot,
         )
     }
+}
+
+///Synthesizes a pseudo-element `ComputedStyle` when no author/UA rule matched
+/// that pseudo-element, inheriting only inherited properties and custom properties
+/// from `originating` while non-inherited properties fall back to initial values.
+fn inherited_only_from_originating(originating: &ComputedStyle) -> ComputedStyle {
+    let mut properties = HashMap::new();
+    let mut cssom_color_tokens = HashMap::new();
+    for (name, value) in &originating.properties {
+        if ae_style::computed::is_inherited_property(name) {
+            properties.insert(name.clone(), value.clone());
+            if let Some(tokens) = originating.cssom_color_tokens.get(name) {
+                cssom_color_tokens.insert(name.clone(), tokens.clone());
+            }
+        }
+    }
+    ComputedStyle {
+        properties,
+        custom_properties: originating.custom_properties.clone(),
+        registered_colors: originating.registered_colors.clone(),
+        marker_binding: originating.marker_binding.clone(),
+        cssom_color_tokens,
+        dark_color_scheme: originating.dark_color_scheme,
+        ..ComputedStyle::default()
+    }
+}
+
+/// Spec: CSS Display 3 §2.7 and CSS Pseudo-Elements 4 §2.2 — blockify floated
+/// `::first-letter` and floated, out-of-flow, or flex/grid-child `::before`/`::after`
+/// computed `display` values for `getComputedStyle(element, pseudoElt)`.
+fn blockify_cssom_pseudo_style(
+    originating: &Arc<ComputedStyle>,
+    pseudo_style: &Arc<ComputedStyle>,
+    lower_pseudo: &str,
+) -> Arc<ComputedStyle> {
+    use ae_style::computed::PropertyValue;
+
+    let is_first_letter = matches!(lower_pseudo, "::first-letter" | ":first-letter");
+    let is_before_after = matches!(lower_pseudo, "::before" | ":before" | "::after" | ":after");
+    if !is_first_letter && !is_before_after {
+        return Arc::clone(pseudo_style);
+    }
+    let floated = matches!(
+        pseudo_style.get("float"),
+        Some(PropertyValue::Keyword(f))
+            if matches!(f.as_str(), "left" | "right" | "inline-start" | "inline-end")
+    );
+    let out_of_flow = is_before_after
+        && matches!(
+            pseudo_style.get("position"),
+            Some(PropertyValue::Keyword(p)) if matches!(p.as_str(), "absolute" | "fixed")
+        );
+    let in_flex_or_grid = is_before_after
+        && !out_of_flow
+        && matches!(
+            originating.get("display"),
+            Some(PropertyValue::Keyword(d))
+                if matches!(d.as_str(), "flex" | "inline-flex" | "grid" | "inline-grid")
+        );
+    if !floated && !out_of_flow && !in_flex_or_grid {
+        return Arc::clone(pseudo_style);
+    }
+    let own_display = match pseudo_style.get("display") {
+        Some(PropertyValue::Keyword(d)) => d.as_str(),
+        _ => "inline",
+    };
+    let blockified = match own_display {
+        "none" | "contents" => None,
+        "inline-flex" => Some("flex"),
+        "inline-grid" => Some("grid"),
+        "inline-table" => Some("table"),
+        "inline math" => Some("block math"),
+        "inline"
+        | "inline-block"
+        | "table-row"
+        | "table-row-group"
+        | "table-header-group"
+        | "table-footer-group"
+        | "table-cell"
+        | "table-caption"
+        | "table-column"
+        | "table-column-group"
+        | "ruby"
+        | "ruby-base"
+        | "ruby-text"
+        | "ruby-base-container"
+        | "ruby-text-container" => Some("block"),
+        _ => None,
+    };
+    if blockified.is_none() && !(out_of_flow && floated) {
+        return Arc::clone(pseudo_style);
+    }
+    let mut owned = (**pseudo_style).clone();
+    if let Some(new_display) = blockified {
+        owned.properties.insert(
+            "display".to_owned(),
+            PropertyValue::Keyword(new_display.to_owned()),
+        );
+    }
+    if out_of_flow && floated {
+        owned
+            .properties
+            .insert("float".to_owned(), PropertyValue::Keyword("none".to_owned()));
+    }
+    Arc::new(owned)
 }
 
 /// Parses an HTML non-negative dimension value (`cellspacing`, `cellpadding`) as pixels.

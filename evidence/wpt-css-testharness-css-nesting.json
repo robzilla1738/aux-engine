@@ -1,20 +1,20 @@
 {
   "directories": {
     ".": {
-      "error": 1,
-      "fail": 43,
+      "error": 0,
+      "fail": 3,
       "files": 24,
-      "pass": 2,
-      "subtests": 95,
-      "unsupported": 49
+      "pass": 123,
+      "subtests": 126,
+      "unsupported": 0
     }
   },
   "files": [
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -36,19 +36,18 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 4,
-        "PASS": 0,
-        "UNSUPPORTED": 10
+        "FAIL": 0,
+        "PASS": 14,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -69,96 +68,82 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: CSSStyleRule is not defined",
+          "message": "",
           "name": "CSSStyleRule is a CSSGroupingRule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: expected \"IndexSizeError\" but got \"TypeError\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: expected \"IndexSizeError\" but got \"TypeError\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: expected \"IndexSizeError\" but got \"TypeError\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_throws_dom: expected \"SyntaxError\" but got \"TypeError\"",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: outer is not defined",
+          "message": "",
           "name": "Mutating the selectorText of outer rule invalidates inner rules",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: outer is not defined",
+          "message": "",
           "name": "Manipulation of nested declarations through CSSOM",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 2,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 2,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -180,24 +165,22 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Unknown declaration does not consume subsequent declaration",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Unknown declaration with blocks does not consume subsequent declaration",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -219,10 +202,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Nested rule starting with tag",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -230,8 +212,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 2
+        "PASS": 2,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -252,24 +234,22 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -291,18 +271,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -324,18 +303,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -357,18 +335,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -390,18 +367,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -423,18 +399,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "message": "",
           "name": "Nested declarations and rules should be handled correctly",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 2,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 2,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -456,24 +431,22 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Empty CSSNestedDeclarations do not affect outer serialization",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Empty CSSNestedDeclarations do not affect outer serialization (nested grouping rule)",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 12,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 12,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -495,85 +468,73 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Trailing declarations",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Mixed declarations",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "CSSNestedDeclarations.style",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Nested group rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Nested @scope rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Inner rule starting with an ident",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Inserting a CSSNestedDeclaration rule into style rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Inserting a CSSNestedDeclaration rule into nested group rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Attempting to insert a CSSNestedDeclaration rule into top-level @media rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Attempting to insert a CSSNestedDeclaration rule into a stylesheet",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Attempting to insert a CSSNestedDeclaration rule, empty block",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Illegal constructor",
+          "message": "",
           "name": "Attempting to insert a CSSNestedDeclaration rule, all invalid declarations",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
-        "UNSUPPORTED": 10
+        "FAIL": 0,
+        "PASS": 11,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 11,
@@ -594,78 +555,67 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Trailing declarations apply after any preceding rules",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Trailing declarations apply after any preceding rules (no leading)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Trailing declarations apply after any preceding rules (multiple)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Nested declarations rule has same specificity as outer selector",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Nested declarations rule has top-level specificity behavior",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Nested declarations rule has top-level specificity behavior (max matching)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Bare declartaion in nested grouping rule can match pseudo-element",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Nested group rules have top-level specificity behavior",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Nested @scope rules behave like :where(:scope)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Nested @scope rules behave like :where(:scope) (trailing)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Nested declarations rule responds to parent selector text change",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 4,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 4,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -687,36 +637,32 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"0\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"2\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"5\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -738,18 +684,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Nested @media in @layer with CSS Nesting parses correctly",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -771,10 +716,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Nested rule responds to parent selector text change",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -782,8 +726,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 8
+        "PASS": 8,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -804,60 +748,52 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Nested rule with } in string value preserves declarations",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Nested rule with } in string followed by more declarations in parent",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Nested rule with { in string value preserves declarations",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Nested rule with { in string followed by more declarations in parent",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Nested rule with {} pair in string value preserves declarations",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Multiple declarations after string containing } are all preserved",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Nested rule with } in string: trailing custom properties do not corrupt the rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Nested rule with } in string as only child of parent rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -879,10 +815,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "@layer can be nested",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -890,8 +825,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 4
+        "PASS": 4,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 4,
@@ -912,36 +847,32 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: CSS is not defined",
+          "message": "",
           "name": "The revert-rule keyword can revert to a nested rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: CSS is not defined",
+          "message": "",
           "name": "The revert-rule keyword can revert to a CSSNestedDeclarationsRule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: CSS is not defined",
+          "message": "",
           "name": "The revert-rule keyword can revert from a CSSNestedDeclarationsRule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: CSS is not defined",
+          "message": "",
           "name": "The revert-rule keyword can revert to scoped declarations",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
-        "ERROR": 1,
-        "FAIL": 0,
-        "PASS": 0,
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 30,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -963,9 +894,166 @@
       "skipped_external": [],
       "subtests": [
         {
-          "message": "TypeError: Cannot read properties of null or undefined",
-          "name": "<script #3 line 10>",
-          "status": "ERROR"
+          "message": "",
+          "name": ".foo { & { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &.bar { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { & .bar { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { & > .bar { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { > .bar { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Inner rule's selector should be \"& > & .bar\".: expected \"& > & .bar\" but got \"> & .bar\"",
+          "name": ".foo { > & .bar { color: green; }}",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Inner rule's selector should be \"& + .bar &\".: expected \"& + .bar &\" but got \"+ .bar &\"",
+          "name": ".foo { + .bar & { color: green; }}",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": ".foo { + .bar, .foo, > .baz { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { .foo { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { .test > & .bar { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { .foo, .foo & { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { .foo, .bar { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { :is(.bar, .baz) { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &:is(.bar, .baz) { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { :is(.bar, &.baz) { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &:is(.bar, &.baz) { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { div& { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "INVALID: .foo { &div { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { .class& { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &.class { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { [attr]& { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &[attr] { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { #id& { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &#id { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { :hover& { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &:hover { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { :is(div)& { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { &:is(div) { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { & .bar & .baz & .qux { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { && { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo { & > section, & > article { color: green; }}",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": ".foo, .bar { & + .baz, &.qux { color: green; }}",
+          "status": "PASS"
         }
       ]
     },
@@ -973,8 +1061,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 15
+        "PASS": 15,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -995,102 +1083,87 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Declarations are serialized on one line, rules on two.",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Mixed declarations/rules are on two lines.",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit rule is serialized",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit rule not removed",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit + empty hover rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit like rule not in first position",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Two implicit-like rules",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit like rule after decls",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit like rule after decls, missing closing braces",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit like rule with other selectors",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Implicit-like rule in style rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Empty conditional rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Empty style rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Empty conditional inside style rule",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Cannot read properties of null or undefined",
+          "message": "",
           "name": "Empty style inside conditional",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 7,
-        "PASS": 0,
+        "FAIL": 1,
+        "PASS": 6,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1112,46 +1185,40 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Outer selectorText text mutation with inner style rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Outer selectorText text mutation with inner @media rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Outer selectorText text mutation with inner @supports rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Outer selectorText text mutation with inner @layer rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected \"1\" but got \"auto\"",
           "name": "Outer selectorText text mutation with inner @container rule",
           "status": "FAIL"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Outer selectorText text mutation with inner @scope rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "Outer selectorText text mutation with inner nested decl. rule",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -1195,8 +1262,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1218,10 +1285,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     }
@@ -1229,41 +1295,19 @@
   "filter": null,
   "harness": "aux-engine/wpt-dom-testharness",
   "limit": null,
-  "missing_apis": [
-    {
-      "files": [
-        "nesting-revert-rule.html"
-      ],
-      "name": "CSS",
-      "occurrences": 4
-    },
-    {
-      "files": [
-        "cssom.html"
-      ],
-      "name": "CSSStyleRule",
-      "occurrences": 1
-    },
-    {
-      "files": [
-        "cssom.html"
-      ],
-      "name": "outer",
-      "occurrences": 2
-    }
-  ],
+  "missing_apis": [],
   "schema": 1,
   "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-nesting",
   "totals": {
-    "error": 1,
-    "fail": 43,
+    "error": 0,
+    "fail": 3,
     "files_executed": 24,
     "files_selected": 24,
     "files_with_subtests": 24,
-    "pass": 2,
+    "pass": 123,
     "skipped_by_extension": 3,
-    "subtests": 95,
-    "unresolved_unsupported": 42,
-    "unsupported": 49
+    "subtests": 126,
+    "unresolved_unsupported": 0,
+    "unsupported": 0
   }
 }

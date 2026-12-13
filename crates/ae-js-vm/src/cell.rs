@@ -243,6 +243,10 @@ pub(crate) const KIND_CANVAS_CONTEXT: u8 = 72;
 pub(crate) const KIND_DOM_STYLE_SHEET: u8 = 73;
 /// Geometry Interfaces §4. Readonly snapshot of an element's CSS boxes.
 pub(crate) const KIND_DOM_RECT_LIST: u8 = 74;
+/// CSSOM §6.4 `CSSRule` hierarchy (`CSSStyleRule`, `CSSMediaRule`, `CSSSupportsRule`, `CSSNestedDeclarations`, etc.).
+pub(crate) const KIND_CSS_RULE: u8 = 75;
+/// CSSOM §6.3 live `CSSRuleList`.
+pub(crate) const KIND_CSS_RULE_LIST: u8 = 76;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

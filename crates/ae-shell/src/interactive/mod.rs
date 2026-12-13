@@ -1347,6 +1347,15 @@ fn surface_dimensions(surface: &HostSurface) -> (u32, u32) {
     }
 }
 
+// The signature stays uniform across platforms: the macOS-aarch64 body below
+// can fail with `InteractionError` (present/pixel checks), while every other
+// platform deliberately returns `Ok(false)`. The sole caller consumes the
+// `Result` uniformly with `?`, so splitting the signature per-platform would
+// only spread `cfg` noise to that caller without changing any behavior.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(clippy::unnecessary_wraps)
+)]
 fn maybe_present_gpu_frame(surface: &HostSurface) -> Result<bool, InteractionError> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if matches!(

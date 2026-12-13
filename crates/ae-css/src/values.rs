@@ -592,6 +592,37 @@ impl CalcType {
     }
 }
 
+/// Evaluates a single `calc()`/`min()`/`max()`/`clamp()` function whose result
+/// type is a pure `<number>` or a pure `<percentage>`.
+///
+/// Returns `(value, is_percentage)` where `value` is the raw evaluated scalar
+/// (a percentage value such as `50.0` for `50%`, not yet divided by 100), or
+/// `None` when the tokens are not exactly one such math function, the type
+/// check fails, evaluation cannot complete, or the result is not finite.
+/// Callers apply their own property policy (no clamping, clamping, scaling)
+/// to the returned scalar.
+///
+/// Spec: CSS Values Level 4 §10 (math functions), §10.7 (type checking).
+#[must_use]
+pub fn resolve_math_number_or_percentage(values: &[ComponentValue]) -> Option<(f64, bool)> {
+    let [ComponentValue::Function { name, value }] = trim_whitespace_slice(values) else {
+        return None;
+    };
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "calc" | "min" | "max" | "clamp"
+    ) {
+        return None;
+    }
+    let expr = CalcExpr::parse_function(name, value).ok()?;
+    let (resolved, is_percentage) = match expr.calc_type().ok()? {
+        CalcType::Number => (expr.resolve_number()?, false),
+        CalcType::Percentage => (expr.resolve_percentage()?, true),
+        _ => return None,
+    };
+    resolved.is_finite().then_some((resolved, is_percentage))
+}
+
 /// Abstract syntax tree for CSS Values Level 4 math functions (`calc`, `min`, `max`, `clamp`).
 ///
 /// Spec: W3C CSS Values and Units Module Level 4 §10.

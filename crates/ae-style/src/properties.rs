@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use ae_css::color::parse_color_from_values;
 use ae_css::parser::{ComponentValue, trim_whitespace_slice};
 use ae_css::tokenizer::Token;
-use ae_css::values::{CalcExpr, LengthPercentage};
+use ae_css::values::{CalcExpr, LengthPercentage, resolve_math_number_or_percentage};
 
 /// How complete the grammar implementation for one property is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +128,23 @@ fn is_non_negative_number(values: &[ComponentValue]) -> bool {
     )
 }
 
+/// Whether the value is a valid specified `<number> | <percentage>` for `opacity`.
+///
+/// Spec: CSS Color Level 3 §3.2 — the specified value is any
+/// `<number> | <percentage>`; values outside `[0, 1]` are *not* clamped at
+/// specified-value time (clamping happens at computed-value time, see
+/// `compute_value` in `computed.rs`). Math functions are valid when they
+/// evaluate to a pure `<number>` or `<percentage>` (CSS Values Level 4 §10).
+fn is_opacity_value(values: &[ComponentValue]) -> bool {
+    let trimmed = trim_whitespace_slice(values);
+    matches!(
+        trimmed,
+        [ComponentValue::PreservedToken(
+            Token::Number { .. } | Token::Percentage { .. }
+        )]
+    ) || resolve_math_number_or_percentage(trimmed).is_some()
+}
+
 fn is_length(values: &[ComponentValue]) -> bool {
     ae_css::values::parse_length(trim_whitespace_slice(values)).is_ok()
 }
@@ -214,6 +231,9 @@ enum Grammar {
     FontWeight,
     Number,
     NonNegativeNumber,
+    /// `<number> | <percentage>` with no range restriction at specified-value
+    /// time (`opacity` only; clamping is a computed-value step).
+    Opacity,
     Integer,
     IntegerOrAuto,
     Angle,
@@ -381,8 +401,11 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "border-bottom-width"
         | "border-left-width"
         | "column-rule-width" => (BorderWidth, full),
-        // Numbers / integers
-        "opacity" | "flex-grow" | "flex-shrink" | "fill-opacity" | "stroke-opacity" => {
+        // Numbers / integers. `opacity` is split out: its specified grammar is
+        // `<number> | <percentage>` with no range restriction (CSS Color 3 §3.2 —
+        // out-of-range values clamp only at computed-value time).
+        "opacity" => (Grammar::Opacity, full),
+        "flex-grow" | "flex-shrink" | "fill-opacity" | "stroke-opacity" => {
             (NonNegativeNumber, full)
         }
         "stop-opacity" | "flood-opacity" => (Number, full),
@@ -982,6 +1005,7 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
                 )
         }
         Grammar::Number => is_number(trimmed),
+        Grammar::Opacity => is_opacity_value(trimmed),
         Grammar::NonNegativeNumber => is_non_negative_number(trimmed),
         Grammar::Integer => is_integer(trimmed),
         Grammar::IntegerOrAuto => is_single_ident_in(trimmed, &["auto"]) || is_integer(trimmed),
@@ -1705,6 +1729,50 @@ mod tests {
         assert!(!valid("line-height", "bold"));
         assert!(!valid("line-height", "auto"));
         assert!(!valid("line-height", "-1"));
+    }
+
+    #[test]
+    fn opacity_accepts_any_number_percentage_or_number_math() {
+        // CSS Color 3 §3.2: negatives and overrange values are valid specified
+        // values; clamping to [0, 1] happens at computed-value time only.
+        for value in [
+            "1",
+            "0.5",
+            "0",
+            "-2",
+            "3",
+            "-0.0",
+            "-7439.79",
+            "-100%",
+            "50%",
+            "300%",
+            "calc(-50% - 50%)",
+            "calc(25% * 2)",
+            "calc(-0.5 - 0.5)",
+            "calc(1 + 1)",
+            "clamp(50%, 80%, 70%)",
+            "min(-40%, 50%)",
+            "max(0.5, 0)",
+            "2.5e-1",
+            "2.5e1%",
+        ] {
+            assert!(valid("opacity", value), "opacity: {value} must be valid");
+        }
+        for value in [
+            "auto",
+            "10px",
+            "0 1",
+            "1.",
+            "calc(1px + 1px)",
+            "calc(1 + 1px)",
+        ] {
+            assert!(!valid("opacity", value), "opacity: {value} must be invalid");
+        }
+        // The shared NonNegativeNumber group keeps its range restriction.
+        assert!(!valid("flex-grow", "-1"));
+        assert!(!valid("flex-shrink", "-1"));
+        assert!(!valid("fill-opacity", "-0.5"));
+        assert!(!valid("stroke-opacity", "50%"));
     }
 }
 

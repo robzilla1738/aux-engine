@@ -19,7 +19,7 @@ use ae_css::color::{CssColor, Rgba, parse_color_from_values};
 use ae_css::conditional::StyleQuery;
 use ae_css::parser::{ComponentValue, RawDeclaration, trim_whitespace_slice};
 use ae_css::tokenizer::Token;
-use ae_css::values::LengthPercentage;
+use ae_css::values::{LengthPercentage, resolve_math_number_or_percentage};
 
 /// Typed computed value for one property.
 ///
@@ -905,6 +905,19 @@ fn substitute_fallback(
     Ok((value, true))
 }
 
+/// Clamps an evaluated `opacity` scalar to `[0, 1]`, normalizing `-0.0` to `0.0`.
+///
+/// Spec: CSS Color Level 3 §3.2 (opacity values are clamped to `[0, 1]` at
+/// computed-value time) and CSS Color Level 4 §15 (the specified value keeps
+/// its unclamped form; only the computed value is clamped).
+fn clamp_opacity_value(value: f64) -> f64 {
+    if value.is_nan() {
+        return 0.0;
+    }
+    let clamped = value.clamp(0.0, 1.0);
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
 /// Resolves a single post-substitution token stream into a typed computed value.
 ///
 /// Spec: CSS Cascade Level 4 §5 and individual property grammars.
@@ -939,6 +952,26 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
                 }
             }
             _ => {}
+        }
+    }
+    // Spec: CSS Color 3 §3.2 and CSS Color 4 §15 — `opacity` accepts any
+    // `<number> | <percentage>` at specified-value time (see `is_opacity_value`
+    // in `properties.rs`, which keeps e.g. `-100%` as `-1`), but the computed
+    // value is the evaluated scalar clamped to `[0, 1]`. Percentages and math
+    // functions evaluate first (`300%` → `3`), then clamp (`3` → `1`).
+    if name.eq_ignore_ascii_case("opacity") {
+        match trimmed {
+            [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
+                return PropertyValue::Number(clamp_opacity_value(*value));
+            }
+            [ComponentValue::PreservedToken(Token::Percentage { value, .. })] => {
+                return PropertyValue::Number(clamp_opacity_value(*value / 100.0));
+            }
+            _ => {}
+        }
+        if let Some((value, is_percentage)) = resolve_math_number_or_percentage(trimmed) {
+            let scalar = if is_percentage { value / 100.0 } else { value };
+            return PropertyValue::Number(clamp_opacity_value(scalar));
         }
     }
     // Spec: CSS Display 3 §2 and MathML Core §2.2. Multi-keyword display values
@@ -1464,5 +1497,60 @@ mod tests {
             query("color: inherit").map(|query| style_query_matches(&empty, &query)),
             Some(false)
         );
+    }
+
+    #[test]
+    fn opacity_computed_values_clamp_to_unit_range() {
+        // CSS Color 3 §3.2 / CSS Color 4 §15: the computed value is the evaluated
+        // scalar (percentages divided by 100) clamped to [0, 1].
+        for (specified, expected) in [
+            ("1", 1.0),
+            ("0.5", 0.5),
+            ("0", 0.0),
+            ("-2", 0.0),
+            ("3", 1.0),
+            ("-0.1", 0.0),
+            ("-7439.79", 0.0),
+            ("-100%", 0.0),
+            ("50%", 0.5),
+            ("300%", 1.0),
+            ("calc(-50% - 50%)", 0.0),
+            ("calc(25% * 2)", 0.5),
+            ("calc(100% + 100%)", 1.0),
+            ("calc(-0.5 - 0.5)", 0.0),
+            ("calc(0.25 * 2)", 0.5),
+            ("calc(1 + 1)", 1.0),
+            ("clamp(50%, 0%, 70%)", 0.5),
+            ("clamp(50%, 80%, 70%)", 0.7),
+            ("clamp(50%, 60%, 70%)", 0.6),
+            ("min(50%, 0%)", 0.0),
+            ("min(0%, 50%)", 0.0),
+            ("max(50%, 0%)", 0.5),
+            ("max(0%, 50%)", 0.5),
+            ("min(-40%, 50%)", 0.0),
+            ("clamp(0.5, 0, 0.7)", 0.5),
+            ("clamp(0.5, 0.8, 0.7)", 0.7),
+            ("clamp(0.5, 0.6, 0.7)", 0.6),
+            ("min(0.5, 0)", 0.0),
+            ("min(0, 0.5)", 0.0),
+            ("max(0.5, 0)", 0.5),
+            ("max(0, 0.5)", 0.5),
+            ("min(-0.4, 0.5)", 0.0),
+            ("2.5e-1", 0.25),
+            ("2.5e1%", 0.25),
+            ("100.25%", 1.0),
+        ] {
+            assert_eq!(
+                compute_value("opacity", &parse_component_values_str(specified)),
+                PropertyValue::Number(expected),
+                "opacity: {specified}"
+            );
+        }
+        // `-0.0` computes to positive zero, never `-0`.
+        let computed = compute_value("opacity", &parse_component_values_str("-0.0"));
+        assert_eq!(computed, PropertyValue::Number(0.0));
+        if let PropertyValue::Number(negative_zero) = computed {
+            assert!(!negative_zero.is_sign_negative());
+        }
     }
 }

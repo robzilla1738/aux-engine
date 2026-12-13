@@ -13,7 +13,11 @@
 //! prototype accessors run. `[LegacyOverrideBuiltIns]` is not set.
 
 use ae_css::RawDeclaration;
-use ae_css::parser::{parse_declaration_list, serialize_component_values};
+use ae_css::parser::{
+    ComponentValue, parse_declaration_list, serialize_component_values, trim_whitespace_slice,
+};
+use ae_css::tokenizer::Token;
+use ae_css::values::resolve_math_number_or_percentage;
 use ae_gc::Gc;
 
 use super::exec_run::fail_gc;
@@ -202,11 +206,46 @@ fn push_unique(names: &mut Vec<String>, name: String) {
     }
 }
 
+/// Formats one evaluated specified-value scalar the way token serialization
+/// prints a `<number>` token, normalizing `-0.0` to `0`.
+fn format_specified_number(value: f64) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    format!("{value}")
+}
+
+/// Canonical specified-value serialization for `opacity`.
+///
+/// Spec: CSS Color Level 3 §3.2 (the specified value is unclamped; clamping
+/// to `[0, 1]` happens only at computed-value time) and CSS Color Level 4
+/// §15 (specified values serialize percentages as numbers and math functions
+/// as a single evaluated `calc()`). Returns `None` for values this
+/// canonicalization does not apply to (keywords, `var()`, unresolvable math),
+/// leaving the token serialization untouched.
+fn specified_opacity_value(values: &[ComponentValue]) -> Option<String> {
+    let trimmed = trim_whitespace_slice(values);
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Percentage { value, .. })] if value.is_finite() => {
+            Some(format_specified_number(*value / 100.0))
+        }
+        [ComponentValue::Function { .. }] => {
+            let (value, is_percentage) = resolve_math_number_or_percentage(trimmed)?;
+            if is_percentage {
+                Some(format!("calc({}%)", format_specified_number(value)))
+            } else {
+                Some(format!("calc({})", format_specified_number(value)))
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn from_raw(decl: &RawDeclaration) -> StyleDecl {
     let name = canonical_property(&decl.name);
     let serialized = serialize_component_values(&decl.value).trim().to_owned();
     let value = if name == "display" {
         ae_css::canonical_display_value(&decl.value).unwrap_or(serialized)
+    } else if name == "opacity" {
+        specified_opacity_value(&decl.value).unwrap_or(serialized)
     } else if matches!(name.as_str(), "display-visibility" | "reading-flow") {
         match ae_css::parser::trim_whitespace_slice(&decl.value) {
             [
@@ -906,5 +945,64 @@ impl<'gc> Interp<'gc> {
         }
         let decls = self.read_style(cell)?;
         Ok(idx.and_then(|i| decls.get(i)).map(|decl| decl.name.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specified_value(declaration: &str) -> Option<String> {
+        parse_declaration_list(declaration)
+            .first()
+            .map(|decl| from_raw(decl).value)
+    }
+
+    #[test]
+    fn opacity_specified_values_stay_unclamped() {
+        // CSS Color 3 §3.2 / CSS Color 4 §15: specified serialization evaluates
+        // percentages and math functions but never clamps to [0, 1] — clamping
+        // is a computed-value step (see ae-style `compute_value`).
+        for (specified, expected) in [
+            ("opacity: 1", "1"),
+            ("opacity: 0.5", "0.5"),
+            ("opacity: 0", "0"),
+            ("opacity: -2", "-2"),
+            ("opacity: 3", "3"),
+            ("opacity: -100%", "-1"),
+            ("opacity: 50%", "0.5"),
+            ("opacity: 300%", "3"),
+            ("opacity: calc(-50% - 50%)", "calc(-100%)"),
+            ("opacity: calc(25% * 2)", "calc(50%)"),
+            ("opacity: calc(100% + 100%)", "calc(200%)"),
+            ("opacity: calc(-0.5 - 0.5)", "calc(-1)"),
+            ("opacity: calc(0.25 * 2)", "calc(0.5)"),
+            ("opacity: calc(1 + 1)", "calc(2)"),
+            ("opacity: clamp(50%, 0%, 70%)", "calc(50%)"),
+            ("opacity: clamp(50%, 80%, 70%)", "calc(70%)"),
+            ("opacity: clamp(50%, 60%, 70%)", "calc(60%)"),
+            ("opacity: min(50%, 0%)", "calc(0%)"),
+            ("opacity: min(0%, 50%)", "calc(0%)"),
+            ("opacity: max(50%, 0%)", "calc(50%)"),
+            ("opacity: max(0%, 50%)", "calc(50%)"),
+            ("opacity: min(-40%, 50%)", "calc(-40%)"),
+            ("opacity: clamp(0.5, 0, 0.7)", "calc(0.5)"),
+            ("opacity: clamp(0.5, 0.8, 0.7)", "calc(0.7)"),
+            ("opacity: clamp(0.5, 0.6, 0.7)", "calc(0.6)"),
+            ("opacity: min(0.5, 0)", "calc(0)"),
+            ("opacity: min(0, 0.5)", "calc(0)"),
+            ("opacity: max(0.5, 0)", "calc(0.5)"),
+            ("opacity: max(0, 0.5)", "calc(0.5)"),
+            ("opacity: min(-0.4, 0.5)", "calc(-0.4)"),
+            ("opacity: 2.5e-1", "0.25"),
+            ("opacity: 2.5e1%", "0.25"),
+            ("opacity: 100.25%", "1.0025"),
+        ] {
+            assert_eq!(
+                specified_value(specified).as_deref(),
+                Some(expected),
+                "{specified}"
+            );
+        }
     }
 }

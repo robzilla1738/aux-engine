@@ -406,6 +406,13 @@ mod platform_impl {
     #[derive(Debug)]
     pub(crate) struct PlatformWindow;
 
+    // The stub always succeeds, but the signature must stay uniform with
+    // the macOS implementation, which can fail with NotMainThread or a
+    // missing NSThread class.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(clippy::unnecessary_wraps)
+    )]
     pub(crate) fn ensure_main_thread() -> Result<(), AppKitError> {
         Ok(())
     }

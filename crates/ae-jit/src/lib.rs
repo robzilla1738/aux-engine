@@ -2787,10 +2787,12 @@ mod tests {
         expected.set_return(sum)?;
         let expected = ae_codegen::compile(&expected, &CompileOptions::default())?;
         assert_eq!(code.bytes(), expected.bytes());
-        assert_eq!(
-            code.bytes(),
-            &[0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
-        );
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(
+                code.bytes(),
+                &[0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
+            );
+        }
         assert_eq!(code.arg_count(), 2);
         assert_eq!(run(&code, &[20, 22])?, 42);
         Ok(())
@@ -3084,6 +3086,10 @@ mod tests {
         values
     }
 
+    // AArch64 encoding probes. Callers gate these on
+    // `target_arch = "aarch64"`; the host-default backend emits x86-64 on
+    // x86-64 hosts, whose encoding/value coverage lives in ae-codegen
+    // (`compile_for` + `emulate` for both targets).
     fn fp_count(bytes: &[u8], opcode: u32) -> usize {
         bytes
             .chunks(4)
@@ -3116,8 +3122,10 @@ mod tests {
             match eval(source)? {
                 Outcome::Emitted { value, code } => {
                     assert_eq!(value, bits);
-                    assert_eq!(fp_count(code.bytes(), 0x1E60_2800), 1, "fadd missing");
-                    assert!(!has_fcvtzs(code.bytes()));
+                    if cfg!(target_arch = "aarch64") {
+                        assert_eq!(fp_count(code.bytes(), 0x1E60_2800), 1, "fadd missing");
+                        assert!(!has_fcvtzs(code.bytes()));
+                    }
                     assert_eq!(run(&code, &[])?, bits);
                 }
                 Outcome::Deoptimized { value } => {
@@ -3135,10 +3143,12 @@ mod tests {
         match eval(source)? {
             Outcome::Emitted { value, code } => {
                 assert_eq!(value, 80);
-                assert!(fp_count(code.bytes(), 0x1E60_2800) >= 1, "fadd missing");
-                assert!(fp_count(code.bytes(), 0x1E60_0800) >= 1, "fmul missing");
-                assert!(fp_count(code.bytes(), 0x1E60_3800) >= 1, "fsub missing");
-                assert!(has_fcvtzs(code.bytes()), "integer return was not fcvtzs");
+                if cfg!(target_arch = "aarch64") {
+                    assert!(fp_count(code.bytes(), 0x1E60_2800) >= 1, "fadd missing");
+                    assert!(fp_count(code.bytes(), 0x1E60_0800) >= 1, "fmul missing");
+                    assert!(fp_count(code.bytes(), 0x1E60_3800) >= 1, "fsub missing");
+                    assert!(has_fcvtzs(code.bytes()), "integer return was not fcvtzs");
+                }
                 assert_eq!(run(&code, &[])?, 80);
             }
             Outcome::Deoptimized { value } => {
@@ -3158,15 +3168,19 @@ mod tests {
         let program = bytecode(&source)?;
         let func = entry(&program)?;
         let code = require_code(func, &program.constants)?;
-        assert!(fp_count(code.bytes(), 0x1E60_2800) >= 63);
-        assert!(has_fcvtzs(code.bytes()));
+        if cfg!(target_arch = "aarch64") {
+            assert!(fp_count(code.bytes(), 0x1E60_2800) >= 63);
+            assert!(has_fcvtzs(code.bytes()));
+        }
         let wide = "0.1+0.2";
         match eval(wide)? {
             Outcome::Emitted { value, code } => {
                 let sum = 0.1_f64 + 0.2_f64;
                 assert_eq!(value, sum.to_bits());
                 assert_eq!(super::interpret(wide)?, format!("{sum}"));
-                assert!(fp_count(code.bytes(), 0x1E60_2800) >= 1);
+                if cfg!(target_arch = "aarch64") {
+                    assert!(fp_count(code.bytes(), 0x1E60_2800) >= 1);
+                }
                 assert_eq!(run(&code, &[])?, value);
             }
             Outcome::Deoptimized { value } => {
@@ -3203,8 +3217,10 @@ mod tests {
         match eval("0 / 0")? {
             Outcome::Emitted { value, code } => {
                 assert!(f64::from_bits(value).is_nan(), "0 / 0 was not NaN");
-                assert_eq!(fp_count(code.bytes(), FDIV), 1, "fdiv missing");
-                assert!(!has_fcvtzs(code.bytes()));
+                if cfg!(target_arch = "aarch64") {
+                    assert_eq!(fp_count(code.bytes(), FDIV), 1, "fdiv missing");
+                    assert!(!has_fcvtzs(code.bytes()));
+                }
                 assert_eq!(super::interpret("0 / 0")?, "NaN");
                 let executed = run(&code, &[])?;
                 assert!(f64::from_bits(executed).is_nan());
@@ -3220,7 +3236,9 @@ mod tests {
         match eval("(1/0)/2")? {
             Outcome::Emitted { value, code } => {
                 assert_eq!(value, f64::INFINITY.to_bits());
-                assert_eq!(fp_count(code.bytes(), FDIV), 2, "fdiv missing");
+                if cfg!(target_arch = "aarch64") {
+                    assert_eq!(fp_count(code.bytes(), FDIV), 2, "fdiv missing");
+                }
                 assert_eq!(run(&code, &[])?, value);
             }
             Outcome::Deoptimized { value } => {
@@ -3236,12 +3254,14 @@ mod tests {
         match eval(source)? {
             Outcome::Emitted { value, code } => {
                 assert_eq!(value, expected, "{source}");
-                assert!(
-                    fp_count(code.bytes(), FDIV) >= 1,
-                    "{source} fdiv missing in {:?}",
-                    code.bytes()
-                );
-                assert_eq!(has_fcvtzs(code.bytes()), integer, "{source}");
+                if cfg!(target_arch = "aarch64") {
+                    assert!(
+                        fp_count(code.bytes(), FDIV) >= 1,
+                        "{source} fdiv missing in {:?}",
+                        code.bytes()
+                    );
+                    assert_eq!(has_fcvtzs(code.bytes()), integer, "{source}");
+                }
                 assert_eq!(run(&code, &[])?, expected, "{source}");
                 Ok(())
             }
@@ -3262,9 +3282,11 @@ mod tests {
         match eval("1 % 0")? {
             Outcome::Emitted { value, code } => {
                 assert!(f64::from_bits(value).is_nan(), "1 % 0 was not NaN");
-                assert!(fp_count(code.bytes(), FDIV) >= 1, "fdiv missing");
-                assert!(has_frintz(code.bytes()), "frintz missing");
-                assert!(!has_fcvtzs(code.bytes()));
+                if cfg!(target_arch = "aarch64") {
+                    assert!(fp_count(code.bytes(), FDIV) >= 1, "fdiv missing");
+                    assert!(has_frintz(code.bytes()), "frintz missing");
+                    assert!(!has_fcvtzs(code.bytes()));
+                }
                 assert_eq!(super::interpret("1 % 0")?, "NaN");
                 let executed = run(&code, &[])?;
                 assert!(f64::from_bits(executed).is_nan());
@@ -3281,7 +3303,9 @@ mod tests {
         match eval("(1/0)%2")? {
             Outcome::Emitted { value, code } => {
                 assert!(f64::from_bits(value).is_nan(), "(1/0)%2 was not NaN");
-                assert!(fp_count(code.bytes(), FDIV) >= 1, "fdiv missing");
+                if cfg!(target_arch = "aarch64") {
+                    assert!(fp_count(code.bytes(), FDIV) >= 1, "fdiv missing");
+                }
                 assert_eq!(run(&code, &[])?, value);
             }
             Outcome::Deoptimized { value } => {
@@ -3326,13 +3350,15 @@ mod tests {
         match eval(source)? {
             Outcome::Emitted { value, code } => {
                 assert_eq!(value, expected, "{source}");
-                assert!(
-                    fp_count(code.bytes(), FDIV) >= 1,
-                    "{source} fdiv missing in {:?}",
-                    code.bytes()
-                );
-                assert!(has_frintz(code.bytes()), "{source} frintz missing");
-                assert_eq!(has_fcvtzs(code.bytes()), integer, "{source}");
+                if cfg!(target_arch = "aarch64") {
+                    assert!(
+                        fp_count(code.bytes(), FDIV) >= 1,
+                        "{source} fdiv missing in {:?}",
+                        code.bytes()
+                    );
+                    assert!(has_frintz(code.bytes()), "{source} frintz missing");
+                    assert_eq!(has_fcvtzs(code.bytes()), integer, "{source}");
+                }
                 assert_eq!(run(&code, &[])?, expected, "{source}");
                 Ok(())
             }
@@ -3391,25 +3417,31 @@ mod tests {
             nan ^ i64::MIN.cast_unsigned(),
             "-(0/0) did not flip the sign of 0/0"
         );
-        assert!(
-            fp_count(code.bytes(), EOR) >= 1,
-            "-(0/0) sign-bit xor missing in {:?}",
-            code.bytes()
-        );
+        if cfg!(target_arch = "aarch64") {
+            assert!(
+                fp_count(code.bytes(), EOR) >= 1,
+                "-(0/0) sign-bit xor missing in {:?}",
+                code.bytes()
+            );
+        }
         assert_eq!(super::interpret("-(0/0)")?, "NaN");
         let (negated, code) = published("-(20+22)")?;
         assert_eq!(negated, (-42_i64).cast_unsigned());
-        assert!(has_fcvtzs(code.bytes()), "-(20+22) was not fcvtzs");
+        if cfg!(target_arch = "aarch64") {
+            assert!(has_fcvtzs(code.bytes()), "-(20+22) was not fcvtzs");
+        }
         assert_eq!(super::interpret("-(20+22)")?, "-42");
         assert_sign_xor("-(1/0)+1", f64::NEG_INFINITY.to_bits(), FADD, "-Infinity")?;
         let (folded, code) = published("-(1.5)+1")?;
         assert_eq!(folded, (-0.5_f64).to_bits());
-        assert_eq!(
-            fp_count(code.bytes(), EOR),
-            0,
-            "-(1.5)+1 folded a constant minus into a xor: {:?}",
-            code.bytes()
-        );
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(
+                fp_count(code.bytes(), EOR),
+                0,
+                "-(1.5)+1 folded a constant minus into a xor: {:?}",
+                code.bytes()
+            );
+        }
         assert_eq!(super::interpret("-(1.5)+1")?, "-0.5");
         Ok(())
     }
@@ -3435,17 +3467,19 @@ mod tests {
         assert_eq!(super::interpret(source)?, text, "{source}");
         let (value, code) = published(source)?;
         assert_eq!(value, expected, "{source}");
-        assert!(
-            fp_count(code.bytes(), opcode) >= 1,
-            "{source} missing {opcode:#x} in {:?}",
-            code.bytes()
-        );
-        assert!(
-            fp_count(code.bytes(), EOR) >= 1,
-            "{source} sign-bit xor missing in {:?}",
-            code.bytes()
-        );
-        assert!(!has_fcvtzs(code.bytes()), "{source} used fcvtzs");
+        if cfg!(target_arch = "aarch64") {
+            assert!(
+                fp_count(code.bytes(), opcode) >= 1,
+                "{source} missing {opcode:#x} in {:?}",
+                code.bytes()
+            );
+            assert!(
+                fp_count(code.bytes(), EOR) >= 1,
+                "{source} sign-bit xor missing in {:?}",
+                code.bytes()
+            );
+            assert!(!has_fcvtzs(code.bytes()), "{source} used fcvtzs");
+        }
         Ok(())
     }
 
@@ -3468,12 +3502,14 @@ mod tests {
                     FloatBits::Exact(bits) => assert_eq!(value, bits, "{source}"),
                     FloatBits::Nan => assert!(f64::from_bits(value).is_nan(), "{source}"),
                 }
-                assert!(
-                    fp_count(code.bytes(), opcode) >= 1,
-                    "{source} missing {opcode:#x} in {:?}",
-                    code.bytes()
-                );
-                assert!(!has_fcvtzs(code.bytes()), "{source} used fcvtzs");
+                if cfg!(target_arch = "aarch64") {
+                    assert!(
+                        fp_count(code.bytes(), opcode) >= 1,
+                        "{source} missing {opcode:#x} in {:?}",
+                        code.bytes()
+                    );
+                    assert!(!has_fcvtzs(code.bytes()), "{source} used fcvtzs");
+                }
                 assert_eq!(run(&code, &[])?, value, "{source}");
                 Ok(())
             }
@@ -3527,11 +3563,13 @@ mod tests {
         let (_, divided) = published("1/0")?;
         assert_eq!(value, f64::INFINITY.to_bits());
         assert_eq!(code.bytes(), divided.bytes(), "+(1/0)");
-        assert!(
-            fp_count(code.bytes(), FDIV) >= 1,
-            "+(1/0) fdiv missing in {:?}",
-            code.bytes()
-        );
+        if cfg!(target_arch = "aarch64") {
+            assert!(
+                fp_count(code.bytes(), FDIV) >= 1,
+                "+(1/0) fdiv missing in {:?}",
+                code.bytes()
+            );
+        }
         assert_interpreted("+42", "42")?;
         assert_interpreted("+'x'", "NaN")?;
         assert!(
@@ -3584,11 +3622,13 @@ mod tests {
         assert_bit_not("~(0-5)", 4, "4")?;
         assert_bit_not("~(20+22)+1", (-42_i64).cast_unsigned(), "-42")?;
         let (_, code) = published("~(20+22)")?;
-        assert!(
-            fp_count(code.bytes(), EOR) >= 1,
-            "~(20+22) xor missing in {:?}",
-            code.bytes()
-        );
+        if cfg!(target_arch = "aarch64") {
+            assert!(
+                fp_count(code.bytes(), EOR) >= 1,
+                "~(20+22) xor missing in {:?}",
+                code.bytes()
+            );
+        }
         assert_interpreted("~(0/0)", "-1")?;
         assert_interpreted("~(1/0)", "-1")?;
         assert_interpreted("~(2147483647+1)", "2147483647")?;
@@ -4055,6 +4095,14 @@ mod tests {
         // A negative constant operand is a `Un` before the region's guards, so
         // the whole-entry path is the one that can publish it. The sign of a
         // zero remainder is the point: `-4 % 2` is `-0`, not `+0`.
+        // `-Infinity * 0` is NaN on both hosts, but x86-64 SSE produces the
+        // negative-sign QNaN (0xFFF8...) where AArch64 `fmul` produces the
+        // positive canonical NaN; the observable JS value is NaN either way.
+        let nan_bits = if cfg!(target_arch = "x86_64") {
+            0xFFF8_0000_0000_0000
+        } else {
+            f64::NAN.to_bits()
+        };
         for (source, expected) in [
             ("-4 % 2", (-0.0_f64).to_bits()),
             ("4 % -2", 0.0_f64.to_bits()),
@@ -4064,7 +4112,7 @@ mod tests {
             ("-0.0 + -0.0", (-0.0_f64).to_bits()),
             ("0.0 - 0.0", 0.0_f64.to_bits()),
             ("-0.0 - 0.0", (-0.0_f64).to_bits()),
-            ("-1e999 * 0", f64::NAN.to_bits()),
+            ("-1e999 * 0", nan_bits),
         ] {
             match eval(source)? {
                 Outcome::Emitted { value, .. } => {

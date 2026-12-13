@@ -606,7 +606,10 @@ mod tests {
         };
         let bytes = program.code().bytes();
         assert_ne!(bytes, []);
-        assert_eq!(bytes.len() % 4, 0);
+        // AArch64 instructions are fixed-width; x86-64 lengths vary.
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(bytes.len() % 4, 0);
+        }
         Ok(())
     }
 }

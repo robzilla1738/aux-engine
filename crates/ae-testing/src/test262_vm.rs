@@ -2859,7 +2859,16 @@ assert.sameValue(eval('1 + 2'), 3);
         );
         let run = executor.execute_detailed(Test262Tier::Tier3PeakOptimizingCompiler, &test);
         let observed = run.osr.as_ref().ok_or("missing peak observation")?;
-        if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        // Mirrors ae_codegen::TargetArch::host_can_publish_wx (ae-testing
+        // has no ae-codegen dependency): native OSR leaves need W^X publish.
+        let wx_host = cfg!(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        ));
+        if !wx_host {
             assert_ne!(run.baseline, Test262BaselineState::Osr);
             assert_eq!(observed.compiled_iterations, 0);
             assert_eq!(observed.emulated_iterations, 48);

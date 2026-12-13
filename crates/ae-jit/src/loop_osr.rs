@@ -1173,7 +1173,9 @@ mod tests {
         assert_eq!(run.outcome.value, interpreted(source)?);
         assert_eq!(run.osr.iterations, 24);
         assert_eq!(run.completed, 0);
-        if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        // Native loop execution requires a W^X-publishable host; elsewhere
+        // the same leaves run through the emulator and report Interpreted.
+        if ae_codegen::TargetArch::host_can_publish_wx() {
             assert_eq!(run.path, crate::Tier1Path::Compiled);
             assert_eq!(run.osr.emulated_iterations, 0);
         } else {

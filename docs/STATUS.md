@@ -20,6 +20,20 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-13 [`da6cbbf47`](https://github.com/robzilla1738/aux-engine/commit/da6cbbf47d1a04a0dbb78f481a68f13c2daeab62)
+— the merge head landing opacity computed-value clamping (`551a6c5b`), legacy
+sRGB resolve quantization (`032350841`), Tier 2 `LoadUndef` lowering
+(`475756ff`), and the `ae-sandbox` Linux clippy fix (`cb6f163`) — passed
+`cargo xtask verify` on macOS arm64 with Rust 1.99.0. The workspace reported
+3,880 passed, 0 failed and 6 ignored across 203 test suites; the dependency,
+unsafe-ledger/anti-slop, and oxlint gates all ran green in the main tree. The
+recursive rendering lanes now measure 667/678 pairs (666 pixel-identical):
+css-color rises to 312/321 with the opacity-clamping row and the three legacy
+HSL rows passing at zero tolerance. The nine-directory Test262 slice keeps
+Tier 0 at 1,328/1,328 and raises distinct native execution to 877/1,328.
+Linux x86-64 verification of this revision is tracked separately and is not
+claimed here.
+
 On 2026-12-13 [`475846544`](https://github.com/robzilla1738/aux-engine/commit/475846544a1fb3718504e03232e06906aff25b7f) passed `cargo xtask verify` on macOS
 arm64 with Rust 1.99.0. The workspace reported 3,864 passed, 0 failed across 203
 test suites. Dependency and unsafe-code audits passed.
@@ -104,20 +118,30 @@ increases in measured differences even inside an allowed range.
 
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
-| [CSS Color](../evidence/reftests/css-color.json) | 308/321 | 307 | 9 / 3 / 1 |
+| [CSS Color](../evidence/reftests/css-color.json) | 312/321 | 311 | 5 / 3 / 1 |
 | [CSS Display](../evidence/reftests/css-display.json) | 224/226 | 224 | 2 / 0 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 114/114 | 114 | 0 / 0 / 0 |
 
-Across the four suites 663 of 678 pairs pass and 662 match exactly.
+Across the four suites 667 of 678 pairs pass and 666 match exactly.
 `css-nesting` and `css-shadow` are fully green including their nested
 directories. The remaining cases are tracked reduction targets, not
 regressions:
 
-- `css-color`: the `animation/` rows need opacity and `contrast-color()`
-  interpolation, and the legacy `t3*`/`t42*` XHTML rows need CSS 2.1 color
-  parsing and z-order/stacking details. `t31-color-text-a.xht` is a skip
-  because `rel=mismatch` comparisons are not yet supported.
+- `css-color`: `t32-opacity-clamping-0.0-b.xht` (opacity values now clamp only
+  at computed-value time, CSS Color 3 §3.2) and the three legacy HSL rows
+  (`t424-hsl-basic-a`, `t424-hsl-parsing-f`, `t425-hsla-parsing-f`; legacy sRGB
+  channels now quantize to the 8-bit grid at resolve, CSS Color 4 §7.1/§15)
+  now pass. The remaining 5 failures are
+  `animation/contrast-color-interpolation.html` (a keyframed `contrast-color()`
+  box-shadow never paints), `t32-opacity-offscreen-multiple-boxes-1-c.xht` and
+  `-2-c.xht` (overlapping boxes composite per box instead of once per element
+  group), and `t422-rgba-values-meaning-b.xht` / `t425-hsla-values-b.xht`
+  (single-cell rows pending diff localization). The 3 errors are the two
+  `opacity-animation-ending-correctly` rows (no `transitionend` dispatch yet)
+  and `t32-opacity-zorder-c.xht` (opacity-group stacking contiguity).
+  `t31-color-text-a.xht` is a skip because `rel=mismatch` comparisons are not
+  yet supported.
 - `css-display`: `run-in/run-in-float-between-002.xht` and
   `run-in/run-in-replaced-001.xht` mismatch references that do not match
   shipping browsers either; the upstream inconsistency analysis is pending.
@@ -149,9 +173,10 @@ files — the two failures are the `<dc-listbox>` custom-element rows of
 of discrete `display` interpolation. `css-nesting` passes **126/126** and
 `css-shadow` passes **403/407** recursively (the same four upstream tentative
 `has-slotted` rows). The recursive `css-color` scan reaches 74 files and
-12,469 subtests with 8,733 passing; the bulk failures are the nested
-serialization, `color-mix()`, relative-color, and animation rows already
-tracked as reduction targets.
+12,469 subtests with 8,790 passing (up from 8,733 before opacity
+computed-value clamping; the HSL resolve quantization does not change this
+lane); the bulk failures remain the nested serialization, `color-mix()`,
+relative-color, and animation rows already tracked as reduction targets.
 
 Every passing pair outside the one documented vacuous case has visible non-blank
 content, including all 482 formerly top-level baseline cases. `display-contents-details-001.html`
@@ -358,31 +383,32 @@ in every required variant. See the [reproduction guide](EVIDENCE-BUNDLE.md#check
 
 | Directory | Tier 0 | Tier 1 | Tier 2 | Tier 3 | Divergent cases |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 131 | 4 | 193 |
-| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 17 | 0 | 22 |
-| [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 38 | 0 | 45 |
-| [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 33 | 0 | 40 |
-| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 97 | 129 | 110 | 65 |
-| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 16 | 3 | 44 |
-| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 109 | 137 | 123 | 67 |
-| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 105 | 136 | 119 | 69 |
-| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 62 | 108 | 88 | 137 |
-| **Total** | **1,328/1,328** | **377** | **745** | **447** | **682** |
+| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 190 | 175 | 14 |
+| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 19 | 0 | 20 |
+| [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 38 | 0 | 44 |
+| [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 35 | 2 | 35 |
+| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 97 | 147 | 135 | 19 |
+| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 24 | 15 | 21 |
+| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 109 | 147 | 134 | 37 |
+| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 105 | 147 | 132 | 38 |
+| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 62 | 130 | 116 | 81 |
+| **Total** | **1,328/1,328** | **377** | **877** | **709** | **309** |
 
 The three native columns overlap. Of the 1,328 cases, 377 ran native code
-in all three tiers, 70 in Tiers 2 and 3 only, and 298 in Tier 2 only.
-That gives **745 distinct cases with native execution** and 583 without.
-A compiled helper or callback counts even when the enclosing script runs
-in the interpreter.
+in all three tiers, 332 in Tiers 2 and 3 only, and 168 in Tier 2 only.
+That gives **877 distinct cases with native execution** and 451 without.
+Tier 2 `LoadUndef` lowering — undefined provenance admitted only for
+equality consumption, with arithmetic, relational, unary, truthiness, and
+selection on undefined remaining typed refusals — accounts for the gain
+from the previous 745. A compiled helper or callback counts even when the
+enclosing script runs in the interpreter.
 
-Counting variants separately, the traces show 376 non-strict and 375
-strict native passes in Tier 1, 742 and 731 in Tier 2, and 445 and 445
-in Tier 3. Multi-region installation lets active callbacks and fallback
+Multi-region installation lets active callbacks and fallback
 returns run even when another region goes unused or bails out.
 `Guard::OwnInt32Property` checks array lengths, populated indices and
 arguments elements without invoking getters.
 
-The 682 cases flagged by the parity matrix each had an unavailable tier.
+The 309 cases flagged by the parity matrix each had an unavailable tier.
 Separate `jit_diff` runs reported zero differences in executed results
 against Tier 0, zero unverified emissions and zero tier errors.
 [Multi-region tests](../crates/ae-jit/tests/multi_region_differential.rs)
@@ -390,18 +416,10 @@ cover callback exceptions, collection under pressure and side effects
 during bailout. The [variant traces](EVIDENCE-BUNDLE.md#read-the-execution-states)
 show which functions actually ran.
 
-For the 583 cases without native execution, the Tier 3 variant traces break down as follows.
-
-| Tier 3 diagnostic | Cases |
-| --- | ---: |
-| Call or non-returning script refused | 398 |
-| Async execution required | 62 |
-| Guard exit recorded in variant trace | 55 |
-| Compiled region not reached on execution path | 50 |
-| Expected parse-time syntax error | 12 |
-| Bytecode lowering unavailable | 3 |
-| Unsupported control flow | 2 |
-| Unlowered opcode or operator | 1 |
+For the 451 cases without native execution, the Tier 3 diagnostic partition
+measured over the previous 583-case set no longer applies; re-deriving it
+for the current set is follow-up scoping. The saved variant traces in each
+evidence report still record the per-case refusal reasons.
 
 Every deoptimized case now identifies either the exact guard exit (`function`, `pc`, and bailout reason) or a compiled helper that the test's early-exit runtime path never entered.
 

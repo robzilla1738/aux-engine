@@ -268,8 +268,8 @@
     "bigint-and-symbol.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "unavailable",
-      "tier3-peak-optimizing-compiler": "unavailable"
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "deoptimized"
     }
   },
   "diagnostic_samples": {
@@ -419,7 +419,7 @@
               },
               {
                 "function": 12,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 13,
@@ -427,7 +427,7 @@
               },
               {
                 "function": 14,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 15,
@@ -455,7 +455,7 @@
               },
               {
                 "function": 21,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 22,
@@ -463,7 +463,7 @@
               },
               {
                 "function": 23,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 24,
@@ -537,7 +537,7 @@
               },
               {
                 "function": 12,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 13,
@@ -545,7 +545,7 @@
               },
               {
                 "function": 14,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 15,
@@ -573,7 +573,7 @@
               },
               {
                 "function": 21,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 22,
@@ -581,7 +581,7 @@
               },
               {
                 "function": 23,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 24,
@@ -624,11 +624,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               }
             ],
             "strict": false
@@ -638,11 +638,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               }
             ],
             "strict": true
@@ -687,12 +687,12 @@
               {
                 "function": 1,
                 "function_name": "x",
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 2,
                 "function_name": "y",
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               }
             ],
             "strict": false
@@ -703,12 +703,12 @@
               {
                 "function": 1,
                 "function_name": "x",
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 2,
                 "function_name": "y",
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               }
             ],
             "strict": true
@@ -1550,11 +1550,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode LoadUndef at pc 12 is not lowered"
+                "reason": "no straight-line numeric region ends in Return"
               },
               {
                 "function": 2,
-                "reason": "opcode LoadUndef at pc 12 is not lowered"
+                "reason": "no straight-line numeric region ends in Return"
               }
             ],
             "strict": false
@@ -1564,11 +1564,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode LoadUndef at pc 12 is not lowered"
+                "reason": "no straight-line numeric region ends in Return"
               },
               {
                 "function": 2,
-                "reason": "opcode LoadUndef at pc 12 is not lowered"
+                "reason": "no straight-line numeric region ends in Return"
               }
             ],
             "strict": true
@@ -4974,28 +4974,90 @@
         ]
       },
       {
-        "baseline": "unavailable",
-        "kind": "unavailable",
-        "message": "tier2-fast-optimizing-jit unavailable: call at pc 13 is not inlinable",
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
         "test_id": "bigint-and-symbol.js",
         "variants": [
           {
-            "baseline": "unavailable",
+            "baseline": "deoptimized",
             "refusals": [
               {
                 "function": 0,
                 "reason": "call at pc 13 is not inlinable"
-              },
+              }
+            ],
+            "regions": [
               {
+                "bailouts": [
+                  {
+                    "function": 82,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
                 "function": 1,
-                "reason": "call at pc 9 is not inlinable"
+                "return_pc": 13,
+                "start_pc": 11
               },
               {
+                "bailouts": [
+                  {
+                    "function": 83,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
                 "function": 2,
-                "reason": "call at pc 8 is not inlinable"
+                "return_pc": 13,
+                "start_pc": 11
               }
             ],
             "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 15 is not inlinable"
+              }
+            ],
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 82,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 1,
+                "return_pc": 13,
+                "start_pc": 11
+              },
+              {
+                "bailouts": [
+                  {
+                    "function": 83,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 2,
+                "return_pc": 13,
+                "start_pc": 11
+              }
+            ],
+            "strict": true
           }
         ]
       }
@@ -5152,7 +5214,7 @@
               },
               {
                 "function": 12,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 13,
@@ -5160,7 +5222,7 @@
               },
               {
                 "function": 14,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 15,
@@ -5188,7 +5250,7 @@
               },
               {
                 "function": 21,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 22,
@@ -5196,7 +5258,7 @@
               },
               {
                 "function": 23,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 24,
@@ -5242,11 +5304,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               }
             ],
             "strict": false
@@ -5295,12 +5357,12 @@
               {
                 "function": 1,
                 "function_name": "x",
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               },
               {
                 "function": 2,
                 "function_name": "y",
-                "reason": "opcode LoadUndef at pc 6 is not lowered"
+                "reason": "opcode Throw at pc 5 is not lowered"
               }
             ],
             "strict": false
@@ -6132,32 +6194,95 @@
         ]
       },
       {
-        "baseline": "unavailable",
+        "baseline": "deoptimized",
         "compiled_entries": 0,
-        "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: opcode Call at pc 29 is not lowered",
+        "completion": "Normal",
+        "kind": "deoptimized",
         "refusals": [
+          "below OSR threshold",
           "below OSR threshold"
         ],
         "test_id": "bigint-and-symbol.js",
         "variants": [
           {
-            "baseline": "unavailable",
+            "baseline": "deoptimized",
             "refusals": [
               {
                 "function": 0,
                 "reason": "opcode Call at pc 29 is not lowered"
-              },
+              }
+            ],
+            "regions": [
               {
+                "bailouts": [
+                  {
+                    "function": 82,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
                 "function": 1,
-                "reason": "opcode LoadUndef at pc 12 is not lowered"
+                "return_pc": 13,
+                "start_pc": 11
               },
               {
+                "bailouts": [
+                  {
+                    "function": 83,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
                 "function": 2,
-                "reason": "opcode LoadUndef at pc 12 is not lowered"
+                "return_pc": 13,
+                "start_pc": 11
               }
             ],
             "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "opcode Call at pc 31 is not lowered"
+              }
+            ],
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 82,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 1,
+                "return_pc": 13,
+                "start_pc": 11
+              },
+              {
+                "bailouts": [
+                  {
+                    "function": 83,
+                    "pc": 11,
+                    "reason": "r1 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 2,
+                "return_pc": 13,
+                "start_pc": 11
+              }
+            ],
+            "strict": true
           }
         ]
       }
@@ -6207,8 +6332,7 @@
     "bigint-and-non-finite.js",
     "bigint-and-number-extremes.js",
     "bigint-and-number.js",
-    "bigint-and-string.js",
-    "bigint-and-symbol.js"
+    "bigint-and-string.js"
   ],
   "osr": {
     "cases_with_compiled_entries": 0,
@@ -6246,7 +6370,7 @@
       "unavailable": 0
     },
     "tier2-fast-optimizing-jit": {
-      "deoptimized": 6,
+      "deoptimized": 7,
       "emitted": 38,
       "emitted_not_passed": 0,
       "emitted_passed": 38,
@@ -6256,10 +6380,10 @@
       "osr_passed": 0,
       "passed": 38,
       "total": 45,
-      "unavailable": 1
+      "unavailable": 0
     },
     "tier3-peak-optimizing-compiler": {
-      "deoptimized": 0,
+      "deoptimized": 1,
       "emitted": 0,
       "emitted_not_passed": 0,
       "emitted_passed": 0,
@@ -6269,7 +6393,7 @@
       "osr_passed": 0,
       "passed": 0,
       "total": 45,
-      "unavailable": 45
+      "unavailable": 44
     }
   },
   "variant_traces": {
@@ -6364,7 +6488,7 @@
             },
             {
               "function": 12,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 13,
@@ -6372,7 +6496,7 @@
             },
             {
               "function": 14,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 15,
@@ -6400,7 +6524,7 @@
             },
             {
               "function": 21,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 22,
@@ -6408,7 +6532,7 @@
             },
             {
               "function": 23,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 24,
@@ -6482,7 +6606,7 @@
             },
             {
               "function": 12,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 13,
@@ -6490,7 +6614,7 @@
             },
             {
               "function": 14,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 15,
@@ -6518,7 +6642,7 @@
             },
             {
               "function": 21,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 22,
@@ -6526,7 +6650,7 @@
             },
             {
               "function": 23,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 24,
@@ -6558,11 +6682,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "strict": false
@@ -6572,11 +6696,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "strict": true
@@ -6599,12 +6723,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "strict": false
@@ -6615,12 +6739,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "strict": true
@@ -7056,11 +7180,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode LoadUndef at pc 12 is not lowered"
+              "reason": "no straight-line numeric region ends in Return"
             },
             {
               "function": 2,
-              "reason": "opcode LoadUndef at pc 12 is not lowered"
+              "reason": "no straight-line numeric region ends in Return"
             }
           ],
           "strict": false
@@ -7070,11 +7194,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode LoadUndef at pc 12 is not lowered"
+              "reason": "no straight-line numeric region ends in Return"
             },
             {
               "function": 2,
-              "reason": "opcode LoadUndef at pc 12 is not lowered"
+              "reason": "no straight-line numeric region ends in Return"
             }
           ],
           "strict": true
@@ -7218,6 +7342,76 @@
               "function": 0,
               "return_pc": 155,
               "start_pc": 152
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 19,
+              "start_pc": 18
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 37,
+              "start_pc": 36
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 55,
+              "start_pc": 54
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 73,
+              "start_pc": 72
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 91,
+              "start_pc": 90
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 108
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 127,
+              "start_pc": 126
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 145,
+              "start_pc": 144
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 163,
+              "start_pc": 162
             }
           ],
           "strict": false
@@ -7357,6 +7551,76 @@
               "function": 0,
               "return_pc": 157,
               "start_pc": 154
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 21,
+              "start_pc": 20
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 57,
+              "start_pc": 56
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 75,
+              "start_pc": 74
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 93,
+              "start_pc": 92
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 111,
+              "start_pc": 110
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 129,
+              "start_pc": 128
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 147,
+              "start_pc": 146
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 165,
+              "start_pc": 164
             }
           ],
           "strict": true
@@ -7414,6 +7678,41 @@
               "function": 0,
               "return_pc": 115,
               "start_pc": 113
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 5,
+              "start_pc": 4
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 23,
+              "start_pc": 22
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 63,
+              "start_pc": 62
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 99,
+              "start_pc": 98
             },
             {
               "bailouts": [
@@ -7485,6 +7784,41 @@
               "start_pc": 115
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 7,
+              "start_pc": 6
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 25,
+              "start_pc": 24
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 43,
+              "start_pc": 42
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 64
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 101,
+              "start_pc": 100
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
@@ -7547,6 +7881,20 @@
               "function": 0,
               "return_pc": 38,
               "start_pc": 36
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 26,
+              "start_pc": 25
             }
           ],
           "strict": false
@@ -7595,6 +7943,20 @@
               "function": 0,
               "return_pc": 40,
               "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 28,
+              "start_pc": 27
             }
           ],
           "strict": true
@@ -7645,6 +8007,20 @@
               "function": 0,
               "return_pc": 38,
               "start_pc": 36
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 26,
+              "start_pc": 25
             }
           ],
           "strict": false
@@ -7693,6 +8069,20 @@
               "function": 0,
               "return_pc": 40,
               "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 28,
+              "start_pc": 27
             }
           ],
           "strict": true
@@ -7748,7 +8138,7 @@
             },
             {
               "function": 12,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 13,
@@ -7756,7 +8146,7 @@
             },
             {
               "function": 14,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 15,
@@ -7784,7 +8174,7 @@
             },
             {
               "function": 21,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 22,
@@ -7792,7 +8182,7 @@
             },
             {
               "function": 23,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 24,
@@ -7817,11 +8207,11 @@
           ],
           "regions": [
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 0,
+              "entries": 0,
               "function": 0,
-              "return_pc": 301,
-              "start_pc": 300
+              "return_pc": 130,
+              "start_pc": 129
             },
             {
               "bailouts": [
@@ -7883,55 +8273,6 @@
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 130,
-              "start_pc": 129
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 157,
-                  "reason": "r99 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 159,
-              "start_pc": 157
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 184,
-                  "reason": "r118 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 186,
-              "start_pc": 184
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 245,
-              "start_pc": 244
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 299,
-              "start_pc": 298
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
               "return_pc": 21,
               "start_pc": 18
             },
@@ -7964,74 +8305,46 @@
               "start_pc": 141
             },
             {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 170,
-              "start_pc": 169
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 200,
-              "start_pc": 199
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 215,
-                  "reason": "r134 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 216,
-              "start_pc": 215
+              "return_pc": 1,
+              "start_pc": 0
             },
             {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 230,
-              "start_pc": 229
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 251,
-              "start_pc": 249
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 269,
-                  "reason": "r163 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 270,
-              "start_pc": 269
+              "return_pc": 25,
+              "start_pc": 24
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 55,
+              "start_pc": 54
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 89,
+              "start_pc": 88
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 284,
-              "start_pc": 283
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 307,
-              "start_pc": 305
+              "return_pc": 126,
+              "start_pc": 125
             }
           ],
           "strict": false
@@ -8085,7 +8398,7 @@
             },
             {
               "function": 12,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 13,
@@ -8093,7 +8406,7 @@
             },
             {
               "function": 14,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 15,
@@ -8121,7 +8434,7 @@
             },
             {
               "function": 21,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 22,
@@ -8129,7 +8442,7 @@
             },
             {
               "function": 23,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 24,
@@ -8154,11 +8467,11 @@
           ],
           "regions": [
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 0,
+              "entries": 0,
               "function": 0,
-              "return_pc": 303,
-              "start_pc": 302
+              "return_pc": 132,
+              "start_pc": 131
             },
             {
               "bailouts": [
@@ -8220,55 +8533,6 @@
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 132,
-              "start_pc": 131
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 159,
-                  "reason": "r100 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 161,
-              "start_pc": 159
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 186,
-                  "reason": "r119 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 188,
-              "start_pc": 186
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 247,
-              "start_pc": 246
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 301,
-              "start_pc": 300
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
               "return_pc": 23,
               "start_pc": 20
             },
@@ -8301,74 +8565,46 @@
               "start_pc": 143
             },
             {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 172,
-              "start_pc": 171
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 202,
-              "start_pc": 201
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 217,
-                  "reason": "r135 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 218,
-              "start_pc": 217
+              "return_pc": 3,
+              "start_pc": 2
             },
             {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 232,
-              "start_pc": 231
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 253,
-              "start_pc": 251
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 271,
-                  "reason": "r164 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 272,
-              "start_pc": 271
+              "return_pc": 27,
+              "start_pc": 26
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 57,
+              "start_pc": 56
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 87,
+              "start_pc": 86
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 91,
+              "start_pc": 90
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 286,
-              "start_pc": 285
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 309,
-              "start_pc": 307
+              "return_pc": 128,
+              "start_pc": 127
             }
           ],
           "strict": true
@@ -8380,11 +8616,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "regions": [
@@ -8429,6 +8665,27 @@
               "function": 0,
               "return_pc": 65,
               "start_pc": 63
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 42,
+              "start_pc": 41
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 55,
+              "start_pc": 54
             }
           ],
           "strict": false
@@ -8438,11 +8695,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "regions": [
@@ -8487,6 +8744,27 @@
               "function": 0,
               "return_pc": 67,
               "start_pc": 65
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 19,
+              "start_pc": 18
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 44,
+              "start_pc": 43
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 57,
+              "start_pc": 56
             }
           ],
           "strict": true
@@ -8516,6 +8794,20 @@
               "function": 0,
               "return_pc": 14,
               "start_pc": 12
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 6,
+              "start_pc": 5
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 26,
+              "start_pc": 25
             }
           ],
           "strict": false
@@ -8543,6 +8835,20 @@
               "function": 0,
               "return_pc": 16,
               "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 8,
+              "start_pc": 7
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 28,
+              "start_pc": 27
             }
           ],
           "strict": true
@@ -8555,12 +8861,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "regions": [
@@ -8598,6 +8904,27 @@
               "function": 0,
               "return_pc": 71,
               "start_pc": 69
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 11,
+              "start_pc": 10
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 48,
+              "start_pc": 47
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
             }
           ],
           "strict": false
@@ -8608,12 +8935,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "regions": [
@@ -8651,6 +8978,27 @@
               "function": 0,
               "return_pc": 73,
               "start_pc": 71
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 13,
+              "start_pc": 12
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 50,
+              "start_pc": 49
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 63,
+              "start_pc": 62
             }
           ],
           "strict": true
@@ -8694,6 +9042,20 @@
               "function": 0,
               "return_pc": 42,
               "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 30,
+              "start_pc": 29
             }
           ],
           "strict": false
@@ -8735,6 +9097,20 @@
               "function": 0,
               "return_pc": 44,
               "start_pc": 42
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 32,
+              "start_pc": 31
             }
           ],
           "strict": true
@@ -8750,6 +9126,13 @@
               "function": 0,
               "return_pc": 9,
               "start_pc": 8
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
             }
           ],
           "strict": false
@@ -8807,6 +9190,34 @@
               "function": 0,
               "return_pc": 65,
               "start_pc": 63
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 33,
+              "start_pc": 32
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 51,
+              "start_pc": 50
             }
           ],
           "strict": false
@@ -8862,6 +9273,34 @@
               "function": 0,
               "return_pc": 67,
               "start_pc": 65
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 35,
+              "start_pc": 34
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 53,
+              "start_pc": 52
             }
           ],
           "strict": true
@@ -8919,6 +9358,34 @@
               "function": 0,
               "return_pc": 65,
               "start_pc": 63
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 33,
+              "start_pc": 32
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 51,
+              "start_pc": 50
             }
           ],
           "strict": false
@@ -8974,6 +9441,34 @@
               "function": 0,
               "return_pc": 67,
               "start_pc": 65
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 35,
+              "start_pc": 34
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 53,
+              "start_pc": 52
             }
           ],
           "strict": true
@@ -9031,6 +9526,34 @@
               "function": 0,
               "return_pc": 35,
               "start_pc": 33
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 43,
+              "start_pc": 42
             }
           ],
           "strict": false
@@ -9086,6 +9609,34 @@
               "function": 0,
               "return_pc": 37,
               "start_pc": 35
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 45,
+              "start_pc": 44
             }
           ],
           "strict": true
@@ -9192,6 +9743,62 @@
               "function": 0,
               "return_pc": 137,
               "start_pc": 135
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 64
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 101,
+              "start_pc": 100
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 123,
+              "start_pc": 122
             }
           ],
           "strict": false
@@ -9296,6 +9903,62 @@
               "function": 0,
               "return_pc": 139,
               "start_pc": 137
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 67,
+              "start_pc": 66
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 103,
+              "start_pc": 102
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 125,
+              "start_pc": 124
             }
           ],
           "strict": true
@@ -9437,6 +10100,76 @@
               "function": 0,
               "return_pc": 151,
               "start_pc": 147
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 64
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 101,
+              "start_pc": 100
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 123,
+              "start_pc": 122
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 145,
+              "start_pc": 144
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 159,
+              "start_pc": 158
             }
           ],
           "strict": false
@@ -9576,6 +10309,76 @@
               "function": 0,
               "return_pc": 153,
               "start_pc": 149
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 67,
+              "start_pc": 66
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 103,
+              "start_pc": 102
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 125,
+              "start_pc": 124
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 147,
+              "start_pc": 146
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 161,
+              "start_pc": 160
             }
           ],
           "strict": true
@@ -9633,6 +10436,34 @@
               "function": 0,
               "return_pc": 39,
               "start_pc": 37
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
             }
           ],
           "strict": false
@@ -9688,6 +10519,34 @@
               "function": 0,
               "return_pc": 41,
               "start_pc": 39
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
             }
           ],
           "strict": true
@@ -9745,6 +10604,34 @@
               "function": 0,
               "return_pc": 39,
               "start_pc": 37
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
             }
           ],
           "strict": false
@@ -9800,6 +10687,34 @@
               "function": 0,
               "return_pc": 41,
               "start_pc": 39
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
             }
           ],
           "strict": true
@@ -9913,6 +10828,62 @@
               "function": 0,
               "return_pc": 115,
               "start_pc": 113
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 64
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 101,
+              "start_pc": 100
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 123,
+              "start_pc": 122
             }
           ],
           "strict": false
@@ -10024,6 +10995,62 @@
               "function": 0,
               "return_pc": 117,
               "start_pc": 115
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 67,
+              "start_pc": 66
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 103,
+              "start_pc": 102
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 125,
+              "start_pc": 124
             }
           ],
           "strict": true
@@ -10081,6 +11108,34 @@
               "function": 0,
               "return_pc": 39,
               "start_pc": 37
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
             }
           ],
           "strict": false
@@ -10136,6 +11191,34 @@
               "function": 0,
               "return_pc": 41,
               "start_pc": 39
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
             }
           ],
           "strict": true
@@ -10193,6 +11276,34 @@
               "function": 0,
               "return_pc": 39,
               "start_pc": 37
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
             }
           ],
           "strict": false
@@ -10248,6 +11359,34 @@
               "function": 0,
               "return_pc": 41,
               "start_pc": 39
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
             }
           ],
           "strict": true
@@ -10305,6 +11444,34 @@
               "function": 0,
               "return_pc": 39,
               "start_pc": 37
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
             }
           ],
           "strict": false
@@ -10360,6 +11527,34 @@
               "function": 0,
               "return_pc": 41,
               "start_pc": 39
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
             }
           ],
           "strict": true
@@ -10417,6 +11612,34 @@
               "function": 0,
               "return_pc": 39,
               "start_pc": 37
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
             }
           ],
           "strict": false
@@ -10472,6 +11695,34 @@
               "function": 0,
               "return_pc": 41,
               "start_pc": 39
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
             }
           ],
           "strict": true
@@ -10557,6 +11808,48 @@
               "function": 0,
               "return_pc": 79,
               "start_pc": 77
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 33,
+              "start_pc": 32
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 51,
+              "start_pc": 50
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 73,
+              "start_pc": 72
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 87,
+              "start_pc": 86
             }
           ],
           "strict": false
@@ -10640,6 +11933,48 @@
               "function": 0,
               "return_pc": 81,
               "start_pc": 79
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 35,
+              "start_pc": 34
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 53,
+              "start_pc": 52
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 75,
+              "start_pc": 74
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 89,
+              "start_pc": 88
             }
           ],
           "strict": true
@@ -10766,6 +12101,34 @@
               "function": 0,
               "return_pc": 101,
               "start_pc": 100
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 33,
+              "start_pc": 32
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 64
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 97,
+              "start_pc": 96
             }
           ],
           "strict": false
@@ -10890,6 +12253,34 @@
               "function": 0,
               "return_pc": 103,
               "start_pc": 102
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 35,
+              "start_pc": 34
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 67,
+              "start_pc": 66
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 99,
+              "start_pc": 98
             }
           ],
           "strict": true
@@ -11017,6 +12408,62 @@
               "function": 0,
               "return_pc": 171,
               "start_pc": 169
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 107,
+              "start_pc": 106
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 131,
+              "start_pc": 130
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 155,
+              "start_pc": 154
             },
             {
               "bailouts": [
@@ -11240,6 +12687,62 @@
               "function": 0,
               "return_pc": 173,
               "start_pc": 171
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 108
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 133,
+              "start_pc": 132
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 157,
+              "start_pc": 156
             },
             {
               "bailouts": [
@@ -11451,6 +12954,48 @@
               "function": 0,
               "return_pc": 82,
               "start_pc": 81
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 2,
+              "start_pc": 1
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 16,
+              "start_pc": 15
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 30,
+              "start_pc": 29
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 44,
+              "start_pc": 43
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 58,
+              "start_pc": 57
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 78,
+              "start_pc": 77
             }
           ],
           "strict": false
@@ -11562,6 +13107,48 @@
               "function": 0,
               "return_pc": 84,
               "start_pc": 83
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 4,
+              "start_pc": 3
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 18,
+              "start_pc": 17
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 32,
+              "start_pc": 31
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 46,
+              "start_pc": 45
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 60,
+              "start_pc": 59
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 80,
+              "start_pc": 79
             }
           ],
           "strict": true
@@ -11703,6 +13290,62 @@
               "function": 0,
               "return_pc": 83,
               "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 2,
+              "start_pc": 1
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 16,
+              "start_pc": 15
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 30,
+              "start_pc": 29
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 44,
+              "start_pc": 43
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 58,
+              "start_pc": 57
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 78,
+              "start_pc": 77
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 94,
+              "start_pc": 93
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 108,
+              "start_pc": 107
             }
           ],
           "strict": false
@@ -11842,6 +13485,62 @@
               "function": 0,
               "return_pc": 85,
               "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 4,
+              "start_pc": 3
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 18,
+              "start_pc": 17
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 32,
+              "start_pc": 31
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 46,
+              "start_pc": 45
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 60,
+              "start_pc": 59
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 80,
+              "start_pc": 79
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 96,
+              "start_pc": 95
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 110,
+              "start_pc": 109
             }
           ],
           "strict": true
@@ -11997,6 +13696,83 @@
               "function": 0,
               "return_pc": 133,
               "start_pc": 131
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 43,
+              "start_pc": 42
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 57,
+              "start_pc": 56
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 71,
+              "start_pc": 70
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 99,
+              "start_pc": 98
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 113,
+              "start_pc": 112
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 127,
+              "start_pc": 126
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 141,
+              "start_pc": 140
             }
           ],
           "strict": false
@@ -12150,6 +13926,83 @@
               "function": 0,
               "return_pc": 135,
               "start_pc": 133
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 45,
+              "start_pc": 44
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 73,
+              "start_pc": 72
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 87,
+              "start_pc": 86
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 101,
+              "start_pc": 100
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 115,
+              "start_pc": 114
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 129,
+              "start_pc": 128
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 143,
+              "start_pc": 142
             }
           ],
           "strict": true
@@ -12249,6 +14102,55 @@
               "function": 0,
               "return_pc": 77,
               "start_pc": 75
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 43,
+              "start_pc": 42
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 57,
+              "start_pc": 56
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 71,
+              "start_pc": 70
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
             }
           ],
           "strict": false
@@ -12346,6 +14248,55 @@
               "function": 0,
               "return_pc": 79,
               "start_pc": 77
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 45,
+              "start_pc": 44
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 73,
+              "start_pc": 72
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 87,
+              "start_pc": 86
             }
           ],
           "strict": true
@@ -12473,6 +14424,62 @@
               "function": 0,
               "return_pc": 171,
               "start_pc": 169
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 107,
+              "start_pc": 106
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 131,
+              "start_pc": 130
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 155,
+              "start_pc": 154
             },
             {
               "bailouts": [
@@ -12670,6 +14677,62 @@
               "start_pc": 171
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 108
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 133,
+              "start_pc": 132
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 157,
+              "start_pc": 156
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
@@ -12853,6 +14916,55 @@
               "start_pc": 131
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 45,
+              "start_pc": 44
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 69,
+              "start_pc": 68
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 93,
+              "start_pc": 92
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 117,
+              "start_pc": 116
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
@@ -13020,6 +15132,55 @@
               "start_pc": 133
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 71,
+              "start_pc": 70
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 95,
+              "start_pc": 94
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 119,
+              "start_pc": 118
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
@@ -13110,6 +15271,34 @@
               "function": 0,
               "return_pc": 39,
               "start_pc": 32
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
             }
           ],
           "strict": false
@@ -13144,6 +15333,34 @@
               "function": 0,
               "return_pc": 41,
               "start_pc": 34
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 33,
+              "start_pc": 32
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 48
             }
           ],
           "strict": true
@@ -13243,6 +15460,48 @@
               "function": 0,
               "return_pc": 123,
               "start_pc": 121
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 107,
+              "start_pc": 106
             },
             {
               "bailouts": [
@@ -13410,6 +15669,48 @@
               "function": 0,
               "return_pc": 125,
               "start_pc": 123
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 108
             },
             {
               "bailouts": [
@@ -13581,6 +15882,48 @@
               "start_pc": 121
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 107,
+              "start_pc": 106
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
@@ -13718,6 +16061,48 @@
               "function": 0,
               "return_pc": 125,
               "start_pc": 123
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 108
             },
             {
               "bailouts": [
@@ -13859,6 +16244,48 @@
               "function": 0,
               "return_pc": 123,
               "start_pc": 121
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 107,
+              "start_pc": 106
             },
             {
               "bailouts": [
@@ -14026,6 +16453,48 @@
               "function": 0,
               "return_pc": 125,
               "start_pc": 123
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 108
             },
             {
               "bailouts": [
@@ -14197,6 +16666,48 @@
               "start_pc": 121
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 59,
+              "start_pc": 58
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 107,
+              "start_pc": 106
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
@@ -14334,6 +16845,48 @@
               "function": 0,
               "return_pc": 125,
               "start_pc": 123
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 85,
+              "start_pc": 84
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 108
             },
             {
               "bailouts": [
@@ -14484,6 +17037,62 @@
               "start_pc": 132
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 45,
+              "start_pc": 44
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 60
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 75,
+              "start_pc": 74
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 90,
+              "start_pc": 89
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 116,
+              "start_pc": 115
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
@@ -14600,6 +17209,62 @@
               "function": 0,
               "return_pc": 136,
               "start_pc": 134
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 46
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 63,
+              "start_pc": 62
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 77,
+              "start_pc": 76
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 92,
+              "start_pc": 91
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 118,
+              "start_pc": 117
             },
             {
               "bailouts": [
@@ -18639,22 +21304,84 @@
       ],
       "bigint-and-symbol.js": [
         {
-          "baseline": "unavailable",
+          "baseline": "deoptimized",
           "refusals": [
             {
               "function": 0,
               "reason": "call at pc 13 is not inlinable"
-            },
+            }
+          ],
+          "regions": [
             {
+              "bailouts": [
+                {
+                  "function": 82,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
               "function": 1,
-              "reason": "call at pc 9 is not inlinable"
+              "return_pc": 13,
+              "start_pc": 11
             },
             {
+              "bailouts": [
+                {
+                  "function": 83,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
               "function": 2,
-              "reason": "call at pc 8 is not inlinable"
+              "return_pc": 13,
+              "start_pc": 11
             }
           ],
           "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 15 is not inlinable"
+            }
+          ],
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 82,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 1,
+              "return_pc": 13,
+              "start_pc": 11
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 83,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 2,
+              "return_pc": 13,
+              "start_pc": 11
+            }
+          ],
+          "strict": true
         }
       ]
     },
@@ -18761,7 +21488,7 @@
             },
             {
               "function": 12,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 13,
@@ -18769,7 +21496,7 @@
             },
             {
               "function": 14,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 15,
@@ -18797,7 +21524,7 @@
             },
             {
               "function": 21,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 22,
@@ -18805,7 +21532,7 @@
             },
             {
               "function": 23,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 24,
@@ -18841,11 +21568,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "strict": false
@@ -18874,12 +21601,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode LoadUndef at pc 6 is not lowered"
+              "reason": "opcode Throw at pc 5 is not lowered"
             }
           ],
           "strict": false
@@ -19351,22 +22078,84 @@
       ],
       "bigint-and-symbol.js": [
         {
-          "baseline": "unavailable",
+          "baseline": "deoptimized",
           "refusals": [
             {
               "function": 0,
               "reason": "opcode Call at pc 29 is not lowered"
-            },
+            }
+          ],
+          "regions": [
             {
+              "bailouts": [
+                {
+                  "function": 82,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
               "function": 1,
-              "reason": "opcode LoadUndef at pc 12 is not lowered"
+              "return_pc": 13,
+              "start_pc": 11
             },
             {
+              "bailouts": [
+                {
+                  "function": 83,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
               "function": 2,
-              "reason": "opcode LoadUndef at pc 12 is not lowered"
+              "return_pc": 13,
+              "start_pc": 11
             }
           ],
           "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "opcode Call at pc 31 is not lowered"
+            }
+          ],
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 82,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 1,
+              "return_pc": 13,
+              "start_pc": 11
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 83,
+                  "pc": 11,
+                  "reason": "r1 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 2,
+              "return_pc": 13,
+              "start_pc": 11
+            }
+          ],
+          "strict": true
         }
       ]
     }

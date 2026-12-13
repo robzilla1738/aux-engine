@@ -2,9 +2,9 @@
   "directories": {
     ".": {
       "error": 0,
-      "fail": 28,
+      "fail": 27,
       "files": 56,
-      "pass": 162,
+      "pass": 163,
       "subtests": 211,
       "unsupported": 21
     }
@@ -2176,8 +2176,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -2199,10 +2199,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: expected true got false",
+          "message": "",
           "name": "Non-HTML slot elements shouldn't be display: contents by default.",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -2802,11 +2801,11 @@
   "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-shadow",
   "totals": {
     "error": 0,
-    "fail": 28,
+    "fail": 27,
     "files_executed": 56,
     "files_selected": 56,
     "files_with_subtests": 56,
-    "pass": 162,
+    "pass": 163,
     "skipped_by_extension": 2,
     "subtests": 211,
     "unresolved_unsupported": 18,

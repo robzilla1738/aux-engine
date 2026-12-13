@@ -2,11 +2,11 @@
   "directories": {
     ".": {
       "error": 0,
-      "fail": 84,
+      "fail": 0,
       "files": 22,
-      "pass": 91,
+      "pass": 246,
       "subtests": 246,
-      "unsupported": 71
+      "unsupported": 0
     }
   },
   "files": [
@@ -14,8 +14,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 17
+        "PASS": 17,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -36,106 +36,89 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "control: in-gamut color(display-p3 0.8 0.4 0.2) is unchanged on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.3 240) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(60% 0.35 60) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.35 30) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.35 300) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(50% 0.35 60) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(80% 0.35 300) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(80% 0.35 30) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(30% 0.35 210) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(30% 0.3 90) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(30% 0.35 240) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(80% 0.35 0) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(50% 0.35 210) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.25 60) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.3 60) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.35 270) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(40% 0.35 90) painted on a display-p3 canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -143,8 +126,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 20
+        "PASS": 20,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -165,124 +148,104 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "control: in-gamut rgb(200 100 50) is unchanged on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.35 0) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(80% 0.35 30) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(80% 0.35 0) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(80% 0.35 300) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.3 240) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.3 0) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(40% 0.35 210) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(60% 0.35 60) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(40% 0.35 90) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(50% 0.35 210) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(50% 0.3 60) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.3 300) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(90% 0.2 240) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(1.54% 0.90 275.02) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(3.08% 0.30 48.8) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(0.0001220703125 0.4 19.75) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(0.9999999999990905 0.4 105.5) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(0.99999994 0.05 0) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "oklch(0.99999994 0.05 240) painted on an sRGB canvas",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -326,8 +289,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -349,18 +312,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"color(srgb 0.5 0.5 0.5)\" but got \"color(srgb 0.75 0.75 0.75)\"",
+          "message": "",
           "name": "color-mix() with currentcolor is recomputed when the parent's color changes",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -388,18 +350,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"color(srgb 1 0.5 0.5)\" but got \"color(srgb 0.5 0.75098 0.5)\"",
+          "message": "",
           "name": "Property background-color value 'color-mix(in srgb, currentcolor, white)' should not leak :visited for computed style",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 2,
-        "PASS": 1,
+        "FAIL": 0,
+        "PASS": 3,
         "UNSUPPORTED": 0
       },
       "executed_externals": 2,
@@ -438,22 +399,22 @@
           "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   color(srgb 0 1 0 / 0.25)\nExpected: color(srgb 0 1 0 / 0.5).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.5 +/- 0.01 but got 0.25",
+          "message": "",
           "name": "Property color value 'color-mix(in srgb, rgb(0 255 0 / 0.5), rgb(0 255 0 / none))'",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   color(srgb 0 1 0 / 0.25)\nExpected: color(srgb 0 1 0 / 0.5).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.5 +/- 0.01 but got 0.25",
+          "message": "",
           "name": "Property color value 'color-mix(in srgb, rgb(0 255 0 / none), rgb(0 255 0 / 0.5))'",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 9,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 9,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -481,57 +442,57 @@
       "skipped_external": [],
       "subtests": [
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.333333 +/- 0.01 but got 0",
+          "message": "",
           "name": "A var() can provide several colors",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.333333 +/- 0.01 but got 0",
+          "message": "",
           "name": "A var() can provide the interpolation method and several colors",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.5 0.25 0.25).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.5 +/- 0.01 but got 0",
+          "message": "",
           "name": "A var() can provide the percentage of one of three colors",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333 / 0.5).\nAssertionError: assert_array_approx_equals: Numeric parameters are approximately equal.: lengths differ: expected 4, got 3",
+          "message": "",
           "name": "color-mix() with three colors as the origin color of a relative color",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.666667 0.666667 0.666667).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.666667 +/- 0.01 but got 0",
+          "message": "",
           "name": "color-mix() with three colors inside color-mix() with two colors",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.5 0.5 0.5).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.5 +/- 0.01 but got 0",
+          "message": "",
           "name": "color-mix() with two colors inside color-mix() with three colors",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.333333 +/- 0.01 but got 0",
+          "message": "",
           "name": "color-mix() with one color inside color-mix() with three colors",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.333333 +/- 0.01 but got 0",
+          "message": "",
           "name": "light-dark() inside color-mix() with three colors, with a light color-scheme",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(255, 255, 255)\nExpected: color(srgb 0.666667 0.666667 0.666667).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.666667 +/- 0.01 but got 255",
+          "message": "",
           "name": "light-dark() inside color-mix() with three colors, with a dark color-scheme",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 5,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 5,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -559,29 +520,29 @@
       "skipped_external": [],
       "subtests": [
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_approx_equals: Numeric parameters are approximately equal.: expected 0.333333 +/- 0.01 but got 0",
+          "message": "",
           "name": "color-mix() with three colors and currentcolor is recomputed when the parent's color changes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgb(0, 0, 0)\nExpected: color(srgb 0 0 0).\nAssertionError: assert_equals: Color format is correct.: expected \"color(srgb   )\" but got \"rgb(, , )\"",
+          "message": "",
           "name": "color-mix() with one color and currentcolor is recomputed when the parent's color changes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgba(0, 0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_array_approx_equals: Numeric parameters are approximately equal.: lengths differ: expected 3, got 4",
+          "message": "",
           "name": "color-mix() with three colors and currentcolor in background-color is recomputed when the color property changes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgba(0, 0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_array_approx_equals: Numeric parameters are approximately equal.: lengths differ: expected 3, got 4",
+          "message": "",
           "name": "color-mix() with three colors is recomputed when a custom property it uses changes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "message": "Colors do not match.\nActual:   rgba(0, 0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_array_approx_equals: Numeric parameters are approximately equal.: lengths differ: expected 3, got 4",
+          "message": "",
           "name": "color-mix() with three colors is recomputed when the color-scheme of a light-dark() color changes",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -819,8 +780,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 31,
-        "PASS": 4,
+        "FAIL": 0,
+        "PASS": 35,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -842,76 +803,64 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(url(\"light.png\"), url(\"dark.png\"))\" to end with \"light.png\")\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(url('light.png'), url('dark.png'))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(none, url(\"dark.png\"))\" to end with \"image(rgba(0, 0, 0, 0))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(none, url('dark.png'))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(url(\"light.png\"), none)\" to end with \"light.png\")\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(url('light.png'), none)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(none, none)\" to end with \"image(rgba(0, 0, 0, 0))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(none, none)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(linear-gradient(red, blue), linear-gradient(green, yellow))\" to end with \"linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(linear-gradient(red, blue), linear-gradient(green, yellow))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(radial-gradient(red, blue), radial-gradient(green, yellow))\" to end with \"radial-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(radial-gradient(red, blue), radial-gradient(green, yellow))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(conic-gradient(red, blue), conic-gradient(green, yellow))\" to end with \"conic-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(conic-gradient(red, blue), conic-gradient(green, yellow))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(repeating-linear-gradient(red, blue 50px), repeating-linear-gradient(green, yellow 50px))\" to end with \"repeating-linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255) 50px)\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(repeating-linear-gradient(red, blue 50px), repeating-linear-gradient(green, yellow 50px))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(url(\"light.png\"), linear-gradient(red, blue))\" to end with \"light.png\")\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(url('light.png'), linear-gradient(red, blue))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(linear-gradient(red, blue), url(\"dark.png\"))\" to end with \"linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(linear-gradient(red, blue), url('dark.png'))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(none, linear-gradient(red, blue))\" to end with \"image(rgba(0, 0, 0, 0))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(none, linear-gradient(red, blue))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(linear-gradient(red, blue), none)\" to end with \"linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(linear-gradient(red, blue), none)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -929,58 +878,49 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(url(\"light.png\"), url(\"dark.png\"))\" to end with \"light.png\")\": expected true got false",
+          "message": "",
           "name": "border-image-source: light-dark(url('light.png'), url('dark.png'))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(linear-gradient(red, blue), linear-gradient(green, yellow))\" to end with \"linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\": expected true got false",
+          "message": "",
           "name": "border-image-source: light-dark(linear-gradient(red, blue), linear-gradient(green, yellow))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(url(\"light.png\"), url(\"dark.png\"))\" to end with \"light.png\")\": expected true got false",
+          "message": "",
           "name": "content: light-dark(url('light.png'), url('dark.png'))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(light-dark(url(\"a.png\"), url(\"b.png\")), url(\"c.png\"))\" to end with \"a.png\")\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(light-dark(url('a.png'), url('b.png')), url('c.png'))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(url(\"a.png\"), light-dark(url(\"b.png\"), url(\"c.png\")))\" to end with \"a.png\")\": expected true got false",
+          "message": "",
           "name": "background-image: light-dark(url('a.png'), light-dark(url('b.png'), url('c.png')))",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_false: Expected \"image-set(light-dark(url(\"dummy://light-a.png\"), url(\"dummy://dark-a.png\")) 1x)\" not to include unresolved URL \"dummy://dark-a.png\": expected false got true",
+          "message": "",
           "name": "background-image: light-dark() inside image-set()",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_false: Expected \"light-dark(image-set(url(\"dummy://light-a.png\") 1x), image-set(url(\"dummy://dark-a.png\") 1x))\" not to include unresolved URL \"dummy://dark-a.png\": expected false got true",
+          "message": "",
           "name": "background-image: image-set() inside light-dark()",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_false: Expected \"-webkit-cross-fade(light-dark(url(\"dummy://light-a.png\"), url(\"dummy://dark-a.png\")), light-dark(url(\"dummy://light-b.png\"), url(\"dummy://dark-b.png\")), 50%)\" not to include unresolved URL \"dummy://dark-a.png\": expected false got true",
+          "message": "",
           "name": "background-image: light-dark() inside -webkit-cross-fade()",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_false: Expected \"image-set(-webkit-cross-fade(light-dark(url(\"dummy://light-a.png\"), url(\"dummy://dark-a.png\")), light-dark(url(\"dummy://light-b.png\"), url(\"dummy://dark-b.png\")), 50%) 1x)\" not to include unresolved URL \"dummy://dark-a.png\": expected false got true",
+          "message": "",
           "name": "background-image: light-dark() inside -webkit-cross-fade() inside image-set()",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -988,72 +928,62 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Expected \"light-dark(url(\"light.png\"), url(\"dark.png\"))\" to end with dark.png\"): expected true got false",
+          "message": "",
           "name": "Inherited light-dark() image resolves with parent's color-scheme",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: Should resolve to light image initially: expected true got false",
+          "message": "",
           "name": "light-dark() image responds to dynamic color-scheme changes",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(): expected \"initial\" but got \"light-dark()\"",
+          "message": "",
           "name": "background-image: light-dark() (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(url(a.png)): expected \"initial\" but got \"light-dark(url(a.png))\"",
+          "message": "",
           "name": "background-image: light-dark(url(a.png)) (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(url(a.png) url(b.png)): expected \"initial\" but got \"light-dark(url(a.png) url(b.png))\"",
+          "message": "",
           "name": "background-image: light-dark(url(a.png) url(b.png)) (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(url(a.png),,url(b.png)): expected \"initial\" but got \"light-dark(url(a.png),,url(b.png))\"",
+          "message": "",
           "name": "background-image: light-dark(url(a.png),,url(b.png)) (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(red, green): expected \"initial\" but got \"light-dark(red, green)\"",
+          "message": "",
           "name": "background-image: light-dark(red, green) (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(red, url(a.png)): expected \"initial\" but got \"light-dark(red, url(a.png))\"",
+          "message": "",
           "name": "background-image: light-dark(red, url(a.png)) (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(url(a.png), red): expected \"initial\" but got \"light-dark(url(a.png), red)\"",
+          "message": "",
           "name": "background-image: light-dark(url(a.png), red) (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Should not parse: light-dark(url(a.png), url(b.png), url(c.png)): expected \"initial\" but got \"light-dark(url(a.png), url(b.png), url(c.png))\"",
+          "message": "",
           "name": "background-image: light-dark(url(a.png), url(b.png), url(c.png)) (invalid)",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 1,
+        "FAIL": 0,
+        "PASS": 2,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1075,10 +1005,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"lch(0 0 none)\" but got \"lch(0 0 0)\"",
+          "message": "",
           "name": "Nested color-mix function with inner currentColor should inherit unresolved",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1091,8 +1020,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 18
+        "PASS": 18,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1113,112 +1042,94 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'lab(50 50 none)' paints the same as 'lab(50 50 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'lab(50 none 50)' paints the same as 'lab(50 0 50)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'lab(none 50 50)' paints the same as 'lab(0 50 50)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'oklab(0.5 0.1 none)' paints the same as 'oklab(0.5 0.1 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'oklab(0.5 none 0.1)' paints the same as 'oklab(0.5 0 0.1)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'lch(50 50 none)' paints the same as 'lch(50 50 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'lch(50 none 180)' paints the same as 'lch(50 0 180)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'oklch(0.7 0.15 none)' paints the same as 'oklch(0.7 0.15 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'oklch(0.7 none 180)' paints the same as 'oklch(0.7 0 180)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'color(display-p3 1 none 0)' paints the same as 'color(display-p3 1 0 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'color(display-p3 none 1 0)' paints the same as 'color(display-p3 0 1 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'color(rec2020 1 none 0)' paints the same as 'color(rec2020 1 0 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'color(a98-rgb 1 none 0)' paints the same as 'color(a98-rgb 1 0 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'color(prophoto-rgb 1 none 0)' paints the same as 'color(prophoto-rgb 1 0 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'color(xyz 0.3 none 0.3)' paints the same as 'color(xyz 0.3 0 0.3)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'color(srgb-linear 1 none 0)' paints the same as 'color(srgb-linear 1 0 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'lab(50 50 50 / none)' paints the same as 'lab(50 50 50 / 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "'oklch(0.7 0.15 180 / none)' paints the same as 'oklch(0.7 0.15 180 / 0)'",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1226,8 +1137,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 3
+        "PASS": 3,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1248,30 +1159,27 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "System color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "light-dark color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "light-dark + sibling-index()",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 2,
@@ -1305,18 +1213,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_not_equals: oklch(from oklch(calc(0.54 + 0.01) 0.04 257) calc(0.994 + 0.001) calc(0.001 + 0.004) calc(h / alpha)) isn't valid in 'color'; got the default value instead.: got disallowed value \"rgb(0, 0, 0)\"",
+          "message": "",
           "name": "oklch(from oklch(calc(0.54 + 0.01) 0.04 257) calc(0.994 + 0.001) calc(0.001 + 0.004) calc(h / alpha)) should be used-value-equivalent to oklch(0.995 0.005 257)",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -1344,10 +1251,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"color(srgb 0 1 0)\" but got \"color(srgb 1 0 0)\"",
+          "message": "",
           "name": "Property background-color value 'rgb(from currentcolor r g b)' should not leak :visited for computed style",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -1355,8 +1261,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 14,
-        "UNSUPPORTED": 13
+        "PASS": 27,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1387,10 +1293,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1398,10 +1303,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on background-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1409,10 +1313,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on box-shadow",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1420,10 +1323,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on text-shadow",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1431,10 +1333,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on border-left-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1442,10 +1343,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on border-top-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1453,10 +1353,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on border-right-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1464,10 +1363,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on border-bottom-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1475,10 +1373,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on column-rule-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1486,10 +1383,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on outline-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1497,10 +1393,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on caret-color",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1508,10 +1403,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on fill",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1519,18 +1413,17 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "Inherited system color keyword is observable on stroke",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 30,
-        "PASS": 32,
+        "FAIL": 0,
+        "PASS": 62,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -1563,10 +1456,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(239, 239, 239)\" but got \"rgb(240, 240, 240)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a button (light)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1579,10 +1471,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(240, 240, 240)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a submit button (light)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1595,10 +1486,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(240, 240, 240)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a reset button (light)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1611,10 +1501,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(240, 240, 240)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a color picker (light)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1717,76 +1606,64 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(118, 118, 118)\" but got \"rgb(133, 133, 133)\"",
+          "message": "",
           "name": "Property color value 'ButtonBorder' resolves to the same color as the border-color of a button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(239, 239, 239)\" but got \"rgb(43, 43, 43)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'ButtonText' resolves to the same color as text on a button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(118, 118, 118)\" but got \"rgb(133, 133, 133)\"",
+          "message": "",
           "name": "Property color value 'ButtonBorder' resolves to the same color as the border-color of a submit button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(43, 43, 43)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a submit button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'ButtonText' resolves to the same color as text on a submit button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(118, 118, 118)\" but got \"rgb(133, 133, 133)\"",
+          "message": "",
           "name": "Property color value 'ButtonBorder' resolves to the same color as the border-color of a reset button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(43, 43, 43)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a reset button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'ButtonText' resolves to the same color as text on a reset button (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(118, 118, 118)\" but got \"rgb(133, 133, 133)\"",
+          "message": "",
           "name": "Property color value 'ButtonBorder' resolves to the same color as the border-color of a color picker (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(43, 43, 43)\"",
+          "message": "",
           "name": "Property color value 'ButtonFace' resolves to the same color as the background-color of a color picker (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'ButtonText' resolves to the same color as text on a color picker (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1794,76 +1671,64 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(0, 0, 0)\"",
+          "message": "",
           "name": "Property color value 'Field' resolves to the same color as the background-color of a text field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'FieldText' resolves to the same color as text on a text field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(0, 0, 0)\"",
+          "message": "",
           "name": "Property color value 'Field' resolves to the same color as the background-color of a password field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'FieldText' resolves to the same color as text on a password field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(0, 0, 0)\"",
+          "message": "",
           "name": "Property color value 'Field' resolves to the same color as the background-color of a email field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'FieldText' resolves to the same color as text on a email field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(0, 0, 0)\"",
+          "message": "",
           "name": "Property color value 'Field' resolves to the same color as the background-color of a number field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'FieldText' resolves to the same color as text on a number field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(0, 0, 0)\"",
+          "message": "",
           "name": "Property color value 'Field' resolves to the same color as the background-color of a date field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'FieldText' resolves to the same color as text on a date field (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 255, 255)\" but got \"rgb(0, 0, 0)\"",
+          "message": "",
           "name": "Property color value 'Field' resolves to the same color as the background-color of a text area (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'FieldText' resolves to the same color as text on a text area (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1871,16 +1736,14 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 0)\" but got \"rgb(255, 255, 255)\"",
+          "message": "",
           "name": "Property color value 'MarkText' has the same color as the color of a mark element (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(0, 0, 238)\" but got \"rgb(158, 158, 255)\"",
+          "message": "",
           "name": "Property color value 'LinkText' has the same color as the color of an anchor element (dark)",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1902,8 +1765,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 2,
-        "PASS": 19,
+        "FAIL": 0,
+        "PASS": 21,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1975,10 +1838,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_not_equals: Highlight should react to color-scheme: got disallowed value \"rgb(26, 115, 232)\"",
+          "message": "",
           "name": "System color Highlight works",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1986,10 +1848,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_not_equals: SelectedItem should react to color-scheme: got disallowed value \"rgb(0, 102, 204)\"",
+          "message": "",
           "name": "System color SelectedItem works",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -2042,14 +1903,14 @@
   "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-color",
   "totals": {
     "error": 0,
-    "fail": 84,
+    "fail": 0,
     "files_executed": 22,
     "files_selected": 22,
     "files_with_subtests": 22,
-    "pass": 91,
+    "pass": 246,
     "skipped_by_extension": 60,
     "subtests": 246,
-    "unresolved_unsupported": 71,
-    "unsupported": 71
+    "unresolved_unsupported": 0,
+    "unsupported": 0
   }
 }

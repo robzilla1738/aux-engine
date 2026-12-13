@@ -1016,6 +1016,18 @@ impl StyleResolver {
             );
         }
 
+        let has_tree_counting = inputs_contain_tree_counting(&inputs)
+            || parent_style.as_ref().is_some_and(|p| {
+                p.custom_properties
+                    .values()
+                    .any(|v| tokens_contain_tree_counting(v))
+            });
+        let tree_counts = has_tree_counting.then(|| element_sibling_counts(element));
+        if let Some((si, sc)) = tree_counts {
+            profile_parts.extend_from_slice(&si.to_le_bytes());
+            profile_parts.extend_from_slice(&sc.to_le_bytes());
+        }
+
         // A second rule tree has its own sheet ordinals. Its
         // matched path cannot be interned in the outer tree's cache.
         if sampled.is_some() || shadow.is_some() || !assignments.is_empty() {
@@ -1031,6 +1043,7 @@ impl StyleResolver {
                 &self.property_registry,
                 pseudo,
                 &inner,
+                tree_counts.unwrap_or((1, 1)),
             );
         }
 
@@ -1082,6 +1095,7 @@ impl StyleResolver {
             &self.property_registry,
             pseudo,
             &[],
+            tree_counts.unwrap_or((1, 1)),
         );
 
         self.sharing_cache
@@ -1107,6 +1121,7 @@ impl StyleResolver {
         registry: &HashMap<String, RegisteredProperty>,
         pseudo: Option<&PseudoElement>,
         inner: &[&markers::MarkerScope],
+        tree_counts: (i64, i64),
     ) -> Arc<ComputedStyle> {
         // Pass 1: custom properties. CSS-wide keywords are interpreted at cascaded-value
         // time (CSS Cascade 5 §7.3): they never survive as literal tokens in the computed
@@ -1188,6 +1203,7 @@ impl StyleResolver {
                 parent_style,
                 &mut had_invalid_var,
                 (&self.markers, inner),
+                tree_counts,
             );
         }
 
@@ -1239,6 +1255,22 @@ impl StyleResolver {
                 crate::computed::PropertyValue::Tokens(vec![image]),
             );
         }
+        for (prop, allow_comma_list) in [
+            ("background-image", true),
+            ("border-image-source", false),
+            ("content", false),
+        ] {
+            if let Some(crate::computed::PropertyValue::Tokens(values)) = style.get(prop)
+                && ae_css::property::contains_light_dark_function(values)
+                && let Some(resolved) =
+                    ae_css::property::resolve_image_light_dark_list(values, dark, allow_comma_list)
+            {
+                style.properties.insert(
+                    prop.to_owned(),
+                    crate::computed::PropertyValue::Tokens(resolved),
+                );
+            }
+        }
         // Pass 4: `currentcolor` and `light-dark()` resolution. CSS Color 4 §4.4 + Color 5 §3–§5:
         // `currentcolor` (bare or nested in `color-mix()`, `color-layers()`,
         // `light-dark()`, `contrast-color()`, or relative syntax) resolves against the
@@ -1260,19 +1292,34 @@ impl StyleResolver {
             let resolved = dynamic.resolve(inherited, dark);
             *value = crate::computed::PropertyValue::Color(resolved);
         }
-        if let Some(tokens) = style.cssom_color_tokens.get("color")
-            && let [ComponentValue::PreservedToken(Token::Ident(ident))] =
+        if let Some(tokens) = style.cssom_color_tokens.get("color") {
+            if let [ComponentValue::PreservedToken(Token::Ident(ident))] =
                 ae_css::parser::trim_whitespace_slice(tokens)
-            && let Some(sys) =
-                ae_css::color::lookup_system_color_for_scheme(&ident.to_ascii_lowercase(), dark)
-        {
-            style
-                .properties
-                .insert("color".to_owned(), crate::computed::PropertyValue::Color(sys));
-            style.cssom_color_tokens.remove("color");
+                && let Some(sys) =
+                    ae_css::color::lookup_system_color_for_scheme(&ident.to_ascii_lowercase(), dark)
+            {
+                style
+                    .properties
+                    .insert("color".to_owned(), crate::computed::PropertyValue::Color(sys));
+                style.cssom_color_tokens.remove("color");
+            } else if ae_css::color::parse_color_from_values(tokens)
+                .is_ok_and(|c| c.uses_currentcolor() || c.uses_light_dark())
+            {
+                let parent_color_tokens = parent_style
+                    .and_then(|p| p.cssom_color_tokens.get("color").map(Vec::as_slice));
+                if let Some(frozen) =
+                    ae_css::color::serialize_cssom_color(tokens, inherited, parent_color_tokens, dark)
+                {
+                    style.cssom_color_tokens.insert(
+                        "color".to_owned(),
+                        ae_css::parser::parse_component_values_str(&frozen),
+                    );
+                }
+            }
         }
         let own_current = style.current_color();
         let mut resolved_sys_props = Vec::new();
+        let mut frozen_light_dark_props = Vec::new();
         for (name, value) in &mut style.properties {
             if name == "color" {
                 continue;
@@ -1285,6 +1332,16 @@ impl StyleResolver {
             } else if let crate::computed::PropertyValue::DynamicColor(dynamic) = value
                 && !dynamic.uses_currentcolor()
             {
+                if dynamic.uses_light_dark()
+                    && let Some(tokens) = style.cssom_color_tokens.get(name)
+                    && let Some(frozen) =
+                        ae_css::color::serialize_cssom_color(tokens, own_current, None, dark)
+                {
+                    frozen_light_dark_props.push((
+                        name.clone(),
+                        ae_css::parser::parse_component_values_str(&frozen),
+                    ));
+                }
                 *value = crate::computed::PropertyValue::Color(dynamic.resolve(own_current, dark));
             } else if let Some(tokens) = style.cssom_color_tokens.get(name)
                 && let [ComponentValue::PreservedToken(Token::Ident(ident))] =
@@ -1321,6 +1378,9 @@ impl StyleResolver {
         }
         for prop in resolved_sys_props {
             style.cssom_color_tokens.remove(&prop);
+        }
+        for (prop, tokens) in frozen_light_dark_props {
+            style.cssom_color_tokens.insert(prop, tokens);
         }
         style.registered_colors =
             crate::computed::RegisteredColors::compute(&style, registry, dark);
@@ -1430,6 +1490,7 @@ impl StyleResolver {
     /// arbitrary chains of `revert` and `revert-layer` (including those produced via `var()`).
     ///
     /// Spec: CSS Cascade Level 5 §7.3.4 (`revert`) and §7.3.5 (`revert-layer`).
+    #[allow(clippy::too_many_arguments)]
     fn resolve_property_with_rollback(
         style: &mut ComputedStyle,
         name: &str,
@@ -1438,12 +1499,13 @@ impl StyleResolver {
         parent_style: Option<&Arc<ComputedStyle>>,
         had_invalid_var: &mut bool,
         scopes: (&markers::MarkerScope, &[&markers::MarkerScope]),
+        tree_counts: (i64, i64),
     ) {
         let mut current = winner.clone();
         let mut remaining: Option<Vec<CascadeInput>> = None;
 
         loop {
-            let resolved_tokens = if trim_keyword(&current.declaration.value).is_some() {
+            let mut resolved_tokens = if trim_keyword(&current.declaration.value).is_some() {
                 current.declaration.value.clone()
             } else if let Ok(substituted) =
                 substitute_var(&current.declaration.value, &style.custom_properties)
@@ -1455,6 +1517,10 @@ impl StyleResolver {
                 Self::note_specified(style, name, name == "color");
                 return;
             };
+            if tokens_contain_tree_counting(&resolved_tokens) {
+                resolved_tokens =
+                    substitute_tree_counting(&resolved_tokens, tree_counts.0, tree_counts.1);
+            }
 
             if let Some(keyword) = trim_keyword(&resolved_tokens) {
                 match keyword.as_str() {
@@ -1622,6 +1688,89 @@ impl StyleResolver {
             other => conditions_active(std::slice::from_ref(other), &self.media),
         })
     }
+}
+
+fn tokens_contain_tree_counting(values: &[ComponentValue]) -> bool {
+    values.iter().any(|cv| match cv {
+        ComponentValue::Function { name, value } => {
+            name.eq_ignore_ascii_case("sibling-index")
+                || name.eq_ignore_ascii_case("sibling-count")
+                || tokens_contain_tree_counting(value)
+        }
+        ComponentValue::SimpleBlock { value, .. } => tokens_contain_tree_counting(value),
+        ComponentValue::PreservedToken(_) => false,
+    })
+}
+
+fn inputs_contain_tree_counting(inputs: &[CascadeInput]) -> bool {
+    inputs
+        .iter()
+        .any(|input| tokens_contain_tree_counting(&input.declaration.value))
+}
+
+fn element_sibling_counts<E: Element>(element: &E) -> (i64, i64) {
+    let mut before = 0_i64;
+    let mut cur = element.prev_sibling_element();
+    while let Some(prev) = cur {
+        before = before.saturating_add(1);
+        cur = prev.prev_sibling_element();
+    }
+    let mut after = 0_i64;
+    let mut cur = element.next_sibling_element();
+    while let Some(next) = cur {
+        after = after.saturating_add(1);
+        cur = next.next_sibling_element();
+    }
+    let index = before.saturating_add(1);
+    let count = index.saturating_add(after);
+    (index, count)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn substitute_tree_counting(
+    values: &[ComponentValue],
+    sibling_index: i64,
+    sibling_count: i64,
+) -> Vec<ComponentValue> {
+    let mut out = Vec::with_capacity(values.len());
+    for cv in values {
+        match cv {
+            ComponentValue::Function { name, value }
+                if name.eq_ignore_ascii_case("sibling-index")
+                    && ae_css::parser::trim_whitespace_slice(value).is_empty() =>
+            {
+                out.push(ComponentValue::PreservedToken(Token::Number {
+                    value: sibling_index as f64,
+                    int_value: Some(sibling_index),
+                    has_sign: false,
+                }));
+            }
+            ComponentValue::Function { name, value }
+                if name.eq_ignore_ascii_case("sibling-count")
+                    && ae_css::parser::trim_whitespace_slice(value).is_empty() =>
+            {
+                out.push(ComponentValue::PreservedToken(Token::Number {
+                    value: sibling_count as f64,
+                    int_value: Some(sibling_count),
+                    has_sign: false,
+                }));
+            }
+            ComponentValue::Function { name, value } => {
+                out.push(ComponentValue::Function {
+                    name: name.clone(),
+                    value: substitute_tree_counting(value, sibling_index, sibling_count),
+                });
+            }
+            ComponentValue::SimpleBlock { kind, value } => {
+                out.push(ComponentValue::SimpleBlock {
+                    kind: *kind,
+                    value: substitute_tree_counting(value, sibling_index, sibling_count),
+                });
+            }
+            ComponentValue::PreservedToken(_) => out.push(cv.clone()),
+        }
+    }
+    out
 }
 
 /// Spec: CSS Logical 1 §4.2, CSS Writing Modes 4 §6.4. The element's own

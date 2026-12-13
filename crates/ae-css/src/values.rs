@@ -685,6 +685,12 @@ impl CalcExpr {
                     max: Box::new(max),
                 }
             }
+            "sibling-index" | "sibling-count" => {
+                if !trim_whitespace_slice(args).is_empty() {
+                    return Err(ValueParseError::WrongArgCount);
+                }
+                Self::Number(1.0)
+            }
             _ => return Err(ValueParseError::UnknownFunction),
         };
         // Validate expression types per CSS Values 4 §10.7.

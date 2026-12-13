@@ -10,18 +10,21 @@ use ae_css::stylesheet::Stylesheet;
 
 /// UA stylesheet source text. Deliberately a string constant so it can be audited against
 /// WHATWG HTML §15 line by line.
-pub const UA_STYLESHEET_TEXT: &str = r"
+pub const UA_STYLESHEET_TEXT: &str = r#"
+@namespace html "http://www.w3.org/1999/xhtml";
+
 /* WHATWG HTML §15.3.1: hidden elements */
 [hidden], template, script, style, head, title, meta, link, base, param, source, track {
     display: none;
 }
 
 /* WHATWG HTML §15.3.1: slot elements expose their assigned children */
-slot { display: contents; }
+html|slot { display: contents; }
 details::details-content { display: block; }
 
-/* WHATWG HTML §15.3.2: the page */
+/* WHATWG HTML §15.3.2 & CSS Color Adjustment 1 §2.2: the page */
 html, body { display: block; }
+html { color: CanvasText; }
 body { margin: 8px; }
 
 /* WHATWG HTML §15.3.3: flow content */
@@ -48,7 +51,7 @@ big { font-size: larger; }
 small { font-size: smaller; }
 sub { vertical-align: sub; font-size: smaller; }
 sup { vertical-align: super; font-size: smaller; }
-mark { background-color: rgb(255, 255, 0); color: rgb(0, 0, 0); }
+mark { background-color: Mark; color: MarkText; }
 abbr[title], acronym[title] { text-decoration-line: underline; }
 br { display: inline; }
 q::before { content: open-quote; }
@@ -90,26 +93,26 @@ colgroup { display: table-column-group; }
 col { display: table-column; }
 
 /* links and forms */
-a:any-link { color: rgb(0, 0, 238); text-decoration-line: underline; cursor: pointer; }
-a:any-link:visited { color: rgb(85, 26, 139); }
-a:active { color: rgb(255, 0, 0); }
+a:any-link { color: LinkText; text-decoration-line: underline; cursor: pointer; }
+a:any-link:visited { color: VisitedText; }
+a:active { color: ActiveText; }
 input, textarea, select, button { display: inline-block; font-family: inherit; }
-input, textarea { border: 1px solid #767676; padding: 2px; background-color: white; color: black; }
+input, textarea { border: 1px solid ButtonBorder; padding: 2px; background-color: Field; color: FieldText; }
 input { white-space: pre; }
 textarea { white-space: pre-wrap; }
-input[type=file i] { border: none; padding: 0; background-color: transparent; }
 ::placeholder { color: #757575; }
-::file-selector-button { display: inline-block; border: 1px solid #767676; padding: 2px 6px; background-color: #efefef; color: black; }
+::file-selector-button { display: inline-block; border: 1px solid ButtonBorder; padding: 2px 6px; background-color: ButtonFace; color: ButtonText; }
 fieldset { display: block; margin-inline: 2px; padding-block: 0.35em; padding-inline: 0.75em; }
 legend { display: block; padding-inline: 2px; }
-button {
+button, input[type=button i], input[type=submit i], input[type=reset i], input[type=color i] {
   cursor: default; box-sizing: border-box; text-align: center;
-  border: 1px solid #767676; padding: 2px 6px; background-color: #efefef; color: black;
+  border: 1px solid ButtonBorder; padding: 2px 6px; background-color: ButtonFace; color: ButtonText;
 }
+input[type=file i] { border: none; padding: 0; background-color: transparent; }
 img { display: inline; }
 iframe { border: 2px solid #767676; }
 noscript { display: inline; }
-";
+"#;
 
 /// Parses and returns the immutable UA stylesheet.
 ///

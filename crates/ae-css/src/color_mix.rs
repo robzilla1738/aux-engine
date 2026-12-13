@@ -219,10 +219,10 @@ impl ColorMix {
         CssColor::ColorMix {
             space: self.space,
             hue_method: self.hue_method,
-            c1: Box::new(self.first.clone()),
-            p1: Some(self.percentages.first_percent),
-            c2: Box::new(self.second.clone()),
-            p2: Some(self.percentages.second_percent),
+            items: vec![
+                (self.first.clone(), Some(self.percentages.first_percent)),
+                (self.second.clone(), Some(self.percentages.second_percent)),
+            ],
         }
     }
 }
@@ -1019,10 +1019,8 @@ mod tests {
                 CssColor::ColorMix {
                     space,
                     hue_method,
-                    p1,
-                    p2,
-                    ..
-                } => Some((*space, *hue_method, *p1, *p2)),
+                    items,
+                } if items.len() == 2 => Some((*space, *hue_method, items[0].1, items[1].1)),
                 _ => None,
             }
         }

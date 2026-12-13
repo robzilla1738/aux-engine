@@ -2041,12 +2041,18 @@ impl DomHost for RuntimeDomHost {
         fill: ae_js_vm::CanvasFill,
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(element);
+        let color_space = if fill.display_p3 {
+            ae_dom::CanvasColorSpace::DisplayP3
+        } else {
+            ae_dom::CanvasColorSpace::Srgb
+        };
         self.with_at(index, |document| {
             document.fill_canvas_rect(
                 slot,
                 ae_dom::CanvasFill {
                     bitmap_width: fill.bitmap_width,
                     bitmap_height: fill.bitmap_height,
+                    color_space,
                     x: fill.x,
                     y: fill.y,
                     width: fill.width,
@@ -2060,6 +2066,53 @@ impl DomHost for RuntimeDomHost {
     fn canvas_clear(&mut self, element: u64) -> Result<(), DomHostError> {
         let (index, slot) = unpack(element);
         self.with_at(index, |document| document.clear_canvas(slot))
+    }
+
+    fn canvas_read_pixels(
+        &mut self,
+        element: u64,
+        bitmap_width: u32,
+        bitmap_height: u32,
+        sx: i64,
+        sy: i64,
+        sw: u32,
+        sh: u32,
+    ) -> Result<(Option<bool>, Vec<u8>), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.read_at(index, |document| {
+            let (space, rgba) =
+                document.read_canvas_pixels(slot, bitmap_width, bitmap_height, sx, sy, sw, sh)?;
+            let is_p3 = space.map(|s| s == ae_dom::CanvasColorSpace::DisplayP3);
+            Ok((is_p3, rgba))
+        })
+    }
+
+    fn canvas_put_pixels(
+        &mut self,
+        element: u64,
+        put: ae_js_vm::CanvasPut<'_>,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        let color_space = if put.display_p3 {
+            ae_dom::CanvasColorSpace::DisplayP3
+        } else {
+            ae_dom::CanvasColorSpace::Srgb
+        };
+        self.with_at(index, |document| {
+            document.put_canvas_pixels(
+                slot,
+                ae_dom::CanvasPutPixels {
+                    bitmap_width: put.bitmap_width,
+                    bitmap_height: put.bitmap_height,
+                    color_space,
+                    dx: put.dx,
+                    dy: put.dy,
+                    width: put.width,
+                    height: put.height,
+                    rgba: put.rgba,
+                },
+            )
+        })
     }
 
     fn range_string(
@@ -2275,7 +2328,7 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(String::new());
             }
-            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
             let Some(style) = styles.cssom_style(slot, pseudo) else {
                 return Ok(String::new());
             };
@@ -2303,11 +2356,39 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(Vec::new());
             }
-            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
             let Some(style) = styles.cssom_style(slot, pseudo) else {
                 return Ok(Vec::new());
             };
             Ok(style.cssom_property_names())
+        })
+    }
+
+    fn typed_om_property_value(
+        &mut self,
+        element: u64,
+        property: &str,
+    ) -> Result<Option<String>, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(None);
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |doc| {
+            if !doc.is_connected(slot).map_err(dom_host_error)? {
+                return Ok(None);
+            }
+            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
+            let Some(style) = styles.cssom_style(slot, None) else {
+                return Ok(None);
+            };
+            let viewport = self.view.viewport();
+            let root_font_px = element_child(doc, doc.root())
+                .ok()
+                .flatten()
+                .and_then(|root| styles.style(root))
+                .map_or(16.0, |rs| rs.computed_font_size_px(16.0, viewport));
+            Ok(style.typed_om_property_value(property, root_font_px, viewport))
         })
     }
 

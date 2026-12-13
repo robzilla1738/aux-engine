@@ -410,17 +410,19 @@ pub enum MutationRecordKind {
     CharacterData,
 }
 
-/// One `CanvasRenderingContext2D.fillRect` written into a canvas bitmap.
+/// One `CanvasRenderingContext2D.fillRect` or `clearRect` written into a canvas bitmap.
 ///
 /// Spec: WHATWG HTML, the `canvas` element. `bitmap_width` and `bitmap_height`
 /// are the current bitmap dimensions. The rectangle is in bitmap pixels.
-/// `color` is straight sRGB RGBA8.
+/// `color` is straight RGBA8 in sRGB (`display_p3 == false`) or Display P3 (`true`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CanvasFill {
     /// Bitmap width in pixels.
     pub bitmap_width: u32,
     /// Bitmap height in pixels.
     pub bitmap_height: u32,
+    /// Whether the backing buffer uses `"display-p3"` instead of `"srgb"`.
+    pub display_p3: bool,
     /// Rectangle origin x.
     pub x: f64,
     /// Rectangle origin y.
@@ -429,8 +431,29 @@ pub struct CanvasFill {
     pub width: f64,
     /// Rectangle height. Negative values flip the rectangle.
     pub height: f64,
-    /// Straight sRGB RGBA8 source color.
+    /// Straight RGBA8 source color (`[0, 0, 0, 0]` for `clearRect`).
     pub color: [u8; 4],
+}
+
+/// Parameters for `CanvasRenderingContext2D.putImageData`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasPut<'a> {
+    /// Bitmap width in pixels.
+    pub bitmap_width: u32,
+    /// Bitmap height in pixels.
+    pub bitmap_height: u32,
+    /// Whether the backing buffer uses `"display-p3"` instead of `"srgb"`.
+    pub display_p3: bool,
+    /// Destination x offset in canvas pixels.
+    pub dx: i64,
+    /// Destination y offset in canvas pixels.
+    pub dy: i64,
+    /// Source `ImageData` width in pixels.
+    pub width: u32,
+    /// Source `ImageData` height in pixels.
+    pub height: u32,
+    /// Row-major straight RGBA8 bytes in the context's color space.
+    pub rgba: &'a [u8],
 }
 
 /// Host owning the document behind the JavaScript `document` platform object.
@@ -1595,6 +1618,39 @@ pub trait DomHost {
         ))
     }
 
+    /// Reads an `sw` by `sh` rectangle at `(sx, sy)` from `element`'s canvas bitmap,
+    /// returning `(Some(is_display_p3), rgba)` when painted or `(None, zero_rgba)` when empty.
+    ///
+    /// # Errors
+    /// Reports [`DomHostError::NotSupported`] when the host has no canvas bitmap.
+    #[allow(clippy::too_many_arguments)]
+    fn canvas_read_pixels(
+        &mut self,
+        element: u64,
+        bitmap_width: u32,
+        bitmap_height: u32,
+        sx: i64,
+        sy: i64,
+        sw: u32,
+        sh: u32,
+    ) -> Result<(Option<bool>, Vec<u8>), DomHostError> {
+        let _ = (element, bitmap_width, bitmap_height, sx, sy, sw, sh);
+        Err(DomHostError::NotSupported(
+            "this host has no canvas bitmap".to_owned(),
+        ))
+    }
+
+    /// Writes `put.rgba` into `element`'s canvas bitmap.
+    ///
+    /// # Errors
+    /// Reports [`DomHostError::NotSupported`] when the host has no canvas bitmap.
+    fn canvas_put_pixels(&mut self, element: u64, put: CanvasPut<'_>) -> Result<(), DomHostError> {
+        let _ = (element, put);
+        Err(DomHostError::NotSupported(
+            "this host has no canvas bitmap".to_owned(),
+        ))
+    }
+
     /// `Document.elementFromPoint(x, y)`.
     ///
     /// Spec: CSSOM View §5. Coordinates are CSS pixels from the viewport
@@ -1691,6 +1747,19 @@ pub trait DomHost {
         _element: u64,
         _pseudo: Option<&str>,
     ) -> Result<Vec<String>, DomHostError> {
+        Err(DomHostError::NotSupported("no style resolver".to_owned()))
+    }
+
+    /// Computed CSS Typed OM property value for `Element.prototype.computedStyleMap()`
+    /// (CSS Typed OM Level 1 §3).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no style resolver.
+    fn typed_om_property_value(
+        &mut self,
+        _element: u64,
+        _property: &str,
+    ) -> Result<Option<String>, DomHostError> {
         Err(DomHostError::NotSupported("no style resolver".to_owned()))
     }
 

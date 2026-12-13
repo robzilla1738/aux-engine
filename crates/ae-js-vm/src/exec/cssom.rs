@@ -87,6 +87,8 @@ const PROTO_STYLE_RULE: &str = "cssom.styleRuleProto";
 const PROTO_NESTED_DECLS: &str = "cssom.nestedDeclsProto";
 const PROTO_MEDIA_LIST: &str = "cssom.mediaListProto";
 const PROTO_MQL: &str = "cssom.mqlProto";
+const PROTO_STYLE_PROP_MAP_RO: &str = "cssom.stylePropMapRoProto";
+const PROTO_CSS_STYLE_VALUE: &str = "cssom.cssStyleValueProto";
 const ADOPTED_ROOTS_KEY: &str = "cssom.adoptedRoots";
 
 const BRAND_MEDIA_LIST: &str = "MediaList";
@@ -153,7 +155,12 @@ const N_NAMESPACE_PREFIX: u32 = N_CSSOM_BASE + 54;
 const N_ILLEGAL_CTOR: u32 = N_CSSOM_BASE + 55;
 const N_SHEET_REMOVE_RULE: u32 = N_CSSOM_BASE + 56;
 const N_SHEET_ADD_RULE: u32 = N_CSSOM_BASE + 57;
-const N_CSSOM_END: u32 = N_SHEET_ADD_RULE;
+const N_ELEMENT_COMPUTED_STYLE_MAP: u32 = N_CSSOM_BASE + 58;
+const N_STYLE_MAP_GET: u32 = N_CSSOM_BASE + 59;
+const N_STYLE_MAP_HAS: u32 = N_CSSOM_BASE + 60;
+const N_STYLE_MAP_SIZE: u32 = N_CSSOM_BASE + 61;
+const N_CSS_STYLE_VALUE_TO_STRING: u32 = N_CSSOM_BASE + 62;
+const N_CSSOM_END: u32 = N_CSS_STYLE_VALUE_TO_STRING;
 
 /// Whether `id` belongs to the CSSOM native range.
 pub(crate) fn owns(id: u32) -> bool {
@@ -172,6 +179,7 @@ pub(crate) struct CssomInstall<'gc> {
     pub(crate) style_sheet_proto: Gc<'gc, JsCell>,
     pub(crate) document_proto: Gc<'gc, JsCell>,
     pub(crate) shadow_root_proto: Gc<'gc, JsCell>,
+    pub(crate) element_proto: Gc<'gc, JsCell>,
     pub(crate) html_element_proto: Gc<'gc, JsCell>,
 }
 
@@ -1037,6 +1045,71 @@ pub(crate) fn install_globals<'gc>(
         true,
     )?;
 
+    // CSS Typed OM Level 1 §3 & §4: `Element.prototype.computedStyleMap()`,
+    // `StylePropertyMapReadOnly`, and `CSSStyleValue`.
+    def_method(
+        scope,
+        env.element_proto,
+        "computedStyleMap",
+        0,
+        N_ELEMENT_COMPUTED_STYLE_MAP,
+        fp,
+    )?;
+    let style_map_ro_proto = new_proto(scope, env.object_proto)?;
+    def_method(scope, style_map_ro_proto, "get", 1, N_STYLE_MAP_GET, fp)?;
+    def_method(scope, style_map_ro_proto, "has", 1, N_STYLE_MAP_HAS, fp)?;
+    def_rw_accessor(scope, style_map_ro_proto, "size", N_STYLE_MAP_SIZE, None, fp)?;
+    let style_map_ro_ctor =
+        make_illegal_interface(scope, "StylePropertyMapReadOnly", style_map_ro_proto, fp, None)?;
+    def_gc(
+        scope,
+        env.global,
+        "StylePropertyMapReadOnly",
+        style_map_ro_ctor,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        env.cache,
+        PROTO_STYLE_PROP_MAP_RO,
+        style_map_ro_proto,
+        true,
+        false,
+        true,
+    )?;
+
+    let style_val_proto = new_proto(scope, env.object_proto)?;
+    def_method(
+        scope,
+        style_val_proto,
+        "toString",
+        0,
+        N_CSS_STYLE_VALUE_TO_STRING,
+        fp,
+    )?;
+    let style_val_ctor =
+        make_illegal_interface(scope, "CSSStyleValue", style_val_proto, fp, None)?;
+    def_gc(
+        scope,
+        env.global,
+        "CSSStyleValue",
+        style_val_ctor,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        env.cache,
+        PROTO_CSS_STYLE_VALUE,
+        style_val_proto,
+        true,
+        false,
+        true,
+    )?;
+
     Ok(())
 }
 
@@ -1186,6 +1259,11 @@ pub(crate) fn call<'gc>(
         N_PROPERTY_INITIAL_VALUE => vm.property_rule_initial_value(this),
         N_NAMESPACE_URI => vm.namespace_rule_uri(this),
         N_NAMESPACE_PREFIX => vm.namespace_rule_prefix(this),
+        N_ELEMENT_COMPUTED_STYLE_MAP => vm.element_computed_style_map(this),
+        N_STYLE_MAP_GET => vm.style_property_map_get(this, args),
+        N_STYLE_MAP_HAS => vm.style_property_map_has(this, args),
+        N_STYLE_MAP_SIZE => vm.style_property_map_size(this),
+        N_CSS_STYLE_VALUE_TO_STRING => vm.css_style_value_to_string(this),
         _ => Err(host(format!("unknown CSSOM native {id}"))),
     }
 }
@@ -1279,7 +1357,7 @@ fn parse_and_normalize_selector_prelude(
         parse_complex_selector(&trimmed[start..], SelectorParseOptions::default()).ok()?;
         let contains_amp = component_values_contain_nesting_selector(trimmed);
         let raw_arm = serialize_component_values(trimmed);
-        if mode == NestingMode::StyleRule && !contains_amp {
+        if mode == NestingMode::StyleRule && (!contains_amp || start > 0) {
             normalized_arms.push(format!("& {raw_arm}"));
         } else {
             normalized_arms.push(raw_arm);
@@ -3711,6 +3789,105 @@ impl<'gc> Interp<'gc> {
         }
         self.media_list_write_text(ml, items.join(", "))?;
         Ok(Val::undef())
+    }
+
+    fn element_computed_style_map(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let cache = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let proto = self
+            .get_str(Val::from_cell(cache), PROTO_STYLE_PROP_MAP_RO)?
+            .cell
+            .ok_or_else(|| host("StylePropertyMapReadOnly prototype missing"))?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ORDINARY);
+            cell.proto = token.field(proto);
+            cell.name = "StylePropertyMapReadOnly".to_owned();
+            cell.text = handle.to_string();
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    fn style_map_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        let borrowed = self.scope.get(cell).map_err(fail_gc)?;
+        if borrowed.name != "StylePropertyMapReadOnly" {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let raw = borrowed.text.clone();
+        raw.parse::<u64>()
+            .map_err(|_| self.type_error("Illegal invocation"))
+    }
+
+    fn style_property_map_get(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.style_map_element_handle(this)?;
+        let Some(&prop_arg) = args.first() else {
+            return Err(self.type_error("StylePropertyMapReadOnly.get requires 1 argument"));
+        };
+        let property = self.to_string(prop_arg)?;
+        if !property.starts_with("--")
+            && !self
+                .dom_host_call_raw(|h| Ok::<bool, crate::DomHostError>(h.css_supports_declaration(&property, "initial")))?
+        {
+            return Err(self.type_error(&format!("Invalid property name: {property}")));
+        }
+        let val = self.dom_host_call(|h| h.typed_om_property_value(handle, &property))?;
+        let Some(serialized) = val else {
+            return Ok(Val::undef());
+        };
+        let cache = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let proto = self
+            .get_str(Val::from_cell(cache), PROTO_CSS_STYLE_VALUE)?
+            .cell
+            .ok_or_else(|| host("CSSStyleValue prototype missing"))?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ORDINARY);
+            cell.proto = token.field(proto);
+            cell.name = "CSSStyleValue".to_owned();
+            cell.text = serialized;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    fn style_property_map_has(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let got = self.style_property_map_get(this, args)?;
+        Ok(Val::bool(!self.is_undefined(got)))
+    }
+
+    fn style_property_map_size(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.style_map_element_handle(this)?;
+        let names = self.dom_host_call(|h| h.computed_property_names(handle, None))?;
+        #[allow(clippy::cast_precision_loss)]
+        Ok(Val::number(names.len() as f64))
+    }
+
+    fn css_style_value_to_string(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        let borrowed = self.scope.get(cell).map_err(fail_gc)?;
+        if borrowed.name != "CSSStyleValue" {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let text = borrowed.text.clone();
+        self.new_string(&text)
     }
 }
 

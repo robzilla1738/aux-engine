@@ -37,7 +37,7 @@ mod popover;
 mod slots;
 mod types;
 
-pub use canvas::{CanvasBitmap, CanvasFill};
+pub use canvas::{CanvasBitmap, CanvasColorSpace, CanvasFill, CanvasPutPixels};
 pub use dialog::dialog_command_valid;
 pub use document::{AttributeValue, Document};
 pub use editing::{

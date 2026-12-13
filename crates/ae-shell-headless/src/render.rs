@@ -457,8 +457,21 @@ fn collect_canvas_bitmaps(
         if bitmap.width == 0 || bitmap.height == 0 {
             continue;
         }
-        let Ok(image) = ae_raster::Image::new(bitmap.width, bitmap.height, bitmap.rgba.clone())
-        else {
+        let rgba = if bitmap.color_space == ae_dom::CanvasColorSpace::DisplayP3 {
+            let mut converted = bitmap.rgba.clone();
+            for px in converted.chunks_exact_mut(4) {
+                let mapped = ae_css::color::convert_pixel_color_space(
+                    [px[0], px[1], px[2], px[3]],
+                    ae_css::color::PredefinedColorSpace::DisplayP3,
+                    ae_css::color::PredefinedColorSpace::Srgb,
+                );
+                px.copy_from_slice(&mapped);
+            }
+            converted
+        } else {
+            bitmap.rgba.clone()
+        };
+        let Ok(image) = ae_raster::Image::new(bitmap.width, bitmap.height, rgba) else {
             continue;
         };
         canvas.insert(*slot, std::sync::Arc::new(image));

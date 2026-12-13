@@ -25,6 +25,17 @@ impl StyleMap {
     }
 }
 
+/// Options controlling scoped cascade passes (CSSOM `:visited` privacy and
+/// two-pass `@container` size resolution).
+#[derive(Debug, Clone, Default)]
+pub struct ScopedBuildOptions {
+    /// When `true` (`getComputedStyle` / `computedStyleMap`), `:visited` links
+    /// evaluate as unvisited per CSS Selectors 4 §8.2 / CSS Color 4 §14.2.
+    pub suppress_visited: bool,
+    /// Measured query container content boxes keyed by originating [`NodeSlot`].
+    pub container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
+}
+
 impl RenderTree {
     /// Builds styles for every tree scope. Keys in `shadow_sheets` are host
     /// elements. Each root has its own rule index, layer order and sharing
@@ -40,8 +51,31 @@ impl RenderTree {
         shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
         media: &MediaEnvironment,
     ) -> Result<StyleMap, DomError> {
-        let cache =
-            FactCache::with_assignments(SlotAssignments::collect(document, document.root())?);
+        Self::build_scoped_with_options(
+            document,
+            sheets,
+            shadow_sheets,
+            media,
+            ScopedBuildOptions::default(),
+        )
+    }
+
+    /// Builds styles for every tree scope with explicit [`ScopedBuildOptions`].
+    ///
+    /// # Errors
+    /// Returns a DOM error if the tree contains a stale or inconsistent link.
+    pub fn build_scoped_with_options(
+        document: &Document,
+        sheets: &[Arc<Stylesheet>],
+        shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+        media: &MediaEnvironment,
+        options: ScopedBuildOptions,
+    ) -> Result<StyleMap, DomError> {
+        let cache = FactCache::with_options(
+            SlotAssignments::collect(document, document.root())?,
+            options.suppress_visited,
+            options.container_boxes,
+        );
         let element = |node| DomElement::new(document, &cache, node);
         let mut builder = StyleBuilder::default();
         let mut scopes = HashMap::from([(None, StyleResolver::new(sheets, media.clone()))]);

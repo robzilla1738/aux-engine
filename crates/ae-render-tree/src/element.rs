@@ -198,7 +198,9 @@ impl Element for DomElement<'_> {
         // Offline exception: an empty `href` points at the document itself, which the
         // renderer just loaded, so the link is trivially visited — matching the WPT
         // reftest harness, where the loaded page is always in history.
-        let visited = self.facts.link && self.attr("href").is_some_and(|href| href.is_empty());
+        let visited = !self.cache.suppress_visited
+            && self.facts.link
+            && self.attr("href").is_some_and(|href| href.is_empty());
         let focus = self.document.focused_element() == Some(self.slot);
         ElementState {
             link: self.facts.link,
@@ -231,6 +233,10 @@ impl Element for DomElement<'_> {
         // properties inherit.
         self.facts.style.as_deref().map(str::to_owned)
     }
+
+    fn query_container_box(&self) -> Option<ae_style::ContainerBox> {
+        self.cache.container_boxes.get(&self.slot).cloned()
+    }
 }
 
 /// Per-build memo of the [`NodeFacts`] projection of each element.
@@ -241,6 +247,8 @@ impl Element for DomElement<'_> {
 #[derive(Debug, Default)]
 pub(crate) struct FactCache {
     pub(crate) assignments: SlotAssignments,
+    pub(crate) suppress_visited: bool,
+    pub(crate) container_boxes: std::collections::HashMap<NodeSlot, ae_style::ContainerBox>,
     slots: RefCell<Vec<Option<Rc<NodeFacts>>>>,
     directions: RefCell<Vec<Option<Rc<str>>>>,
 }
@@ -251,9 +259,15 @@ impl FactCache {
         Self::default()
     }
 
-    pub(crate) fn with_assignments(assignments: SlotAssignments) -> Self {
+    pub(crate) fn with_options(
+        assignments: SlotAssignments,
+        suppress_visited: bool,
+        container_boxes: std::collections::HashMap<NodeSlot, ae_style::ContainerBox>,
+    ) -> Self {
         Self {
             assignments,
+            suppress_visited,
+            container_boxes,
             ..Self::default()
         }
     }

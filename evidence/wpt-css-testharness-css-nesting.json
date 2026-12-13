@@ -2,9 +2,9 @@
   "directories": {
     ".": {
       "error": 0,
-      "fail": 3,
+      "fail": 0,
       "files": 24,
-      "pass": 123,
+      "pass": 126,
       "subtests": 126,
       "unsupported": 0
     }
@@ -871,8 +871,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 2,
-        "PASS": 30,
+        "FAIL": 0,
+        "PASS": 32,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -919,16 +919,14 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Inner rule's selector should be \"& > & .bar\".: expected \"& > & .bar\" but got \"> & .bar\"",
+          "message": "",
           "name": ".foo { > & .bar { color: green; }}",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: Inner rule's selector should be \"& + .bar &\".: expected \"& + .bar &\" but got \"+ .bar &\"",
+          "message": "",
           "name": ".foo { + .bar & { color: green; }}",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1162,8 +1160,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 6,
+        "FAIL": 0,
+        "PASS": 7,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1205,10 +1203,9 @@
           "status": "PASS"
         },
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected \"1\" but got \"auto\"",
+          "message": "",
           "name": "Outer selectorText text mutation with inner @container rule",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -1300,11 +1297,11 @@
   "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-nesting",
   "totals": {
     "error": 0,
-    "fail": 3,
+    "fail": 0,
     "files_executed": 24,
     "files_selected": 24,
     "files_with_subtests": 24,
-    "pass": 123,
+    "pass": 126,
     "skipped_by_extension": 3,
     "subtests": 126,
     "unresolved_unsupported": 0,

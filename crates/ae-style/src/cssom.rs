@@ -24,6 +24,7 @@ pub const CSSOM_COMPUTED_PROPERTIES: &[&str] = &[
     "border-bottom-style",
     "border-bottom-width",
     "border-collapse",
+    "border-image-source",
     "border-left-color",
     "border-left-style",
     "border-left-width",
@@ -243,9 +244,10 @@ fn cssom_fallback_initial(name: &str) -> Option<&'static str> {
     Some(match name {
         "align-content" | "align-items" | "align-self" | "justify-content" | "justify-items"
         | "justify-self" | "row-gap" | "column-gap" => "normal",
-        "animation-name" | "background-image" | "box-shadow" | "column-rule-style"
-        | "container-name" | "max-block-size" | "max-height" | "max-inline-size" | "max-width"
-        | "outline-style" | "quotes" | "text-decoration-line" | "text-shadow" => "none",
+        "animation-name" | "background-image" | "border-image-source" | "box-shadow"
+        | "column-rule-style" | "container-name" | "max-block-size" | "max-height"
+        | "max-inline-size" | "max-width" | "outline-style" | "quotes"
+        | "text-decoration-line" | "text-shadow" => "none",
         "border-top-style" | "border-right-style" | "border-bottom-style"
         | "border-left-style" => "none",
         "border-top-left-radius"
@@ -575,5 +577,68 @@ impl ComputedStyle {
             }
             PropertyValue::Tokens(tokens) => serialize_component_values(tokens).trim().to_owned(),
         }
+    }
+
+    /// Serializes one computed CSS property for CSS Typed OM (`Element.computedStyleMap()`).
+    ///
+    /// Unlike `Window.getComputedStyle(element)` (which returns resolved `rgb()`/`color()`
+    /// values), CSS Typed OM exposes computed values — keeping `currentcolor` unresolved
+    /// inside relative color syntax while resolving `light-dark()` and system colors.
+    #[must_use]
+    pub fn typed_om_property_value(
+        &self,
+        property: &str,
+        root_font_px: f64,
+        viewport: (f64, f64),
+    ) -> Option<String> {
+        if property.starts_with("--") {
+            if property.starts_with("--ae-") {
+                return None;
+            }
+            return self
+                .custom_properties
+                .get(property)
+                .map(|tokens| serialize_component_values(tokens).trim().to_owned());
+        }
+        let lower = property.to_ascii_lowercase();
+        let name = lower.as_str();
+        if !crate::properties::is_known_property(name) {
+            return None;
+        }
+        if is_color_property(name) {
+            let current = self.current_color();
+            let current_tokens = (name != "color")
+                .then(|| self.cssom_color_tokens.get("color").map(Vec::as_slice))
+                .flatten();
+            if let Some(tokens) = self.cssom_color_tokens.get(name)
+                && let Some(serialized) = ae_css::color::serialize_typed_om_color(
+                    tokens,
+                    current,
+                    current_tokens,
+                    self.dark_color_scheme,
+                )
+            {
+                return Some(serialized);
+            }
+            match self.properties.get(name) {
+                Some(PropertyValue::Keyword(kw)) if kw == "currentcolor" => {
+                    return Some("currentcolor".to_owned());
+                }
+                Some(PropertyValue::DynamicColor(ae_css::color::CssColor::CurrentColor)) => {
+                    return Some("currentcolor".to_owned());
+                }
+                Some(PropertyValue::Color(rgba)) => {
+                    return Some(serialize_cssom_rgba(*rgba));
+                }
+                _ => {}
+            }
+            if !self.properties.contains_key(name)
+                && let Some(PropertyValue::Keyword(kw)) = initial_value(name)
+                && kw == "currentcolor"
+            {
+                return Some("currentcolor".to_owned());
+            }
+        }
+        Some(self.cssom_property_value(name, root_font_px, viewport))
     }
 }

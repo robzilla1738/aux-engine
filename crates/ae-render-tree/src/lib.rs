@@ -63,6 +63,8 @@ mod scoped;
 mod tests;
 mod walk;
 
+pub use scoped::ScopedBuildOptions;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

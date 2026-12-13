@@ -716,41 +716,260 @@ fn url_matches(value: &ComponentValue) -> bool {
 /// it computes to an actual transparent image, suppressing the fallback.
 #[must_use]
 pub fn list_style_image(values: &[ComponentValue], dark: bool) -> Option<ComponentValue> {
-    fn resolve(values: &[ComponentValue], dark: bool, depth: usize) -> Option<ComponentValue> {
-        let [image] = trim_whitespace_slice(values) else {
+    resolve_single_image_or_none(values, dark, 0)
+}
+
+/// Resolves `light-dark()` functions in a comma-separated `<bg-image>#` list
+/// (`background-image`) or single `<image> | none` property (`list-style-image`,
+/// `border-image-source`, `content`).
+///
+/// Spec: CSS Color Level 5 §7 (`light-dark()` on `<image>` values) & CSSOM §6.7.2.
+#[must_use]
+pub fn resolve_image_light_dark_list(
+    values: &[ComponentValue],
+    dark: bool,
+    allow_comma_list: bool,
+) -> Option<Vec<ComponentValue>> {
+    let trimmed = trim_whitespace_slice(values);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !allow_comma_list {
+        return resolve_single_image_or_none(trimmed, dark, 0).map(|cv| vec![cv]);
+    }
+    let parts = split_top_level_commas(trimmed);
+    let mut out = Vec::new();
+    for (idx, part) in parts.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(ComponentValue::PreservedToken(Token::Comma));
+            out.push(ComponentValue::PreservedToken(Token::Whitespace));
+        }
+        out.push(resolve_single_image_or_none(part, dark, 0)?);
+    }
+    Some(out)
+}
+
+/// Returns `true` when `values` contains any `light-dark(...)` function call.
+#[must_use]
+pub fn contains_light_dark_function(values: &[ComponentValue]) -> bool {
+    values.iter().any(|cv| match cv {
+        ComponentValue::Function { name, value } => {
+            name.eq_ignore_ascii_case("light-dark") || contains_light_dark_function(value)
+        }
+        ComponentValue::SimpleBlock { value, .. } => contains_light_dark_function(value),
+        ComponentValue::PreservedToken(_) => false,
+    })
+}
+
+fn resolve_single_image_or_none(
+    values: &[ComponentValue],
+    dark: bool,
+    depth: usize,
+) -> Option<ComponentValue> {
+    if depth >= 32 {
+        return None;
+    }
+    let [image] = trim_whitespace_slice(values) else {
+        return None;
+    };
+    if let ComponentValue::PreservedToken(Token::Ident(word)) = image
+        && word.eq_ignore_ascii_case("none")
+    {
+        return Some(if depth == 0 {
+            ComponentValue::PreservedToken(Token::Ident("none".to_owned()))
+        } else {
+            // CSS Color 5 §7: `none` inside `light-dark()` computes to `image(transparent)`,
+            // where `transparent` computes to `rgba(0, 0, 0, 0)`.
+            ComponentValue::Function {
+                name: "image".to_owned(),
+                value: crate::parser::parse_component_values_str("rgba(0, 0, 0, 0)"),
+            }
+        });
+    }
+    if let ComponentValue::Function { name, value } = image
+        && name.eq_ignore_ascii_case("light-dark")
+    {
+        let branches = split_top_level_commas(value);
+        let [light, night] = branches.as_slice() else {
             return None;
         };
-        if let ComponentValue::PreservedToken(Token::Ident(word)) = image
-            && word.eq_ignore_ascii_case("none")
-        {
-            return Some(if depth == 0 {
-                image.clone()
-            } else {
-                ComponentValue::Function {
-                    name: "image".to_owned(),
-                    value: vec![ComponentValue::PreservedToken(Token::Ident(
-                        "transparent".to_owned(),
-                    ))],
-                }
-            });
-        }
-        if let ComponentValue::Function { name, value } = image
-            && name.eq_ignore_ascii_case("light-dark")
-        {
-            if depth >= 32 {
-                return None;
-            }
-            let branches = split_top_level_commas(value);
-            let [light, night] = branches.as_slice() else {
-                return None;
-            };
-            let first = resolve(light, dark, depth + 1)?;
-            let second = resolve(night, dark, depth + 1)?;
-            return Some(if dark { second } else { first });
-        }
-        image_matches(image).then(|| image.clone())
+        let first = resolve_single_image_or_none(light, dark, depth + 1)?;
+        let second = resolve_single_image_or_none(night, dark, depth + 1)?;
+        return Some(if dark { second } else { first });
     }
-    resolve(values, dark, 0)
+    if !image_matches(image) {
+        return None;
+    }
+    canonicalize_resolved_image(image, dark, depth)
+}
+
+#[allow(clippy::too_many_lines)]
+fn canonicalize_resolved_image(
+    image: &ComponentValue,
+    dark: bool,
+    depth: usize,
+) -> Option<ComponentValue> {
+    match image {
+        ComponentValue::PreservedToken(Token::Url(u)) => Some(ComponentValue::Function {
+            name: "url".to_owned(),
+            value: vec![ComponentValue::PreservedToken(Token::String(u.clone()))],
+        }),
+        ComponentValue::Function { name, value } => {
+            let lower = name.to_ascii_lowercase();
+            match lower.as_str() {
+                "url" | "src" => {
+                    let inner = trim_whitespace_slice(value);
+                    let url_str = match inner {
+                        [ComponentValue::PreservedToken(Token::String(s) | Token::Url(s))] => {
+                            s.clone()
+                        }
+                        [ComponentValue::PreservedToken(Token::Ident(s))] => s.clone(),
+                        _ => return None,
+                    };
+                    Some(ComponentValue::Function {
+                        name: lower,
+                        value: vec![ComponentValue::PreservedToken(Token::String(url_str))],
+                    })
+                }
+                "image-set" | "-webkit-image-set" => {
+                    let options = split_top_level_commas(value);
+                    if options.is_empty() {
+                        return None;
+                    }
+                    let mut rebuilt = Vec::new();
+                    for (idx, opt) in options.into_iter().enumerate() {
+                        let opt_trimmed = trim_whitespace_slice(opt);
+                        if opt_trimmed.is_empty() {
+                            return None;
+                        }
+                        if idx > 0 {
+                            rebuilt.push(ComponentValue::PreservedToken(Token::Comma));
+                            rebuilt.push(ComponentValue::PreservedToken(Token::Whitespace));
+                        }
+                        let first = &opt_trimmed[0];
+                        let resolved_first = if matches!(
+                            first,
+                            ComponentValue::PreservedToken(Token::String(_))
+                        ) {
+                            first.clone()
+                        } else {
+                            resolve_single_image_or_none(
+                                std::slice::from_ref(first),
+                                dark,
+                                depth + 1,
+                            )?
+                        };
+                        rebuilt.push(resolved_first);
+                        rebuilt.extend_from_slice(&opt_trimmed[1..]);
+                    }
+                    Some(ComponentValue::Function {
+                        name: lower,
+                        value: rebuilt,
+                    })
+                }
+                "cross-fade" | "-webkit-cross-fade" => {
+                    let args = split_top_level_commas(value);
+                    if args.is_empty() {
+                        return None;
+                    }
+                    let mut rebuilt = Vec::new();
+                    for (idx, arg) in args.into_iter().enumerate() {
+                        let arg_trimmed = trim_whitespace_slice(arg);
+                        if arg_trimmed.is_empty() {
+                            return None;
+                        }
+                        if idx > 0 {
+                            rebuilt.push(ComponentValue::PreservedToken(Token::Comma));
+                            rebuilt.push(ComponentValue::PreservedToken(Token::Whitespace));
+                        }
+                        let mut replaced = false;
+                        for (t_idx, tok) in arg_trimmed.iter().enumerate() {
+                            if let ComponentValue::Function { name: fn_name, .. } = tok
+                                && fn_name.eq_ignore_ascii_case("light-dark")
+                            {
+                                let resolved = resolve_single_image_or_none(
+                                    std::slice::from_ref(tok),
+                                    dark,
+                                    depth + 1,
+                                )?;
+                                rebuilt.extend_from_slice(&arg_trimmed[..t_idx]);
+                                rebuilt.push(resolved);
+                                rebuilt.extend_from_slice(&arg_trimmed[t_idx + 1..]);
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if !replaced {
+                            for tok in arg_trimmed {
+                                if let ComponentValue::Function { name: fn_name, .. } = tok
+                                    && matches!(
+                                        fn_name.to_ascii_lowercase().as_str(),
+                                        "url" | "src" | "image"
+                                    )
+                                    && let Some(canon) =
+                                        canonicalize_resolved_image(tok, dark, depth + 1)
+                                {
+                                    rebuilt.push(canon);
+                                } else {
+                                    rebuilt.push(tok.clone());
+                                }
+                            }
+                        }
+                    }
+                    Some(ComponentValue::Function {
+                        name: lower,
+                        value: rebuilt,
+                    })
+                }
+                "image"
+                | "linear-gradient"
+                | "repeating-linear-gradient"
+                | "radial-gradient"
+                | "repeating-radial-gradient"
+                | "conic-gradient"
+                | "repeating-conic-gradient"
+                | "-webkit-linear-gradient"
+                | "-webkit-radial-gradient"
+                | "-webkit-repeating-linear-gradient"
+                | "-webkit-repeating-radial-gradient" => {
+                    let args = split_top_level_commas(value);
+                    if args.is_empty() {
+                        return None;
+                    }
+                    let mut rebuilt = Vec::new();
+                    for (idx, arg) in args.into_iter().enumerate() {
+                        let arg_trimmed = trim_whitespace_slice(arg);
+                        if arg_trimmed.is_empty() {
+                            return None;
+                        }
+                        if idx > 0 {
+                            rebuilt.push(ComponentValue::PreservedToken(Token::Comma));
+                            rebuilt.push(ComponentValue::PreservedToken(Token::Whitespace));
+                        }
+                        for tok in arg_trimmed {
+                            if let Ok(parsed_color) =
+                                crate::color::parse_color_from_values(std::slice::from_ref(tok))
+                                && !parsed_color.uses_currentcolor()
+                            {
+                                let rgba =
+                                    parsed_color.resolve(crate::color::Rgba::BLACK, dark);
+                                let css = crate::color::serialize_cssom_rgba(rgba);
+                                rebuilt.extend(crate::parser::parse_component_values_str(&css));
+                            } else {
+                                rebuilt.push(tok.clone());
+                            }
+                        }
+                    }
+                    Some(ComponentValue::Function {
+                        name: lower,
+                        value: rebuilt,
+                    })
+                }
+                _ => Some(image.clone()),
+            }
+        }
+        _ => Some(image.clone()),
+    }
 }
 
 /// Structural `<image>` matcher: a `<url>` or one of the CSS Images Level 4 functions.

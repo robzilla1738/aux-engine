@@ -444,6 +444,18 @@ pub(crate) const N_CANVAS_FILL_STYLE: u32 = 3085;
 pub(crate) const N_CANVAS_FILL_STYLE_SET: u32 = 3086;
 /// `CanvasRenderingContext2D.fillRect`.
 pub(crate) const N_CANVAS_FILL_RECT: u32 = 3087;
+/// `CanvasRenderingContext2D.getContextAttributes`.
+pub(crate) const N_CANVAS_GET_CONTEXT_ATTRIBUTES: u32 = 3088;
+/// `CanvasRenderingContext2D.clearRect`.
+pub(crate) const N_CANVAS_CLEAR_RECT: u32 = 3089;
+/// `CanvasRenderingContext2D.getImageData`.
+pub(crate) const N_CANVAS_GET_IMAGE_DATA: u32 = 3090;
+/// `CanvasRenderingContext2D.createImageData`.
+pub(crate) const N_CANVAS_CREATE_IMAGE_DATA: u32 = 3091;
+/// `CanvasRenderingContext2D.putImageData`.
+pub(crate) const N_CANVAS_PUT_IMAGE_DATA: u32 = 3092;
+/// `new ImageData(...)` constructor.
+pub(crate) const N_IMAGE_DATA_CTOR: u32 = 3093;
 /// Window-linked `on*` getters/setters for body/frameset/window (WHATWG HTML
 /// §7.4.1), in [`BODY_HANDLER_ATTRS`] order: `onblur`, `onerror`,
 /// `onfocus`, `onload`, `onscroll`, `onresize` getters then setters.
@@ -4983,7 +4995,9 @@ pub(crate) fn call<'gc>(
         id if crate::exec::web_animation::owns(id) => {
             crate::exec::web_animation::call(vm, id, this, args)
         }
-        id if crate::exec::canvas2d::owns(id) => crate::exec::canvas2d::call(vm, id, this, args),
+        id if crate::exec::canvas2d::owns(id) => {
+            crate::exec::canvas2d::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::hit_test::owns(id) => crate::exec::hit_test::call(vm, id, this, args),
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
             vm,
@@ -13827,7 +13841,7 @@ fn install_canvas_context<'gc>(
     object_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
-) -> Result<Gc<'gc, JsCell>, GcError> {
+) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
     let proto = ordinary(scope)?;
     set_proto(scope, proto, object_proto)?;
     def_dom_accessor(
@@ -13844,11 +13858,38 @@ fn install_canvas_context<'gc>(
         object_proto,
         string_proto,
         function_proto,
-        &[Method {
-            name: "fillRect",
-            id: N_CANVAS_FILL_RECT,
-            length: 4,
-        }],
+        &[
+            Method {
+                name: "fillRect",
+                id: N_CANVAS_FILL_RECT,
+                length: 4,
+            },
+            Method {
+                name: "clearRect",
+                id: N_CANVAS_CLEAR_RECT,
+                length: 4,
+            },
+            Method {
+                name: "getContextAttributes",
+                id: N_CANVAS_GET_CONTEXT_ATTRIBUTES,
+                length: 0,
+            },
+            Method {
+                name: "getImageData",
+                id: N_CANVAS_GET_IMAGE_DATA,
+                length: 4,
+            },
+            Method {
+                name: "createImageData",
+                id: N_CANVAS_CREATE_IMAGE_DATA,
+                length: 1,
+            },
+            Method {
+                name: "putImageData",
+                id: N_CANVAS_PUT_IMAGE_DATA,
+                length: 3,
+            },
+        ],
     )?;
     def_brand(scope, proto, string_proto, "CanvasRenderingContext2D")?;
     let ctor = def_interface(
@@ -13867,7 +13908,20 @@ fn install_canvas_context<'gc>(
         false,
         true,
     )?;
-    Ok(proto)
+    let image_data_proto = ordinary(scope)?;
+    set_proto(scope, image_data_proto, object_proto)?;
+    def_brand(scope, image_data_proto, string_proto, "ImageData")?;
+    let image_data_ctor = def_constructible_interface(
+        scope,
+        "ImageData",
+        2,
+        N_IMAGE_DATA_CTOR,
+        image_data_proto,
+        function_proto,
+        None,
+    )?;
+    def_gc(scope, global, "ImageData", image_data_ctor, true, false, true)?;
+    Ok((proto, image_data_proto))
 }
 
 /// Installs `CSSStyleDeclaration` (CSSOM §2.1).
@@ -17288,12 +17342,21 @@ pub(crate) fn install_dom(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
-    if let Some(proto) = canvas_context_proto {
+    if let Some((proto, image_data_proto)) = canvas_context_proto {
         def_gc(
             scope,
             cache,
             crate::exec::canvas2d::CONTEXT_PROTO_KEY,
             proto,
+            false,
+            false,
+            false,
+        )?;
+        def_gc(
+            scope,
+            cache,
+            crate::exec::canvas2d::IMAGE_DATA_PROTO_KEY,
+            image_data_proto,
             false,
             false,
             false,
@@ -17749,6 +17812,7 @@ pub(crate) fn install_dom(
             style_sheet_proto,
             document_proto,
             shadow_root_proto,
+            element_proto,
             html_element_proto,
         },
     )?;

@@ -774,6 +774,22 @@ pub fn is_known_property(name: &str) -> bool {
 fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
     Some(match name {
         "list-style-image" => ae_css::property::list_style_image(trimmed, false).is_some(),
+        "background-image" if ae_css::property::contains_light_dark_function(trimmed) => {
+            ae_css::property::resolve_image_light_dark_list(trimmed, false, true).is_some()
+        }
+        "border-image-source" | "content"
+            if ae_css::property::contains_light_dark_function(trimmed) =>
+        {
+            ae_css::property::resolve_image_light_dark_list(trimmed, false, false).is_some()
+        }
+        "zoom" => {
+            is_non_negative_number(trimmed)
+                || matches!(
+                    trimmed,
+                    [ComponentValue::PreservedToken(Token::Percentage { value, .. })] if *value >= 0.0
+                )
+                || is_single_ident_in(trimmed, &["normal"])
+        }
         "display" => validate_display(trimmed),
         "contain" => validate_contain(trimmed),
         "container-name" => trimmed.iter().all(|token| match token {

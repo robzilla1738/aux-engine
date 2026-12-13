@@ -13,14 +13,14 @@ use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError, Namespace, SlotAssignments};
 use ae_js_vm::{ClientRect, DomHostError, ElementOffsets};
-use ae_layout::{ConstraintSpace, Fragment, FragmentKind, PhysicalRect};
-use ae_render_tree::{RenderTree, StyleMap};
+use ae_layout::{ConstraintSpace, ElementNode, Fragment, FragmentKind, Node, PhysicalRect};
+use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_style::PropertyValue;
 use ae_text::FontSet;
 
 use std::collections::HashMap;
 
-use ae_css::stylesheet::Stylesheet;
+use ae_css::stylesheet::{RuleCondition, Stylesheet};
 
 use super::dom_host_error;
 use super::layout_tree::LayoutArena;
@@ -63,6 +63,20 @@ pub trait DocumentView {
         _adopted_sheets: &AdoptedSheetMap,
     ) -> Result<StyleMap, DomHostError> {
         self.styles(document)
+    }
+
+    /// Recompute style for CSSOM (`getComputedStyle` / `computedStyleMap`),
+    /// suppressing `:visited` link matching per CSS Selectors 4 §8.2.
+    ///
+    /// # Errors
+    /// Returns the host's resource or cascade failure.
+    fn styles_for_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
+        self.styles_with_cssom(document, sheet_overrides, adopted_sheets)
     }
 
     /// Effective CSS source text of a DOM-owned `<style>` or `<link rel=stylesheet>` node.
@@ -317,6 +331,7 @@ fn styles_with_loader(
     color_profile_fetch: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
     sheet_overrides: &HashMap<NodeSlot, String>,
     adopted_sheets: &AdoptedSheetMap,
+    suppress_visited: bool,
 ) -> Result<StyleMap, DomHostError> {
     let mut collected =
         collect_stylesheets_with_overrides(document, loader, sheet_overrides).map_err(dom_host_error)?;
@@ -337,7 +352,85 @@ fn styles_with_loader(
                 .extend(extra.iter().cloned());
         }
     }
-    RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media).map_err(dom_host_error)
+    let initial = RenderTree::build_scoped_with_options(
+        document,
+        &sheets,
+        &shadow_sheets,
+        &media,
+        ScopedBuildOptions {
+            suppress_visited,
+            container_boxes: HashMap::new(),
+        },
+    )
+    .map_err(dom_host_error)?;
+    if !has_container_queries(&sheets, &shadow_sheets) {
+        return Ok(initial);
+    }
+    let Some(container_boxes) = measure_container_boxes(document, &initial) else {
+        return Ok(initial);
+    };
+    if container_boxes.is_empty() {
+        return Ok(initial);
+    }
+    RenderTree::build_scoped_with_options(
+        document,
+        &sheets,
+        &shadow_sheets,
+        &media,
+        ScopedBuildOptions {
+            suppress_visited,
+            container_boxes,
+        },
+    )
+    .map_err(dom_host_error)
+}
+
+fn has_container_queries(
+    sheets: &[Arc<Stylesheet>],
+    shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+) -> bool {
+    let check = |sheet: &Stylesheet| {
+        sheet.style_rules.iter().any(|rule| {
+            rule.conditions
+                .iter()
+                .any(|c| matches!(c, RuleCondition::Container(_)))
+        })
+    };
+    sheets.iter().any(|s| check(s))
+        || shadow_sheets.values().any(|list| list.iter().any(|s| check(s)))
+}
+
+fn measure_container_boxes(
+    document: &Document,
+    styles: &StyleMap,
+) -> Option<HashMap<NodeSlot, ae_style::ContainerBox>> {
+    let fonts = Arc::new(FontSet::builtin().ok()?);
+    let arena = LayoutArena::build(document, styles, fonts).ok()?;
+    let laid = arena
+        .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
+        .ok()?;
+    if laid.query_containers.is_empty() {
+        return Some(HashMap::new());
+    }
+    let root = arena.root();
+    let mut out = HashMap::with_capacity(laid.query_containers.len());
+    for qc in laid.query_containers {
+        if let Some(slot) = resolve_container_slot(&root, &qc.path) {
+            out.insert(slot, qc.size);
+        }
+    }
+    Some(out)
+}
+
+fn resolve_container_slot(root: &ElementNode<'_>, path: &[usize]) -> Option<NodeSlot> {
+    let mut current = root;
+    for &idx in path {
+        match current.children.get(idx)? {
+            Node::Element(el) => current = el,
+            _ => return None,
+        }
+    }
+    current.node
 }
 
 fn layout_with_styles(
@@ -370,7 +463,17 @@ impl DocumentView for OfflineView {
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<StyleMap, DomHostError> {
         let mut loader = NoLoader;
-        styles_with_loader(document, &mut loader, None, sheet_overrides, adopted_sheets)
+        styles_with_loader(document, &mut loader, None, sheet_overrides, adopted_sheets, false)
+    }
+
+    fn styles_for_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
+        let mut loader = NoLoader;
+        styles_with_loader(document, &mut loader, None, sheet_overrides, adopted_sheets, true)
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
@@ -412,6 +515,25 @@ impl DocumentView for FileDocumentView {
             Some(&|href| profile_loader.read_bytes(href)),
             sheet_overrides,
             adopted_sheets,
+            false,
+        )
+    }
+
+    fn styles_for_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
+        let mut loader = self.loader.clone();
+        let profile_loader = self.loader.clone();
+        styles_with_loader(
+            document,
+            &mut loader,
+            Some(&|href| profile_loader.read_bytes(href)),
+            sheet_overrides,
+            adopted_sheets,
+            true,
         )
     }
 

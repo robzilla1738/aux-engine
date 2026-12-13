@@ -409,10 +409,7 @@ pub fn display_server() -> DisplayServer {
         let wayland = std::env::var("WAYLAND_DISPLAY")
             .ok()
             .filter(|value| !value.is_empty());
-        if std::env::var("WAYLAND_SOCKET")
-            .ok()
-            .is_some_and(|value| !value.is_empty())
-            || wayland.is_some()
+        if std::env::var("WAYLAND_SOCKET").is_ok_and(|value| !value.is_empty()) || wayland.is_some()
         {
             return DisplayServer::Wayland { socket: wayland };
         }

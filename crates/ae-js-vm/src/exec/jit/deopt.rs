@@ -227,6 +227,10 @@ pub enum LeafResult {
     Float,
     /// A JavaScript Boolean encoded as exactly zero or one.
     Boolean,
+    /// The JavaScript value `undefined`. The leaf's `x0` word is ignored;
+    /// the frame register receives `undefined` on completion, exactly as
+    /// Tier 0's `LoadUndef` would have written it.
+    Undefined,
 }
 
 /// One register value at a safepoint.
@@ -1277,6 +1281,7 @@ impl<'gc> Interp<'gc> {
                 1 => Val::bool(true),
                 _ => return Err(host("compiled Boolean result is outside 0..=1")),
             },
+            LeafResult::Undefined => Val::undef(),
         };
         for site in &plan.stores {
             self.commit_store(plan, site.guard, result, caches)?;

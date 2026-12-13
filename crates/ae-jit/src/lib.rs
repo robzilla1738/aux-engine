@@ -526,7 +526,12 @@ pub fn tier2_regions(
         let mut primary_reaches_return = false;
         match planned {
             Ok(primary) => {
+                // An `Undefined` primary is the implicit epilogue leaf: it
+                // reaches a `Return` syntactically but computes nothing the
+                // interpreter did not already have, so it must not suppress
+                // the additional regions below that do compute values.
                 primary_reaches_return = function != program.main
+                    && primary.plan.result != ae_js_vm::jit::LeafResult::Undefined
                     && usize::try_from(primary.plan.return_pc)
                         .ok()
                         .and_then(|pc| func.ops.get(pc))
@@ -975,6 +980,11 @@ pub(crate) enum Sym {
     /// unassigned local after a one-sided branch). Consuming it refuses the
     /// region; it is never materialized.
     Undef,
+    /// The JavaScript value `undefined`, loaded by `LoadUndef` or copied by a
+    /// `Move` from such a register. This is a real language value with
+    /// [`Fact::Undefined`] knowledge, unlike the [`Sym::Undef`] sentinel above,
+    /// which marks an unused operand and carries no value at all.
+    JsUndef,
 }
 
 /// Compile-time knowledge of a symbol.
@@ -994,6 +1004,13 @@ enum Fact {
     Runtime,
     /// Runtime binary64 whose bits are not known at compile time.
     Float,
+    /// The JavaScript value `undefined`. It has no integer or binary64
+    /// representation in the leaf: only strict/loose equality against a
+    /// guard-domain operand (whose result is a known constant) and a
+    /// `Move`/return provenance, which publishes
+    /// [`ae_js_vm::jit::LeafResult::Undefined`], may consume it. Arithmetic
+    /// and every other fold is refused so Tier 0 computes it.
+    Undefined,
 }
 
 #[derive(Clone, Copy)]
@@ -1184,6 +1201,12 @@ impl Shape {
             Op::LoadConst { dst, idx } => self.load_const(dst, idx, constants),
             Op::LoadArg { dst, index } => self.load_arg(dst, index),
             Op::LoadBool { dst, value } => self.write(dst, Sym::Bool(value)),
+            // Spec: ECMA-262 §7.2.15 (`IsStrictlyEqual`) and §7.2.14
+            // (`IsLooselyEqual`). `LoadUndef` records the language value
+            // `undefined` as [`Sym::JsUndef`]; [`Shape::binary`] folds only
+            // equality against it, and the region planners refuse every
+            // other consumption with a typed reason.
+            Op::LoadUndef { dst } => self.write(dst, Sym::JsUndef),
             Op::Un {
                 dst,
                 op: UN_NOT,
@@ -1260,7 +1283,9 @@ impl Shape {
                     range: Some((0, 1)),
                 },
             ),
-            None => false,
+            // ToNumber(undefined) is NaN (ECMA-262 §7.1.4); v1 does not fold
+            // arithmetic on `undefined`, so Tier 0 computes it.
+            Some(Fact::Undefined) | None => false,
         }
     }
 
@@ -1288,7 +1313,7 @@ impl Shape {
                 };
                 self.write_number(dst, -value)
             }
-            Sym::Undef => false,
+            Sym::Undef | Sym::JsUndef => false,
             Sym::Arg(_) | Sym::Bin(_) => {
                 if matches!(fact, Fact::Runtime) && !self.int32_exact(sym) {
                     return false;
@@ -1339,7 +1364,7 @@ impl Shape {
                 Fact::Runtime,
                 Some((i64::from(i32::MIN), i64::from(i32::MAX))),
             ),
-            Fact::Runtime | Fact::Num(_) | Fact::Float => return false,
+            Fact::Runtime | Fact::Num(_) | Fact::Float | Fact::Undefined => return false,
         };
         self.push_node(
             dst,
@@ -1374,6 +1399,33 @@ impl Shape {
         let Some(right_fact) = self.known(rhs) else {
             return false;
         };
+        // Spec: ECMA-262 §7.2.15 (`IsStrictlyEqual`) and §7.2.14
+        // (`IsLooselyEqual`). `undefined` is strictly equal only to
+        // `undefined`, and loosely equal only to `null`/`undefined`; the
+        // other operand here is always a number or boolean fact (there is
+        // no null fact), so every other equality against `undefined` is a
+        // known `false` (negated for `!==`/`!=`). The known constant folds
+        // in [`Shape::comparison`], so the `undefined` operand is never
+        // materialized in the leaf. Every non-equality use (arithmetic,
+        // relational, bitwise) is refused: Tier 0 computes it rather than
+        // folding `ToNumber(undefined)` to NaN here.
+        let left_undef = matches!(left_fact, Fact::Undefined);
+        let right_undef = matches!(right_fact, Fact::Undefined);
+        if left_undef || right_undef {
+            if !matches!(op, BIN_SEQ | BIN_SNE | BIN_EQ | BIN_NE) {
+                return false;
+            }
+            let equal = left_undef && right_undef;
+            let known = if matches!(op, BIN_SEQ | BIN_EQ) {
+                equal
+            } else {
+                !equal
+            };
+            let Some(comparison) = cmp_op(op) else {
+                return false;
+            };
+            return self.comparison(dst, comparison, lhs, rhs, Some(known));
+        }
         if op == BIN_USHR {
             let Some(node) = unsigned_shift(lhs, rhs, left_fact, right_fact) else {
                 return false;
@@ -1437,6 +1489,7 @@ impl Shape {
         match fact {
             Fact::Int(_) | Fact::Num(_) | Fact::Float => true,
             Fact::Bool(_) | Fact::Runtime => self.int32_exact(sym),
+            Fact::Undefined => false,
         }
     }
 
@@ -1566,7 +1619,7 @@ impl Shape {
                     return None;
                 }
             }
-            Fact::Num(_) | Fact::Float => return None,
+            Fact::Num(_) | Fact::Float | Fact::Undefined => return None,
         }
         let taken_fact = self.known(taken)?;
         let other_fact = self.known(other)?;
@@ -1643,7 +1696,7 @@ impl Shape {
                     range: Some((0, 1)),
                 })
             }
-            Fact::Num(_) | Fact::Float => None,
+            Fact::Num(_) | Fact::Float | Fact::Undefined => None,
         }
     }
 
@@ -1672,7 +1725,7 @@ impl Shape {
                     range: Some((0, 1)),
                 })
             }
-            Fact::Num(_) | Fact::Float => None,
+            Fact::Num(_) | Fact::Float | Fact::Undefined => None,
         }
     }
 
@@ -1744,6 +1797,7 @@ impl Shape {
             Sym::Bool(value) => Some(Fact::Bool(Some(value))),
             Sym::Num(bits) => Some(Fact::Num(bits)),
             Sym::Arg(_) => Some(Fact::Runtime),
+            Sym::JsUndef => Some(Fact::Undefined),
             Sym::Bin(index) => {
                 let index = usize::try_from(index).ok()?;
                 Some(self.nodes.get(index)?.fact)
@@ -1782,6 +1836,7 @@ impl Shape {
             }
             Some(Fact::Num(_) | Fact::Float) => ae_js_vm::jit::LeafResult::Float,
             Some(Fact::Bool(_)) => ae_js_vm::jit::LeafResult::Boolean,
+            Some(Fact::Undefined) => ae_js_vm::jit::LeafResult::Undefined,
             _ => ae_js_vm::jit::LeafResult::Integer,
         }
     }
@@ -1856,7 +1911,11 @@ impl Shape {
                             self.materialize_float(&mut func, node.right, &values)?,
                             self.materialize_float(&mut func, node.third, &values)?,
                         ),
-                        Fact::Int(_) | Fact::Num(_) | Fact::Bool(_) | Fact::Runtime => (
+                        Fact::Int(_)
+                        | Fact::Num(_)
+                        | Fact::Bool(_)
+                        | Fact::Runtime
+                        | Fact::Undefined => (
                             Self::materialize_int(&mut func, node.right, &values)?,
                             Self::materialize_int(&mut func, node.third, &values)?,
                         ),
@@ -1867,6 +1926,11 @@ impl Shape {
             *values.get_mut(index)? = Some(value);
         }
         let value = match self.result_kind(ret) {
+            // The VM decodes `LeafResult::Undefined` to `undefined` and
+            // ignores x0; the leaf still returns a word so the ABI holds.
+            // No node carries `Fact::Undefined`, so this is a bare
+            // `LoadUndef` (possibly through `Move`s) reaching `Return`.
+            ae_js_vm::jit::LeafResult::Undefined => func.iconst(0).ok()?,
             ae_js_vm::jit::LeafResult::Float => self.materialize_float(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Boolean => Self::materialize_int(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Integer => match self.known(ret) {
@@ -1888,7 +1952,7 @@ impl Shape {
         let mut stack = vec![ret];
         while let Some(sym) = stack.pop() {
             match sym {
-                Sym::Imm(_) | Sym::Bool(_) | Sym::Num(_) | Sym::Undef => {}
+                Sym::Imm(_) | Sym::Bool(_) | Sym::Num(_) | Sym::Undef | Sym::JsUndef => {}
                 Sym::Arg(index) => {
                     count = count.max(index.checked_add(1)?);
                 }
@@ -1938,7 +2002,7 @@ impl Shape {
     fn float_immediate(&self, sym: Sym) -> bool {
         match sym {
             Sym::Imm(_) | Sym::Bool(_) | Sym::Num(_) => true,
-            Sym::Arg(_) | Sym::Undef => false,
+            Sym::Arg(_) | Sym::Undef | Sym::JsUndef => false,
             Sym::Bin(index) => {
                 let Some(index) = usize::try_from(index).ok() else {
                     return false;
@@ -1968,7 +2032,7 @@ impl Shape {
                         min >= i64::from(i32::MIN) && max <= i64::from(i32::MAX)
                     })
             }
-            Some(Fact::Num(_) | Fact::Float) | None => false,
+            Some(Fact::Num(_) | Fact::Float | Fact::Undefined) | None => false,
         }
     }
 
@@ -1981,7 +2045,7 @@ impl Shape {
                 let index = usize::try_from(index).ok()?;
                 values.get(index).copied().flatten()
             }
-            Sym::Num(_) | Sym::Undef => None,
+            Sym::Num(_) | Sym::Undef | Sym::JsUndef => None,
         }
     }
 
@@ -2020,9 +2084,12 @@ impl Shape {
                         let integer = values.get(index).copied().flatten()?;
                         int32_to_float(func, integer).ok()
                     }
+                    // No node carries `Fact::Undefined`; refuse rather than
+                    // materialize a bit pattern for the language value.
+                    Fact::Undefined => None,
                 }
             }
-            Sym::Undef => None,
+            Sym::Undef | Sym::JsUndef => None,
         }
     }
 }
@@ -2138,7 +2205,7 @@ fn emit_select(
 fn argument_index(sym: Sym) -> Option<u8> {
     match sym {
         Sym::Arg(index) => Some(index),
-        Sym::Imm(_) | Sym::Bool(_) | Sym::Num(_) | Sym::Bin(_) | Sym::Undef => None,
+        Sym::Imm(_) | Sym::Bool(_) | Sym::Num(_) | Sym::Bin(_) | Sym::Undef | Sym::JsUndef => None,
     }
 }
 
@@ -2249,7 +2316,7 @@ impl Shape {
                 }
                 Some(())
             }
-            Fact::Num(_) | Fact::Float => None,
+            Fact::Num(_) | Fact::Float | Fact::Undefined => None,
         }
     }
 
@@ -2264,7 +2331,7 @@ impl Shape {
                 let index = usize::try_from(index).ok()?;
                 self.nodes.get(index)?.range
             }
-            Sym::Num(_) | Sym::Undef => None,
+            Sym::Num(_) | Sym::Undef | Sym::JsUndef => None,
         }
     }
 }
@@ -2317,7 +2384,9 @@ fn negated_fact(fact: Fact) -> Fact {
         Fact::Num(bits) => bits ^ i64::MIN.cast_unsigned(),
         Fact::Int(value) => (-i64_to_f64(value)).to_bits(),
         Fact::Bool(Some(value)) => (-f64::from(u8::from(value))).to_bits(),
-        Fact::Bool(None) | Fact::Float | Fact::Runtime => return Fact::Float,
+        // `Fact::Undefined` never reaches here: `negate` refuses `JsUndef`
+        // before this call and no node carries that fact.
+        Fact::Bool(None) | Fact::Float | Fact::Runtime | Fact::Undefined => return Fact::Float,
     };
     Fact::Num(bits)
 }
@@ -2382,7 +2451,7 @@ fn float_input(fact: Fact) -> Option<f64> {
         Fact::Int(value) => Some(i64_to_f64(value)),
         Fact::Num(bits) => Some(f64::from_bits(bits)),
         Fact::Bool(Some(value)) => Some(f64::from(u8::from(value))),
-        Fact::Bool(None) | Fact::Runtime | Fact::Float => None,
+        Fact::Bool(None) | Fact::Runtime | Fact::Float | Fact::Undefined => None,
     }
 }
 
@@ -2395,7 +2464,7 @@ fn const_f64(sym: Sym) -> Option<f64> {
         Sym::Imm(integer) => Some(i64_to_f64(integer)),
         Sym::Bool(value) => Some(f64::from(u8::from(value))),
         Sym::Num(bits) => Some(f64::from_bits(bits)),
-        Sym::Arg(_) | Sym::Bin(_) | Sym::Undef => None,
+        Sym::Arg(_) | Sym::Bin(_) | Sym::Undef | Sym::JsUndef => None,
     }
 }
 
@@ -3948,6 +4017,11 @@ mod tests {
                     ae_js_vm::jit::LeafResult::Boolean => {
                         return Err(BaselineError::Bytecode(format!(
                             "numeric expression returned a Boolean: {source}"
+                        )));
+                    }
+                    ae_js_vm::jit::LeafResult::Undefined => {
+                        return Err(BaselineError::Bytecode(format!(
+                            "numeric expression returned undefined: {source}"
                         )));
                     }
                     ae_js_vm::jit::LeafResult::Float => bits,

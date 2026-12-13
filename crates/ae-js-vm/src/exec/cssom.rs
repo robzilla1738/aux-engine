@@ -1424,6 +1424,72 @@ fn css_escape_ident(ident: &str) -> String {
     out
 }
 
+/// Serializes one component value in selector context.
+///
+/// Unlike declaration serialization, identifiers in selectors are CSSOM identifiers:
+/// escapes introduced by the author are not preserved as spelling, so the canonical
+/// representation must re-escape code points that cannot appear literally. `::part()`
+/// arguments additionally collapse whitespace because their grammar is `<ident>+`
+/// rather than a general component-value sequence (CSS Shadow Parts §5.1, CSSOM §6.4.2).
+fn serialize_selector_component_value(value: &ComponentValue, out: &mut String) {
+    match value {
+        ComponentValue::PreservedToken(Token::Ident(ident)) => {
+            out.push_str(&css_escape_ident(ident));
+        }
+        ComponentValue::PreservedToken(Token::Hash { value, is_id: true }) => {
+            out.push('#');
+            out.push_str(&css_escape_ident(value));
+        }
+        ComponentValue::PreservedToken(_) => {
+            out.push_str(&serialize_component_values(std::slice::from_ref(value)));
+        }
+        ComponentValue::SimpleBlock { kind, value } => {
+            let (open, close) = match kind {
+                BlockKind::Curly => ('{', '}'),
+                BlockKind::Square => ('[', ']'),
+                BlockKind::Paren => ('(', ')'),
+            };
+            out.push(open);
+            serialize_selector_component_values(value, out);
+            out.push(close);
+        }
+        ComponentValue::Function { name, value } => {
+            out.push_str(name);
+            out.push('(');
+            if name.eq_ignore_ascii_case("part") {
+                let parts = trim_whitespace_slice(value)
+                    .iter()
+                    .filter_map(|item| match item {
+                        ComponentValue::PreservedToken(Token::Ident(part)) => {
+                            Some(css_escape_ident(part))
+                        }
+                        ComponentValue::PreservedToken(Token::Whitespace) => None,
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                out.push_str(&parts.join(" "));
+            } else {
+                serialize_selector_component_values(value, out);
+            }
+            out.push(')');
+        }
+    }
+}
+
+/// Serializes selector component values with CSSOM identifier escaping.
+fn serialize_selector_component_values(values: &[ComponentValue], out: &mut String) {
+    for value in values {
+        serialize_selector_component_value(value, out);
+    }
+}
+
+/// Serializes a selector prelude arm for CSSOM `selectorText`.
+fn serialize_selector_arm(values: &[ComponentValue]) -> String {
+    let mut out = String::new();
+    serialize_selector_component_values(values, &mut out);
+    out
+}
+
 /// Normalizes and validates a `CSSStyleRule` selector list prelude for `mode`.
 ///
 /// Spec: CSS Nesting Level 1 §3.1 & §4.3 — in a `StyleRule` nesting context,
@@ -1442,7 +1508,7 @@ fn parse_and_normalize_selector_prelude(
         parse_selector_list(trimmed_all, SelectorParseOptions::default()).ok()?;
         let arms: Vec<String> = split_top_level_commas(trimmed_all)
             .into_iter()
-            .map(|arm| serialize_component_values(trim_whitespace_slice(arm)))
+            .map(|arm| serialize_selector_arm(trim_whitespace_slice(arm)))
             .collect();
         return Some(arms.join(", "));
     }
@@ -1458,7 +1524,7 @@ fn parse_and_normalize_selector_prelude(
         }
         parse_complex_selector(&trimmed[start..], SelectorParseOptions::default()).ok()?;
         let contains_amp = component_values_contain_nesting_selector(trimmed);
-        let raw_arm = serialize_component_values(trimmed);
+        let raw_arm = serialize_selector_arm(trimmed);
         if mode == NestingMode::StyleRule && (!contains_amp || start > 0) {
             normalized_arms.push(format!("& {raw_arm}"));
         } else {
@@ -4079,9 +4145,53 @@ impl<'gc> Interp<'gc> {
         let x = self.to_number(args.first().copied().unwrap_or_else(Val::undef))?;
         let y = self.to_number(args.get(1).copied().unwrap_or_else(Val::undef))?;
         if x.is_finite() && y.is_finite() {
-            self.dom_host_call(|h| h.set_pointer_position(x, y))?;
+            let (previous, current) = self.dom_host_call(|h| h.set_pointer_position(x, y))?;
+            if previous != current {
+                if let Some(previous) = previous {
+                    self.dom_fire_pointer_mouse_event(previous, "mouseout", x, y, current)?;
+                }
+                if let Some(current) = current {
+                    self.dom_fire_pointer_mouse_event(current, "mouseover", x, y, previous)?;
+                }
+            }
+            if let Some(current) = current {
+                self.dom_fire_pointer_mouse_event(current, "mousemove", x, y, None)?;
+            }
         }
         Ok(Val::undef())
+    }
+
+    /// Fires one untrusted mouse event produced by the synthetic pointer
+    /// position bridge. The event uses the real `MouseEvent` constructor and
+    /// dispatch machinery; only its input provenance is synthetic.
+    fn dom_fire_pointer_mouse_event(
+        &mut self,
+        target_handle: u64,
+        type_name: &str,
+        x: f64,
+        y: f64,
+        related_handle: Option<u64>,
+    ) -> Result<(), Fail<'gc>> {
+        let target = self.dom_wrap(target_handle)?;
+        let name = self.new_string(type_name)?;
+        let init = self.new_object()?;
+        self.set_str(init, "bubbles", Val::bool(true), true)?;
+        self.set_str(init, "cancelable", Val::bool(true), true)?;
+        self.set_str(init, "composed", Val::bool(true), true)?;
+        self.set_str(init, "clientX", Val::number(x), true)?;
+        self.set_str(init, "clientY", Val::number(y), true)?;
+        self.set_str(init, "screenX", Val::number(x), true)?;
+        self.set_str(init, "screenY", Val::number(y), true)?;
+        self.set_str(init, "button", Val::number(0.0), true)?;
+        self.set_str(init, "buttons", Val::number(0.0), true)?;
+        let related = match related_handle {
+            Some(handle) => self.dom_wrap(handle)?,
+            None => Val::null(),
+        };
+        self.set_str(init, "relatedTarget", related, true)?;
+        let event = self.dom_mouse_event_constructor(name, init, Val::undef(), true, 1)?;
+        self.dom_dispatch_event(target, event, 1)?;
+        Ok(())
     }
 }
 

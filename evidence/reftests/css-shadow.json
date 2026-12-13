@@ -1,9 +1,9 @@
 {
   "errors": 0,
-  "executed": 107,
+  "executed": 114,
   "failed": 0,
   "harness": "aux-engine/wpt-reftest-runner",
-  "passed": 107,
+  "passed": 114,
   "policy": {
     "background": "#ffffff",
     "channel_threshold": 0,
@@ -1576,6 +1576,160 @@
       "threshold": 0
     },
     {
+      "actual_non_background_pixels": 256,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 1,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "74e81314694b5f1745d42ed1f286583fb96eeb601e26dc75d46d0a96776d1dda",
+        "expected": "74e81314694b5f1745d42ed1f286583fb96eeb601e26dc75d46d0a96776d1dda"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 256,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "part/animation-part.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_non_background_pixels": 1003,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 1,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "ef22c4df744559a8987f1c95d1530d9c1583e9444f98d0aa5907dbb6d656da82",
+        "expected": "ef22c4df744559a8987f1c95d1530d9c1583e9444f98d0aa5907dbb6d656da82"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 1003,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "part/exportparts-different-scope.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_non_background_pixels": 0,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 0,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8",
+        "expected": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 0,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "part/exportparts-layered.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_non_background_pixels": 4862,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 4,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "85a190a63ff9c6a91fbc099598572b647f207365be660f6d2b24f7a8463453ea",
+        "expected": "85a190a63ff9c6a91fbc099598572b647f207365be660f6d2b24f7a8463453ea"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 4862,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "part/interaction-with-nested-pseudo-class.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_non_background_pixels": 2143,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 2,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "1a2bb5f2595f4b0350447af431f64fb8717c20e7f3b52f84ccb36664b812ede5",
+        "expected": "1a2bb5f2595f4b0350447af431f64fb8717c20e7f3b52f84ccb36664b812ede5"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 2143,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "part/interaction-with-placeholder.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_non_background_pixels": 962,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 1,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "81d377f27ae0e0825bbc7a8c53fcda1a0bd7bc146cfd7c67662f704d249a4478",
+        "expected": "81d377f27ae0e0825bbc7a8c53fcda1a0bd7bc146cfd7c67662f704d249a4478"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 962,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "part/part-after-combinator-invalidation.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_non_background_pixels": 3724,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 1,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "c8cc6b72fc37d902793237b9953f5700460bc1720f10f411ec6a8a99128a340f",
+        "expected": "c8cc6b72fc37d902793237b9953f5700460bc1720f10f411ec6a8a99128a340f"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 3724,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "part/part-nested-pseudo.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
       "actual_non_background_pixels": 1572,
       "actual_script_errors": 0,
       "actual_scripts_executed": 2,
@@ -2368,7 +2522,7 @@
       "threshold": 0
     }
   ],
-  "total": 107,
+  "total": 114,
   "viewport": {
     "height": 600,
     "width": 800

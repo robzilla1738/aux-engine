@@ -239,6 +239,12 @@ pub enum PseudoClass {
     Fullscreen,
     /// `:picture-in-picture` (§11.5).
     PictureInPicture,
+    /// `:active-view-transition` (CSS View Transitions Level 1 §4.2).
+    ActiveViewTransition,
+    /// `:active-view-transition-type(<custom-ident>#)` (CSS View Transitions Level 2 §3.3).
+    ActiveViewTransitionType(Vec<String>),
+    /// `:xr-overlay` (`WebXR` DOM Overlays pseudo-class).
+    XrOverlay,
 
     /// `:enabled` (§12.1.1).
     Enabled,
@@ -324,6 +330,8 @@ pub enum PseudoElement {
     FileSelectorButton,
     /// `::target-text`.
     TargetText,
+    /// `::search-text`.
+    SearchText,
     /// `::spelling-error`.
     SpellingError,
     /// `::grammar-error`.
@@ -1614,6 +1622,8 @@ fn parse_pseudo_class(
             "modal" => Ok(PseudoClass::Modal),
             "fullscreen" => Ok(PseudoClass::Fullscreen),
             "picture-in-picture" => Ok(PseudoClass::PictureInPicture),
+            "active-view-transition" => Ok(PseudoClass::ActiveViewTransition),
+            "xr-overlay" => Ok(PseudoClass::XrOverlay),
             "enabled" => Ok(PseudoClass::Enabled),
             "disabled" => Ok(PseudoClass::Disabled),
             "read-only" => Ok(PseudoClass::ReadOnly),
@@ -1783,6 +1793,20 @@ fn parse_pseudo_class(
             }
             Ok(PseudoClass::HostContext(list))
         }
+        "active-view-transition-type" => {
+            let mut types = Vec::new();
+            for part in split_top_level_commas(args) {
+                let trimmed = trim_whitespace_slice(part);
+                let [ComponentValue::PreservedToken(Token::Ident(kind))] = trimmed else {
+                    return err(SelectorParseErrorKind::InvalidPseudoClass);
+                };
+                types.push(kind.clone());
+            }
+            if types.is_empty() {
+                return err(SelectorParseErrorKind::InvalidPseudoClass);
+            }
+            Ok(PseudoClass::ActiveViewTransitionType(types))
+        }
         "state" => {
             let trimmed = trim_whitespace_slice(args);
             let [ComponentValue::PreservedToken(Token::Ident(state))] = trimmed else {
@@ -1868,6 +1892,7 @@ fn parse_pseudo_element(
             "backdrop" => Ok(PseudoElement::Backdrop),
             "file-selector-button" => Ok(PseudoElement::FileSelectorButton),
             "target-text" => Ok(PseudoElement::TargetText),
+            "search-text" => Ok(PseudoElement::SearchText),
             "spelling-error" => Ok(PseudoElement::SpellingError),
             "grammar-error" => Ok(PseudoElement::GrammarError),
             "cue" => Ok(PseudoElement::Cue),
@@ -2056,14 +2081,46 @@ fn pseudo_class_follows_any_pseudo_element(pseudo: &PseudoClass) -> bool {
 /// there; `:has()` is excluded because a pseudo-element has no subtree to anchor it, and
 /// the host pseudo-classes only make sense against a shadow host.
 fn pseudo_class_follows_part(pseudo: &PseudoClass) -> bool {
-    !matches!(
-        pseudo,
-        PseudoClass::Has(_)
-            | PseudoClass::HasSlotted(_)
-            | PseudoClass::Host
-            | PseudoClass::HostSelector(_)
-            | PseudoClass::HostContext(_)
-    )
+    match pseudo {
+        // CSS Shadow 1 §5.4: a part pseudo-element has no tree structure of its
+        // own. Structural, scoping, host, and relational tree queries cannot be
+        // chained after it. `:not()` is unforgiving, so those constraints apply
+        // inside its argument too; `:is()` and `:where()` are forgiving and keep
+        // only their valid branches instead of invalidating the outer selector.
+        PseudoClass::Root
+        | PseudoClass::Empty
+        | PseudoClass::FirstChild
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::FirstOfType
+        | PseudoClass::LastOfType
+        | PseudoClass::OnlyOfType
+        | PseudoClass::NthChild(_)
+        | PseudoClass::NthLastChild(_)
+        | PseudoClass::NthOfType(_)
+        | PseudoClass::NthLastOfType(_)
+        | PseudoClass::NthCol(_)
+        | PseudoClass::NthLastCol(_)
+        | PseudoClass::Scope
+        | PseudoClass::Has(_)
+        | PseudoClass::HasSlotted(_)
+        | PseudoClass::Host
+        | PseudoClass::HostSelector(_)
+        | PseudoClass::HostContext(_) => false,
+        PseudoClass::Not(list) => list.selectors.iter().all(selector_valid_inside_part_not),
+        _ => true,
+    }
+}
+
+/// Whether every pseudo-class in `selector` can apply to the element represented
+/// by `::part()` when the selector appears inside unforgiving `:not()`.
+fn selector_valid_inside_part_not(selector: &ComplexSelector) -> bool {
+    selector.compounds.iter().all(|compound| {
+        compound.simples.iter().all(|simple| match simple {
+            SimpleSelector::PseudoClass(pseudo) => pseudo_class_follows_part(pseudo),
+            _ => true,
+        })
+    })
 }
 
 /// Pseudo-elements that may be the sub-pseudo-element of `::part()` (CSS Shadow Parts §5.4:
@@ -2081,6 +2138,12 @@ fn sub_pseudo_element_of_part(pseudo: &PseudoElement) -> bool {
             | PseudoElement::Backdrop
             | PseudoElement::FileSelectorButton
             | PseudoElement::TargetText
+            | PseudoElement::SearchText
+            | PseudoElement::ViewTransition
+            | PseudoElement::ViewTransitionGroup(_)
+            | PseudoElement::ViewTransitionImagePair(_)
+            | PseudoElement::ViewTransitionOld(_)
+            | PseudoElement::ViewTransitionNew(_)
             | PseudoElement::SpellingError
             | PseudoElement::GrammarError
             | PseudoElement::Cue
@@ -2162,6 +2225,13 @@ fn validate_pseudo_element_chain(
                     Some(PseudoElement::Before | PseudoElement::After) => {
                         matches!(pseudo, PseudoElement::Marker)
                     }
+                    // CSS Pseudo 4 §5 — element-backed pseudo-elements interact
+                    // syntactically like real elements. `::part()` still cannot be
+                    // nested below one, but ordinary sub-pseudos such as
+                    // `::details-content::before` can.
+                    Some(PseudoElement::DetailsContent | PseudoElement::FileSelectorButton) => {
+                        !matches!(pseudo, PseudoElement::Part(_))
+                    }
                     Some(_) => false,
                 };
                 if !allowed {
@@ -2175,7 +2245,16 @@ fn validate_pseudo_element_chain(
             SimpleSelector::PseudoClass(pseudo) => {
                 let allowed = match last_pseudo_element {
                     None => true,
-                    Some(PseudoElement::Part(_)) => pseudo_class_follows_part(pseudo),
+                    Some(PseudoElement::Part(_)) => match pseudo {
+                        // `:is()`/`:where()` are forgiving in a selector being matched, but
+                        // CSS Conditional 4 §2.2 parses them unforgivingly inside
+                        // `selector()`: branches structurally invalid after `::part()` then
+                        // invalidate the feature query instead of silently disappearing.
+                        PseudoClass::Is(list) | PseudoClass::Where(list) if unforgiving => {
+                            list.selectors.iter().all(selector_valid_inside_part_not)
+                        }
+                        _ => pseudo_class_follows_part(pseudo),
+                    },
                     // CSS Shadow 1 §3.2.4 & Selectors 4 §4.2: `:is()` and `:where()` parse
                     // forgivingly after `::slotted()`, while unforgiving `@supports selector()`
                     // rejects branches invalid after `::slotted()`.
@@ -2191,6 +2270,10 @@ fn validate_pseudo_element_chain(
                         | PseudoElement::ViewTransitionOld(_)
                         | PseudoElement::ViewTransitionNew(_),
                     ) => pseudo_class_follows_view_transition(pseudo),
+                    // CSS Pseudo 4 §5 — all pseudo-classes are syntactically
+                    // allowed after an element-backed pseudo-element. Structural
+                    // and host queries simply never match it.
+                    Some(PseudoElement::DetailsContent | PseudoElement::FileSelectorButton) => true,
                     Some(_) => pseudo_class_follows_any_pseudo_element(pseudo),
                 };
                 if !allowed {
@@ -2336,6 +2419,9 @@ pub fn pseudo_class_name(pseudo: &PseudoClass) -> &'static str {
         PseudoClass::Modal => "modal",
         PseudoClass::Fullscreen => "fullscreen",
         PseudoClass::PictureInPicture => "picture-in-picture",
+        PseudoClass::ActiveViewTransition => "active-view-transition",
+        PseudoClass::ActiveViewTransitionType(_) => "active-view-transition-type",
+        PseudoClass::XrOverlay => "xr-overlay",
         PseudoClass::Enabled => "enabled",
         PseudoClass::Disabled => "disabled",
         PseudoClass::ReadOnly => "read-only",
@@ -2801,8 +2887,20 @@ mod tests {
         assert!(parse("::part(inner):state(bar)::after").is_ok());
         assert!(parse("::before:hover").is_ok());
         assert!(parse("::before::marker").is_ok());
+        assert!(parse("::details-content::before").is_ok());
+        assert!(parse("::details-content::first-line").is_ok());
+        assert!(parse("::part(foo)::details-content::before").is_ok());
+        assert!(parse("::details-content::part(foo)").is_err());
         // CSS Shadow 1 §3.2.4 permits only tree-abiding pseudos after `::slotted()`.
         assert!(parse("::part(foo):has(li)").is_err());
+        assert!(parse("::part(foo):first-child").is_err());
+        assert!(parse("::part(foo):nth-child(1)").is_err());
+        assert!(parse("::part(foo):empty").is_err());
+        assert!(parse("::part(foo):scope").is_err());
+        assert!(parse("::part(foo):not(:first-child)").is_err());
+        assert!(parse("::part(foo):not(:hover)").is_ok());
+        assert!(parse("::part(foo):is(:first-child)").is_ok());
+        assert!(parse("::part(foo):where(:first-child)").is_ok());
         assert!(parse("::slotted(foo):hover").is_err());
         assert!(parse("::slotted(foo)::before").is_ok());
         assert!(parse("::slotted(foo)::after").is_ok());

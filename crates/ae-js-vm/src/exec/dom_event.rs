@@ -33,7 +33,7 @@ use ae_gc::Gc;
 
 use super::exec_run::{fail_gc, write_slot};
 use super::window_event::WINDOW_TARGET_KEY;
-use super::{CallMode, Fail, Interp, PKey, Val, host};
+use super::{CallMode, Fail, Interp, NativeRoot, PKey, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT};
 use crate::native::{
     DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DOCUMENT_ROOT, DOM_EVENT_PROTO_ROOT, DOM_LAST_ERROR_ROOT,
@@ -884,25 +884,30 @@ impl<'gc> Interp<'gc> {
         event: Val<'gc>,
         path: &[String],
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let window = self.window_object()?;
-        let previous = self.get_str(window, "event")?;
-        let track = self.is_undefined(previous);
-        if track {
-            self.set_str(window, "event", event, true)?;
-        }
-        let result = self.dom_dispatch_path_inner(event, path);
-        if track {
-            // Restore even when dispatch threw: a failing listener must not
-            // leak the event onto the window.
-            let restore = self.set_str(window, "event", previous, true);
-            match (result, restore) {
-                (Ok(value), Ok(())) => Ok(value),
-                (Err(fail), _) => Err(fail),
-                (Ok(_), Err(fail)) => Err(fail),
+        self.with_native_roots(|vm| {
+            let event = vm.root_native(event);
+            let window = vm.window_object()?;
+            let window = vm.root_native(window);
+            let previous = vm.get_str(window.get(vm), "event")?;
+            let previous = vm.root_native(previous);
+            let track = vm.is_undefined(previous.get(vm));
+            if track {
+                vm.set_str(window.get(vm), "event", event.get(vm), true)?;
             }
-        } else {
-            result
-        }
+            let result = vm.dom_dispatch_path_inner(event.get(vm), path);
+            if track {
+                // Restore even when dispatch threw: a failing listener must not
+                // leak the event onto the window.
+                let restore = vm.set_str(window.get(vm), "event", previous.get(vm), true);
+                match (result, restore) {
+                    (Ok(value), Ok(())) => Ok(value),
+                    (Err(fail), _) => Err(fail),
+                    (Ok(_), Err(fail)) => Err(fail),
+                }
+            } else {
+                result
+            }
+        })
     }
 
     /// The WHATWG DOM §2.9 dispatch algorithm over `path`, target first.
@@ -916,165 +921,175 @@ impl<'gc> Interp<'gc> {
         event: Val<'gc>,
         path: &[String],
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let event_cell = self.dom_event_argument(event)?;
-        if self.dom_event_flag(event_cell, FLAG_DISPATCHING)? {
-            return Err(
-                self.dom_exception("InvalidStateError", "The event is already being dispatched")
-            );
-        }
-        if !self.dom_event_flag(event_cell, FLAG_INITIALIZED)? {
-            return Err(
-                self.dom_exception("InvalidStateError", "The event has not been initialized")
-            );
-        }
-        let type_name = self.scope.get(event_cell).map_err(fail_gc)?.text.clone();
-        // Spec: WHATWG DOM §2.9 dispatch step 1 and §2.9 dispatchEvent step 2:
-        // mark the event running, drop the trusted bit (a script dispatch is
-        // never trusted), and leave the stop flags as they are — an event that
-        // was stopped before dispatch runs no listener and is cleared at the
-        // end. The canceled (`defaultPrevented`) flag persists across
-        // dispatches, as in the spec.
-        let flags = (self.dom_event_flags(event_cell)?
-            & !(PHASE_MASK | FLAG_TRUSTED | FLAG_DISPATCHING))
-            | FLAG_DISPATCHING;
-        self.dom_event_set_flags(event_cell, flags)?;
-        self.dom_event_set_target_key(event_cell, 0, path.first().map(String::as_str))?;
-        self.dom_event_set_target_key(event_cell, 1, None)?;
+        self.with_native_roots(|vm| {
+            let event = vm.root_native(event);
+            let event_cell = vm.dom_event_argument(event.get(vm))?;
+            if vm.dom_event_flag(event_cell, FLAG_DISPATCHING)? {
+                return Err(
+                    vm.dom_exception("InvalidStateError", "The event is already being dispatched")
+                );
+            }
+            if !vm.dom_event_flag(event_cell, FLAG_INITIALIZED)? {
+                return Err(
+                    vm.dom_exception("InvalidStateError", "The event has not been initialized")
+                );
+            }
+            let type_name = vm.scope.get(event_cell).map_err(fail_gc)?.text.clone();
+            // Spec: WHATWG DOM §2.9 dispatch step 1 and §2.9 dispatchEvent step 2:
+            // mark the event running, drop the trusted bit (a script dispatch is
+            // never trusted), and leave the stop flags as they are — an event that
+            // was stopped before dispatch runs no listener and is cleared at the
+            // end. The canceled (`defaultPrevented`) flag persists across
+            // dispatches, as in the spec.
+            let flags = (vm.dom_event_flags(event_cell)?
+                & !(PHASE_MASK | FLAG_TRUSTED | FLAG_DISPATCHING))
+                | FLAG_DISPATCHING;
+            vm.dom_event_set_flags(event_cell, flags)?;
+            vm.dom_event_set_target_key(event_cell, 0, path.first().map(String::as_str))?;
+            vm.dom_event_set_target_key(event_cell, 1, None)?;
 
-        // Capture phase: root -> target's parent. `invoke` checks the stop
-        // flag on entry, so stopPropagation during capture also skips the
-        // target passes, exactly as the spec's inner invoke does.
-        for key in path.iter().skip(1).rev() {
-            self.dom_invoke_path_item(
-                event_cell,
-                event,
-                key,
-                ListenerPhase::Capturing,
-                1,
-                &type_name,
-            )?;
-        }
-        // Target: capture listeners, then bubble listeners, both AT_TARGET.
-        if let Some(key) = path.first() {
-            self.dom_invoke_path_item(
-                event_cell,
-                event,
-                key,
-                ListenerPhase::Capturing,
-                PHASE_AT_TARGET,
-                &type_name,
-            )?;
-            self.dom_invoke_path_item(
-                event_cell,
-                event,
-                key,
-                ListenerPhase::Bubbling,
-                PHASE_AT_TARGET,
-                &type_name,
-            )?;
-        }
-        // Bubble phase only when the event bubbles; the target already ran.
-        if self.dom_event_flag(event_cell, FLAG_BUBBLES)? {
-            for key in path.iter().skip(1) {
-                self.dom_invoke_path_item(
-                    event_cell,
+            // Capture phase: root -> target's parent. `invoke` checks the stop
+            // flag on entry, so stopPropagation during capture also skips the
+            // target passes, exactly as the spec's inner invoke does.
+            for key in path.iter().skip(1).rev() {
+                vm.dom_invoke_path_item(event, key, ListenerPhase::Capturing, 1, &type_name)?;
+            }
+            // Target: capture listeners, then bubble listeners, both AT_TARGET.
+            if let Some(key) = path.first() {
+                vm.dom_invoke_path_item(
+                    event,
+                    key,
+                    ListenerPhase::Capturing,
+                    PHASE_AT_TARGET,
+                    &type_name,
+                )?;
+                vm.dom_invoke_path_item(
                     event,
                     key,
                     ListenerPhase::Bubbling,
-                    3,
+                    PHASE_AT_TARGET,
                     &type_name,
                 )?;
             }
-        }
+            // Bubble phase only when the event bubbles; the target already ran.
+            let event_cell = vm.dom_event_argument(event.get(vm))?;
+            if vm.dom_event_flag(event_cell, FLAG_BUBBLES)? {
+                for key in path.iter().skip(1) {
+                    vm.dom_invoke_path_item(event, key, ListenerPhase::Bubbling, 3, &type_name)?;
+                }
+            }
 
-        let mut final_flags = self.dom_event_flags(event_cell)?;
-        final_flags &= !FLAG_DISPATCHING;
-        final_flags &= !PHASE_MASK;
-        final_flags &= !FLAG_STOP_IMMEDIATE;
-        final_flags &= !FLAG_STOP;
-        final_flags &= !FLAG_IN_PASSIVE;
-        self.dom_event_set_flags(event_cell, final_flags)?;
-        self.dom_event_set_target_key(event_cell, 1, None)?;
-        Ok(Val::bool(
-            !self.dom_event_flag(event_cell, FLAG_DEFAULT_PREVENTED)?,
-        ))
+            let event_cell = vm.dom_event_argument(event.get(vm))?;
+            let mut final_flags = vm.dom_event_flags(event_cell)?;
+            final_flags &= !FLAG_DISPATCHING;
+            final_flags &= !PHASE_MASK;
+            final_flags &= !FLAG_STOP_IMMEDIATE;
+            final_flags &= !FLAG_STOP;
+            final_flags &= !FLAG_IN_PASSIVE;
+            vm.dom_event_set_flags(event_cell, final_flags)?;
+            vm.dom_event_set_target_key(event_cell, 1, None)?;
+            Ok(Val::bool(
+                !vm.dom_event_flag(event_cell, FLAG_DEFAULT_PREVENTED)?,
+            ))
+        })
     }
 
     /// Invokes one path step's listeners for `mode` and `phase`.
     fn dom_invoke_path_item(
         &mut self,
-        event_cell: Gc<'gc, JsCell>,
-        event: Val<'gc>,
+        event: NativeRoot<'gc>,
         key: &str,
         mode: ListenerPhase,
         phase: u32,
         type_name: &str,
     ) -> Result<(), Fail<'gc>> {
-        // Spec: WHATWG DOM §2.9, inner invoke step 1.
-        if self.dom_event_flag(event_cell, FLAG_STOP)? {
-            return Ok(());
-        }
-        let current = self
-            .dom_event_target_value(key)?
-            .ok_or_else(|| host("DOM event path holds an empty key"))?;
-        self.dom_event_set_target_key(event_cell, 1, Some(key))?;
-        self.dom_event_set_phase(event_cell, phase)?;
-        let records = self.dom_listener_snapshot(key, type_name)?;
-        for record in records {
-            // `stopPropagation` does not stop the remaining listeners on the
-            // same node; only `stopImmediatePropagation` does.
-            if self.dom_event_flag(event_cell, FLAG_STOP_IMMEDIATE)? {
-                break;
+        self.with_native_roots(|vm| {
+            let event_cell = vm.dom_event_argument(event.get(vm))?;
+            // Spec: WHATWG DOM §2.9, inner invoke step 1.
+            if vm.dom_event_flag(event_cell, FLAG_STOP)? {
+                return Ok(());
             }
-            if record.cell.is_none() {
-                continue;
-            }
-            let flags = self.dom_record_flags(record)?;
-            if flags & LISTENER_REMOVED != 0 {
-                continue;
-            }
-            let capture = flags & LISTENER_CAPTURE != 0;
-            match mode {
-                ListenerPhase::Capturing if !capture => continue,
-                ListenerPhase::Bubbling if capture => continue,
-                _ => {}
-            }
-            if flags & LISTENER_ONCE != 0 {
-                self.dom_set_record_flags(record, flags | LISTENER_REMOVED)?;
-            }
-            if flags & LISTENER_PASSIVE != 0 {
-                self.dom_event_set_flag(event_cell, FLAG_IN_PASSIVE, true)?;
-            }
-            let callback = self.get_str(record, "2")?;
-            let called = if self.is_callable(callback)? {
-                self.call_value(callback, current, &[event], CallMode::Call)
-            } else {
-                let method = self.get_str(callback, "handleEvent")?;
-                if self.is_callable(method)? {
-                    self.call_value(method, callback, &[event], CallMode::Call)
-                } else {
-                    // Spec: WHATWG DOM §2.9 inner invoke step 13, "call a user
-                    // object's operation": a non-callable `handleEvent` is a
-                    // TypeError reported for the callback's realm, not a throw
-                    // into the dispatcher.
-                    let fail = self.type_error("The provided value is not a function");
-                    match fail {
-                        Fail::Throw(value) => {
-                            self.dom_record_listener_error(value)?;
-                            Ok(Val::undef())
-                        }
-                        fail => return Err(fail),
-                    }
+            let current = vm
+                .dom_event_target_value(key)?
+                .ok_or_else(|| host("DOM event path holds an empty key"))?;
+            let current = vm.root_native(current);
+            vm.dom_event_set_target_key(event_cell, 1, Some(key))?;
+            vm.dom_event_set_phase(event_cell, phase)?;
+            let records = vm.dom_listener_snapshot(key, type_name)?;
+            let records: Vec<NativeRoot<'gc>> = records
+                .iter()
+                .map(|record| vm.root_native(*record))
+                .collect();
+            for record in records {
+                // `stopPropagation` does not stop the remaining listeners on the
+                // same node; only `stopImmediatePropagation` does.
+                let event_cell = vm.dom_event_argument(event.get(vm))?;
+                if vm.dom_event_flag(event_cell, FLAG_STOP_IMMEDIATE)? {
+                    break;
                 }
-            };
-            self.dom_event_set_flag(event_cell, FLAG_IN_PASSIVE, false)?;
-            match called {
-                Ok(_) => {}
-                Err(Fail::Throw(value)) => self.dom_record_listener_error(value)?,
-                Err(fail) => return Err(fail),
+                if record.get(vm).cell.is_none() {
+                    continue;
+                }
+                let flags = vm.dom_record_flags(record.get(vm))?;
+                if flags & LISTENER_REMOVED != 0 {
+                    continue;
+                }
+                let capture = flags & LISTENER_CAPTURE != 0;
+                match mode {
+                    ListenerPhase::Capturing if !capture => continue,
+                    ListenerPhase::Bubbling if capture => continue,
+                    _ => {}
+                }
+                if flags & LISTENER_ONCE != 0 {
+                    vm.dom_set_record_flags(record.get(vm), flags | LISTENER_REMOVED)?;
+                }
+                if flags & LISTENER_PASSIVE != 0 {
+                    vm.dom_event_set_flag(event_cell, FLAG_IN_PASSIVE, true)?;
+                }
+                let callback = vm.get_str(record.get(vm), "2")?;
+                let callback = vm.root_native(callback);
+                let called = if vm.is_callable(callback.get(vm))? {
+                    vm.call_value(
+                        callback.get(vm),
+                        current.get(vm),
+                        &[event.get(vm)],
+                        CallMode::Call,
+                    )
+                } else {
+                    let method = vm.get_str(callback.get(vm), "handleEvent")?;
+                    if vm.is_callable(method)? {
+                        let method = vm.root_native(method);
+                        vm.call_value(
+                            method.get(vm),
+                            callback.get(vm),
+                            &[event.get(vm)],
+                            CallMode::Call,
+                        )
+                    } else {
+                        // Spec: WHATWG DOM §2.9 inner invoke step 13, "call a user
+                        // object's operation": a non-callable `handleEvent` is a
+                        // TypeError reported for the callback's realm, not a throw
+                        // into the dispatcher.
+                        let fail = vm.type_error("The provided value is not a function");
+                        match fail {
+                            Fail::Throw(value) => {
+                                vm.dom_record_listener_error(value)?;
+                                Ok(Val::undef())
+                            }
+                            fail => return Err(fail),
+                        }
+                    }
+                };
+                let event_cell = vm.dom_event_argument(event.get(vm))?;
+                vm.dom_event_set_flag(event_cell, FLAG_IN_PASSIVE, false)?;
+                match called {
+                    Ok(_) => {}
+                    Err(Fail::Throw(value)) => vm.dom_record_listener_error(value)?,
+                    Err(fail) => return Err(fail),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Records a listener exception as data and lets dispatch continue.

@@ -108,6 +108,381 @@ fn view_elements<'a>(element: &ElementNode<'a>, out: &mut Vec<&'a str>) {
     }
 }
 
+/// CSS Display 3 §5: a flow run-in moves before the following block's first
+/// inline content, while its computed-role box becomes inline only in the box tree.
+#[test]
+fn run_in_moves_before_target_inline_content() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=run-in>Run-in header</div><div id=target>Start of block.</div></body></html>",
+        "div { display: block; } .run-in { display: run-in; font-weight: bold; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let element_children: Vec<_> = body
+        .children
+        .iter()
+        .filter(|child| matches!(child, Node::Element(_)))
+        .collect();
+    assert_eq!(
+        element_children.len(),
+        1,
+        "the run-in is reparented into the target"
+    );
+    let Node::Element(target) = &body.children[0] else {
+        return Err(missing("target is not an element").into());
+    };
+    let Node::Element(run_in) = &target.children[0] else {
+        return Err(missing("run-in is not the first target child").into());
+    };
+    assert_eq!(run_in.name, "div");
+    assert_eq!(
+        run_in
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("inline".to_owned())
+    );
+    assert_eq!(
+        run_in
+            .style
+            .get("font-weight")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("bold".to_owned())
+    );
+    let mut runs = Vec::new();
+    text_runs(target, &mut runs);
+    assert_eq!(runs, ["Run-in header", "Start of block."]);
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// Intervening in-flow inline content prevents reparenting; under the legacy
+/// WPT run-in model the unreparented run-in lays out as a block.
+#[test]
+fn run_in_does_not_cross_an_inline_sibling() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=run-in>Run-in header</div><span>Inline.</span><div>Start.</div></body></html>",
+        "div { display: block; } .run-in { display: run-in; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let names: Vec<_> = body
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            Node::Element(element) => Some(element.name),
+            Node::Text(_) => None,
+        })
+        .collect();
+    assert_eq!(names, ["div", "span", "div"]);
+    let Node::Element(run_in) = &body.children[0] else {
+        return Err(missing("first child is not the run-in").into());
+    };
+    assert_eq!(
+        run_in
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("block".to_owned())
+    );
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// The legacy WPT run-in model: an in-flow block descendant inhibits running
+/// in, while an out-of-flow descendant does not.
+#[test]
+fn run_in_block_descendant_inhibits_reparenting() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=run-in>Run-in header<div></div></div><div>Start.</div></body></html>",
+        "div { display: block; } .run-in { display: run-in; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let Node::Element(run_in) = &body.children[0] else {
+        return Err(missing("first child is not the run-in").into());
+    };
+    assert_eq!(
+        run_in
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("block".to_owned())
+    );
+    assert_eq!(
+        body.children.len(),
+        2,
+        "the run-in stays outside the target"
+    );
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// Reparenting recurses through leading block children until the run-in is in
+/// the deepest following paragraph, as CSS Display 3 §5 requires.
+#[test]
+fn run_in_reparenting_recurses_into_nested_blocks() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=run-in>Head</div><div id=outer><div id=inner>Text.</div></div></body></html>",
+        "div { display: block; } .run-in { display: run-in; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let Node::Element(outer) = &body.children[0] else {
+        return Err(missing("outer is missing").into());
+    };
+    let Node::Element(inner) = &outer.children[0] else {
+        return Err(missing("inner is missing").into());
+    };
+    let Node::Element(run_in) = &inner.children[0] else {
+        return Err(missing("run-in did not recurse into the inner block").into());
+    };
+    assert_eq!(
+        run_in
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("inline".to_owned())
+    );
+    let mut runs = Vec::new();
+    text_runs(inner, &mut runs);
+    assert_eq!(runs, ["Head", "Text."]);
+    Ok(())
+}
+
+/// Preserved separator white space is inline content, so it inhibits running
+/// in and the unreparented run-in becomes a legacy block box.
+#[test]
+fn run_in_does_not_cross_preserved_white_space() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div id=container><div class=run-in>Run-in header</div> <div>Start.</div></div></body></html>",
+        "div { display: block; } .run-in { display: run-in; } #container { white-space: pre; } #container > * { white-space: normal; }",
+    )?;
+    let root = arena.root();
+    let mut elements = Vec::new();
+    view_elements(&root, &mut elements);
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let Node::Element(container) = &body.children[0] else {
+        return Err(missing("container is missing").into());
+    };
+    let Node::Element(run_in) = &container.children[0] else {
+        return Err(missing("run-in is missing").into());
+    };
+    assert_eq!(
+        run_in
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("block".to_owned())
+    );
+    assert!(elements.starts_with(&["html", "body", "div", "div"]));
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// Intervening out-of-flow boxes do not inhibit running in. A trailing box
+/// stays in its original formatting position instead of shrinking the target's
+/// first line; separator white space does not become a rendered space before
+/// the target's own text.
+#[test]
+fn run_in_leaves_trailing_out_of_flow_without_separator_space() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body>\n  <div class=run-in>Head</div>\n  <span class=float></span>\n  <div id=target>Text.</div>\n</body></html>",
+        "div { display: block; } .run-in { display: run-in; } .float { float: right; width: 10px; height: 10px; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let target = body
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "div" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("target is missing"))?;
+    let mut runs = Vec::new();
+    text_runs(target, &mut runs);
+    assert_eq!(runs, ["Head", "Text."]);
+    let float_count = target
+        .children
+        .iter()
+        .filter(|child| {
+            matches!(child, Node::Element(element) if element.style.get("float").is_some_and(|value| value.serialize() == "right"))
+        })
+        .count();
+    assert_eq!(
+        float_count, 0,
+        "the trailing float stayed outside the target"
+    );
+    assert!(
+        body.children.iter().any(|child| {
+            matches!(child, Node::Element(element) if element.style.get("float").is_some_and(|value| value.serialize() == "right"))
+        }),
+        "the trailing float remains in the source flow"
+    );
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// An earlier run-in cannot pass through a following run-in. The following
+/// run-in is then considered independently and can join the block itself.
+#[test]
+fn run_in_does_not_cross_another_run_in() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=run-in>First</div><div class=run-in>Second</div><div>Target.</div></body></html>",
+        "div { display: block; } .run-in { display: run-in; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let boxes: Vec<_> = body
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            Node::Element(element) => Some(element),
+            Node::Text(_) => None,
+        })
+        .collect();
+    assert_eq!(boxes.len(), 2, "only the first run-in remains a sibling");
+    assert_eq!(
+        boxes[0]
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("block".to_owned())
+    );
+    let Node::Element(second) = &boxes[1].children[0] else {
+        return Err(missing("second run-in did not join the target").into());
+    };
+    assert_eq!(
+        second
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("inline".to_owned())
+    );
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// Legacy run-in clearance is transferred to the block the run-in joins.
+#[test]
+fn run_in_clearance_moves_to_its_target() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=float>Float</div><div class=run-in>Some</div><div>text.</div></body></html>",
+        "div { display: block; } .float { float: left; } .run-in { display: run-in; clear: both; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let target = body
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            Node::Element(element) if element.name == "div" => Some(element),
+            _ => None,
+        })
+        .nth(1)
+        .ok_or_else(|| missing("target is missing"))?;
+    assert_eq!(
+        target
+            .style
+            .get("clear")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("both".to_owned())
+    );
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
+/// Table repair inside a flow run-in uses inline-table wrappers, so a
+/// table-internal child does not become a block that inhibits running in.
+#[test]
+fn run_in_table_cell_child_does_not_inhibit_reparenting() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=run-in>Run-in <span><span>header</span></span></div><div>Target.</div></body></html>",
+        "div { display: block; } .run-in { display: run-in; } .run-in > span > span { display: table-cell; }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let Node::Element(target) = &body.children[0] else {
+        return Err(missing("target is missing").into());
+    };
+    let Node::Element(run_in) = &target.children[0] else {
+        return Err(missing("run-in did not join the target").into());
+    };
+    assert_eq!(
+        run_in
+            .style
+            .get("display")
+            .map(ae_style::computed::PropertyValue::serialize),
+        Some("inline".to_owned())
+    );
+    arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    Ok(())
+}
+
 /// A string `::before` is a child box. Nesting `&` inside the pseudo does not
 /// repaint it, because `&` cannot represent a pseudo-element.
 #[test]
@@ -1094,5 +1469,20 @@ fn misparented_table_parts_regroup_when_contents_changes() -> TestResult {
         assert_eq!(actual, runs, "{display}");
         arena.layout(&ConstraintSpace::horizontal(400.0))?;
     }
+    Ok(())
+}
+
+/// CSS 2.2 §12.4. A single bare counter name is still a counter action even
+/// though computed-value canonicalization represents it as one keyword.
+#[test]
+fn bare_counter_names_reset_and_increment_before_generated_content() -> TestResult {
+    let (_document, arena) = built(
+        "<html><body><div class=cell></div><div class=cell></div></body></html>",
+        "body { counter-reset: n; } .cell { counter-increment: n; } .cell::before { content: counter(n); }",
+    )?;
+    let root = arena.root();
+    let mut runs = Vec::new();
+    text_runs(&root, &mut runs);
+    assert_eq!(runs, ["1", "2"]);
     Ok(())
 }

@@ -668,6 +668,30 @@ pub trait DomHost {
     /// `ParentNode.querySelectorAll`, WHATWG DOM §4.2.6. Results are in tree order.
     fn query_selector_all(&mut self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError>;
 
+    /// Inclusive descendants of `scope` in shadow-including tree order, limited
+    /// to elements. This is an engine-internal traversal used for custom element
+    /// upgrade; unlike `querySelectorAll(scope, "*")` it crosses open and closed
+    /// shadow boundaries but remains inside template contents' inert trees.
+    ///
+    /// Spec: WHATWG DOM §4.8, shadow-including tree order, and WHATWG HTML
+    /// §4.13.5, try to upgrade an element.
+    fn shadow_including_elements(&mut self, scope: u64) -> Result<Vec<u64>, DomHostError> {
+        let mut ordered = Vec::new();
+        let mut stack = vec![scope];
+        while let Some(node) = stack.pop() {
+            if self.node_type(node)? == 1 {
+                ordered.push(node);
+                if let Some(shadow) = self.shadow_root(node)? {
+                    stack.push(shadow);
+                }
+            }
+            for child in self.children(node)?.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        Ok(ordered)
+    }
+
     /// `Element.matches`, WHATWG DOM §4.6. `:scope` names the element itself.
     fn matches_selector(&mut self, element: u64, selector: &str) -> Result<bool, DomHostError>;
 
@@ -1669,6 +1693,30 @@ pub trait DomHost {
         Ok(None)
     }
 
+    /// `Document.elementsFromPoint(x, y)`.
+    ///
+    /// Spec: CSSOM View §5. The list is topmost first. The default host has
+    /// no layout, so it reports an empty list rather than inventing boxes.
+    ///
+    /// # Errors
+    /// A host that lays out reports a host failure when the fragment tree
+    /// cannot be built. The default implementation does not fail.
+    fn elements_from_point(
+        &mut self,
+        _document: u64,
+        _x: f64,
+        _y: f64,
+    ) -> Result<Vec<u64>, DomHostError> {
+        Ok(Vec::new())
+    }
+
+    /// CSS pixel dimensions of the host viewport for `Window.innerWidth` and
+    /// `Window.innerHeight` (CSSOM View §4). A host with no viewport reports
+    /// zeroes rather than inventing geometry.
+    fn viewport_size(&mut self) -> (f64, f64) {
+        (0.0, 0.0)
+    }
+
     /// Spec: CSSOM §7.2. Resolve the element's current marker image.
     ///
     /// # Errors
@@ -1682,6 +1730,18 @@ pub trait DomHost {
     /// # Errors
     /// The target cannot receive animation effects.
     fn set_animated_list_image(
+        &mut self,
+        _element: u64,
+        _value: Option<String>,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no animation target".to_owned()))
+    }
+
+    /// Spec: Web Animations 1 §5.4. Sample a display effect without mutating inline style.
+    ///
+    /// # Errors
+    /// The target cannot receive animation effects.
+    fn set_animated_display(
         &mut self,
         _element: u64,
         _value: Option<String>,
@@ -1831,10 +1891,17 @@ pub trait DomHost {
 
     /// Updates pointer coordinates for CSS `:hover` hit-testing.
     ///
+    /// Returns the previous and current unretargeted hover targets so the VM
+    /// can dispatch the corresponding UI events in order.
+    ///
     /// # Errors
     /// Returns a host error if layout fails.
-    fn set_pointer_position(&mut self, _x: f64, _y: f64) -> Result<(), DomHostError> {
-        Ok(())
+    fn set_pointer_position(
+        &mut self,
+        _x: f64,
+        _y: f64,
+    ) -> Result<(Option<u64>, Option<u64>), DomHostError> {
+        Ok((None, None))
     }
 
     /// `CSS.supports(conditionText)` (CSS Conditional Rules 3 §7.1).
@@ -5776,6 +5843,32 @@ probe(function() {
                 "result instanceof Promise && log.join(',') === 'kept8,then9'"
             )?,
             "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn promise_jobs_keep_spec_records_live_across_in_callback_minor_gc() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // A reaction job is popped before its handler runs. Its capability,
+        // thenable resolving functions, and completion still have to survive a
+        // moving nursery safepoint inside the script callback (ECMA-262
+        // §27.2.2.1–2 and SPEC.md §9 precise rooting).
+        eval(
+            &mut realm,
+            "var gcOut = []; var gcBase = Promise.resolve(1); gcBase.then(function(v) { for (var i = 0; i < 1200; i++) { var garbage = { index: i, text: 'x' + i, values: [i, i + 1] }; } return v + 1; }).then(function(v) { gcOut.push('reaction' + v); });",
+        )?;
+        eval(
+            &mut realm,
+            "var gcConstructed = new Promise(function(resolve) { for (var i = 0; i < 1200; i++) { var garbage = { index: i, text: 'c' + i, values: [i, i + 1] }; } resolve(3); }); gcConstructed.then(function(v) { gcOut.push('ctor' + v); });",
+        )?;
+        eval(
+            &mut realm,
+            "Promise.resolve({ then: function(resolve) { for (var i = 0; i < 1200; i++) { var garbage = { index: i, text: 't' + i, values: [i, i + 1] }; } resolve(4); } }).then(function(v) { gcOut.push('thenable' + v); });",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "gcOut.join(',')")?,
+            "reaction2,ctor3,thenable4"
         );
         Ok(())
     }
@@ -10978,12 +11071,12 @@ mod dom_tests {
     }
 
     #[test]
-    fn dom_without_element_child_omits_document_element_and_body() -> Result<(), VmError> {
+    fn dom_without_element_child_reports_null_document_element_and_body() -> Result<(), VmError> {
         let mut realm = realm()?;
         realm.install_dom(Box::new(TestDom::new()))?;
         assert_eval(&mut realm, "typeof document", "object")?;
-        assert_eval(&mut realm, "typeof document.documentElement", "undefined")?;
-        assert_eval(&mut realm, "typeof document.body", "undefined")?;
+        assert_eval(&mut realm, "document.documentElement === null", "true")?;
+        assert_eval(&mut realm, "document.body === null", "true")?;
         Ok(())
     }
 

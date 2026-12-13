@@ -29,9 +29,9 @@
 //     row. An exception that escapes that script marks the row FAIL; later
 //     assertions in the same block do not run because the engine cannot resume a
 //     script after an uncaught exception.
-//   * The `test_driver` shim installs only the hooks the DOM bridge can perform
-//     (`click`); `get_computed_label`, `get_computed_role`, and `send_keys` stay
-//     absent and report UNSUPPORTED. See the `test_driver` section below.
+//   * The `test_driver` shim installs the hooks the DOM bridge can perform
+//     (`click` plus document-tree computed role/label semantics); `send_keys`
+//     stays absent and reports UNSUPPORTED. See the `test_driver` section below.
 //
 // Status vocabulary: PENDING, PASS, FAIL, ERROR, UNSUPPORTED. The Rust side
 // re-classifies FAIL rows whose `error_name`/message name a missing bridge global
@@ -465,25 +465,39 @@
       settle(entry, "ERROR", "promise_test() requires a function", "TypeError");
       return;
     }
-    var promise;
-    try {
-      promise = call(func, entry);
-    } catch (error) {
-      fail(entry, error);
-      return;
+    // Spec: testharness.js promise-test queue. Promise tests run one at a
+    // time, in registration order; a test's cleanup is therefore observable
+    // before the next test body inserts its own elements and style sheets.
+    if (!state.promiseTests) {
+      state.promiseTests = Promise.resolve();
     }
-    if (!promise || typeof promise.then !== "function") {
-      settle(entry, "ERROR", "promise_test body must return a thenable", "TypeError");
-      return;
-    }
-    Promise.resolve(promise).then(
-      function () {
-        settle(entry, "PASS", "", "");
-      },
-      function (error) {
-        fail(entry, error);
-      }
-    );
+    state.promiseTests = state.promiseTests.then(function () {
+      return new Promise(function (resolve) {
+        var promise;
+        try {
+          promise = call(func, entry);
+        } catch (error) {
+          fail(entry, error);
+          resolve();
+          return;
+        }
+        if (!promise || typeof promise.then !== "function") {
+          settle(entry, "ERROR", "promise_test body must return a thenable", "TypeError");
+          resolve();
+          return;
+        }
+        Promise.resolve(promise).then(
+          function () {
+            settle(entry, "PASS", "", "");
+            resolve();
+          },
+          function (error) {
+            fail(entry, error);
+            resolve();
+          }
+        );
+      });
+    });
   }
 
   // Spec: `testharness.js` `async_test`. The body runs immediately with the test
@@ -1228,9 +1242,15 @@
   //     event, not a user click: listeners, bubbling, and `preventDefault()` are
   //     real, `isTrusted` is false, and no default action runs.
   //
+  // Installed accessibility hooks implement the document-tree semantics needed
+  // by HTML-AAM and AccName directly in the vendor driver: `display` affects
+  // boxes, not DOM semantics. The role computation covers the concrete ARIA and
+  // HTML/SVG roles exposed by this bridge; the label computation implements
+  // `aria-labelledby`, `aria-label`, native `<label for>` association, SVG
+  // `<title>`, embedded-content fallback, and name-from-contents. It is not a
+  // platform accessibility tree, but it is real semantics over the live DOM.
+  //
   // Absent hooks, each because the bridge has no such surface:
-  //   * `get_computed_label`/`get_computed_role` — accessibility tree (AccName
-  //     1.2, HTML-AAM); the bridge exposes no accessibility projection.
   //   * `send_keys` — focused key input: `KeyboardEvent`, focus, caret, and
   //     selection editing.
   //
@@ -1258,6 +1278,402 @@
     }
   }
 
+  // --- accessibility role/name computation ---------------------------------
+  //
+  // Spec: WAI-ARIA 1.3 §5.4 (roles), HTML-AAM §3 (HTML element role mappings),
+  // SVG-AAM §3 (`g` as group), and AccName 1.2 §4.3. The computation deliberately
+  // uses the DOM tree rather than generated boxes: CSS Display 3 §2.5 states that
+  // `display: contents` does not alter document semantics.
+
+  var aeAriaRoles = {
+    alert: 1, alertdialog: 1, application: 1, article: 1, banner: 1,
+    blockquote: 1, button: 1, caption: 1, cell: 1, checkbox: 1, code: 1,
+    columnheader: 1, combobox: 1, complementary: 1, contentinfo: 1,
+    definition: 1, deletion: 1, dialog: 1, directory: 1, document: 1,
+    emphasis: 1, feed: 1, figure: 1, form: 1, generic: 1, grid: 1,
+    gridcell: 1, group: 1, heading: 1, img: 1, insertion: 1, link: 1,
+    list: 1, listbox: 1, listitem: 1, log: 1, main: 1, marquee: 1,
+    math: 1, menu: 1, menubar: 1, menuitem: 1, menuitemcheckbox: 1,
+    menuitemradio: 1, meter: 1, navigation: 1, none: 1, note: 1,
+    option: 1, paragraph: 1, presentation: 1, progressbar: 1, radio: 1,
+    radiogroup: 1, region: 1, row: 1, rowgroup: 1, rowheader: 1,
+    scrollbar: 1, search: 1, searchbox: 1, separator: 1, slider: 1,
+    spinbutton: 1, status: 1, strong: 1, subscript: 1, superscript: 1,
+    switch: 1, tab: 1, table: 1, tablist: 1, tabpanel: 1, term: 1,
+    textbox: 1, timer: 1, toolbar: 1, tooltip: 1, tree: 1, treegrid: 1,
+    treeitem: 1
+  };
+
+  function aeAsciiLower(text) {
+    return String(text).toLowerCase();
+  }
+
+  function aeAttribute(element, name) {
+    if (!element || typeof element.getAttribute !== "function") {
+      return null;
+    }
+    return element.getAttribute(name);
+  }
+
+  function aeHasAttribute(element, name) {
+    return !!(
+      element &&
+      typeof element.hasAttribute === "function" &&
+      element.hasAttribute(name)
+    );
+  }
+
+  function aeLocalName(element) {
+    var name = element && element.localName;
+    if (name === undefined || name === null || name === "") {
+      name = element && element.nodeName;
+    }
+    return aeAsciiLower(name || "");
+  }
+
+  function aeParentElement(element) {
+    var parent = element && element.parentElement;
+    if (parent === undefined || parent === null) {
+      parent = element && element.parentNode;
+    }
+    return parent && parent.nodeType === 1 ? parent : null;
+  }
+
+  function aeExplicitRole(element) {
+    var value = aeAttribute(element, "role");
+    if (value === null || value === undefined) {
+      return null;
+    }
+    var tokens = aeAsciiLower(value).split(/[\t\n\f\r ]+/);
+    for (var index = 0; index < tokens.length; index += 1) {
+      if (tokens[index] !== "" && aeAriaRoles[tokens[index]]) {
+        return tokens[index];
+      }
+    }
+    return null;
+  }
+
+  function aeNearestTableRole(element) {
+    var current = aeParentElement(element);
+    while (current) {
+      var role = aeComputedRole(current);
+      if (role === "table" || role === "grid" || role === "treegrid") {
+        return role;
+      }
+      if (aeLocalName(current) === "table") {
+        return "table";
+      }
+      current = aeParentElement(current);
+    }
+    return "table";
+  }
+
+  function aeHtmlInputRole(element) {
+    var type = aeAsciiLower(aeAttribute(element, "type") || "text");
+    if (type === "button" || type === "submit" || type === "reset" || type === "image") {
+      return "button";
+    }
+    if (type === "checkbox") {
+      return "checkbox";
+    }
+    if (type === "radio") {
+      return "radio";
+    }
+    if (type === "range") {
+      return "slider";
+    }
+    if (type === "number") {
+      return "spinbutton";
+    }
+    if (type === "search") {
+      return "searchbox";
+    }
+    return "textbox";
+  }
+
+  function aeImplicitRole(element) {
+    var name = aeLocalName(element);
+    var namespace = element && element.namespaceURI;
+    if (namespace === "http://www.w3.org/2000/svg") {
+      if (name === "g") {
+        return "group";
+      }
+      if (name === "svg") {
+        return "graphics-document";
+      }
+      return "generic";
+    }
+    switch (name) {
+      case "a":
+      case "area":
+        return aeHasAttribute(element, "href") ? "link" : "generic";
+      case "article":
+        return "article";
+      case "aside":
+        return "complementary";
+      case "button":
+        return "button";
+      case "datalist":
+      case "select":
+        return "listbox";
+      case "dd":
+        return "definition";
+      case "dialog":
+        return "dialog";
+      case "dt":
+        return "term";
+      case "fieldset":
+        return "group";
+      case "figure":
+        return "figure";
+      case "footer":
+        return "contentinfo";
+      case "form":
+        return "form";
+      case "h1":
+      case "h2":
+      case "h3":
+      case "h4":
+      case "h5":
+      case "h6":
+        return "heading";
+      case "header":
+        return "banner";
+      case "hr":
+        return "separator";
+      case "img":
+        return "img";
+      case "input":
+        return aeHtmlInputRole(element);
+      case "li":
+        return "listitem";
+      case "main":
+        return "main";
+      case "math":
+        return "math";
+      case "menu":
+      case "ol":
+      case "ul":
+        return "list";
+      case "meter":
+        return "meter";
+      case "nav":
+        return "navigation";
+      case "optgroup":
+        return "group";
+      case "option":
+        return "option";
+      case "output":
+        return "status";
+      case "progress":
+        return "progressbar";
+      case "search":
+        return "search";
+      case "section":
+        return aeAttribute(element, "aria-label") || aeAttribute(element, "aria-labelledby")
+          ? "region"
+          : "generic";
+      case "summary":
+        return "button";
+      case "table":
+        return "table";
+      case "tbody":
+      case "tfoot":
+      case "thead":
+        return "rowgroup";
+      case "td":
+        return aeNearestTableRole(element) === "table" ? "cell" : "gridcell";
+      case "textarea":
+        return "textbox";
+      case "th":
+        return aeAsciiLower(aeAttribute(element, "scope") || "") === "row"
+          ? "rowheader"
+          : "columnheader";
+      case "tr":
+        return "row";
+      default:
+        return "generic";
+    }
+  }
+
+  function aeComputedRole(element) {
+    var explicit = aeExplicitRole(element);
+    if (explicit) {
+      return explicit === "presentation" ? "none" : explicit;
+    }
+    return aeImplicitRole(element);
+  }
+
+  function aeAppendSpace(output, text) {
+    if (text === "") {
+      return output;
+    }
+    if (output !== "" && !/[\t\n\f\r ]$/.test(output) && !/^[\t\n\f\r ]/.test(text)) {
+      return output + " " + text;
+    }
+    return output + text;
+  }
+
+  function aeElementHiddenFromName(element) {
+    if (aeHasAttribute(element, "hidden") || aeAttribute(element, "aria-hidden") === "true") {
+      return true;
+    }
+    if (typeof getComputedStyle === "function") {
+      try {
+        var style = getComputedStyle(element);
+        if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse")) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  // AccName 1.2 §4.3.2 text-from-contents, reduced to the node kinds exposed by
+  // this bridge. `embedded` controls whether hidden subtrees are included: a
+  // directly referenced `aria-labelledby` target may contribute even when it is
+  // hidden or `aria-hidden`, while ordinary descendant content may not.
+  function aeNameFromNode(node, referenced) {
+    if (!node) {
+      return "";
+    }
+    if (node.nodeType === 3) {
+      return node.nodeValue || "";
+    }
+    if (node.nodeType !== 1) {
+      return "";
+    }
+    if (!referenced && aeElementHiddenFromName(node)) {
+      return "";
+    }
+    var name = aeLocalName(node);
+    if (name === "script" || name === "style" || name === "template") {
+      return "";
+    }
+    if (name === "img" || name === "area") {
+      return aeAttribute(node, "alt") || "";
+    }
+    if (name === "input") {
+      var type = aeAsciiLower(aeAttribute(node, "type") || "text");
+      if (type === "button" || type === "submit" || type === "reset") {
+        return aeAttribute(node, "value") || "";
+      }
+    }
+    var output = "";
+    var child = node.firstChild;
+    while (child) {
+      output = aeAppendSpace(output, aeNameFromNode(child, false));
+      child = child.nextSibling;
+    }
+    return output;
+  }
+
+  function aeNormalizeName(text) {
+    return String(text).replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
+  }
+
+  function aeAriaLabelledBy(element) {
+    var refs = aeAttribute(element, "aria-labelledby");
+    if (refs === null || refs === undefined || refs === "") {
+      return null;
+    }
+    var doc = element.ownerDocument || document;
+    var output = "";
+    var ids = refs.split(/[\t\n\f\r ]+/);
+    for (var index = 0; index < ids.length; index += 1) {
+      if (ids[index] === "") {
+        continue;
+      }
+      var source = typeof doc.getElementById === "function" ? doc.getElementById(ids[index]) : null;
+      if (source) {
+        output = aeAppendSpace(output, aeNameFromNode(source, true));
+      }
+    }
+    return aeNormalizeName(output);
+  }
+
+  function aeAssociatedLabelText(element) {
+    var id = aeAttribute(element, "id");
+    var doc = element.ownerDocument || document;
+    if (id && typeof doc.querySelectorAll === "function") {
+      var labels = doc.querySelectorAll("label[for]");
+      for (var index = 0; index < labels.length; index += 1) {
+        if (aeAttribute(labels[index], "for") === id) {
+          var explicit = aeNormalizeName(aeNameFromNode(labels[index], false));
+          if (explicit !== "") {
+            return explicit;
+          }
+        }
+      }
+    }
+    var current = aeParentElement(element);
+    while (current) {
+      if (aeLocalName(current) === "label") {
+        return aeNormalizeName(aeNameFromNode(current, false));
+      }
+      current = aeParentElement(current);
+    }
+    return "";
+  }
+
+  function aeSvgTitleText(element) {
+    var child = element.firstChild;
+    while (child) {
+      if (child.nodeType === 1 && aeLocalName(child) === "title") {
+        // SVG `<title>` is metadata rather than rendered content, so its own
+        // non-rendering presentation must not suppress the accessible name.
+        return aeNormalizeName(aeNameFromNode(child, true));
+      }
+      child = child.nextSibling;
+    }
+    return "";
+  }
+
+  function aeComputedLabel(element) {
+    var labelledby = aeAriaLabelledBy(element);
+    if (labelledby !== null && labelledby !== "") {
+      return labelledby;
+    }
+    var aria = aeAttribute(element, "aria-label");
+    if (aria !== null && aria !== undefined && aeNormalizeName(aria) !== "") {
+      return aeNormalizeName(aria);
+    }
+    var name = aeLocalName(element);
+    if (
+      name === "button" ||
+      name === "input" ||
+      name === "meter" ||
+      name === "output" ||
+      name === "progress" ||
+      name === "select" ||
+      name === "textarea"
+    ) {
+      var associated = aeAssociatedLabelText(element);
+      if (associated !== "") {
+        return associated;
+      }
+    }
+    if (element.namespaceURI === "http://www.w3.org/2000/svg") {
+      var title = aeSvgTitleText(element);
+      if (title !== "") {
+        return title;
+      }
+    }
+    if (name === "img" || name === "area") {
+      return aeNormalizeName(aeAttribute(element, "alt") || "");
+    }
+    var role = aeComputedRole(element);
+    var contentsRoles = {
+      button: 1, cell: 1, checkbox: 1, columnheader: 1, gridcell: 1, heading: 1,
+      link: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, option: 1,
+      radio: 1, row: 1, rowheader: 1, switch: 1, tab: 1, tooltip: 1, treeitem: 1
+    };
+    if (contentsRoles[role] || name === "summary") {
+      return aeNormalizeName(aeNameFromNode(element, false));
+    }
+    return "";
+  }
+
   var test_driver_internal = {
     click: function (element) {
       require_element(element, "click");
@@ -1281,6 +1697,14 @@
       }
       target.dispatchEvent(new Event("click", { bubbles: true, cancelable: true, composed: true }));
       return undefined;
+    },
+    get_computed_label: function (element) {
+      require_element(element, "get_computed_label");
+      return aeComputedLabel(element);
+    },
+    get_computed_role: function (element) {
+      require_element(element, "get_computed_role");
+      return aeComputedRole(element);
     },
     action_sequence: function (actions) {
       if (!Array.isArray(actions)) {

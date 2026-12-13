@@ -751,7 +751,7 @@ impl<'gc> Interp<'gc> {
     /// exists and whose state is still undefined (§4.13.5 step *try to upgrade*).
     fn ce_upgrade_connected(&mut self, store: &Store<'gc>) -> Result<(), Fail<'gc>> {
         let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
-        let candidates = self.dom_host_call(|host| host.query_selector_all(document, "*"))?;
+        let candidates = self.dom_host_call(|host| host.shadow_including_elements(document))?;
         for handle in candidates {
             self.ce_try_upgrade(store, handle)?;
         }
@@ -1180,7 +1180,7 @@ impl<'gc> Interp<'gc> {
         }
         let mut candidates = match self.dom_host_call(|host| host.node_type(handle))? {
             NODE_TYPE_ELEMENT | NODE_TYPE_DOCUMENT | 11 => {
-                self.dom_host_call(|host| host.query_selector_all(handle, "*"))?
+                self.dom_host_call(|host| host.shadow_including_elements(handle))?
             }
             _ => Vec::new(),
         };

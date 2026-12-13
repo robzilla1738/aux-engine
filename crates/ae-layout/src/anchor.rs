@@ -715,6 +715,8 @@ mod tests {
             name: "",
             style,
             node: None,
+            first_line: None,
+            marker: None,
             children,
         }
     }

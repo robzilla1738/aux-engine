@@ -2,7 +2,9 @@
 //! elements have been flattened and before layout measures table tracks.
 //! The source DOM and its style map remain unchanged.
 
-use super::{ComputedStyle, OwnedElement, OwnedNode, PropertyValue, anonymous_style};
+use super::{
+    ComputedStyle, OwnedElement, OwnedNode, PropertyValue, anonymous_style, is_run_in_display,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -151,7 +153,14 @@ fn flush(parent: &mut OwnedElement, role: Role, run: &mut Vec<OwnedNode>) {
     let display = match role {
         Role::Table | Role::Group => "table-row",
         Role::Row => "table-cell",
-        _ if matches!(parent.style.get("display"), Some(PropertyValue::Keyword(d)) if d == "inline") => {
+        _ if match parent.style.get("display") {
+            None => true,
+            Some(PropertyValue::Keyword(display)) => {
+                display == "inline" || is_run_in_display(&parent.style)
+            }
+            Some(_) => false,
+        } =>
+        {
             "inline-table"
         }
         _ => "table",
@@ -171,6 +180,9 @@ fn flush(parent: &mut OwnedElement, role: Role, run: &mut Vec<OwnedNode>) {
         name: String::new(),
         style: anonymous_style(&parent.style, display),
         node: parent.node,
+        first_line: None,
+        marker: None,
+        ran_in: false,
         children: std::mem::take(run),
     };
     normalize(&mut wrapper);

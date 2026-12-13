@@ -206,6 +206,39 @@ impl RuntimeDomHost {
         ))
     }
 
+    /// Creates the realm host around an already parsed XML document.
+    ///
+    /// Unlike [`Self::new`], this constructor does not insert an HTML skeleton:
+    /// the parsed document is the primary document exactly as supplied. Keeping
+    /// construction here preserves the host/shared-table invariant that document
+    /// zero and its metadata describe the same tree.
+    ///
+    /// # Errors
+    /// Returns [`DomError`] when the shared document table cannot be created.
+    pub fn new_with_xml_document(
+        document: Document,
+        content_type: &str,
+    ) -> Result<(Self, DocumentRef), DomError> {
+        let document = Rc::new(RefCell::new(document));
+        let shared = Rc::new(RefCell::new(SharedDocuments {
+            documents: vec![Rc::clone(&document)],
+            meta: vec![DocumentMeta::xml(content_type)],
+            nested: std::collections::HashMap::new(),
+            cssom_sheet_overrides: std::collections::HashMap::new(),
+            adopted_sheets: std::collections::HashMap::new(),
+        }));
+        Ok((
+            Self {
+                view: Rc::new(OfflineView),
+                shared,
+                focused: None,
+                selection_backwards: false,
+                observers: Vec::new(),
+            },
+            document,
+        ))
+    }
+
     pub(crate) fn shared_documents(&self) -> SharedDocumentsRef {
         Rc::clone(&self.shared)
     }
@@ -596,7 +629,8 @@ fn element_child(document: &Document, parent: NodeSlot) -> Result<Option<NodeSlo
 /// Whether `slot` is a focusable area (WHATWG HTML §6.6.2).
 ///
 /// This tier has no layout, so "being rendered" and "not inert" reduce to
-/// connectivity: an element can take focus only while it is in the document. The
+/// shadow-including connectivity: an element can take focus only while it is in
+/// the document, including inside an open or closed shadow tree. The
 /// remaining clauses are the click-focusable element set, any element carrying a
 /// `tabindex` attribute, and the disabled/`input type=hidden` exclusions. A stale
 /// slot is not focusable; focus is a no-op rather than an error.
@@ -604,7 +638,7 @@ fn is_focusable(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
     let Ok(node_type) = document.node_type(slot) else {
         return Ok(false);
     };
-    if node_type != 1 || !document.contains(document.root(), slot)? {
+    if node_type != 1 || !document.is_connected(slot)? {
         return Ok(false);
     }
     if document.element_namespace(slot)? != Namespace::Html
@@ -780,8 +814,19 @@ impl DomHost for RuntimeDomHost {
 
     fn create_element_xml_in(&mut self, document: u64, name: &str) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, |target| target.create_element_xml(name))
-            .map(|slot| pack_in(index, slot))
+        let xhtml = self
+            .meta_at(index)
+            .is_ok_and(|meta| meta.content_type == "application/xhtml+xml");
+        self.with_at(index, |target| {
+            if xhtml {
+                // WHATWG DOM §4.5. An `application/xhtml+xml` document is XML
+                // for casing, but `createElement` still uses the HTML namespace.
+                target.create_element_ns_uri(Some(HTML_NAMESPACE_URI), name)
+            } else {
+                target.create_element_xml(name)
+            }
+        })
+        .map(|slot| pack_in(index, slot))
     }
 
     fn create_element_ns(
@@ -1047,6 +1092,36 @@ impl DomHost for RuntimeDomHost {
             selectors::query_selector_all(document, scope, selector).map_err(selector_host_error)
         })
         .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
+    }
+
+    fn shadow_including_elements(&mut self, scope: u64) -> Result<Vec<u64>, DomHostError> {
+        let (index, scope) = unpack(scope);
+        self.read_host_at(index, |document| {
+            let mut ordered = Vec::new();
+            let mut stack = vec![scope];
+            while let Some(node) = stack.pop() {
+                if document.node_type(node).map_err(dom_host_error)? == 1 {
+                    ordered.push(pack_in(index, node));
+                }
+                let mut children = Vec::new();
+                let mut child = document.first_child(node).map_err(dom_host_error)?;
+                while let Some(current) = child {
+                    children.push(current);
+                    child = document.next_sibling(current).map_err(dom_host_error)?;
+                }
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+                if document.node_type(node).map_err(dom_host_error)? == 1
+                    && let Some(shadow) = document
+                        .shadow_root_for_rendering(node)
+                        .map_err(dom_host_error)?
+                {
+                    stack.push(shadow);
+                }
+            }
+            Ok(ordered)
+        })
     }
 
     fn matches_selector(&mut self, element: u64, selector: &str) -> Result<bool, DomHostError> {
@@ -1409,7 +1484,7 @@ impl DomHost for RuntimeDomHost {
         // §6.6.4, focus fixup), so a slot that no longer names a connected node
         // is a cleared focus rather than a stale `activeElement`.
         let connected = self.read(|document| {
-            Ok(document.node_type(slot).is_ok() && document.contains(document.root(), slot)?)
+            Ok(document.node_type(slot).is_ok() && document.is_connected(slot)?)
         })?;
         if connected {
             return Ok(Some(pack(slot)));
@@ -2232,6 +2307,34 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn elements_from_point(
+        &mut self,
+        document: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<Vec<u64>, DomHostError> {
+        let (index, _) = unpack(document);
+        if index != 0 {
+            return Ok(Vec::new());
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |document| {
+            let slots = hit_test::elements_from_point(
+                self.view.as_ref(),
+                document,
+                &overrides,
+                &adopted,
+                x,
+                y,
+            )?;
+            Ok(slots.into_iter().map(|slot| pack_in(index, slot)).collect())
+        })
+    }
+
+    fn viewport_size(&mut self) -> (f64, f64) {
+        self.view.viewport()
+    }
+
     fn computed_list_image(&mut self, element: u64) -> Result<String, DomHostError> {
         let (index, slot) = unpack(element);
         if index != 0 {
@@ -2256,6 +2359,15 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(element);
         self.with_at(index, |doc| doc.set_animated_list_image(slot, value))
+    }
+
+    fn set_animated_display(
+        &mut self,
+        element: u64,
+        value: Option<String>,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.with_at(index, |doc| doc.set_animated_display(slot, value))
     }
 
     fn computed_display(&mut self, element: u64) -> Result<String, DomHostError> {
@@ -2490,7 +2602,11 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
-    fn set_pointer_position(&mut self, x: f64, y: f64) -> Result<(), DomHostError> {
+    fn set_pointer_position(
+        &mut self,
+        x: f64,
+        y: f64,
+    ) -> Result<(Option<u64>, Option<u64>), DomHostError> {
         let (overrides, adopted) = self.cssom_state_for_doc(0)?;
         let hit = self.read_host_at(0, |doc| {
             hit_test::unretargeted_element_from_point(
@@ -2503,8 +2619,10 @@ impl DomHost for RuntimeDomHost {
             )
         })?;
         self.with_at(0, |doc| {
+            let previous = doc.hovered_element().map(|slot| pack_in(0, slot));
+            let current = hit.map(|slot| pack_in(0, slot));
             doc.set_hovered_element(hit);
-            Ok(())
+            Ok((previous, current))
         })
     }
 
@@ -2628,7 +2746,14 @@ fn body_of(document: &Document) -> Result<Option<NodeSlot>, DomError> {
     };
     let mut child = document.first_child(html)?;
     while let Some(node) = child {
-        if document.node_type(node)? == 1 && document.node_name(node)? == "BODY" {
+        // WHATWG HTML §4.3.1. The body element is an HTML-namespace `body`
+        // (or frameset) child of the root `html` element. XML node names keep
+        // their lowercase source spelling, so this cannot compare `nodeName`
+        // with the uppercase form used by HTML documents.
+        if document.node_type(node)? == 1
+            && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE_URI)
+            && matches!(document.element_local_name(node)?, "body" | "frameset")
+        {
             return Ok(Some(node));
         }
         child = document.next_sibling(node)?;

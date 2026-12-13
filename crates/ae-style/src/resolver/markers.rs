@@ -185,6 +185,7 @@ impl MarkerScope {
         style: &mut ComputedStyle,
         winners: &[CascadedProperty],
         inner: &[&Self],
+        outer: &[Option<&Self>],
     ) {
         if style.get("animation").is_none() && style.get("animation-name").is_none() {
             return;
@@ -203,7 +204,7 @@ impl MarkerScope {
                 _ => {}
             }
         }
-        let scope = self.at_depth(inner, name_depth.unwrap_or(shorthand_depth));
+        let scope = self.at_depth(inner, outer, name_depth.unwrap_or(shorthand_depth));
         if !important_props.contains("list-style-type")
             && let Some((name, value)) =
                 marker_animation::sample(style, |key| scope.animation(key).map(|(_, frame)| frame))
@@ -255,10 +256,27 @@ impl MarkerScope {
         }
     }
 
-    pub(super) fn at_depth<'a>(&'a self, inner: &[&'a Self], depth: usize) -> &'a Self {
+    pub(super) fn at_depth<'a>(
+        &'a self,
+        inner: &[&'a Self],
+        outer: &[Option<&'a Self>],
+        depth: isize,
+    ) -> &'a Self {
+        if depth == 0 {
+            return self;
+        }
+        if depth.is_positive() {
+            return usize::try_from(depth)
+                .ok()
+                .and_then(|depth| depth.checked_sub(1))
+                .and_then(|index| inner.get(index).copied())
+                .unwrap_or(self);
+        }
         depth
-            .checked_sub(1)
-            .and_then(|index| inner.get(index).copied())
+            .checked_abs()
+            .and_then(|depth| usize::try_from(depth).ok())
+            .and_then(|depth| depth.checked_sub(1))
+            .and_then(|index| outer.get(index).copied().flatten())
             .unwrap_or(self)
     }
 }

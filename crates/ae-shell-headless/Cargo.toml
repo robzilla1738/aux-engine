@@ -22,6 +22,7 @@ ae-render-tree = { workspace = true }
 ae-runtime = { workspace = true }
 ae-style = { workspace = true }
 ae-text = { workspace = true }
+ae-xml = { workspace = true }
 
 [dev-dependencies]
 ae-codec = { workspace = true }

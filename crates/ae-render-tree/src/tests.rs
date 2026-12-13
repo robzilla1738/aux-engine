@@ -38,6 +38,73 @@ fn append_text(
     document.append_child(parent, node)
 }
 
+fn open_shadow() -> ShadowOptions {
+    ShadowOptions {
+        mode: ShadowRootMode::Open,
+        delegates_focus: false,
+        slot_assignment: SlotAssignmentMode::Named,
+        clonable: false,
+        serializable: false,
+    }
+}
+
+#[test]
+fn shadow_part_rules_cross_outward_and_win_normal_cascade_context() -> TestResult {
+    use ae_css::color::Rgba;
+    use ae_style::PropertyValue;
+
+    let mut document = Document::new()?;
+    let root = document.root();
+    let host = append(&mut document, root, "x-c")?;
+    let shadow = document.attach_shadow(host, open_shadow())?;
+    let part = append(&mut document, shadow, "span")?;
+    document.set_attribute(part, "part", "partp")?;
+
+    let document_sheets = [Stylesheet::parse("x-c::part(partp) { color: green }")];
+    let shadow_sheets =
+        std::collections::HashMap::from([(host, vec![Stylesheet::parse("span { color: red }")])]);
+    let media = MediaEnvironment::default();
+    let styles = RenderTree::build_scoped(&document, &document_sheets, &shadow_sheets, &media)?;
+    assert_eq!(
+        styles.style(part).and_then(|style| style.get("color")),
+        Some(&PropertyValue::Color(Rgba::from_u8(0, 128, 0, 255)))
+    );
+    Ok(())
+}
+
+#[test]
+fn forwarded_shadow_part_reaches_document_with_intersection_names() -> TestResult {
+    use ae_css::color::Rgba;
+    use ae_style::PropertyValue;
+
+    let mut document = Document::new()?;
+    let root = document.root();
+    let outer = append(&mut document, root, "x-outer")?;
+    let outer_shadow = document.attach_shadow(outer, open_shadow())?;
+    let inner = append(&mut document, outer_shadow, "x-inner")?;
+    document.set_attribute(inner, "exportparts", "label: forwarded, active")?;
+    let inner_shadow = document.attach_shadow(inner, open_shadow())?;
+    let part = append(&mut document, inner_shadow, "span")?;
+    document.set_attribute(part, "part", "label active")?;
+
+    let document_sheets = [
+        Stylesheet::parse("x-outer::part(forwarded active) { color: green }"),
+        Stylesheet::parse("x-outer::part(forwarded missing) { color: blue }"),
+    ];
+    let media = MediaEnvironment::default();
+    let styles = RenderTree::build_scoped(
+        &document,
+        &document_sheets,
+        &std::collections::HashMap::new(),
+        &media,
+    )?;
+    assert_eq!(
+        styles.style(part).and_then(|style| style.get("color")),
+        Some(&PropertyValue::Color(Rgba::from_u8(0, 128, 0, 255)))
+    );
+    Ok(())
+}
+
 #[test]
 fn style_query_computes_opaque_body_color_before_paint() -> TestResult {
     use ae_css::color::Rgba;

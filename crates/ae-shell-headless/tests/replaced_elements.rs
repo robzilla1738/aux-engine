@@ -137,6 +137,7 @@ fn nested_iframe_and_object_preserve_child_dom_across_display_change() -> TestRe
     for markup in [
         "<iframe id='f' src='child.html' style='width:20px;height:20px;border:none'></iframe>",
         "<object id='f' data='child.html' style='width:20px;height:20px'></object>",
+        "<iframe id='f' srcdoc=\"<!doctype html><body style='margin:0'><div id='sq' style='width:20px;height:20px;background:red'></div>\" style='width:20px;height:20px;border:none'></iframe>",
     ] {
         let html = format!(
             "<!doctype html><body style='margin:0'>{markup}<script>\

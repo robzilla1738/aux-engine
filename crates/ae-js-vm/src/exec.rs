@@ -372,9 +372,10 @@ impl Realm {
     /// translation; `host` owns the tree and interprets every handle. When no
     /// host is installed the global does not exist.
     ///
-    /// `documentElement` and `body` are defined only when the host reports
-    /// them, so a host without an element child exposes neither rather than a
-    /// stub. The wrapper cache is rooted on the heap, so a handle keeps the
+    /// `documentElement` and `body` are prototype accessors even when the
+    /// current tree has no element child; the getter answers `null` in that
+    /// state and continues to track later parser or script mutations. The
+    /// wrapper cache is rooted on the heap, so a handle keeps the
     /// same JavaScript object for the life of the realm.
     ///
     /// This lane has no `innerHTML` or layout. Selector queries are host services.
@@ -401,15 +402,8 @@ impl Realm {
         }
         let mut host = host;
         let document_handle = host.handle_of_document();
-        let document_element = host
-            .document_element()
-            .map_err(|error| VmError::Host(format!("DOM host: {error}")))?;
-        let body = host
-            .body()
-            .map_err(|error| VmError::Host(format!("DOM host: {error}")))?;
         let installed = self.heap.mutate(|mut scope| {
-            native::install_dom(&mut scope, document_handle, document_element, body)
-                .map_err(host_gc)
+            native::install_dom(&mut scope, document_handle).map_err(host_gc)
         })?;
         self.heap
             .register_named_root(native::DOM_DOCUMENT_ROOT, &installed.document)
@@ -2063,6 +2057,7 @@ mod mutation_observer;
 pub(crate) mod perf_api;
 mod promise;
 mod safepoint;
+pub(crate) use safepoint::NativeRoot;
 mod selection;
 mod shadow;
 mod structured_clone;

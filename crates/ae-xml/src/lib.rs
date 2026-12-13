@@ -4,8 +4,12 @@
 //!
 //! Spec: XML 1.0 Fifth Edition, Namespaces in XML 1.0, and XHTML 1.0.
 
+mod xhtml_entities;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
+
+use xhtml_entities::XHTML_ENTITIES;
 
 /// XML fatal well-formedness error with byte position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +330,27 @@ fn markup_span_end(text: &str, pos: usize, open: &str, close: &str) -> Option<us
     )
 }
 
+/// Returns whether the document type names a W3C XHTML DTD whose standard
+/// entity sets a browser XML parser knows without fetching the external DTD.
+///
+/// Spec: XHTML 1.0 §A.2 (Entity Sets); XML 1.0 §4.4.2 permits a non-validating
+/// processor to skip external parameter entities, but web XHTML documents rely
+/// on these standard public identifiers rather than network access to w3.org.
+fn is_xhtml_doctype(name: &str, public_id: Option<&str>, system_id: Option<&str>) -> bool {
+    if name != "html" {
+        return false;
+    }
+    if public_id.is_some_and(|id| id.starts_with("-//W3C//DTD XHTML ")) {
+        return true;
+    }
+    system_id.is_some_and(|id| {
+        id.starts_with("http://www.w3.org/TR/xhtml")
+            || id.starts_with("https://www.w3.org/TR/xhtml")
+            || id.starts_with("http://www.w3.org/2002/04/xhtml-math-svg/")
+            || id.starts_with("https://www.w3.org/2002/04/xhtml-math-svg/")
+    })
+}
+
 /// Pull XML parser over a UTF-8 string input.
 #[derive(Debug)]
 pub struct XmlParser<'a> {
@@ -602,6 +627,17 @@ impl<'a> XmlParser<'a> {
         Ok(value)
     }
 
+    /// Installs the standard XHTML entity sets as if the external DTD subset
+    /// had been read. Internal-subset declarations keep precedence because the
+    /// catalog is inserted only for names not already declared.
+    fn install_xhtml_entity_catalog(&mut self) {
+        for (name, character) in XHTML_ENTITIES {
+            self.entities
+                .entry((*name).to_owned())
+                .or_insert_with(|| character.to_string());
+        }
+    }
+
     fn xml_decl(&mut self) -> Result<(), XmlError> {
         let declaration = self.starts("<?xml")
             && self.input[self.pos + 5..]
@@ -765,6 +801,9 @@ impl<'a> XmlParser<'a> {
         }
         if !self.consume(">") {
             return Err(self.err("unterminated DOCTYPE"));
+        }
+        if is_xhtml_doctype(&name, public_id.as_deref(), system_id.as_deref()) {
+            self.install_xhtml_entity_catalog();
         }
         let node = OutputNode::Doctype {
             name: name.clone(),

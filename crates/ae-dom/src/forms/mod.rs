@@ -212,6 +212,42 @@ impl Document {
         self.stored_checked(node)
     }
 
+    /// Read-only IDL checkedness of a checkbox or radio without lazily mutating
+    /// the control table. Uninitialized controls use their content-attribute
+    /// snapshot, exactly as [`Self::is_checked`] would initialize them.
+    ///
+    /// Spec: WHATWG HTML §4.10.5.1.3 (checkedness).
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not checkable.
+    pub fn checkedness(&self, node: NodeSlot) -> Result<bool, DomError> {
+        if !matches!(
+            self.control_kind(node)?,
+            ControlKind::Input(InputKind::Checkable { .. })
+        ) {
+            return Err(DomError::TypeMismatch);
+        }
+        if let Some(entry) = self.controls.entries.get(&node) {
+            return Ok(entry.flags.contains(ControlFlags::CHECKED));
+        }
+        Ok(self.attribute(node, "checked")?.is_some())
+    }
+
+    /// Read-only own disabled flag without lazily mutating the control table.
+    /// Fieldset and optgroup disabling are ancestor rules and are not included.
+    ///
+    /// Spec: WHATWG HTML §4.10.18.2–4.10.18.5.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a control.
+    pub fn disabledness(&self, node: NodeSlot) -> Result<bool, DomError> {
+        self.control_kind(node)?;
+        if let Some(entry) = self.controls.entries.get(&node) {
+            return Ok(entry.flags.contains(ControlFlags::DISABLED));
+        }
+        Ok(self.attribute(node, "disabled")?.is_some())
+    }
+
     /// Sets the control's own disabled flag. Fieldset disabling is separate.
     ///
     /// # Errors

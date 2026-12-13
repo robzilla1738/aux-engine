@@ -153,8 +153,13 @@ pub trait Element: Clone + PartialEq {
         false
     }
 
-    /// Spec: CSS Cascade 5 §6.1. Sampled Web Animations value, if any.
+    /// Spec: CSS Cascade 5 §6.1. Sampled Web Animations marker-image value, if any.
     fn animated_list_image(&self) -> Option<&str> {
+        None
+    }
+
+    /// Spec: CSS Cascade 5 §6.1. Sampled Web Animations display value, if any.
+    fn animated_display(&self) -> Option<&str> {
         None
     }
 

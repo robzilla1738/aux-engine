@@ -37,7 +37,7 @@
 //! the runtime never writes to a standard stream.
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
 use ae_dom::Document;
@@ -94,6 +94,13 @@ pub struct WindowProxy {
     shared_dom: Option<dom::SharedDocumentsRef>,
     /// Capture buffer behind this window's `console` output.
     console: ConsoleBuffer,
+    /// Classic script elements already prepared or executed for the installed
+    /// document. Parser-driven execution marks an element before source is
+    /// evaluated, so the later post-parse walk cannot execute it a second time.
+    ///
+    /// Spec: WHATWG HTML §4.12.1, the script element's "already started" and
+    /// preparation-time semantics.
+    classic_scripts_prepared: HashSet<ae_base::NodeSlot>,
     /// The virtual rendering clock in milliseconds since the time origin.
     ///
     /// Spec: WHATWG HTML, "Animation frames". The host owns the clock, so a
@@ -226,6 +233,7 @@ impl WindowProxy {
             dom: None,
             shared_dom: None,
             console,
+            classic_scripts_prepared: HashSet::new(),
             animation_clock_ms: 0.0,
         };
         // Every window captures its own console output; nothing is printed.
@@ -366,7 +374,35 @@ impl WindowProxy {
         &mut self,
         view: Rc<dyn dom::DocumentView>,
     ) -> Result<(), RuntimeError> {
-        let (mut host, document) = dom::RuntimeDomHost::new()?;
+        let (host, document) = dom::RuntimeDomHost::new()?;
+        self.install_dom_host(host, document, view)
+    }
+
+    /// Installs an already parsed XML document as this window's primary document.
+    ///
+    /// XML parsing is deliberately completed before realm installation: a parse
+    /// failure never leaves a partially mutated document behind. `content_type`
+    /// is the response type exposed to DOM APIs and controls the HTML/XML document
+    /// distinction together with the XML parse itself.
+    ///
+    /// # Errors
+    /// See [`Self::install_dom`].
+    pub fn install_xml_document_with_view(
+        &mut self,
+        document: Document,
+        content_type: &str,
+        view: Rc<dyn dom::DocumentView>,
+    ) -> Result<(), RuntimeError> {
+        let (host, document) = dom::RuntimeDomHost::new_with_xml_document(document, content_type)?;
+        self.install_dom_host(host, document, view)
+    }
+
+    fn install_dom_host(
+        &mut self,
+        mut host: dom::RuntimeDomHost,
+        document: dom::DocumentRef,
+        view: Rc<dyn dom::DocumentView>,
+    ) -> Result<(), RuntimeError> {
         host.view = view;
         let shared = host.shared_documents();
         self.realm
@@ -374,6 +410,7 @@ impl WindowProxy {
             .map_err(RuntimeError::Realm)?;
         self.dom = Some(document);
         self.shared_dom = Some(shared);
+        self.classic_scripts_prepared.clear();
         Ok(())
     }
 
@@ -401,6 +438,7 @@ impl WindowProxy {
         {
             table.clear_primary_nested();
         }
+        self.classic_scripts_prepared.clear();
         Ok(())
     }
 

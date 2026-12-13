@@ -20,14 +20,17 @@
 //!
 //! # Pair discovery
 //!
-//! The `--tests` directory is scanned without recursion for `.html` documents
-//! whose stem does not end in `-ref`. A document is a reftest when it declares
+//! The `--tests` directory is scanned recursively for `.html`, `.xht`,
+//! `.xhtml`, and `.xml` documents whose stem does not end in `-ref`. A document
+//! is a reftest when it declares
 //! `<link rel="match" href="...">`; the href is resolved against the document's
 //! directory (or against `--corpus-root` for a `/`-leading href), and query
 //! strings and fragments are stripped as the WPT server does. A document with
-//! no `rel=match` link is still selected when a sibling `<stem>-ref.html`
+//! no `rel=match` link is still selected when a sibling `<stem>-ref` document
 //! exists. A declared reference that is external, missing, or outside the
 //! corpus root is recorded as a `skip` with the reason, never silently dropped.
+//! `rel=mismatch` links are discovered and reported as explicit skips rather
+//! than misinterpreted as positive sibling comparisons.
 //!
 //! # Comparison policy
 //!
@@ -40,9 +43,10 @@
 //!   at all (any channel delta greater than zero). A test passes only when both
 //!   limits hold and the two canvases are the same size.
 //! * A test or reference `<meta name="fuzzy" content="maxDifference=0-1;totalPixels=0-N">`
-//!   raises that pair's limits to the high end of each range. Absent metadata
-//!   leaves the command-line limits, which default to exact. A size mismatch
-//!   still fails.
+//!   raises that pair's limits to the high end of each range. Bare positional
+//!   values (`0-1;0-N`) are equivalent, and a nonzero lower bound requires a
+//!   real difference as upstream WPT specifies. Absent metadata leaves the
+//!   command-line limits, which default to exact. A size mismatch still fails.
 //!
 //! Pixels outside a shorter canvas are compared against transparent black, and a
 //! size mismatch fails even when those pixels happen to agree.
@@ -406,29 +410,41 @@ impl Discovery {
 }
 
 fn discover_pairs(tests: &Path, corpus_root: &Path) -> Result<Discovery, String> {
-    let entries =
-        fs::read_dir(tests).map_err(|error| format!("read {}: {error}", tests.display()))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("read {}: {error}", tests.display()))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if is_test_document(name) {
-            names.push(name.to_owned());
+    let mut documents = Vec::new();
+    let mut pending = vec![tests.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory)
+            .map_err(|error| format!("read {}: {error}", directory.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read {}: {error}", directory.display()))?;
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_test_document)
+            {
+                documents.push(path);
+            }
         }
     }
-    names.sort();
+    documents.sort_by_key(|path| display_relative(path, tests));
 
     let mut discovery = Discovery::default();
-    for name in names {
-        let test = tests.join(&name);
+    for test in documents {
+        let name = display_relative(&test, tests);
         let html = read_text(&test)?;
         let references = match_references(&html);
+        if has_mismatch_reference(&html) {
+            discovery.skipped.push(SkipCase {
+                name,
+                reason: "rel=mismatch comparisons are not yet supported".to_owned(),
+            });
+            continue;
+        }
+        let test_dir = test.parent().unwrap_or(tests);
         match references.len() {
             0 => {
                 let sibling = sibling_reference(&test);
@@ -445,7 +461,7 @@ fn discover_pairs(tests: &Path, corpus_root: &Path) -> Result<Discovery, String>
                     name,
                     reason: "rel=match link has no href attribute".to_owned(),
                 }),
-                Some(href) => match resolve_reference(corpus_root, tests, href) {
+                Some(href) => match resolve_reference(corpus_root, test_dir, href) {
                     Ok(reference) if reference.is_file() => {
                         discovery.pairs.push(Pair {
                             name,
@@ -472,13 +488,16 @@ fn discover_pairs(tests: &Path, corpus_root: &Path) -> Result<Discovery, String>
     Ok(discovery)
 }
 
-/// A test document is an `.html` file whose stem is not a `-ref` reference.
+/// A test document is an HTML or XML document whose stem is not a `-ref` reference.
 fn is_test_document(name: &str) -> bool {
     let path = Path::new(name);
     let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
         return false;
     };
-    if !extension.eq_ignore_ascii_case("html") {
+    if !matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "html" | "xht" | "xhtml" | "xml"
+    ) {
         return false;
     }
     let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
@@ -487,12 +506,37 @@ fn is_test_document(name: &str) -> bool {
     !name.starts_with('.') && !stem.to_ascii_lowercase().ends_with("-ref")
 }
 
+/// Returns the conventional sibling reference for `test`.
+///
+/// The same extension wins first. HTML is the interoperable fallback because
+/// older XHTML reftests often use an HTML reference; the remaining XML
+/// extensions keep the search deterministic without consulting directory order.
 fn sibling_reference(test: &Path) -> PathBuf {
     let stem = test
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    test.with_file_name(format!("{stem}-ref.html"))
+    let test_extension = test
+        .extension()
+        .and_then(|value| value.to_str())
+        .map_or_else(|| "html".to_owned(), str::to_ascii_lowercase);
+    let mut extensions = vec![test_extension.as_str()];
+    for extension in ["html", "xht", "xhtml", "xml"] {
+        if !extensions.contains(&extension) {
+            extensions.push(extension);
+        }
+    }
+    let mut first = None;
+    for extension in extensions {
+        let candidate = test.with_file_name(format!("{stem}-ref.{extension}"));
+        if first.is_none() {
+            first = Some(candidate.clone());
+        }
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    first.unwrap_or_else(|| test.with_file_name(format!("{stem}-ref.html")))
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
@@ -510,6 +554,16 @@ fn match_references(html: &str) -> Vec<Option<String>> {
         }
     }
     references
+}
+
+fn has_mismatch_reference(html: &str) -> bool {
+    link_tags(html).iter().any(|tag| {
+        let attributes = parse_attributes(tag);
+        attributes.get("rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("mismatch"))
+        })
+    })
 }
 
 fn rel_has_match(rel: &str) -> bool {
@@ -784,48 +838,85 @@ fn compare_images(actual: &Image, expected: &Image) -> Comparison {
     comparison
 }
 
-/// High ends of a WPT reftest `meta name="fuzzy"` content string.
+/// Inclusive endpoints of a WPT reftest `meta name="fuzzy"` content string.
 ///
-/// `maxDifference=0-1` and `maxDifference=1` both allow a channel delta of 1.
-/// A missing key does not loosen that limit.
+/// `maxDifference=0-1` and bare `0-1` both mean the channel delta must be
+/// between zero and one inclusive, as upstream WPT defines. A missing key does
+/// not loosen that limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct FuzzyAllowance {
-    max_difference: Option<u8>,
-    total_pixels: Option<u64>,
+    max_difference: Option<(u8, u8)>,
+    total_pixels: Option<(u64, u64)>,
 }
 
 fn parse_fuzzy_content(content: &str) -> FuzzyAllowance {
     let mut allowance = FuzzyAllowance::default();
-    for part in content.split(';') {
-        let Some((key, value)) = part.split_once('=') else {
+    // Reference-keyed values (`other-ref.html:0-1;0-10`) select one comparison
+    // in a multi-reference test. Multi-reference execution is deliberately not
+    // guessed here; treating that key as a global allowance would be worse than
+    // ignoring it until references are modeled explicitly. Valid unprefixed
+    // fuzzy content never contains a colon.
+    if content.contains(':') {
+        return allowance;
+    }
+    let parts: Vec<&str> = content.split(';').collect();
+    if parts.len() != 2 {
+        return allowance;
+    }
+    let mut named: Vec<(&str, (u64, u64))> = Vec::new();
+    let mut positional = Vec::new();
+    for part in parts {
+        let (name, value) = match part.split_once('=') {
+            Some((name, value)) => (Some(name.trim()), value),
+            None => (None, part),
+        };
+        let Some(range) = fuzzy_range(value) else {
+            return FuzzyAllowance::default();
+        };
+        if let Some(name) = name {
+            if !matches!(name, "maxDifference" | "totalPixels")
+                || named.iter().any(|(existing, _)| *existing == name)
+            {
+                return FuzzyAllowance::default();
+            }
+            named.push((name, range));
+        } else {
+            positional.push(range);
+        }
+    }
+    let mut positional = positional.into_iter();
+    for key in ["maxDifference", "totalPixels"] {
+        let range = named
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, range)| *range)
+            .or_else(|| positional.next());
+        let Some((low, high)) = range else {
             continue;
         };
-        let high = fuzzy_range_high(value);
-        match key.trim() {
-            "maxDifference" => {
-                if let Some(high) = high {
-                    allowance.max_difference = Some(u8::try_from(high.min(255)).unwrap_or(255));
-                }
-            }
-            "totalPixels" => allowance.total_pixels = high,
-            _ => {}
+        if key == "maxDifference" {
+            let high = u8::try_from(high.min(255)).unwrap_or(u8::MAX);
+            let low = u8::try_from(low.min(u64::from(high))).unwrap_or(high);
+            allowance.max_difference = Some((low, high));
+        } else {
+            allowance.total_pixels = Some((low, high));
         }
     }
     allowance
 }
 
-fn fuzzy_range_high(value: &str) -> Option<u64> {
+fn fuzzy_range(value: &str) -> Option<(u64, u64)> {
     let value = value.trim();
-    if let Some((low, high)) = value.split_once('-') {
-        let low_ok = low.trim().parse::<u64>().is_ok();
-        let high = high.trim().parse::<u64>().ok()?;
-        if !low_ok {
-            return None;
-        }
-        Some(high)
+    let (low, high) = if let Some((low, high)) = value.split_once('-') {
+        (
+            low.trim().parse::<u64>().ok()?,
+            high.trim().parse::<u64>().ok()?,
+        )
     } else {
-        value.parse().ok()
-    }
+        let value = value.parse::<u64>().ok()?;
+        (value, value)
+    };
+    (low <= high).then_some((low, high))
 }
 
 fn fuzzy_in_html(html: &str) -> FuzzyAllowance {
@@ -839,12 +930,34 @@ fn fuzzy_in_html(html: &str) -> FuzzyAllowance {
             && let Some(content) = attr_raw(tag, "content")
         {
             let parsed = parse_fuzzy_content(content);
-            allowance.max_difference = allowance.max_difference.max(parsed.max_difference);
-            allowance.total_pixels = allowance.total_pixels.max(parsed.total_pixels);
+            allowance.max_difference =
+                merge_fuzzy_channel(allowance.max_difference, parsed.max_difference);
+            allowance.total_pixels =
+                merge_fuzzy_pixels(allowance.total_pixels, parsed.total_pixels);
         }
         rest = &rest[start + 1..];
     }
     allowance
+}
+
+fn merge_fuzzy_channel(left: Option<(u8, u8)>, right: Option<(u8, u8)>) -> Option<(u8, u8)> {
+    match (left, right) {
+        (Some((left_low, left_high)), Some((right_low, right_high))) => {
+            Some((left_low.max(right_low), left_high.max(right_high)))
+        }
+        (Some(range), None) | (None, Some(range)) => Some(range),
+        (None, None) => None,
+    }
+}
+
+fn merge_fuzzy_pixels(left: Option<(u64, u64)>, right: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (left, right) {
+        (Some((left_low, left_high)), Some((right_low, right_high))) => {
+            Some((left_low.max(right_low), left_high.max(right_high)))
+        }
+        (Some(range), None) | (None, Some(range)) => Some(range),
+        (None, None) => None,
+    }
 }
 
 fn find_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
@@ -895,25 +1008,67 @@ fn unquote(value: &str) -> &str {
     }
 }
 
+#[cfg(test)]
 fn effective_limits(
     channel_threshold: u8,
     pixel_budget: u64,
     test_html: &str,
     reference_html: &str,
 ) -> (u8, u64) {
+    let window = effective_window(channel_threshold, pixel_budget, test_html, reference_html);
+    (window.threshold, window.pixel_budget)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DifferenceWindow {
+    min_threshold: u8,
+    threshold: u8,
+    min_pixel_budget: u64,
+    pixel_budget: u64,
+}
+
+fn effective_window(
+    channel_threshold: u8,
+    pixel_budget: u64,
+    test_html: &str,
+    reference_html: &str,
+) -> DifferenceWindow {
     let test = fuzzy_in_html(test_html);
     let reference = fuzzy_in_html(reference_html);
     let threshold = channel_threshold
-        .max(test.max_difference.unwrap_or(0))
-        .max(reference.max_difference.unwrap_or(0));
-    let budget = pixel_budget
-        .max(test.total_pixels.unwrap_or(0))
-        .max(reference.total_pixels.unwrap_or(0));
-    (threshold, budget)
+        .max(test.max_difference.map_or(0, |(_, high)| high))
+        .max(reference.max_difference.map_or(0, |(_, high)| high));
+    let min_threshold = test
+        .max_difference
+        .map_or(0, |(low, _)| low)
+        .max(reference.max_difference.map_or(0, |(low, _)| low));
+    let pixel_budget = pixel_budget
+        .max(test.total_pixels.map_or(0, |(_, high)| high))
+        .max(reference.total_pixels.map_or(0, |(_, high)| high));
+    let min_pixel_budget = test
+        .total_pixels
+        .map_or(0, |(low, _)| low)
+        .max(reference.total_pixels.map_or(0, |(low, _)| low));
+    DifferenceWindow {
+        min_threshold,
+        threshold,
+        min_pixel_budget,
+        pixel_budget,
+    }
 }
 
 impl Comparison {
+    #[cfg(test)]
     fn verdict(self, threshold: u8, budget: u64) -> (Status, String) {
+        self.verdict_within(DifferenceWindow {
+            min_threshold: 0,
+            threshold,
+            min_pixel_budget: 0,
+            pixel_budget: budget,
+        })
+    }
+
+    fn verdict_within(self, window: DifferenceWindow) -> (Status, String) {
         if self.actual_size != self.expected_size {
             return (
                 Status::Fail,
@@ -926,21 +1081,37 @@ impl Comparison {
                 ),
             );
         }
-        if self.max_channel_delta > threshold {
+        if self.max_channel_delta > window.threshold {
             return (
                 Status::Fail,
                 format!(
                     "channel delta {} exceeds threshold {} ({} differing pixels)",
-                    self.max_channel_delta, threshold, self.differing_pixels
+                    self.max_channel_delta, window.threshold, self.differing_pixels
                 ),
             );
         }
-        if self.differing_pixels > budget {
+        if self.differing_pixels > window.pixel_budget {
             return (
                 Status::Fail,
                 format!(
                     "{} differing pixels exceed budget {} (max channel delta {})",
-                    self.differing_pixels, budget, self.max_channel_delta
+                    self.differing_pixels, window.pixel_budget, self.max_channel_delta
+                ),
+            );
+        }
+        let exact = self.max_channel_delta == 0 && self.differing_pixels == 0;
+        let exact_is_allowed = exact && (window.min_threshold == 0 || window.min_pixel_budget == 0);
+        let inside_lower_bounds = self.max_channel_delta >= window.min_threshold
+            && self.differing_pixels >= window.min_pixel_budget;
+        if !exact_is_allowed && !inside_lower_bounds {
+            return (
+                Status::Fail,
+                format!(
+                    "channel delta {} or {} differing pixels is below the fuzzy range minimum {} / {}",
+                    self.max_channel_delta,
+                    self.differing_pixels,
+                    window.min_threshold,
+                    window.min_pixel_budget
                 ),
             );
         }
@@ -957,6 +1128,7 @@ struct Side {
     scripts_executed: usize,
     script_errors: usize,
     unsupported_svg_elements: usize,
+    reftest_wait: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1007,6 +1179,7 @@ fn render_path(path: &Path, html: &str, suite: &SuiteOptions) -> RenderOutcome {
                     scripts_executed: page.diagnostics.scripts_executed,
                     script_errors: page.diagnostics.script_errors,
                     unsupported_svg_elements: page.diagnostics.unsupported_svg_elements,
+                    reftest_wait: page.diagnostics.reftest_wait,
                 },
                 image: Image {
                     width: image.width(),
@@ -1186,12 +1359,14 @@ fn run_suite(options: &SuiteOptions) -> Result<Report, String> {
 fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, String> {
     let test_html = read_text(&pair.test)?;
     let reference_html = read_text(&pair.reference)?;
-    let (threshold, pixel_budget) = effective_limits(
+    let window = effective_window(
         options.channel_threshold,
         options.pixel_budget,
         &test_html,
         &reference_html,
     );
+    let threshold = window.threshold;
+    let pixel_budget = window.pixel_budget;
     let actual = render_path(&pair.test, &test_html, options);
     let expected = render_path(&pair.reference, &reference_html, options);
     let mut artifacts = Vec::new();
@@ -1233,18 +1408,35 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
 
     match (actual, expected) {
         (
-            RenderOutcome::Rendered { image: actual, .. },
             RenderOutcome::Rendered {
-                image: expected, ..
+                image: actual,
+                side: actual_side,
+                ..
+            },
+            RenderOutcome::Rendered {
+                image: expected,
+                side: expected_side,
+                ..
             },
         ) => {
-            let comparison = compare_images(&actual, &expected);
-            let (status, reason) = comparison.verdict(threshold, pixel_budget);
-            case.status = status;
-            case.max_channel_delta = Some(comparison.max_channel_delta);
-            case.differing_pixels = Some(comparison.differing_pixels);
-            if !reason.is_empty() {
-                case.reason = Some(reason);
+            if actual_side.reftest_wait || expected_side.reftest_wait {
+                let side = if actual_side.reftest_wait {
+                    "actual"
+                } else {
+                    "expected"
+                };
+                case.reason = Some(format!(
+                    "{side}: reftest-wait class remained after the deterministic event loop idled"
+                ));
+            } else {
+                let comparison = compare_images(&actual, &expected);
+                let (status, reason) = comparison.verdict_within(window);
+                case.status = status;
+                case.max_channel_delta = Some(comparison.max_channel_delta);
+                case.differing_pixels = Some(comparison.differing_pixels);
+                if !reason.is_empty() {
+                    case.reason = Some(reason);
+                }
             }
         }
         (RenderOutcome::Unsupported(reason), _) => {
@@ -1744,6 +1936,45 @@ mod tests {
     }
 
     #[test]
+    fn positional_fuzzy_ranges_and_lower_bounds_follow_upstream_wpt() {
+        let html = r#"<meta name="fuzzy" content="0-1;0-10">"#;
+        assert_eq!(effective_limits(0, 0, html, ""), (1, 10));
+
+        let required = r#"<meta name="fuzzy" content="maxDifference=1-1;totalPixels=1-1">"#;
+        let window = effective_window(0, 0, required, "");
+        let identical = solid(1, 1, [10, 0, 0, 255]);
+        let (status, reason) = compare_images(&identical, &identical).verdict_within(window);
+        assert_eq!(status, Status::Fail);
+        assert!(reason.contains("below the fuzzy range minimum"));
+
+        let changed = solid(1, 1, [11, 0, 0, 255]);
+        assert_eq!(
+            compare_images(&identical, &changed)
+                .verdict_within(window)
+                .0,
+            Status::Pass
+        );
+    }
+
+    #[test]
+    fn mismatch_links_are_explicit_skips_not_positive_siblings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = TempTree::new("mismatch")?;
+        tree.write(
+            "case.html",
+            r#"<!doctype html><link rel="mismatch" href="case-ref.html"><div></div>"#,
+        )?;
+        tree.write("case-ref.html", "<!doctype html><div></div>")?;
+
+        let discovery = discover_pairs(&tree.root, &tree.root)?;
+        assert_eq!(discovery.pairs.len(), 0);
+        assert_eq!(discovery.skipped.len(), 1);
+        assert_eq!(discovery.skipped[0].name, "case.html");
+        assert!(discovery.skipped[0].reason.contains("rel=mismatch"));
+        Ok(())
+    }
+
+    #[test]
     fn a_delta_over_the_threshold_fails_even_with_a_budget() {
         let actual = solid(1, 1, [0, 0, 250, 255]);
         let expected = solid(1, 1, [0, 0, 0, 255]);
@@ -1792,10 +2023,13 @@ mod tests {
     }
 
     #[test]
-    fn test_documents_exclude_references_and_non_html() {
+    fn test_documents_exclude_references_and_non_documents() {
         assert!(is_test_document("border-radius-012.html"));
+        assert!(is_test_document("border-radius-012.xht"));
+        assert!(is_test_document("border-radius-012.xhtml"));
+        assert!(is_test_document("border-radius-012.xml"));
         assert!(!is_test_document("border-radius-012-ref.html"));
-        assert!(!is_test_document("border-radius-012.xht"));
+        assert!(!is_test_document("border-radius-012-ref.xht"));
         assert!(!is_test_document("notes.txt"));
         assert!(!is_test_document(".hidden.html"));
     }
@@ -1874,6 +2108,50 @@ mod tests {
         assert_eq!(discovery.skipped.len(), 1);
         assert_eq!(discovery.skipped[0].name, "c.html");
         assert!(discovery.skipped[0].reason.contains("missing reference"));
+        Ok(())
+    }
+
+    #[test]
+    fn discovers_nested_xhtml_and_relative_references() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = TempTree::new("recursive")?;
+        fs::create_dir_all(tree.path("nested/refs"))?;
+        tree.write("z.html", "<!doctype html><div></div>")?;
+        tree.write("z-ref.html", "<!doctype html><div></div>")?;
+        tree.write(
+            "nested/a.xht",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="match" href="refs/a-ref.xht" /></head><body /></html>"#,
+        )?;
+        tree.write(
+            "nested/refs/a-ref.xht",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body /></html>"#,
+        )?;
+
+        let discovery = discover_pairs(&tree.root, &tree.root)?;
+        let names: Vec<&str> = discovery
+            .pairs
+            .iter()
+            .map(|pair| pair.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["nested/a.xht", "z.html"]);
+        assert_eq!(
+            discovery.pairs[0].reference,
+            tree.path("nested/refs/a-ref.xht")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn xhtml_sibling_reference_falls_back_to_html() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = TempTree::new("xhtml-sibling")?;
+        tree.write(
+            "case.xht",
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" />"#,
+        )?;
+        tree.write("case-ref.html", "<!doctype html><div></div>")?;
+
+        let discovery = discover_pairs(&tree.root, &tree.root)?;
+        assert_eq!(discovery.pairs.len(), 1);
+        assert_eq!(discovery.pairs[0].reference, tree.path("case-ref.html"));
         Ok(())
     }
 

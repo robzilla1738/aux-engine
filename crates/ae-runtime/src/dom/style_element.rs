@@ -620,6 +620,10 @@ impl Element for StyleElement<'_> {
         self.document.animated_list_image(self.slot)
     }
 
+    fn animated_display(&self) -> Option<&str> {
+        self.document.animated_display(self.slot)
+    }
+
     fn style_attribute(&self) -> Option<String> {
         // Spec: CSS Cascade 5 §6.1 criterion 3 — inline declarations are element-attached
         // cascade participants, and ancestors' custom properties inherit.
@@ -687,6 +691,7 @@ mod tests {
         let context = MatchingContext {
             scope: Some(&projected),
             pseudo: None,
+            pseudo_chain: &[],
             namespaces,
             bloom: None,
             host: None,

@@ -203,9 +203,25 @@ fn push_unique(names: &mut Vec<String>, name: String) {
 }
 
 pub(crate) fn from_raw(decl: &RawDeclaration) -> StyleDecl {
+    let name = canonical_property(&decl.name);
+    let serialized = serialize_component_values(&decl.value).trim().to_owned();
+    let value = if name == "display" {
+        ae_css::canonical_display_value(&decl.value).unwrap_or(serialized)
+    } else if matches!(name.as_str(), "display-visibility" | "reading-flow") {
+        match ae_css::parser::trim_whitespace_slice(&decl.value) {
+            [
+                ae_css::parser::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Ident(
+                    ident,
+                )),
+            ] => ident.to_ascii_lowercase(),
+            _ => serialized,
+        }
+    } else {
+        serialized
+    };
     StyleDecl {
-        name: canonical_property(&decl.name),
-        value: serialize_component_values(&decl.value).trim().to_owned(),
+        name,
+        value,
         important: decl.important,
     }
 }

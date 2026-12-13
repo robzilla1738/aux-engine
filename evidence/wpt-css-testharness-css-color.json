@@ -3,13 +3,532 @@
     ".": {
       "error": 0,
       "fail": 0,
-      "files": 22,
+      "files": 441,
       "pass": 246,
       "subtests": 246,
       "unsupported": 0
     }
   },
   "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "009900-image-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "009900-tagged-image-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "a98rgb-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "a98rgb-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "a98rgb-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "a98rgb-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "a98rgb-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "a98rgb-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "at-color-profile-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-001-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-002-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-hsl-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-rgb-001-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-rgb-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-rgb-002-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-rgb-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-rgb-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "background-color-rgb-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "blacksquare-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "blacktext-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "common/reftest-wait.js",
+          "status": "LOADED",
+          "url": "/common/reftest-wait.js"
+        },
+        {
+          "ordinal": 2,
+          "path": "common/rendering-utils.js",
+          "status": "LOADED",
+          "url": "/common/rendering-utils.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "body-opacity-0-to-1-stacking-context.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "border-color-currentcolor-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "border-color-currentcolor.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "common/rendering-utils.js",
+          "status": "LOADED",
+          "url": "/common/rendering-utils.js"
+        },
+        {
+          "ordinal": 2,
+          "path": "common/reftest-wait.js",
+          "status": "LOADED",
+          "url": "/common/reftest-wait.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "canvas-change-opacity.html",
+      "skipped_external": [],
+      "subtests": []
+    },
     {
       "counts": {
         "ERROR": 0,
@@ -253,6 +772,91 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "clip-opacity-out-of-flow-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "clip-opacity-out-of-flow.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 2,
         "UNSUPPORTED": 0
       },
@@ -285,6 +889,210 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "color-layers-no-blend-mode-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "color-layers-no-blend-mode.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "color-mix-basic-001-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "color-mix-basic-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-001-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-002-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-nested-for-color-property-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-nested-for-color-property.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -360,6 +1168,40 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-visited-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-currentcolor-visited.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 3,
         "UNSUPPORTED": 0
       },
@@ -409,6 +1251,91 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "color-mix-non-srgb-001-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "color-mix-non-srgb-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-percents-01-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-percents-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-mix-percents-02.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -550,6 +1477,74 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-svg-visited-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "color-svg-visited.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "composited-filters-under-opacity-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "composited-filters-under-opacity.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 10,
         "UNSUPPORTED": 0
       },
@@ -627,6 +1622,40 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "contrast-color-001-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "contrast-color-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 1,
         "UNSUPPORTED": 0
       },
@@ -654,6 +1683,1668 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "contrast-color-style-query.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-005-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "currentcolor-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-visited-fallback-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "currentcolor-visited-fallback.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-009.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-010.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-011.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-012.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-013.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-014.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-015.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-016.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-017.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-018.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-019.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-020.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-021.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-022.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-023.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-ButtonBorder-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-ButtonFace-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-Canvas-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-CanvasText-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "deprecated-sameas-GrayText-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-linear-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-linear-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-linear-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-linear-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-linear-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-linear-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "display-p3-linear-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "common/rendering-utils.js",
+          "status": "LOADED",
+          "url": "/common/rendering-utils.js"
+        },
+        {
+          "ordinal": 2,
+          "path": "common/reftest-wait.js",
+          "status": "LOADED",
+          "url": "/common/reftest-wait.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "filters-under-will-change-opacity.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "greensquare-090-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "greensquare-display-p3-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "greensquare-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "greentext-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hex-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hex-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hex-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hex-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hex-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-009-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-009.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-010-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-010.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-011-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-011.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-clamp-negative-saturation-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsl-clamp-negative-saturation.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-clamp-negative-saturation-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hsla-clamp-negative-saturation.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-005-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "hwb-005.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -707,6 +3398,567 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "inline-opacity-float-child.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-005-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-006-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-007-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-l-over-100-1.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-l-over-100-2.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lab-l-over-100-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-005-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-006-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-007-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-009.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-010.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-l-over-100-1.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-l-over-100-2.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "lch-l-over-100-ref.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -776,6 +4028,81 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "light-dark-currentcolor.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "common/reftest-wait.js",
+          "status": "LOADED",
+          "url": "/common/reftest-wait.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "light-dark-image-none-interpolation.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "light-dark-image-none-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "light-dark-image-none.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -983,6 +4310,57 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "light-dark-inheritance.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "mossgreensquare-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "named-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 2,
         "UNSUPPORTED": 0
       },
@@ -1137,6 +4515,1570 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-005-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-006-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-007-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-009.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-l-almost-0-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-l-almost-0.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-l-almost-1-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-l-almost-1.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-l-over-1-1.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-l-over-1-2.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklab-l-over-1-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-005-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-006-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-007-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-009.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-010.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-011.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-l-almost-0-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-l-almost-0.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-l-almost-1-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-l-almost-1.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-l-over-1-1.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-l-over-1-2.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "oklch-l-over-1-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "opacity-overlapping-letters-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "opacity-overlapping-letters.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "out-of-gamut-legacy-rgb-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "out-of-gamut-legacy-rgb.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-009.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-010.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-011.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-012.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "predefined-016.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "prophoto-rgb-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "prophoto-rgb-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "prophoto-rgb-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "prophoto-rgb-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "prophoto-rgb-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "prophoto-rgb-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "prophoto-rgb-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rebeccapurple-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-001-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-002-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-005-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-006-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-007-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-008-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-009-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-009.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-010-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rec2020-gamma-010.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 3,
         "UNSUPPORTED": 0
       },
@@ -1223,6 +6165,244 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-a98rgb-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-displayp3-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-hsl-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-hsl-02.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-hwb-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-lab-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-lch-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-oklab-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-oklch-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-prophoto-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-rec2020-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-rec2020-02.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-rgb-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-rgb-02.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 1,
         "UNSUPPORTED": 0
       },
@@ -1256,6 +6436,448 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-xyzd50-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-currentcolor-xyzd65-01.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-green-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "relative-rec2020-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgb-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-006.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-007.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "rgba-008.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "srgb-linear-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "srgb-linear-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "srgb-linear-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "srgb-linear-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "srgb-linear-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "srgb-linear-004.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -1766,6 +7388,40 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "system-color-hightlights-vs-getSelection-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "system-color-hightlights-vs-getSelection-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 21,
         "UNSUPPORTED": 0
       },
@@ -1893,6 +7549,1519 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t31-color-currentColor-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-basic-0.0-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-basic-1.0-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-clamping-1.0-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-offscreen-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-offscreen-multiple-boxes-1-c-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-offscreen-multiple-boxes-2-c-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-offscreen-with-alpha-c-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t32-opacity-zorder-c-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t41-html4-keywords-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t421-rgb-clip-outside-gamut-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t421-rgb-hex3-expand-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t421-rgb-values-meaning-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-a1.0-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-clamping-a0.0-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-clamping-a1.0-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-clip-outside-device-gamut-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-func-int-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-func-no-mixed-f-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-func-whitespace-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t422-rgba-values-meaning-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t423-transparent-2-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-basic-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-h-rotating-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-parsing-f-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-1-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-1.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-10-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-10.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-11-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-11.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-12-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-12.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-13-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-13.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-14-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-14.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-15-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-15.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-2-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-2.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-3-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-3.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-4-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-4.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-5-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-5.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-6-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-6.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-7-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-7.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-8-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-8.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-9-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t424-hsl-values-b-9.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t425-hsla-h-rotating-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t425-hsla-values-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t43-svg-keywords-a-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t44-currentcolor-background-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "t44-currentcolor-border-b-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "tagged-images-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "tagged-images-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "tagged-images-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "tagged-images-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "untagged-images-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "whitesquare-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "whitetext-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d50-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d50-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d50-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d50-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d50-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d50-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d50-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d65-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d65-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d65-003-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d65-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d65-004-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d65-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "xyz-d65-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "yellowsquare-ref.html",
+      "skipped_external": [],
+      "subtests": []
     }
   ],
   "filter": null,
@@ -1900,12 +9069,12 @@
   "limit": null,
   "missing_apis": [],
   "schema": 1,
-  "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-color",
+  "tests": ".corpora/wpt/css/css-color",
   "totals": {
     "error": 0,
     "fail": 0,
-    "files_executed": 22,
-    "files_selected": 22,
+    "files_executed": 35,
+    "files_selected": 441,
     "files_with_subtests": 22,
     "pass": 246,
     "skipped_by_extension": 60,

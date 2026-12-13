@@ -3,7 +3,7 @@
     ".": {
       "error": 0,
       "fail": 0,
-      "files": 24,
+      "files": 55,
       "pass": 126,
       "subtests": 126,
       "unsupported": 0
@@ -41,6 +41,125 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "conditional-properties-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "conditional-properties.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "conditional-rules-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "conditional-rules.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "contextually-invalid-selectors-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "contextually-invalid-selectors-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "contextually-invalid-selectors-003.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -143,6 +262,166 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "path": "common/gc.js",
+          "status": "LOADED",
+          "url": "/common/gc.js"
+        }
+      ],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "delete-other-rule-crash.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "double-parent-pseudo-in-placeholder-crash.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "has-nesting-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "has-nesting.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "host-nesting-001.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "host-nesting-002.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "host-nesting-003.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "host-nesting-004.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "host-nesting-005.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 2,
         "UNSUPPORTED": 0
       },
@@ -207,6 +486,57 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "implicit-nesting-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "implicit-nesting.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [],
+      "notes": [
+        "no-subtests"
+      ],
+      "path": "implicit-parent-insertion-crash.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -404,6 +734,40 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "nest-containing-forgiving-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "nest-containing-forgiving.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -726,6 +1090,40 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "nesting-basic-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "nesting-basic.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 8,
         "UNSUPPORTED": 0
       },
@@ -867,6 +1265,40 @@
           "status": "PASS"
         }
       ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "nesting-type-selector.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "parent-pseudo-in-placeholder-crash.html",
+      "skipped_external": [],
+      "subtests": []
     },
     {
       "counts": {
@@ -1059,6 +1491,40 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "pseudo-part-crash.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "pseudo-where-crash.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 15,
         "UNSUPPORTED": 0
       },
@@ -1223,6 +1689,74 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "supports-is-consistent-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "supports-is-consistent.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "supports-rule-ref.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 0,
+      "externals": [],
+      "notes": [
+        "no-inline-scripts"
+      ],
+      "path": "supports-rule.html",
+      "skipped_external": [],
+      "subtests": []
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
         "PASS": 2,
         "UNSUPPORTED": 0
       },
@@ -1294,12 +1828,12 @@
   "limit": null,
   "missing_apis": [],
   "schema": 1,
-  "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-nesting",
+  "tests": ".corpora/wpt/css/css-nesting",
   "totals": {
     "error": 0,
     "fail": 0,
-    "files_executed": 24,
-    "files_selected": 24,
+    "files_executed": 31,
+    "files_selected": 55,
     "files_with_subtests": 24,
     "pass": 126,
     "skipped_by_extension": 3,

@@ -73,6 +73,8 @@ fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode
         name: "",
         style,
         node: None,
+        first_line: None,
+        marker: None,
         children,
     }
 }
@@ -82,6 +84,8 @@ fn named<'a>(name: &'a str, style: &'a ComputedStyle, children: Vec<Node<'a>>) -
         name,
         style,
         node: None,
+        first_line: None,
+        marker: None,
         children,
     }
 }
@@ -392,6 +396,83 @@ fn right_float_sits_on_the_line() -> Result<(), String> {
         .ok_or("missing text")?;
     near("text x", text.rect.x, 0.0)?;
     near("text width", text.rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn midline_float_does_not_split_the_inline_formatting_context() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let float_style = styles(&[("float", "right"), ("width", "40px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("CD"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let lines: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .collect();
+    if lines.len() != 1 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    near("line width", lines[0].rect.width, 160.0)?;
+    let mut texts: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .collect();
+    texts.sort_by(|left, right| left.rect.x.total_cmp(&right.rect.x));
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("first text x", texts[0].rect.x, 0.0)?;
+    near("second text x", texts[1].rect.x, 40.0)?;
+    near("shared text y", texts[1].rect.y - texts[0].rect.y, 0.0)?;
+    let float_box = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or("missing float")?;
+    near("float x", float_box.rect.x, 160.0)?;
+    near("float y", float_box.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn text_transform_shapes_the_transformed_text() -> Result<(), String> {
+    let transformed_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("text-transform", "capitalize"),
+    ]);
+    let reference_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let transformed_root = element(&transformed_style, vec![Node::Text("hello world")]);
+    let reference_root = element(&reference_style, vec![Node::Text("Hello World")]);
+    let fonts = fonts()?;
+    let space = ConstraintSpace::horizontal(400.0);
+    let transformed = layout(&transformed_root, &fonts, &space).map_err(|err| err.to_string())?;
+    let reference = layout(&reference_root, &fonts, &space).map_err(|err| err.to_string())?;
+    let mut transformed_all = Vec::new();
+    let mut reference_all = Vec::new();
+    collect(&transformed.fragment_tree.root, &mut transformed_all);
+    collect(&reference.fragment_tree.root, &mut reference_all);
+    let transformed_text = transformed_all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .ok_or("missing transformed text")?;
+    let reference_text = reference_all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .ok_or("missing reference text")?;
+    if transformed_text.glyphs != reference_text.glyphs {
+        return Err("transformed and reference glyphs differ".into());
+    }
     Ok(())
 }
 
@@ -1983,6 +2064,79 @@ fn nested_absolute_uses_inner_containing_block() -> Result<(), String> {
 }
 
 #[test]
+fn nested_inline_absolute_uses_the_in_flow_inline_position() -> Result<(), String> {
+    let root_style = styles(&[
+        ("position", "relative"),
+        ("display", "block"),
+        ("padding-left", "20px"),
+        ("height", "100px"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("width", "30px"),
+        ("height", "20px"),
+    ]);
+    let inline_style = styles(&[]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(inline)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 20.0)?;
+    // Two 16px monospaced glyphs precede the inline-level absolute box.
+    near("abs x", abs.rect.x, 52.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn doubly_nested_inline_absolute_uses_the_in_flow_inline_position() -> Result<(), String> {
+    let root_style = styles(&[
+        ("position", "relative"),
+        ("display", "block"),
+        ("padding-left", "20px"),
+        ("height", "100px"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("visibility", "visible"),
+        ("top", "0px"),
+        ("width", "30px"),
+        ("height", "20px"),
+    ]);
+    let hidden_inline_style = styles(&[("visibility", "hidden")]);
+    let plain_inline_style = styles(&[]);
+    let abs = element(&abs_style, Vec::new());
+    let hidden = element(&hidden_inline_style, vec![Node::Element(abs)]);
+    let trailing = element(&hidden_inline_style, vec![Node::Text("cd")]);
+    let outer = element(
+        &plain_inline_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(hidden),
+            Node::Element(trailing),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(outer)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 20.0)?;
+    near("abs x", abs.rect.x, 52.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
 fn absolute_does_not_take_a_float_slot() -> Result<(), String> {
     let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
     let abs_style = styles(&[
@@ -3085,6 +3239,8 @@ fn float_inside_an_opacity_inline_keeps_that_ancestor() -> Result<(), String> {
         name: "span",
         style: &span_style,
         node: Some(span_slot),
+        first_line: None,
+        marker: None,
         children: vec![Node::Element(floated)],
     };
     let green = element(&box_style, vec![Node::Element(span)]);
@@ -11340,6 +11496,67 @@ fn empty_bfc_keeps_its_own_margins_apart() -> Result<(), String> {
         near("b y", b.rect.y, 51.0)?;
         near("root height", root_fragment.rect.height, 72.0)?;
     }
+    Ok(())
+}
+
+#[test]
+fn a_float_inside_a_clearing_block_does_not_clear_that_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "30px"),
+        ("height", "20px"),
+    ]);
+    let clear_style = styles(&[("display", "block"), ("clear", "left")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(
+            &clear_style,
+            vec![
+                Node::Element(element(&float_style, Vec::new())),
+                Node::Text("after"),
+            ],
+        ))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let cleared = block_at(root_fragment, 0)?;
+    near("cleared y", cleared.rect.y, 0.0)?;
+    let float = float_box(root_fragment)?;
+    near("float y", float.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn clearance_repositions_line_probing_below_the_float() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let clear_style = styles(&[("display", "block"), ("clear", "left")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&clear_style, vec![Node::Text("after")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let cleared = block_at(root_fragment, 0)?;
+    near("cleared y", cleared.rect.y, 20.0)?;
+    let line = cleared
+        .children
+        .iter()
+        .find(|child| matches!(child.kind, FragmentKind::Line))
+        .ok_or_else(|| "missing line".to_owned())?;
+    near("line x", line.rect.x, 0.0)?;
     Ok(())
 }
 

@@ -128,6 +128,8 @@ pub(crate) fn layout_text(layout: &TextLayout<'_>) -> Result<Fragment, LayoutErr
         content_width,
         content_x: 0.0,
         content_y: 0.0,
+        first_line: None,
+        first_line_origin: None,
     };
     let mut exclusions = ExclusionSpace::new();
     let laid = inline::layout_lines(std::slice::from_ref(&item), &lines, &mut exclusions, None)?;

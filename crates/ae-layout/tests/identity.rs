@@ -53,6 +53,8 @@ fn owned<'a>(
         name,
         style,
         node,
+        first_line: None,
+        marker: None,
         children,
     }
 }

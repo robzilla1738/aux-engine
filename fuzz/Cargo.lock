@@ -307,6 +307,7 @@ dependencies = [
  "ae-style",
  "ae-text",
  "ae-url",
+ "ae-xml",
 ]
 
 [[package]]
@@ -367,6 +368,8 @@ name = "ae-text"
 version = "0.1.0"
 dependencies = [
  "harfrust",
+ "icu_casemap",
+ "icu_locale_core",
  "icu_properties",
  "icu_segmenter",
  "skrifa",

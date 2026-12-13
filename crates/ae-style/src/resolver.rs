@@ -10,7 +10,7 @@
 
 mod markers;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_css::conditional::{ContainerCondition, SupportsCondition};
@@ -18,7 +18,7 @@ use ae_css::media::MediaEnvironment;
 use ae_css::parser::{ComponentValue, RawDeclaration, parse_declaration_list};
 use ae_css::stylesheet::{CompiledStyleRule, LayerSegment, RuleCondition, ScopeSpec, Stylesheet};
 use ae_css::tokenizer::Token;
-use ae_css::{PseudoElement, SimpleSelector};
+use ae_css::{PseudoClass, PseudoElement, SimpleSelector};
 
 use crate::bloom::StyleBloom;
 use crate::cascade::{
@@ -32,7 +32,8 @@ use crate::computed::{
 use crate::container::ResolvedContainers;
 use crate::element::Element;
 use crate::matcher::{
-    MatchingContext, RuleIndex, matches_complex, matches_selector_list, matches_slotted,
+    MatchingContext, RuleIndex, matches_complex, matches_part, matches_selector_list,
+    matches_slotted,
 };
 use crate::properties::validate_declaration_value;
 use crate::rule_tree::{RuleStep, RuleTree};
@@ -226,6 +227,11 @@ struct ShareKey {
     parent_id: usize,
     /// Hash of the per-step specificity and proximity profile in path order.
     proximity_hash: u64,
+    /// FNV hash of the sampled Web Animations values; 0 when neither is present.
+    ///
+    /// The samples are cascade inputs (CSS Cascade 5 §6.1): two elements that
+    /// differ only in their current animation effect must never share a style.
+    samples_hash: u64,
 }
 
 /// One confirmed sharing-cache record. Hashes only select the bucket.
@@ -235,6 +241,10 @@ struct SharedStyle {
     inline: String,
     /// Specificity and proximity bytes, in rule-path order.
     profile: Vec<u8>,
+    /// Sampled Web Animations marker image at computation time.
+    sample_image: Option<String>,
+    /// Sampled Web Animations display at computation time.
+    sample_display: Option<String>,
     /// Computed style shared by elements with this key.
     style: Arc<ComputedStyle>,
     /// Pins the parent style whose address is `parent_id`.
@@ -275,6 +285,13 @@ pub struct StyleResolver {
     property_registry: HashMap<String, RegisteredProperty>,
     /// Bitmask of tree/typographic pseudo-elements present in registered sheets.
     pseudo_flags: u8,
+    /// CSSOM-visible pseudo-elements present in registered sheets, keyed by their
+    /// canonical pseudo-element spelling. These pseudos do not generate ordinary
+    /// element boxes, but `getComputedStyle` still exposes their cascaded style.
+    pseudo_keys: HashSet<String>,
+    /// Tree-abiding pseudo-element chains present in registered sheets, keyed by
+    /// canonical concatenated spelling.
+    pseudo_chains: HashSet<String>,
 }
 
 const PSEUDO_FIRST_LINE: u8 = 1 << 0;
@@ -292,6 +309,36 @@ pub struct SlotStyle<'a, E> {
     pub host: E,
     /// Stylesheets and layer order for that tree.
     pub resolver: &'a StyleResolver,
+}
+
+/// A shadow-part exposure through which an outer tree's rules may reach this element.
+///
+/// Spec: CSS Shadow 1 §5.2–§5.4. `originating_host` is the host named by the
+/// `::part()` selector prefix; `boundary_host` is the host of the tree that owns
+/// those rules (`None` at document scope), used only to bound selector matching.
+#[derive(Debug)]
+pub struct PartStyle<'a, E> {
+    /// Originating shadow host for the `::part()` pseudo-element.
+    pub originating_host: E,
+    /// Host of the stylesheet's own tree, when that tree is a shadow tree.
+    pub boundary_host: Option<E>,
+    /// Names exposed through `originating_host`, after forwarding.
+    pub names: &'a [String],
+    /// Stylesheets and layer order for the outer tree.
+    pub resolver: &'a StyleResolver,
+    /// Positive outward encapsulation distance from the element's own tree.
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CascadeBoundary<'a, E> {
+    Own,
+    Slotted(&'a E),
+    Part {
+        element: &'a E,
+        names: &'a [String],
+        requires_host_selector: bool,
+    },
 }
 
 /// Computed style and the generated styles of one element in a tree-scope pass.
@@ -313,6 +360,13 @@ pub struct ElementStyles {
     pub after_cssom: Option<Arc<ComputedStyle>>,
     /// The content pseudo of a disclosure or form control.
     pub content_box: Option<Arc<ComputedStyle>>,
+    /// `::details-content::before` style of a disclosure element.
+    pub content_before: Option<Arc<ComputedStyle>>,
+    /// `::details-content::after` style of a disclosure element.
+    pub content_after: Option<Arc<ComputedStyle>>,
+    /// Cascaded styles of non-generating pseudo-elements, keyed by canonical
+    /// pseudo-element spelling (`::selection`, `::highlight(name)`, ...).
+    pub other_pseudos: HashMap<String, Arc<ComputedStyle>>,
 }
 
 const FIRST_LINE: PseudoElement = PseudoElement::FirstLine;
@@ -400,6 +454,14 @@ impl StyleResolver {
         {
             pseudo_flags |= PSEUDO_AFTER;
         }
+        let pseudo_keys = indices
+            .iter()
+            .flat_map(|entry| sheet_pseudo_keys(&entry.sheet))
+            .collect();
+        let pseudo_chains = indices
+            .iter()
+            .flat_map(|entry| sheet_pseudo_chains(&entry.sheet))
+            .collect();
         let mut resolver = Self {
             media,
             indices,
@@ -411,6 +473,8 @@ impl StyleResolver {
             invalidation,
             property_registry: HashMap::new(),
             pseudo_flags,
+            pseudo_keys,
+            pseudo_chains,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -446,6 +510,8 @@ impl StyleResolver {
         if sheet_selects_pseudo(&sheet, &PseudoElement::After) {
             self.pseudo_flags |= PSEUDO_AFTER;
         }
+        self.pseudo_keys.extend(sheet_pseudo_keys(&sheet));
+        self.pseudo_chains.extend(sheet_pseudo_chains(&sheet));
         self.indices.push(SheetIndex {
             sheet,
             origin: CascadeOrigin::User,
@@ -585,17 +651,27 @@ impl StyleResolver {
         host: Option<&E>,
         shadow: Option<&Self>,
         assignments: &[SlotStyle<'_, E>],
+        parts: &[PartStyle<'_, E>],
     ) -> ElementStyles {
-        self.resolve_with_ancestors(element, parent, host, shadow, assignments, &|candidate| {
-            parent
-                .filter(|_| element.query_container_parent().as_ref() == Some(candidate))
-                .cloned()
-        })
+        self.resolve_with_ancestors(
+            element,
+            parent,
+            host,
+            shadow,
+            assignments,
+            parts,
+            &|candidate| {
+                parent
+                    .filter(|_| element.query_container_parent().as_ref() == Some(candidate))
+                    .cloned()
+            },
+        )
     }
 
     /// Spec: CSS Conditional Rules 5 §5.4. The lookup returns snapshots for
     /// already-resolved flat-tree ancestors, including named outer containers.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_with_ancestors<E: Element>(
         &mut self,
         element: &E,
@@ -603,6 +679,7 @@ impl StyleResolver {
         host: Option<&E>,
         shadow: Option<&Self>,
         assignments: &[SlotStyle<'_, E>],
+        parts: &[PartStyle<'_, E>],
         lookup: &dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
     ) -> ElementStyles {
         let style = self.resolve_at(
@@ -612,13 +689,20 @@ impl StyleResolver {
             host,
             shadow,
             assignments,
+            parts,
         );
         let pseudo_parent = AncestorStyles {
             parent: Some(&style),
             lookup,
         };
         let first_line = ((self.pseudo_flags & PSEUDO_FIRST_LINE != 0)
-            || shadow.is_some_and(|tree| tree.pseudo_flags & PSEUDO_FIRST_LINE != 0))
+            || shadow.is_some_and(|tree| tree.pseudo_flags & PSEUDO_FIRST_LINE != 0)
+            || assignments
+                .iter()
+                .any(|slot| slot.resolver.pseudo_flags & PSEUDO_FIRST_LINE != 0)
+            || parts
+                .iter()
+                .any(|part| part.resolver.pseudo_flags & PSEUDO_FIRST_LINE != 0))
         .then(|| {
             self.resolve_at(
                 element,
@@ -626,12 +710,19 @@ impl StyleResolver {
                 &pseudo_parent,
                 host,
                 shadow,
-                &[],
+                assignments,
+                parts,
             )
         })
         .filter(|line| !line.specified.is_empty());
         let first_letter = ((self.pseudo_flags & PSEUDO_FIRST_LETTER != 0)
-            || shadow.is_some_and(|tree| tree.pseudo_flags & PSEUDO_FIRST_LETTER != 0))
+            || shadow.is_some_and(|tree| tree.pseudo_flags & PSEUDO_FIRST_LETTER != 0)
+            || assignments
+                .iter()
+                .any(|slot| slot.resolver.pseudo_flags & PSEUDO_FIRST_LETTER != 0)
+            || parts
+                .iter()
+                .any(|part| part.resolver.pseudo_flags & PSEUDO_FIRST_LETTER != 0))
         .then(|| {
             self.resolve_at(
                 element,
@@ -639,13 +730,15 @@ impl StyleResolver {
                 &pseudo_parent,
                 host,
                 shadow,
-                &[],
+                assignments,
+                parts,
             )
         })
         .filter(|letter| !letter.specified.is_empty());
         let mut inner = shadow
             .into_iter()
-            .chain(assignments.iter().map(|slot| slot.resolver));
+            .chain(assignments.iter().map(|slot| slot.resolver))
+            .chain(parts.iter().map(|part| part.resolver));
         let before = (self.pseudo_flags & PSEUDO_BEFORE != 0)
             || inner
                 .clone()
@@ -660,8 +753,46 @@ impl StyleResolver {
                 host,
                 shadow,
                 assignments,
+                parts,
             )
         });
+        let chain_present = |key: &str| {
+            self.pseudo_chains.contains(key)
+                || shadow.is_some_and(|tree| tree.pseudo_chains.contains(key))
+                || assignments
+                    .iter()
+                    .any(|slot| slot.resolver.pseudo_chains.contains(key))
+                || parts
+                    .iter()
+                    .any(|part| part.resolver.pseudo_chains.contains(key))
+        };
+        let has_before_chain = chain_present("::details-content::before");
+        let has_after_chain = chain_present("::details-content::after");
+        let mut resolve_content_chain = |chain_present: bool,
+                                         final_pseudo: &PseudoElement,
+                                         content_box: Option<&Arc<ComputedStyle>>|
+         -> Option<Arc<ComputedStyle>> {
+            if content_box.is_none() || !chain_present {
+                return None;
+            }
+            let chain = [PseudoElement::DetailsContent, final_pseudo.clone()];
+            let chain_parent = AncestorStyles {
+                parent: content_box,
+                lookup,
+            };
+            Some(self.resolve_at_chain(
+                element,
+                Some(final_pseudo),
+                &chain,
+                &chain_parent,
+                host,
+                shadow,
+                assignments,
+                parts,
+            ))
+        };
+        let content_before = resolve_content_chain(has_before_chain, &BEFORE, content_box.as_ref());
+        let content_after = resolve_content_chain(has_after_chain, &AFTER, content_box.as_ref());
         let mut resolve_pseudo = |pseudo| {
             let computed = self.resolve_at(
                 element,
@@ -670,9 +801,10 @@ impl StyleResolver {
                 host,
                 shadow,
                 assignments,
+                parts,
             );
-            let box_style =
-                crate::computed::generated_string_content(&computed).map(|_| Arc::clone(&computed));
+            let box_style = crate::computed::generated_textual_content_syntax(&computed)
+                .then(|| Arc::clone(&computed));
             (box_style, Some(computed))
         };
         let (before_box, before_cssom) = if before {
@@ -685,6 +817,38 @@ impl StyleResolver {
         } else {
             (None, None)
         };
+        let mut pseudo_keys: HashSet<String> = self.pseudo_keys.clone();
+        if let Some(tree) = shadow {
+            pseudo_keys.extend(tree.pseudo_keys.iter().cloned());
+        }
+        pseudo_keys.extend(
+            assignments
+                .iter()
+                .flat_map(|slot| slot.resolver.pseudo_keys.iter().cloned()),
+        );
+        pseudo_keys.extend(
+            parts
+                .iter()
+                .flat_map(|part| part.resolver.pseudo_keys.iter().cloned()),
+        );
+        let mut other_pseudos = HashMap::new();
+        for key in pseudo_keys {
+            let Some(pseudo) = cssom_pseudo_from_key(&key) else {
+                continue;
+            };
+            let computed = self.resolve_at(
+                element,
+                Some(&pseudo),
+                &pseudo_parent,
+                host,
+                shadow,
+                assignments,
+                parts,
+            );
+            if !computed.specified.is_empty() {
+                other_pseudos.insert(key, computed);
+            }
+        }
         ElementStyles {
             before: before_box,
             after: after_box,
@@ -693,6 +857,9 @@ impl StyleResolver {
             first_line,
             first_letter,
             content_box,
+            content_before,
+            content_after,
+            other_pseudos,
             element: style,
         }
     }
@@ -766,7 +933,7 @@ impl StyleResolver {
             return None;
         }
         let style = self.resolve_inner(element, Some(pseudo), Some(originating));
-        crate::computed::generated_string_content(&style).map(|_| style)
+        crate::computed::generated_textual_content_syntax(&style).then_some(style)
     }
 
     /// FNV-1a hash of a byte string; used for share-key components.
@@ -808,7 +975,7 @@ impl StyleResolver {
                         .map(|(_, style)| Arc::clone(style))
                 },
             };
-            let style = self.resolve_at(&current, None, &styles, None, None, &[]);
+            let style = self.resolve_at(&current, None, &styles, None, None, &[], &[]);
             resolved.push((current, style));
         }
         let styles = AncestorStyles {
@@ -821,9 +988,34 @@ impl StyleResolver {
                     .map(|(_, style)| Arc::clone(style))
             },
         };
-        self.resolve_at(element, pseudo, &styles, None, None, &[])
+        self.resolve_at(element, pseudo, &styles, None, None, &[], &[])
     }
 
+    /// Marker scopes of outward trees indexed by positive part depth minus one.
+    ///
+    /// A single element has one ancestor tree chain, so each depth identifies at
+    /// most one outer resolver. Holes are impossible in a valid forwarding chain
+    /// but remain represented so a corrupt internal snapshot cannot silently
+    /// re-key a different tree's tree-scoped names.
+    fn outward_marker_scopes<'a, E>(
+        parts: &[PartStyle<'a, E>],
+    ) -> Vec<Option<&'a markers::MarkerScope>> {
+        let max_depth = parts.iter().map(|part| part.depth).max().unwrap_or(0);
+        let mut scopes = vec![None; max_depth];
+        for part in parts {
+            if let Some(slot) = part
+                .depth
+                .checked_sub(1)
+                .and_then(|index| scopes.get_mut(index))
+                && slot.is_none()
+            {
+                *slot = Some(part.resolver.markers.as_ref());
+            }
+        }
+        scopes
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_at<E: Element>(
         &mut self,
         element: &E,
@@ -832,11 +1024,63 @@ impl StyleResolver {
         host: Option<&E>,
         shadow: Option<&Self>,
         assignments: &[SlotStyle<'_, E>],
+        parts: &[PartStyle<'_, E>],
     ) -> Arc<ComputedStyle> {
-        let mut style = self.cascade_at(element, pseudo, ancestors, host, shadow, assignments);
+        self.resolve_at_chain(
+            element,
+            pseudo,
+            &[],
+            ancestors,
+            host,
+            shadow,
+            assignments,
+            parts,
+        )
+    }
+
+    /// Resolves a pseudo-element chain whose last member is `pseudo`.
+    ///
+    /// `pseudo_chain` is empty for an unchained pseudo. When non-empty it is the
+    /// full tree-abiding chain (`::details-content::before`), letting selector
+    /// matching distinguish it from the unchained final pseudo while computation
+    /// still treats the last member as the box being computed.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_at_chain<E: Element>(
+        &mut self,
+        element: &E,
+        pseudo: Option<&PseudoElement>,
+        pseudo_chain: &[PseudoElement],
+        ancestors: &AncestorStyles<'_, E>,
+        host: Option<&E>,
+        shadow: Option<&Self>,
+        assignments: &[SlotStyle<'_, E>],
+        parts: &[PartStyle<'_, E>],
+    ) -> Arc<ComputedStyle> {
+        let mut style = self.cascade_at(
+            element,
+            pseudo,
+            pseudo_chain,
+            ancestors,
+            host,
+            shadow,
+            assignments,
+            parts,
+        );
         if pseudo.is_none() {
             markers::list_hints(&mut style, element);
             suppress_unusual_contents(&mut style, element);
+        }
+        // CSS Display Level 4 §4 (`display-visibility`): `none` forces the
+        // element's own computed display to `none`, independent of cascade
+        // priority and before blockification or layout box construction.
+        if matches!(
+            style.get("display-visibility"),
+            Some(crate::computed::PropertyValue::Keyword(value)) if value == "none"
+        ) {
+            Arc::make_mut(&mut style).properties.insert(
+                "display".to_owned(),
+                crate::computed::PropertyValue::Keyword("none".to_owned()),
+            );
         }
         // Spec: MathML Core §2.2 / CSS Display 3 §2.2 — `math` inner display
         // computes to `flow` on pseudo-elements and non-MathML elements.
@@ -876,14 +1120,17 @@ impl StyleResolver {
         style
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cascade_at<E: Element>(
         &mut self,
         element: &E,
         pseudo: Option<&PseudoElement>,
+        pseudo_chain: &[PseudoElement],
         ancestors: &AncestorStyles<'_, E>,
         host: Option<&E>,
         shadow: Option<&Self>,
         assignments: &[SlotStyle<'_, E>],
+        parts: &[PartStyle<'_, E>],
     ) -> Arc<ComputedStyle> {
         let parent = ancestors.parent;
         let parent_style = parent.cloned();
@@ -911,11 +1158,24 @@ impl StyleResolver {
         let sampled = pseudo
             .is_none()
             .then(|| element.animated_list_image())
-            .flatten();
-        if let Some(image) = sampled {
+            .flatten()
+            .map(str::to_owned);
+        if let Some(image) = sampled.as_deref() {
             inline.push(RawDeclaration {
                 name: "list-style-image".to_owned(),
                 value: ae_css::parser::parse_component_values_str(image),
+                important: false,
+            });
+        }
+        let sampled_display = pseudo
+            .is_none()
+            .then(|| element.animated_display())
+            .flatten()
+            .map(str::to_owned);
+        if let Some(display) = sampled_display.as_deref() {
+            inline.push(RawDeclaration {
+                name: "display".to_owned(),
+                value: ae_css::parser::parse_component_values_str(display),
                 important: false,
             });
         }
@@ -925,31 +1185,106 @@ impl StyleResolver {
         let mut inputs: Vec<CascadeInput> = Vec::new();
         let mut steps: Vec<RuleStep> = Vec::new();
         let mut profile_parts: Vec<u8> = Vec::new();
-        // Layer order and namespaces stay local to each tree. Only
-        // author rules can cross to a host or an assigned element.
-        let outer = self
-            .indices
-            .iter()
-            .map(|entry| (&*self, entry, host, element, 0));
-        let inner = assignments
-            .iter()
-            .map(|assigned| (assigned.resolver, &assigned.host, &assigned.slot))
-            .chain(shadow.map(|tree| (tree, element, element)))
-            .enumerate()
-            .flat_map(|(depth, (tree, boundary, subject))| {
-                tree.indices
-                    .iter()
-                    .filter(|entry| entry.origin == CascadeOrigin::Author)
-                    .map(move |entry| (tree, entry, Some(boundary), subject, depth + 1))
-            });
-        for (tree, sheet_entry, matching_host, subject, context_depth) in outer.chain(inner) {
-            let slotted = (subject != element).then_some(element);
+        // Layer order and namespaces stay local to each tree. Only author
+        // rules cross an encapsulation boundary: inward through `::slotted()`,
+        // outward through `::part()`, and into a hosted shadow tree.
+        let mut contexts = Vec::new();
+        for entry in &self.indices {
+            contexts.push((&*self, entry, host, element, CascadeBoundary::Own, 0_isize));
+        }
+        // CSS Shadow 1 §5.4. Inside a shadow tree, `:host::part()` is not an
+        // outward cascade crossing: the declaration's tree context is still the
+        // shadow tree itself. The selector merely round-trips through the host
+        // to name a part exposed by that host, so the tree's own resolver needs
+        // a second matching interpretation at context depth zero.
+        if let Some(originating_host) = host
+            && let Some(exposure) = parts
+                .iter()
+                .find(|part| part.originating_host == *originating_host)
+        {
+            for entry in &self.indices {
+                contexts.push((
+                    &*self,
+                    entry,
+                    host,
+                    originating_host,
+                    CascadeBoundary::Part {
+                        element,
+                        names: exposure.names,
+                        requires_host_selector: true,
+                    },
+                    0_isize,
+                ));
+            }
+        }
+        let mut inner_depth = 0_usize;
+        for assigned in assignments {
+            inner_depth += 1;
+            let depth = isize::try_from(inner_depth).unwrap_or(isize::MAX);
+            for entry in assigned
+                .resolver
+                .indices
+                .iter()
+                .filter(|entry| entry.origin == CascadeOrigin::Author)
+            {
+                contexts.push((
+                    assigned.resolver,
+                    entry,
+                    Some(&assigned.host),
+                    &assigned.slot,
+                    CascadeBoundary::Slotted(element),
+                    depth,
+                ));
+            }
+        }
+        if let Some(tree) = shadow {
+            inner_depth += 1;
+            let depth = isize::try_from(inner_depth).unwrap_or(isize::MAX);
+            for entry in tree
+                .indices
+                .iter()
+                .filter(|entry| entry.origin == CascadeOrigin::Author)
+            {
+                contexts.push((
+                    tree,
+                    entry,
+                    Some(element),
+                    element,
+                    CascadeBoundary::Own,
+                    depth,
+                ));
+            }
+        }
+        for part in parts {
+            let depth = -isize::try_from(part.depth).unwrap_or(isize::MAX);
+            for entry in part
+                .resolver
+                .indices
+                .iter()
+                .filter(|entry| entry.origin == CascadeOrigin::Author)
+            {
+                contexts.push((
+                    part.resolver,
+                    entry,
+                    part.boundary_host.as_ref(),
+                    &part.originating_host,
+                    CascadeBoundary::Part {
+                        element,
+                        names: part.names,
+                        requires_host_selector: false,
+                    },
+                    depth,
+                ));
+            }
+        }
+        for (tree, sheet_entry, matching_host, subject, boundary, context_depth) in contexts {
             let sheet_ord = sheet_entry.sheet_ord;
             let base_ctx: MatchingContext<'_, E> = MatchingContext {
                 scope: None,
                 pseudo,
+                pseudo_chain,
                 namespaces: &sheet_entry.namespaces,
-                bloom: slotted.is_none().then_some(&bloom),
+                bloom: matches!(boundary, CascadeBoundary::Own).then_some(&bloom),
                 host: matching_host,
                 default_namespace: sheet_entry.default_namespace.as_deref(),
             };
@@ -962,7 +1297,8 @@ impl StyleResolver {
                 }
                 // Try every eligible scope root. Specificity wins, then the closest root
                 // whose selector actually matches (CSS Cascade 6 §3.5).
-                let Some((specificity, proximity)) = rule_match(rule, subject, &base_ctx, slotted)
+                let Some((specificity, proximity)) =
+                    rule_match(rule, subject, &base_ctx, &boundary)
                 else {
                     continue;
                 };
@@ -1032,12 +1368,13 @@ impl StyleResolver {
 
         // A second rule tree has its own sheet ordinals. Its
         // matched path cannot be interned in the outer tree's cache.
-        if sampled.is_some() || shadow.is_some() || !assignments.is_empty() {
+        if sampled.is_some() || shadow.is_some() || !assignments.is_empty() || !parts.is_empty() {
             let inner: Vec<_> = assignments
                 .iter()
                 .map(|slot| slot.resolver.markers.as_ref())
                 .chain(shadow.map(|tree| tree.markers.as_ref()))
                 .collect();
+            let outer = Self::outward_marker_scopes(parts);
             return self.compute_style(
                 &inputs,
                 &cascade_declarations(&inputs),
@@ -1045,6 +1382,7 @@ impl StyleResolver {
                 &self.property_registry,
                 pseudo,
                 &inner,
+                &outer,
                 tree_counts.unwrap_or((1, 1)),
             );
         }
@@ -1062,15 +1400,30 @@ impl StyleResolver {
         if let Some(pseudo) = pseudo {
             inline_hash ^= pseudo_share_salt(pseudo);
         }
+        if !pseudo_chain.is_empty() {
+            inline_hash ^= Self::fnv(format!("{pseudo_chain:?}").as_bytes());
+        }
         let parent_id = parent_style
             .as_ref()
             .map_or(0, |arc| Arc::as_ptr(arc) as usize);
         let proximity_hash = Self::fnv(&profile_parts);
+        let samples_hash = match (&sampled, &sampled_display) {
+            (None, None) => 0,
+            (image, display) => Self::fnv(
+                format!(
+                    "{}\0{}",
+                    image.as_deref().unwrap_or(""),
+                    display.as_deref().unwrap_or("")
+                )
+                .as_bytes(),
+            ),
+        };
         let share_key = ShareKey {
             path_id: std::rc::Rc::as_ptr(&path) as usize,
             inline_hash,
             parent_id,
             proximity_hash,
+            samples_hash,
         };
         if let Some(hit) = self.sharing_cache.get(&share_key).and_then(|bucket| {
             bucket
@@ -1078,6 +1431,8 @@ impl StyleResolver {
                 .find(|record| {
                     record.inline == inline_text
                         && record.profile == profile_parts
+                        && record.sample_image == sampled
+                        && record.sample_display == sampled_display
                         && record
                             .parent
                             .as_ref()
@@ -1097,6 +1452,7 @@ impl StyleResolver {
             &self.property_registry,
             pseudo,
             &[],
+            &[],
             tree_counts.unwrap_or((1, 1)),
         );
 
@@ -1106,6 +1462,8 @@ impl StyleResolver {
             .push(SharedStyle {
                 inline: inline_text,
                 profile: profile_parts,
+                sample_image: sampled,
+                sample_display: sampled_display,
                 style: Arc::clone(&style),
                 parent: parent_style,
             });
@@ -1124,6 +1482,7 @@ impl StyleResolver {
         registry: &HashMap<String, RegisteredProperty>,
         pseudo: Option<&PseudoElement>,
         inner: &[&markers::MarkerScope],
+        outer: &[Option<&markers::MarkerScope>],
         tree_counts: (i64, i64),
     ) -> Arc<ComputedStyle> {
         // Pass 1: custom properties. CSS-wide keywords are interpreted at cascaded-value
@@ -1205,7 +1564,7 @@ impl StyleResolver {
                 &winner.input,
                 parent_style,
                 &mut had_invalid_var,
-                (&self.markers, inner),
+                (&self.markers, inner, outer),
                 tree_counts,
             );
         }
@@ -1238,7 +1597,7 @@ impl StyleResolver {
                 }
             }
         }
-        self.markers.animate(&mut style, &cascaded, inner);
+        self.markers.animate(&mut style, &cascaded, inner, outer);
         project_logical_padding(&mut style, &cascaded);
         // CSS Color 5 §7 and CSS Color Adjustment 1 §3.1. Select the
         // image before inheritance by descendants. Honor the user's
@@ -1505,7 +1864,11 @@ impl StyleResolver {
         winner: &CascadeInput,
         parent_style: Option<&Arc<ComputedStyle>>,
         had_invalid_var: &mut bool,
-        scopes: (&markers::MarkerScope, &[&markers::MarkerScope]),
+        scopes: (
+            &markers::MarkerScope,
+            &[&markers::MarkerScope],
+            &[Option<&markers::MarkerScope>],
+        ),
         tree_counts: (i64, i64),
     ) {
         let mut current = winner.clone();
@@ -1636,12 +1999,12 @@ impl StyleResolver {
             if name == "list-style-type" {
                 scopes
                     .0
-                    .at_depth(scopes.1, current.context_depth)
+                    .at_depth(scopes.1, scopes.2, current.context_depth)
                     .bind(style);
             } else if name == "font-family" {
                 scopes
                     .0
-                    .at_depth(scopes.1, current.context_depth)
+                    .at_depth(scopes.1, scopes.2, current.context_depth)
                     .bind_font_family(style);
             }
             Self::note_specified(style, name, false);
@@ -1873,6 +2236,93 @@ fn sheet_selects_pseudo(sheet: &Stylesheet, pseudo: &PseudoElement) -> bool {
     })
 }
 
+/// Canonical key for a pseudo-element whose style is observable through CSSOM
+/// but which does not generate an ordinary element box in this engine.
+fn cssom_pseudo_key(pseudo: &PseudoElement) -> Option<String> {
+    match pseudo {
+        PseudoElement::Selection => Some("::selection".to_owned()),
+        PseudoElement::Marker => Some("::marker".to_owned()),
+        PseudoElement::Backdrop => Some("::backdrop".to_owned()),
+        PseudoElement::TargetText => Some("::target-text".to_owned()),
+        PseudoElement::SearchText => Some("::search-text".to_owned()),
+        PseudoElement::SpellingError => Some("::spelling-error".to_owned()),
+        PseudoElement::GrammarError => Some("::grammar-error".to_owned()),
+        PseudoElement::Highlight(name) => Some(format!("::highlight({name})")),
+        _ => None,
+    }
+}
+
+/// Inverse of [`cssom_pseudo_key`] for the canonical keys this resolver emits.
+fn cssom_pseudo_from_key(key: &str) -> Option<PseudoElement> {
+    match key {
+        "::selection" => Some(PseudoElement::Selection),
+        "::marker" => Some(PseudoElement::Marker),
+        "::backdrop" => Some(PseudoElement::Backdrop),
+        "::target-text" => Some(PseudoElement::TargetText),
+        "::search-text" => Some(PseudoElement::SearchText),
+        "::spelling-error" => Some(PseudoElement::SpellingError),
+        "::grammar-error" => Some(PseudoElement::GrammarError),
+        _ => key
+            .strip_prefix("::highlight(")
+            .and_then(|inner| inner.strip_suffix(')'))
+            .map(|name| PseudoElement::Highlight(name.to_owned())),
+    }
+}
+
+/// Every CSSOM-visible non-generating pseudo-element selected by `sheet`.
+fn sheet_pseudo_keys(sheet: &Stylesheet) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for rule in &sheet.style_rules {
+        for selector in &rule.selectors.selectors {
+            for compound in &selector.compounds {
+                for simple in &compound.simples {
+                    if let SimpleSelector::PseudoElement(pseudo) = simple
+                        && let Some(key) = cssom_pseudo_key(pseudo)
+                    {
+                        keys.insert(key);
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Tree-abiding pseudo chains this engine can generate below a content pseudo.
+///
+/// The selector parser represents a chain as adjacent pseudo-element simple
+/// selectors; cascade resolution needs a compact presence index so it does not
+/// resolve speculative chains for every element.
+fn sheet_pseudo_chains(sheet: &Stylesheet) -> HashSet<String> {
+    let mut chains = HashSet::new();
+    for rule in &sheet.style_rules {
+        for selector in &rule.selectors.selectors {
+            for compound in &selector.compounds {
+                let pseudos: Vec<&PseudoElement> = compound
+                    .simples
+                    .iter()
+                    .filter_map(|simple| match simple {
+                        SimpleSelector::PseudoElement(pseudo) => Some(pseudo),
+                        _ => None,
+                    })
+                    .collect();
+                for pair in pseudos.windows(2) {
+                    if pair[0] == &PseudoElement::DetailsContent
+                        && pair[1] == &PseudoElement::Before
+                    {
+                        chains.insert("::details-content::before".to_owned());
+                    }
+                    if pair[0] == &PseudoElement::DetailsContent && pair[1] == &PseudoElement::After
+                    {
+                        chains.insert("::details-content::after".to_owned());
+                    }
+                }
+            }
+        }
+    }
+    chains
+}
+
 /// The tree-abiding pseudo describing an HTML element's internal content.
 /// Spec: CSS Pseudo-Elements 4 §4, WHATWG HTML §4.10.5 and §4.11.1.
 fn content_pseudo<E: Element>(element: &E) -> Option<PseudoElement> {
@@ -1910,7 +2360,7 @@ fn pseudo_share_salt(pseudo: &PseudoElement) -> u64 {
 /// Cascade metadata shared by every longhand expanded from one declaration.
 struct CascadeSlot<'a> {
     origin: CascadeOrigin,
-    context_depth: usize,
+    context_depth: isize,
     element_attached: bool,
     layer_position: &'a [u32],
     specificity: ae_css::selector::Specificity,
@@ -2472,27 +2922,75 @@ fn rule_match<E: Element>(
     rule: &CompiledStyleRule,
     element: &E,
     ctx: &MatchingContext<'_, E>,
-    slotted: Option<&E>,
+    boundary: &CascadeBoundary<'_, E>,
 ) -> Option<(ae_css::selector::Specificity, Option<u32>)> {
     if rule.scopes.is_empty() {
-        return matching_specificity(rule, element, ctx, slotted)
+        return matching_specificity(rule, element, ctx, boundary)
             .map(|specificity| (specificity, None));
     }
-    best_scope_match(rule, element, ctx, slotted)
+    best_scope_match(rule, element, ctx, boundary)
         .map(|(specificity, proximity)| (specificity, Some(proximity)))
+}
+
+/// Whether the subject compound of `selector` uses both `:host` and `::part()`.
+///
+/// Inside the shadow tree itself, `:host::part()` is the one form that may style
+/// a part through its own host: bare `::part()` in that same tree is instead a
+/// query for parts of descendant shadow hosts (CSS Shadow 1 §5.4).
+fn part_selector_names_host(selector: &ae_css::ComplexSelector) -> bool {
+    let Some(subject) = selector.compounds.last() else {
+        return false;
+    };
+    let has_part = subject.simples.iter().any(|simple| {
+        matches!(
+            simple,
+            SimpleSelector::PseudoElement(PseudoElement::Part(_))
+        )
+    });
+    let has_host = subject.simples.iter().any(simple_contains_host_pseudo);
+    has_part && has_host
+}
+
+/// Whether `simple` is or contains a host pseudo-class. CSS Nesting substitutes
+/// `&` as `:is(<parent>)`, so the author-written nested form `:host { &::part() }`
+/// reaches the matcher as `:is(:host)::part()` rather than literal `:host::part()`.
+fn simple_contains_host_pseudo(simple: &SimpleSelector) -> bool {
+    let SimpleSelector::PseudoClass(pseudo) = simple else {
+        return false;
+    };
+    match pseudo {
+        PseudoClass::Host | PseudoClass::HostSelector(_) | PseudoClass::HostContext(_) => true,
+        PseudoClass::Is(list) | PseudoClass::Not(list) | PseudoClass::Where(list) => {
+            list.selectors.iter().any(|selector| {
+                selector
+                    .compounds
+                    .iter()
+                    .any(|compound| compound.simples.iter().any(simple_contains_host_pseudo))
+            })
+        }
+        _ => false,
+    }
 }
 
 fn matching_specificity<E: Element>(
     rule: &CompiledStyleRule,
     element: &E,
     ctx: &MatchingContext<'_, E>,
-    slotted: Option<&E>,
+    boundary: &CascadeBoundary<'_, E>,
 ) -> Option<ae_css::selector::Specificity> {
     let mut best = None;
     for selector in &rule.selectors.selectors {
-        let matches = match slotted {
-            Some(assigned) => matches_slotted(selector, element, assigned, ctx),
-            None => matches_complex(selector, element, ctx),
+        let matches = match boundary {
+            CascadeBoundary::Own => matches_complex(selector, element, ctx),
+            CascadeBoundary::Slotted(assigned) => matches_slotted(selector, element, assigned, ctx),
+            CascadeBoundary::Part {
+                element: part,
+                names,
+                requires_host_selector,
+            } => {
+                (!requires_host_selector || part_selector_names_host(selector))
+                    && matches_part(selector, element, part, names, ctx)
+            }
         };
         if matches {
             let specificity = selector.specificity();
@@ -2513,7 +3011,7 @@ fn best_scope_match<E: Element>(
     rule: &CompiledStyleRule,
     element: &E,
     ctx: &MatchingContext<'_, E>,
-    slotted: Option<&E>,
+    boundary: &CascadeBoundary<'_, E>,
 ) -> Option<(ae_css::selector::Specificity, u32)> {
     let mut best: Option<(ae_css::selector::Specificity, u32)> = None;
     for roots in scope_root_chains(&rule.scopes, element, element, ctx) {
@@ -2527,7 +3025,7 @@ fn best_scope_match<E: Element>(
             scope: Some(root),
             ..ctx.clone()
         };
-        if let Some(specificity) = matching_specificity(rule, element, &scoped, slotted) {
+        if let Some(specificity) = matching_specificity(rule, element, &scoped, boundary) {
             let wins = best.is_none_or(|(best_spec, best_prox)| {
                 specificity > best_spec || (specificity == best_spec && proximity < best_prox)
             });

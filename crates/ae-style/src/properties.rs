@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use ae_css::color::parse_color_from_values;
 use ae_css::parser::{ComponentValue, trim_whitespace_slice};
 use ae_css::tokenizer::Token;
-use ae_css::values::LengthPercentage;
+use ae_css::values::{CalcExpr, LengthPercentage};
 
 /// How complete the grammar implementation for one property is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +142,20 @@ fn is_number(values: &[ComponentValue]) -> bool {
 fn is_integer(values: &[ComponentValue]) -> bool {
     matches!(
         trim_whitespace_slice(values),
-        [ComponentValue::PreservedToken(Token::Number { value, .. })] if value.fract() == 0.0
+        [ComponentValue::PreservedToken(Token::Number {
+            int_value: Some(_),
+            ..
+        })]
+    )
+}
+
+fn is_resolvable_integer_calc(values: &[ComponentValue]) -> bool {
+    matches!(
+        trim_whitespace_slice(values),
+        [ComponentValue::Function { name, value }]
+            if name.eq_ignore_ascii_case("calc")
+                && CalcExpr::parse_function(name, value)
+                    .is_ok_and(|expr| expr.resolve_number().is_some())
     )
 }
 
@@ -377,7 +390,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             (Keywords(&["auto", "srgb", "linearrgb"]), full)
         }
         "z-index" => (IntegerOrAuto, full),
-        "orphans" | "widows" | "order" => (Integer, full),
+        "orphans" | "widows" | "order" | "reading-order" => (Integer, full),
         "zoom" => (Number, full),
         // Angles / times
         "hue-rotate" => (Angle, full),
@@ -410,7 +423,26 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "overscroll-behavior-x" | "overscroll-behavior-y" => {
             (Keywords(OVERSCROLL_BEHAVIOR_KEYWORDS), full)
         }
+        // Spec: CSS Transitions 2 §3.2 (`normal | allow-discrete`).
+        "transition-behavior" => (Keywords(&["normal", "allow-discrete"]), full),
         "visibility" => (Keywords(&["visible", "hidden", "collapse"]), full),
+        "display-visibility" => (Keywords(&["normal", "none"]), full),
+        "reading-flow" => (
+            Keywords(&[
+                "normal",
+                "flex-visual",
+                "flex-flow",
+                "grid-rows",
+                "grid-columns",
+                "grid-order",
+                "source-order",
+                // CSS Grid Level 3 (tentative) reading-flow values.
+                "grid-lanes-flow",
+                "grid-lanes-track",
+                "grid-lanes-order",
+            ]),
+            full,
+        ),
         "font-style" => (Keywords(&["normal", "italic", "oblique"]), full),
         "font-stretch" => (
             Keywords(&[
@@ -427,6 +459,18 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             full,
         ),
         "font-variant" => (Keywords(&["normal", "small-caps", "none"]), full),
+        "font-variant-caps" => (
+            Keywords(&[
+                "normal",
+                "small-caps",
+                "all-small-caps",
+                "petite-caps",
+                "all-petite-caps",
+                "unicase",
+                "titling-caps",
+            ]),
+            full,
+        ),
         "font-kerning" => (Keywords(&["auto", "normal", "none"]), full),
         "font-synthesis" => (
             Keywords(&["none", "weight", "style", "small-caps"]),
@@ -791,6 +835,23 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
                 || is_single_ident_in(trimmed, &["normal"])
         }
         "display" => validate_display(trimmed),
+        "reading-order" => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
+        "display-visibility" => is_single_ident_in(trimmed, &["normal", "none"]),
+        "reading-flow" => is_single_ident_in(
+            trimmed,
+            &[
+                "normal",
+                "flex-visual",
+                "flex-flow",
+                "grid-rows",
+                "grid-columns",
+                "grid-order",
+                "source-order",
+                "grid-lanes-flow",
+                "grid-lanes-track",
+                "grid-lanes-order",
+            ],
+        ),
         "contain" => validate_contain(trimmed),
         "container-name" => trimmed.iter().all(|token| match token {
             ComponentValue::PreservedToken(Token::Whitespace) => true,
@@ -1097,48 +1158,10 @@ fn validate_structural(name: &str, values: &[ComponentValue]) -> bool {
 }
 
 /// CSS Display Level 3 §2: multi-keyword display values are one outside value
-/// (`block`/`inline`/`run-in`), optionally followed by one inside value
-/// (`flow`/`flow-root`/`table`/`flex`/`grid`/`ruby`), optionally `list-item`. Legacy
-/// single-keyword compounds and `none`/`contents` stand alone.
+/// (`block`/`inline`/`run-in`), one inside value (`flow`/`flow-root`/`table`/
+/// `flex`/`grid`/`grid-lanes`/`ruby`/`math`), and optionally `list-item`.
 fn validate_display(values: &[ComponentValue]) -> bool {
-    let mut idents: Vec<&str> = Vec::new();
-    for value in values {
-        match value {
-            ComponentValue::PreservedToken(Token::Ident(ident)) => idents.push(ident.as_str()),
-            ComponentValue::PreservedToken(Token::Whitespace) => {}
-            _ => return false,
-        }
-    }
-    let lower: Vec<String> = idents.iter().map(|i| i.to_ascii_lowercase()).collect();
-    let refs: Vec<&str> = lower.iter().map(String::as_str).collect();
-    match refs.len() {
-        1 => DISPLAY_KEYWORDS.iter().any(|kw| *kw == refs[0]),
-        2 | 3 => {
-            let mut outside = 0_u8;
-            let mut inside = 0_u8;
-            let mut list_item_inside_ok = true;
-            let mut list_item = 0_u8;
-            for ident in &refs {
-                match *ident {
-                    "block" | "inline" | "run-in" => outside += 1,
-                    "flow" | "flow-root" => inside += 1,
-                    "table" | "flex" | "grid" | "ruby" | "math" => {
-                        inside += 1;
-                        list_item_inside_ok = false;
-                    }
-                    "list-item" => list_item += 1,
-                    _ => return false,
-                }
-            }
-            if list_item == 1 {
-                outside <= 1 && inside <= 1 && list_item_inside_ok
-            } else {
-                list_item == 0 && outside == 1 && inside == 1
-            }
-        }
-        // Zero identifiers or more than three never form a valid display value.
-        _ => false,
-    }
+    ae_css::is_valid_display_value(values)
 }
 
 const PROPERTY_REGISTRY: &[&str] = &[
@@ -1238,6 +1261,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "animation-duration",
     "transition-delay",
     "animation-delay",
+    "transition-behavior",
     "display",
     "position",
     "float",
@@ -1250,6 +1274,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "font-style",
     "font-stretch",
     "font-variant",
+    "font-variant-caps",
     "font-kerning",
     "font-synthesis",
     "text-align",

@@ -45,8 +45,10 @@ pub struct CascadeInput {
     /// Cascade origin.
     pub origin: CascadeOrigin,
     /// Encapsulation order relative to the subject's own tree (zero).
-    /// Reprojecting slots add one level per enclosing rule context.
-    pub context_depth: usize,
+    /// Reprojecting slots and hosted shadow trees add positive inward levels;
+    /// shadow parts use negative outward levels. Normal declarations prefer the
+    /// smaller (more outward) context and important declarations reverse that.
+    pub context_depth: isize,
     /// Whether the declaration is element-attached (style attribute) rather than mapped
     /// through a style rule. Element-attached declarations beat rule-mapped declarations of
     /// the same origin and importance before layers are even consulted (§6.1 criterion 3).
@@ -102,6 +104,10 @@ pub enum DeferredShorthand {
     Background,
     /// `font`, expanded into the font longhands it sets and the ones it resets.
     Font,
+    /// `text-decoration`, expanded into the four text-decoration longhands.
+    TextDecoration,
+    /// `list-style`, expanded into type, position, and image.
+    ListStyle,
 }
 
 /// Longhands written by a supported `background` expansion, in reset order.
@@ -192,6 +198,8 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "place-self" => Some(DeferredShorthand::Pair(["align-self", "justify-self"])),
         "background" => Some(DeferredShorthand::Background),
         "font" => Some(DeferredShorthand::Font),
+        "text-decoration" => Some(DeferredShorthand::TextDecoration),
+        "list-style" => Some(DeferredShorthand::ListStyle),
         _ => None,
     }
 }
@@ -206,6 +214,8 @@ impl DeferredShorthand {
             Self::Border(names) => names.to_vec(),
             Self::Background => BACKGROUND_LONGHANDS.to_vec(),
             Self::Font => FONT_LONGHANDS.to_vec(),
+            Self::TextDecoration => TEXT_DECORATION_LONGHANDS.to_vec(),
+            Self::ListStyle => LIST_STYLE_LONGHANDS.to_vec(),
         }
     }
 }
@@ -497,6 +507,235 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Border(names) => expand_border(declaration, names, out),
         DeferredShorthand::Background => expand_background(declaration, out),
         DeferredShorthand::Font => expand_font(declaration, out),
+        DeferredShorthand::TextDecoration => expand_text_decoration(declaration, out),
+        DeferredShorthand::ListStyle => expand_list_style(declaration, out),
+    }
+}
+
+/// Longhands written by `text-decoration`, in reset order.
+///
+/// Spec: CSS Text Decoration 4 §2.9. Line, style, color, and thickness are
+/// independent `||` components; omitted components reset to their initials.
+const TEXT_DECORATION_LONGHANDS: [&str; 4] = [
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-color",
+    "text-decoration-thickness",
+];
+
+const TEXT_DECORATION_INITIAL: [&str; 4] = ["none", "solid", "currentcolor", "auto"];
+
+/// Longhands written by `list-style`, in reset order.
+///
+/// Spec: CSS Lists 3 §3.9. Type, position, and image are independent `||`
+/// components; omitted components reset to their initial values.
+const LIST_STYLE_LONGHANDS: [&str; 3] =
+    ["list-style-type", "list-style-position", "list-style-image"];
+
+const LIST_STYLE_INITIAL: [&str; 3] = ["disc", "outside", "none"];
+
+/// Whether `values` is one grammatically valid `list-style-type` component.
+///
+/// Counter-style names are idents (predefined names and author-defined names
+/// share this grammar), strings name a fixed marker, and `symbols()` is the
+/// inline counter-style form. `none` is deliberately handled by the shorthand
+/// because it is ambiguous with `list-style-image: none`.
+fn is_list_style_type_value(values: &[ComponentValue]) -> bool {
+    let [value] = ae_css::parser::trim_whitespace_slice(values) else {
+        return false;
+    };
+    match value {
+        ComponentValue::PreservedToken(Token::Ident(ident)) => {
+            !ident.eq_ignore_ascii_case("inside")
+                && !ident.eq_ignore_ascii_case("outside")
+                && !ident.eq_ignore_ascii_case("none")
+                && !crate::properties::is_cascade_wide_keyword(std::slice::from_ref(value))
+        }
+        ComponentValue::PreservedToken(Token::String(_)) => true,
+        ComponentValue::Function { name, .. } => name.eq_ignore_ascii_case("symbols"),
+        _ => false,
+    }
+}
+
+/// Expands `list-style` atomically.
+///
+/// CSS Lists 3 §3.9 makes one bare `none` fill whichever of type and image is
+/// not otherwise specified; when both are absent it suppresses both. Two bare
+/// `none` components are only meaningful when they can fill type and image
+/// separately. Duplicate or unclassified components invalidate the shorthand.
+fn expand_list_style(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in LIST_STYLE_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+
+    let mut list_type: Option<Vec<ComponentValue>> = None;
+    let mut position: Option<Vec<ComponentValue>> = None;
+    let mut image: Option<Vec<ComponentValue>> = None;
+    let mut none_count = 0_usize;
+    for group in whitespace_groups(&declaration.value) {
+        if crate::properties::is_cascade_wide_keyword(group) {
+            return;
+        }
+        if crate::properties::validate_declaration_value("list-style-position", group) {
+            if position.is_some() {
+                return;
+            }
+            position = Some(group.to_vec());
+            continue;
+        }
+        let [single] = ae_css::parser::trim_whitespace_slice(group) else {
+            return;
+        };
+        if matches!(single, ComponentValue::PreservedToken(Token::Ident(ident)) if ident.eq_ignore_ascii_case("none"))
+        {
+            none_count = none_count.saturating_add(1);
+            if none_count > 2 {
+                return;
+            }
+            continue;
+        }
+        if ae_css::property::list_style_image(group, false).is_some() {
+            if image.is_some() {
+                return;
+            }
+            image = Some(group.to_vec());
+            continue;
+        }
+        if is_list_style_type_value(group) {
+            if list_type.is_some() {
+                return;
+            }
+            list_type = Some(group.to_vec());
+            continue;
+        }
+        return;
+    }
+
+    if none_count != 0 {
+        let none_value = parse_component_values_str("none");
+        match (list_type.is_some(), image.is_some(), none_count) {
+            (false, false, 1 | 2) => {
+                list_type = Some(none_value.clone());
+                image = Some(none_value);
+            }
+            (false, true, 1) => list_type = Some(none_value),
+            (true, false, 1) => image = Some(none_value),
+            // Every remaining combination duplicates a slot: two `none`
+            // components beside one explicit component fill the missing slot
+            // and then duplicate it, and a `none` beside both explicit
+            // components duplicates a filled slot. The shorthand is invalid.
+            _ => return,
+        }
+    }
+
+    for (index, name) in LIST_STYLE_LONGHANDS.iter().enumerate() {
+        let value = match index {
+            0 => list_type.clone(),
+            1 => position.clone(),
+            _ => image.clone(),
+        }
+        .unwrap_or_else(|| parse_component_values_str(LIST_STYLE_INITIAL[index]));
+        out.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value,
+            important: declaration.important,
+        });
+    }
+}
+
+/// Expands `text-decoration` atomically.
+///
+/// Every non-line component may occur once and in any order. Line keywords are
+/// the exception: `underline`, `overline`, `line-through`, and `blink` combine,
+/// while `none` is validated by the line longhand as exclusive. A duplicate or
+/// unclassified component invalidates the whole shorthand.
+fn expand_text_decoration(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in TEXT_DECORATION_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+
+    let mut line_groups: Vec<Vec<ComponentValue>> = Vec::new();
+    let mut assigned: [Option<Vec<ComponentValue>>; 3] = [None, None, None];
+    for group in whitespace_groups(&declaration.value) {
+        if crate::properties::is_cascade_wide_keyword(group) {
+            return;
+        }
+        if crate::properties::validate_declaration_value("text-decoration-line", group) {
+            line_groups.push(group.to_vec());
+            continue;
+        }
+        let slot = if crate::properties::validate_declaration_value("text-decoration-style", group)
+        {
+            0
+        } else if crate::properties::validate_declaration_value("text-decoration-color", group) {
+            1
+        } else if crate::properties::validate_declaration_value("text-decoration-thickness", group)
+        {
+            2
+        } else {
+            return;
+        };
+        if assigned[slot].replace(group.to_vec()).is_some() {
+            return;
+        }
+    }
+    if line_groups.is_empty() {
+        line_groups.push(parse_component_values_str(TEXT_DECORATION_INITIAL[0]));
+    }
+    let mut line = Vec::new();
+    for (index, group) in line_groups.iter().enumerate() {
+        if index != 0 {
+            line.push(ComponentValue::PreservedToken(Token::Whitespace));
+        }
+        line.extend(group.iter().cloned());
+    }
+    let mut expanded = Vec::with_capacity(TEXT_DECORATION_LONGHANDS.len());
+    for (index, name) in TEXT_DECORATION_LONGHANDS.iter().enumerate() {
+        let value = match index {
+            0 => line.clone(),
+            1 => assigned[0]
+                .clone()
+                .unwrap_or_else(|| parse_component_values_str(TEXT_DECORATION_INITIAL[1])),
+            2 => assigned[1]
+                .clone()
+                .unwrap_or_else(|| parse_component_values_str(TEXT_DECORATION_INITIAL[2])),
+            _ => assigned[2]
+                .clone()
+                .unwrap_or_else(|| parse_component_values_str(TEXT_DECORATION_INITIAL[3])),
+        };
+        expanded.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value,
+            important: declaration.important,
+        });
+    }
+    if expanded
+        .iter()
+        .all(|decl| crate::properties::validate_declaration_value(&decl.name, &decl.value))
+    {
+        out.extend(expanded);
     }
 }
 
@@ -1133,6 +1372,46 @@ mod tests {
         ] {
             assert_eq!(
                 expand_shorthands(&[decl("border", invalid, false)]).len(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn list_style_expands_atomically_and_resets_omitted_parts() {
+        let square = expand_shorthands(&[decl("list-style", "square", false)]);
+        assert_eq!(square.len(), 3);
+        assert_eq!(square[0].name, "list-style-type");
+        assert_eq!(square[0].value, parse_component_values_str("square"));
+        assert_eq!(square[1].value, parse_component_values_str("outside"));
+        assert_eq!(square[2].value, parse_component_values_str("none"));
+
+        let reordered =
+            expand_shorthands(&[decl("list-style", "inside url(marker.png) square", true)]);
+        assert_eq!(reordered.len(), 3);
+        assert!(reordered.iter().all(|part| part.important));
+        assert_eq!(reordered[0].value, parse_component_values_str("square"));
+        assert_eq!(reordered[1].value, parse_component_values_str("inside"));
+        assert_eq!(
+            reordered[2].value,
+            parse_component_values_str("url(marker.png)")
+        );
+
+        let none = expand_shorthands(&[decl("list-style", "none", false)]);
+        assert_eq!(none[0].value, parse_component_values_str("none"));
+        assert_eq!(none[2].value, parse_component_values_str("none"));
+        let explicit_type = expand_shorthands(&[decl("list-style", "none square", false)]);
+        assert_eq!(explicit_type[0].value, parse_component_values_str("square"));
+        assert_eq!(explicit_type[2].value, parse_component_values_str("none"));
+
+        for invalid in [
+            "inside outside",
+            "square decimal",
+            "inherit square",
+            "none none square",
+        ] {
+            assert_eq!(
+                expand_shorthands(&[decl("list-style", invalid, false)]).len(),
                 0
             );
         }

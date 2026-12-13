@@ -1562,6 +1562,7 @@ fn evaluate_match_row(doc: &Rc<MiniDoc>, row: &MatchRow, report: &mut Report) {
     let ctx = MatchingContext {
         scope: scope_el.as_ref(),
         pseudo: None,
+        pseudo_chain: &[],
         namespaces: &namespaces,
         bloom: None,
         host: None,

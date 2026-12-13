@@ -9,9 +9,9 @@ use std::sync::Arc;
 use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_css::stylesheet::Stylesheet;
-use ae_dom::{Document, DomError, SlotAssignments};
+use ae_dom::{Document, DomError, PartAssignments, SlotAssignments};
 use ae_style::StyleResolver;
-use ae_style::resolver::SlotStyle;
+use ae_style::resolver::{PartStyle, SlotStyle};
 
 use super::element::{DomElement, FactCache};
 use super::{RenderTree, StyleBuilder, StyleMap};
@@ -76,6 +76,7 @@ impl RenderTree {
             options.suppress_visited,
             options.container_boxes,
         );
+        let part_assignments = PartAssignments::collect(document, document.root())?;
         let element = |node| DomElement::new(document, &cache, node);
         let mut builder = StyleBuilder::default();
         let mut scopes = HashMap::from([(None, StyleResolver::new(sheets, media.clone()))]);
@@ -90,6 +91,18 @@ impl RenderTree {
                     slot: element(exposing),
                     host: element(owner),
                     resolver: scopes.get(&Some(owner)).ok_or(DomError::InvalidNode)?,
+                });
+            }
+            let mut parts = Vec::new();
+            for exposure in part_assignments.exposures(node) {
+                parts.push(PartStyle {
+                    originating_host: element(exposure.host),
+                    boundary_host: exposure.tree_host.map(element),
+                    names: exposure.names.as_slice(),
+                    resolver: scopes
+                        .get(&exposure.tree_host)
+                        .ok_or(DomError::InvalidNode)?,
+                    depth: exposure.depth,
                 });
             }
             let inner = document.shadow_root_for_rendering(node)?.map(|_| {
@@ -110,6 +123,7 @@ impl RenderTree {
                 host.map(element).as_ref(),
                 inner.as_ref(),
                 &assignments,
+                &parts,
                 &|ancestor| builder.map.style(ancestor.slot).cloned(),
             );
             scopes.insert(host, outer);

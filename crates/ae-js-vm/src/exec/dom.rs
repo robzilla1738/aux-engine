@@ -2869,6 +2869,26 @@ impl<'gc> Interp<'gc> {
         self.dom_token_list_for(element, 4)
     }
 
+    /// `Element.part` (CSS Shadow Parts §5.1): the live token list over the
+    /// `part` content attribute.
+    pub(crate) fn dom_part(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        self.dom_token_list_for(element, 5)
+    }
+
+    /// `Element.part` assignment: `[PutForwards=value]`, so the assigned string
+    /// replaces the `part` content attribute through `part.value`.
+    pub(crate) fn dom_set_part(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let text = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute(element, "part", &text))?;
+        Ok(Val::undef())
+    }
+
     /// `Element.classList` assignment: `[PutForwards=value]`, so assigning the
     /// string `"a b"` behaves as `element.classList.value = "a b"`.
     pub(crate) fn dom_set_class_list(
@@ -2932,7 +2952,7 @@ impl<'gc> Interp<'gc> {
     /// Token-list content attributes by wrapper discriminant: `class` plus the
     /// `relList`/`sizes`/`sandbox`/`htmlFor` attributes (WHATWG DOM §7.1,
     /// WHATWG HTML §4.6). `htmlFor` reflects the `for` content attribute.
-    const TOKEN_LIST_ATTRS: [&'static str; 5] = ["class", "rel", "sizes", "sandbox", "for"];
+    const TOKEN_LIST_ATTRS: [&'static str; 6] = ["class", "rel", "sizes", "sandbox", "for", "part"];
 
     /// The content attribute of a `DOMTokenList` receiver.
     fn dom_token_list_attr(&mut self, this: Val<'gc>) -> Result<&'static str, Fail<'gc>> {

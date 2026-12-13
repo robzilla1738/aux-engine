@@ -36,6 +36,15 @@ const NODE_TYPE_DOCUMENT: u16 = 9;
 /// HTML namespace URI (WHATWG HTML §2.1.3).
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
+/// HTML elements the `disabled` attribute actually disables (WHATWG HTML §4.10.18.5).
+const DISABLEABLE: [&str; 7] = [
+    "button", "fieldset", "input", "optgroup", "option", "select", "textarea",
+];
+
+/// HTML elements with an open state that is a content attribute (WHATWG HTML §4.12,
+/// Selectors Level 4 §13.2). `select` picker popups are host UI state and stay closed.
+const OPENABLE: [&str; 2] = ["details", "dialog"];
+
 /// One element handle borrowing the document and the build's fact cache.
 ///
 /// `Clone` is cheap (three reference-count bumps at most), equality is `(document, slot)`
@@ -89,6 +98,64 @@ impl<'a> DomElement<'a> {
     /// asked for that namespace.
     fn attr(&self, name: &str) -> Option<String> {
         self.facts.attribute(name).map(str::to_owned)
+    }
+}
+
+impl DomElement<'_> {
+    /// Whether this is an HTML element with local name `name`.
+    fn html_tag(&self, name: &str) -> bool {
+        self.facts.is_html && self.facts.tag.eq_ignore_ascii_case(name)
+    }
+
+    /// Whether `slot` is this element or a light-tree descendant of it.
+    fn contains_node(&self, slot: NodeSlot) -> bool {
+        let mut current = Some(slot);
+        while let Some(node) = current {
+            if node == self.slot {
+                return true;
+            }
+            current = self.document.parent(node).ok().flatten();
+        }
+        false
+    }
+
+    /// Whether the element is "actually disabled" (WHATWG HTML §4.10.18.5):
+    /// its own control state, an `option` inside a disabled `optgroup`, or an
+    /// ancestor `fieldset` outside its first `legend` exemption.
+    fn actually_disabled(&self) -> bool {
+        if self.document.disabledness(self.slot).unwrap_or(false) {
+            return true;
+        }
+        if self.html_tag("option")
+            && let Some(parent) = self.parent_element()
+            && parent.html_tag("optgroup")
+            && parent.attribute("disabled").is_some()
+        {
+            return true;
+        }
+        let mut ancestor = self.parent_element();
+        while let Some(current) = ancestor {
+            if current.html_tag("fieldset")
+                && current.attribute("disabled").is_some()
+                && !current.legend_exempts(self.slot)
+            {
+                return true;
+            }
+            ancestor = current.parent_element();
+        }
+        false
+    }
+
+    /// Whether `descendant` is in this fieldset's first `legend` subtree.
+    fn legend_exempts(&self, descendant: NodeSlot) -> bool {
+        let mut child = self.first_child_element();
+        while let Some(candidate) = child {
+            if candidate.html_tag("legend") {
+                return candidate.contains_node(descendant);
+            }
+            child = candidate.next_sibling_element();
+        }
+        false
     }
 }
 
@@ -203,12 +270,28 @@ impl Element for DomElement<'_> {
             && self.attr("href").is_some_and(|href| href.is_empty());
         let focus = self.document.focused_element() == Some(self.slot);
         let hover = self.cache.is_hovered(self.document, self.slot);
+        // Spec: WHATWG HTML §4.10.5.1.3 (`checkedness`) and §4.10.10 (`selectedness`).
+        let checked = self.facts.is_html
+            && match &*self.facts.tag {
+                "input" => self.document.checkedness(self.slot).unwrap_or(false),
+                "option" => self.attribute("selected").is_some(),
+                _ => false,
+            };
+        let disableable = self.facts.is_html && DISABLEABLE.contains(&&*self.facts.tag);
+        let disabled = disableable && self.actually_disabled();
+        let open = self.facts.is_html
+            && OPENABLE.contains(&&*self.facts.tag)
+            && self.attribute("open").is_some();
         ElementState {
             link: self.facts.link,
             placeholder_shown: self.facts.placeholder_shown,
             visited,
             focus,
             hover,
+            checked,
+            disabled,
+            enabled: disableable && !disabled,
+            open,
             ..ElementState::default()
         }
     }
@@ -227,6 +310,10 @@ impl Element for DomElement<'_> {
 
     fn animated_list_image(&self) -> Option<&str> {
         self.document.animated_list_image(self.slot)
+    }
+
+    fn animated_display(&self) -> Option<&str> {
+        self.document.animated_display(self.slot)
     }
 
     fn style_attribute(&self) -> Option<String> {

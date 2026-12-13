@@ -281,8 +281,12 @@ pub struct Document {
     pub(crate) find_tasks: Vec<NodeSlot>,
     /// CSSOM disabled flags are independent of author-visible attributes.
     disabled_sheets: HashSet<NodeSlot>,
-    /// Current Web Animations sample, independent of attributes and cloning.
+    /// Current Web Animations marker-image sample, independent of attributes and cloning.
     animated_list_images: std::collections::HashMap<NodeSlot, String>,
+    /// Current Web Animations display sample, independent of attributes and cloning.
+    animated_displays: std::collections::HashMap<NodeSlot, String>,
+    /// Persistent CSS Transitions state per element; see [`ElementTransitions`].
+    transition_states: std::cell::RefCell<std::collections::HashMap<NodeSlot, ElementTransitions>>,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     /// Explicit `HTMLSlotElement.assign(...nodes)` lists keyed by slot element.
@@ -291,6 +295,43 @@ pub struct Document {
     hovered_element: Option<NodeSlot>,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
+}
+
+/// Per-element CSS Transitions state for the `display` longhand.
+///
+/// Spec: CSS Transitions 2 §§2–3. Transitions are inherently stateful: the
+/// before-change value, endpoints, and start time must survive across style
+/// computations. The state lives on the document because elements do — the
+/// spec models transitions as element-associated animation state. Evaluation
+/// (diffing, easing, interpolation) is the style engine's job; this is only
+/// the persistent record. Stored behind [`RefCell`] because style resolution
+/// borrows the document immutably while the transition diff updates state.
+#[derive(Debug, Clone, Default)]
+pub struct ElementTransitions {
+    /// Last computed natural (non-transitioned) display, the before-change baseline.
+    pub natural_display: Option<String>,
+    /// The running transition, if any.
+    pub active: Option<ActiveDisplayTransition>,
+}
+
+/// One running `display` transition record.
+///
+/// Spec: CSS Transitions 2 §2.4. Parameters are captured when the transition
+/// starts; only a change of the after-change end value interrupts it.
+#[derive(Debug, Clone)]
+pub struct ActiveDisplayTransition {
+    /// Before-change display value (canonical keyword string).
+    pub from: String,
+    /// After-change display value (canonical keyword string).
+    pub to: String,
+    /// Transition start time on the document's monotonic clock.
+    pub start: std::time::Instant,
+    /// `transition-duration` in milliseconds.
+    pub duration_ms: f64,
+    /// `transition-delay` in milliseconds (negative shifts the active phase earlier).
+    pub delay_ms: f64,
+    /// Serialized `transition-timing-function`, re-parsed at evaluation.
+    pub easing: String,
 }
 
 impl Drop for Document {
@@ -365,6 +406,8 @@ impl Document {
             find_tasks: Vec::new(),
             disabled_sheets: HashSet::new(),
             animated_list_images: std::collections::HashMap::new(),
+            animated_displays: std::collections::HashMap::new(),
+            transition_states: std::cell::RefCell::new(std::collections::HashMap::new()),
             canvas_bitmaps: std::collections::HashMap::new(),
             manual_slot_assignments: std::collections::HashMap::new(),
             hovered_element: None,
@@ -1673,6 +1716,68 @@ impl Document {
             self.animated_list_images.remove(&node);
         }
         Ok(())
+    }
+
+    /// Spec: Web Animations 1 §5.4. The current display sample.
+    #[must_use]
+    pub fn animated_display(&self, node: NodeSlot) -> Option<&str> {
+        self.animated_displays.get(&node).map(String::as_str)
+    }
+
+    /// Spec: Web Animations 1 §5.4. Replace or clear the sampled display effect.
+    ///
+    /// # Errors
+    /// Returns a DOM error for a stale or non-element target.
+    pub fn set_animated_display(
+        &mut self,
+        node: NodeSlot,
+        display: Option<String>,
+    ) -> Result<(), DomError> {
+        self.require_element(node)?;
+        if let Some(display) = display {
+            self.animated_displays.insert(node, display);
+        } else {
+            self.animated_displays.remove(&node);
+        }
+        Ok(())
+    }
+
+    /// Spec: CSS Transitions 2 §2. Shared access to the element's transition state.
+    ///
+    /// # Errors
+    /// Returns a DOM error for a stale or non-element target.
+    pub fn with_transitions<T>(
+        &self,
+        node: NodeSlot,
+        read: impl FnOnce(&ElementTransitions) -> T,
+    ) -> Result<T, DomError> {
+        self.require_element(node)?;
+        let states = self.transition_states.borrow();
+        let fallback = ElementTransitions::default();
+        let state = states.get(&node).unwrap_or(&fallback);
+        Ok(read(state))
+    }
+
+    /// Spec: CSS Transitions 2 §2. Mutable access to the element's transition state.
+    ///
+    /// # Errors
+    /// Returns a DOM error for a stale or non-element target.
+    pub fn with_transitions_mut<T>(
+        &self,
+        node: NodeSlot,
+        write: impl FnOnce(&mut ElementTransitions) -> T,
+    ) -> Result<T, DomError> {
+        self.require_element(node)?;
+        let mut states = self.transition_states.borrow_mut();
+        let state = states.entry(node).or_default();
+        Ok(write(state))
+    }
+
+    /// Spec: CSS Transitions 2 §2. Drop transition state for nodes no longer present,
+    /// and report every slot currently tracked.
+    #[must_use]
+    pub fn transition_tracked_nodes(&self) -> Vec<NodeSlot> {
+        self.transition_states.borrow().keys().copied().collect()
     }
 
     /// CSSOM §6.2.1. Reads the style sheet's disabled flag.

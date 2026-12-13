@@ -49,6 +49,8 @@ fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode
         name: "",
         style,
         node: None,
+        first_line: None,
+        marker: None,
         children,
     }
 }
@@ -61,6 +63,8 @@ fn layout_document<'a>(
         name: "html",
         style: root_style,
         node: None,
+        first_line: None,
+        marker: None,
         children,
     };
     let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))

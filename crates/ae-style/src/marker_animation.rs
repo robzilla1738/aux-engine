@@ -177,7 +177,34 @@ impl MarkerAnimation {
             return Vec::new();
         };
         let frame = if e < 0.5 { a } else { b };
-        frame.declarations.clone()
+        let mut declarations = frame.declarations.clone();
+        // CSS Display 3 §2.7. Display interpolation is per-property, not
+        // per-keyframe: a `none` endpoint yields the non-`none` value for the
+        // whole interior of the interval, so a flip-at-½ frame choice must not
+        // hide it.
+        let display_of = |frame: &Frame| {
+            frame
+                .declarations
+                .iter()
+                .find(|decl| decl.name.eq_ignore_ascii_case("display"))
+                .and_then(|decl| ae_css::canonical_display_value(&decl.value))
+        };
+        if let (Some(display_a), Some(display_b)) = (display_of(a), display_of(b)) {
+            let interpolated = ae_css::interpolate_display(&display_a, &display_b, e);
+            if let Some(existing) = declarations
+                .iter_mut()
+                .find(|decl| decl.name.eq_ignore_ascii_case("display"))
+            {
+                existing.value = ae_css::parser::parse_component_values_str(&interpolated);
+            } else {
+                declarations.push(ae_css::parser::RawDeclaration {
+                    name: "display".to_owned(),
+                    value: ae_css::parser::parse_component_values_str(&interpolated),
+                    important: false,
+                });
+            }
+        }
+        declarations
     }
 }
 

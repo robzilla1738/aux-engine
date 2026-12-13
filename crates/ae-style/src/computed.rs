@@ -108,6 +108,44 @@ pub fn generated_string_content(style: &ComputedStyle) -> Option<String> {
     saw_string.then_some(text)
 }
 
+/// Whether a `::before` or `::after` `content` value consists solely of
+/// textual components this engine can evaluate.
+///
+/// Strings, `counter()`/`counters()`, and the four quote keywords can produce
+/// text in document order. Images, `attr()`, and other object or unsupported
+/// components must not cause the caller to invent a partially correct text
+/// box. This predicate is deliberately syntax-only; evaluating counters and
+/// quote depth requires the layout tree's document-order walk.
+#[must_use]
+pub fn generated_textual_content_syntax(style: &ComputedStyle) -> bool {
+    let Some(PropertyValue::Tokens(tokens)) = style.get("content") else {
+        return false;
+    };
+    let mut saw_text = false;
+    for token in tokens {
+        match token {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::String(_)) => saw_text = true,
+            ComponentValue::PreservedToken(Token::Ident(ident))
+                if matches!(
+                    ident.as_str(),
+                    "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
+                ) =>
+            {
+                saw_text = true;
+            }
+            ComponentValue::Function { name, .. }
+                if name.eq_ignore_ascii_case("counter")
+                    || name.eq_ignore_ascii_case("counters") =>
+            {
+                saw_text = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_text
+}
+
 /// Resolves a parsed color to its computed value: colors that reference
 /// `currentcolor` or `light-dark()` stay dynamic so the resolver can supply
 /// the element's own computed `color` and `color-scheme` in Pass 4; every
@@ -216,8 +254,12 @@ pub fn is_inherited_property(name: &str) -> bool {
 /// Spec: CSS Cascade Level 4 §6.2.
 #[must_use]
 pub fn initial_value(name: &str) -> Option<PropertyValue> {
+    if name == "reading-order" {
+        return Some(PropertyValue::Number(0.0));
+    }
     let keyword = match name {
         "display" => "inline",
+        "display-visibility" | "reading-flow" => "normal",
         "position" => "static",
         "float" => "none",
         "clear" => "none",
@@ -296,6 +338,8 @@ pub enum BoxPseudo {
     After,
     /// `::first-letter`
     FirstLetter,
+    /// `::marker`
+    Marker,
     /// `::details-content`
     DetailsContent,
     /// `::placeholder`
@@ -380,6 +424,12 @@ pub struct ComputedStyle {
     pub text_box: TextBoxOrigin,
     /// Longhand properties keyed by lowercase property name.
     pub properties: HashMap<String, PropertyValue>,
+    /// Display value before CSS Display 3 §2.7 blockification rewrote the
+    /// computed value. Layout needs this counterfactual because an absolutely
+    /// positioned box's static position asks what would have happened with
+    /// `position: static`; the value is not serialized or exposed as a second
+    /// computed `display`.
+    pub pre_blockified_display: Option<String>,
     /// Custom properties after substitution (inherited or registered-initial values included).
     pub custom_properties: HashMap<String, Vec<ComponentValue>>,
     /// Post-`var()`-substitution color token streams retained for CSS Color 4/5 CSSOM serialization.
@@ -429,6 +479,31 @@ impl ComputedStyle {
             }
             _ => None,
         }
+    }
+
+    /// Marker text after applying a cascaded `::marker` pseudo-element style.
+    ///
+    /// Spec: CSS Lists 3 §3.1 and CSS Pseudo-Elements 4 §4.2. `content: normal`
+    /// (and the absent initial value) uses the list counter marker, a string
+    /// replaces it, and `content: none` or `display: none` suppresses the marker.
+    #[must_use]
+    pub fn marker_text_with_pseudo(
+        item_style: &ComputedStyle,
+        marker_style: Option<&ComputedStyle>,
+        ordinal: i32,
+    ) -> Option<String> {
+        let Some(marker) = marker_style else {
+            return item_style.marker_text(ordinal);
+        };
+        if matches!(marker.get("display"), Some(PropertyValue::Keyword(value)) if value == "none")
+            || matches!(marker.get("content"), Some(PropertyValue::Keyword(value)) if value == "none")
+        {
+            return None;
+        }
+        if matches!(marker.get("content"), Some(PropertyValue::Tokens(_))) {
+            return generated_string_content(marker);
+        }
+        item_style.marker_text(ordinal)
     }
 
     /// Spec: CSS Lists 3 §§3.2, 3.4. Text including the prefix and suffix.
@@ -846,6 +921,26 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     {
         return PropertyValue::Keyword(crate::marker_counter::canonical_name(ident));
     }
+    // CSS Display Level 4 §3.2: `reading-order` is an `<integer>`. A calc()
+    // producing a non-integer is rounded at computed-value time.
+    if name.eq_ignore_ascii_case("reading-order") {
+        match trimmed {
+            [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
+                return PropertyValue::Number(value.round());
+            }
+            [ComponentValue::Function { name: fname, value }]
+                if fname.eq_ignore_ascii_case("calc") =>
+            {
+                if let Some(number) = ae_css::values::CalcExpr::parse_function(fname, value)
+                    .ok()
+                    .and_then(|expr| expr.resolve_number())
+                {
+                    return PropertyValue::Number(number.round());
+                }
+            }
+            _ => {}
+        }
+    }
     // Spec: CSS Display 3 §2 and MathML Core §2.2. Multi-keyword display values
     // (`block math`, `inline flow-root`) compute to one canonical keyword string
     // so the cascade stores a single comparable value.
@@ -901,57 +996,7 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
 /// Spec: CSS Display 3 §2 and `MathML` Core §2.2. Returns `None` for a value that
 /// contains a non-ident token, leaving the typed-value path to handle it.
 fn display_keyword(values: &[ComponentValue]) -> Option<String> {
-    let mut keyword = String::new();
-    for value in values {
-        match value {
-            ComponentValue::PreservedToken(Token::Whitespace) => {}
-            ComponentValue::PreservedToken(Token::Ident(ident)) => {
-                if !keyword.is_empty() {
-                    keyword.push(' ');
-                }
-                keyword.push_str(&ident.to_ascii_lowercase());
-            }
-            _ => return None,
-        }
-    }
-    // CSS Display 3 §2. Use the shortest equivalent legacy spelling so
-    // layout, CSSOM and anonymous box construction agree on both orders.
-    let canonical = match keyword.as_str() {
-        "" => return None,
-        "inline flow" | "flow inline" => "inline",
-        "block flow" | "flow block" | "flow" => "block",
-        "block flow-root" | "flow-root block" => "flow-root",
-        "inline flow-root" | "flow-root inline" => "inline-block",
-        "inline flex" | "flex inline" => "inline-flex",
-        "block flex" | "flex block" => "flex",
-        "inline grid" | "grid inline" => "inline-grid",
-        "block grid" | "grid block" => "grid",
-        "inline table" | "table inline" => "inline-table",
-        "block table" | "table block" => "table",
-        "inline ruby" | "ruby inline" => "ruby",
-        "math block" => "block math",
-        "math inline" => "inline math",
-        "block list-item"
-        | "list-item block"
-        | "flow list-item"
-        | "list-item flow"
-        | "block flow list-item"
-        | "block list-item flow"
-        | "flow block list-item"
-        | "flow list-item block"
-        | "list-item block flow"
-        | "list-item flow block" => "list-item",
-        "flow-root list-item"
-        | "list-item flow-root"
-        | "block flow-root list-item"
-        | "block list-item flow-root"
-        | "flow-root block list-item"
-        | "flow-root list-item block"
-        | "list-item block flow-root"
-        | "list-item flow-root block" => "flow-root list-item",
-        _ => return Some(keyword),
-    };
-    Some(canonical.to_owned())
+    ae_css::canonical_display_value(values)
 }
 
 pub(crate) fn is_color_property(name: &str) -> bool {

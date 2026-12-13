@@ -39,6 +39,10 @@ pub struct ElementNode<'a> {
     /// element generates and onto the text runs shaped from its own character
     /// data, so a caller can map a fragment back to the style that governs it.
     pub node: Option<NodeSlot>,
+    /// Computed `::first-line` style of this block container, when one applies.
+    pub first_line: Option<&'a ComputedStyle>,
+    /// Computed `::marker` style of this list item, when one applies.
+    pub marker: Option<&'a ComputedStyle>,
     /// Child nodes in source order.
     pub children: Vec<Node<'a>>,
 }

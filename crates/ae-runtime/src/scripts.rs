@@ -64,7 +64,12 @@ pub enum ClassicScriptLoad {
     Source(String),
 }
 
-enum ClassicItem {
+struct ClassicItem {
+    slot: NodeSlot,
+    kind: ClassicKind,
+}
+
+enum ClassicKind {
     Inline(String),
     External(String),
 }
@@ -105,26 +110,94 @@ impl WindowProxy {
             collect_classic_scripts(&document)?
         };
         self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
-        let mut executed = 0;
-        let mut errors = Vec::new();
+        let mut report = ClassicScriptReport {
+            executed: 0,
+            errors: Vec::new(),
+        };
         for item in items {
-            let source = match item {
-                ClassicItem::Inline(source) => source,
-                ClassicItem::External(src) => match load(&src) {
-                    ClassicScriptLoad::Inert => continue,
-                    ClassicScriptLoad::Missing => {
-                        errors.push(format!("missing classic script {src}"));
-                        continue;
-                    }
-                    ClassicScriptLoad::Source(source) => source,
-                },
-            };
-            executed += 1;
-            if let Err(error) = self.eval(&source) {
-                errors.push(error.to_string());
-            }
+            let item_report = self.run_classic_item(item, &mut load);
+            report.executed += item_report.executed;
+            report.errors.extend(item_report.errors);
         }
-        Ok(ClassicScriptReport { executed, errors })
+        Ok(report)
+    }
+
+    /// Evaluates one classic script element unless it was already prepared.
+    ///
+    /// This entry point lets a streaming parser run a parser-inserted script at
+    /// its end tag instead of waiting until the document is complete. The
+    /// element is marked prepared even when its external source is missing: a
+    /// failed parser-inserted script does not become executable again later.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Dom`] when no document is installed, `script` is
+    /// unreadable, or the node is not a script in the document being prepared.
+    /// Evaluation failures are recorded in the report, not returned.
+    pub fn run_classic_script_element_with(
+        &mut self,
+        script: NodeSlot,
+        mut load: impl FnMut(&str) -> ClassicScriptLoad,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
+        let item = {
+            let document = self
+                .document()
+                .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
+            if !is_html(&document, script, "script")? {
+                return Err(RuntimeError::Dom(DomError::InvalidState));
+            }
+            classic_source(&document, script)?
+        };
+        self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
+        match item {
+            Some(item) => Ok(self.run_classic_item(item, &mut load)),
+            None => Ok(ClassicScriptReport {
+                executed: 0,
+                errors: Vec::new(),
+            }),
+        }
+    }
+
+    fn run_classic_item(
+        &mut self,
+        item: ClassicItem,
+        load: &mut impl FnMut(&str) -> ClassicScriptLoad,
+    ) -> ClassicScriptReport {
+        if self.classic_scripts_prepared.contains(&item.slot) {
+            return ClassicScriptReport {
+                executed: 0,
+                errors: Vec::new(),
+            };
+        }
+        let mut errors = Vec::new();
+        let source = match item.kind {
+            ClassicKind::Inline(source) => source,
+            ClassicKind::External(src) => match load(&src) {
+                // `Inert` means the embedder did not attempt this fetch. That is
+                // not the script's terminal preparation state, so a later caller
+                // with a loader may still prepare it.
+                ClassicScriptLoad::Inert => {
+                    return ClassicScriptReport {
+                        executed: 0,
+                        errors,
+                    };
+                }
+                ClassicScriptLoad::Missing => {
+                    self.classic_scripts_prepared.insert(item.slot);
+                    errors.push(format!("missing classic script {src}"));
+                    return ClassicScriptReport {
+                        executed: 0,
+                        errors,
+                    };
+                }
+                ClassicScriptLoad::Source(source) => source,
+            },
+        };
+        self.classic_scripts_prepared.insert(item.slot);
+        let executed = 1;
+        if let Err(error) = self.eval(&source) {
+            errors.push(error.to_string());
+        }
+        ClassicScriptReport { executed, errors }
     }
 }
 
@@ -144,9 +217,9 @@ fn walk_classic_scripts(
         // An HTML `<template>` element's contents run only when it is cloned.
         if document.node_type(current)? == 1 && !is_html(document, current, "template")? {
             if is_html(document, current, "script")?
-                && let Some(source) = classic_source(document, current)?
+                && let Some(item) = classic_source(document, current)?
             {
-                sources.push(source);
+                sources.push(item);
             }
             walk_classic_scripts(document, current, sources)?;
         }
@@ -166,13 +239,19 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<Option<ClassicI
         return Ok(None);
     }
     if let Some(src) = document.attribute(node, "src")? {
-        return Ok(Some(ClassicItem::External(src.to_string())));
+        return Ok(Some(ClassicItem {
+            slot: node,
+            kind: ClassicKind::External(src.to_string()),
+        }));
     }
     let text = document.text_content(node)?;
     if text.trim().is_empty() {
         Ok(None)
     } else {
-        Ok(Some(ClassicItem::Inline(text)))
+        Ok(Some(ClassicItem {
+            slot: node,
+            kind: ClassicKind::Inline(text),
+        }))
     }
 }
 

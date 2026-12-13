@@ -490,6 +490,11 @@ fn decoration_color(
         // CSS Text Decoration 4 §2.3: the initial value is `currentcolor`.
         None => Ok(text_color),
         Some(PropertyValue::Color(rgba)) => linear(*rgba),
+        // The cascade keeps `currentcolor` dynamic until it can resolve
+        // against the element's own computed `color` (CSS Color 4 §4.4).
+        Some(PropertyValue::DynamicColor(dynamic)) => {
+            linear(dynamic.resolve(style.current_color(), false))
+        }
         Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
             Ok(text_color)
         }
@@ -829,6 +834,8 @@ mod tests {
     fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode<'a> {
         ElementNode {
             node: None,
+            first_line: None,
+            marker: None,
             name: "",
             style,
             children,
@@ -841,6 +848,8 @@ mod tests {
     ) -> Result<FragmentTree, String> {
         let root = ElementNode {
             node: None,
+            first_line: None,
+            marker: None,
             name: "html",
             style: root_style,
             children,

@@ -233,7 +233,14 @@ fn layout_block_contents(
         | Display::RubyBaseContainer
         | Display::RubyTextContainer => {
             if let Some(items) = run {
-                layout_run(items, &env, flow_exclusions, &mut state)?;
+                layout_run(
+                    items,
+                    &env,
+                    flow_exclusions,
+                    &mut state,
+                    element.first_line,
+                    element.style,
+                )?;
             } else {
                 layout_block_container(element, &env, flow_exclusions, &mut state)?;
             }
@@ -342,6 +349,8 @@ fn materialize(element: &OwnedElement) -> ElementNode<'_> {
         name: &element.name,
         style: &element.style,
         node: element.node,
+        first_line: None,
+        marker: None,
         children: element
             .children
             .iter()
@@ -748,9 +757,11 @@ fn physicalize(fragment: &mut Fragment, map: &AxisMap) {
 /// Converts the box-relative records a parent reads back to physical sides.
 fn physicalize_records(laid: &mut LaidBox, map: &AxisMap) {
     for anchor in laid.static_anchors.values_mut() {
-        let (x, y) = map.point(anchor.x, anchor.y);
+        // Partial anchors occur only in horizontal writing, where the inline
+        // coordinate does not depend on the unknown block coordinate.
+        let (x, y) = map.point(anchor.x, anchor.y.unwrap_or(0.0));
         anchor.x = x;
-        anchor.y = y;
+        anchor.y = anchor.y.map(|_| y);
     }
     for rect in laid.row_bounds.values_mut() {
         *rect = map.rect(*rect);
@@ -796,7 +807,7 @@ pub(crate) struct FlowState {
 
 struct StaticAnchor {
     x: f64,
-    y: f64,
+    y: Option<f64>,
     ltr: bool,
 }
 
@@ -828,7 +839,8 @@ impl FlowState {
     }
 
     pub(crate) fn record_static_anchor(&mut self, path: Vec<usize>, x: f64, y: f64, ltr: bool) {
-        self.static_anchors.insert(path, StaticAnchor { x, y, ltr });
+        self.static_anchors
+            .insert(path, StaticAnchor { x, y: Some(y), ltr });
     }
 
     pub(crate) fn adopt_laid_static_anchors(
@@ -841,7 +853,7 @@ impl FlowState {
         for (mut path, mut anchor) in std::mem::take(&mut laid.static_anchors) {
             path.insert(0, prefix);
             anchor.x += dx;
-            anchor.y += dy;
+            anchor.y = anchor.y.map(|y| y + dy);
             self.static_anchors.insert(path, anchor);
         }
     }
@@ -1157,7 +1169,14 @@ fn layout_as_ifc(
         env.metrics.solved.content,
     )?;
     note_ifc_static_absolutes(element, &items, env, exclusions, state)?;
-    layout_run(&items, env, exclusions, state)
+    layout_run(
+        &items,
+        env,
+        exclusions,
+        state,
+        element.first_line,
+        element.style,
+    )
 }
 
 fn layout_run(
@@ -1165,6 +1184,8 @@ fn layout_run(
     env: &BoxEnv<'_>,
     exclusions: &mut ExclusionSpace,
     state: &mut FlowState,
+    first_line: Option<&ComputedStyle>,
+    first_line_origin: &ComputedStyle,
 ) -> Result<(), LayoutError> {
     let ctx = env.ctx;
     let style = env.style;
@@ -1183,6 +1204,8 @@ fn layout_run(
         content_width: metrics.solved.content,
         content_x: style.border.left + metrics.padding.left,
         content_y: state.cursor,
+        first_line,
+        first_line_origin: Some(first_line_origin),
     };
     let lines = inline::layout_lines(items, &line_ctx, exclusions, line_resume(ctx.resume))?;
     if !lines.lines.is_empty() {
@@ -1195,6 +1218,18 @@ fn layout_run(
     state.floats.extend(lines.floats);
     for (path, rect) in lines.inline_bounds {
         state.inline_bounds.insert(path, rect);
+    }
+    if env.style.direction == ae_text::BaseDirection::Ltr {
+        for (path, x) in lines.static_marks {
+            state.static_anchors.insert(
+                path,
+                StaticAnchor {
+                    x,
+                    y: None,
+                    ltr: true,
+                },
+            );
+        }
     }
     state.cursor = lines.end_y;
     if let Some(token) = break_token.as_ref() {
@@ -1231,6 +1266,8 @@ fn line_split(
         content_width: ctx.content_width,
         content_x: ctx.content_x,
         content_y: ctx.content_y,
+        first_line: ctx.first_line,
+        first_line_origin: ctx.first_line_origin,
     };
     let mut probe = exclusions.clone();
     let rest = inline::layout_lines(items, &rest_ctx, &mut probe, Some(token))?;
@@ -1530,6 +1567,8 @@ fn place_anonymous_table_run(
         name: "",
         style: &table_style,
         node: None,
+        first_line: None,
+        marker: None,
         children: run
             .nodes
             .iter()
@@ -1632,6 +1671,7 @@ fn filter_groups(value: Option<&PropertyValue>) -> bool {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn push_inline<'a>(
     element: &'a ElementNode<'a>,
     origin: usize,
@@ -1641,7 +1681,18 @@ fn push_inline<'a>(
     emit: &InlineEmit<'_>,
 ) -> Result<(), LayoutError> {
     let used = resolve(element.style, inherited)?;
-    if used.position.is_out_of_flow() || used.display == Display::None {
+    if used.display == Display::None {
+        return Ok(());
+    }
+    if used.position.is_out_of_flow() {
+        if static_position_inline_level(element.style, used.display) {
+            items.push(InlineItem::new(
+                origin,
+                InlineBody::StaticMark {
+                    path: path.to_vec(),
+                },
+            ));
+        }
         return Ok(());
     }
     if used.position == Position::Sticky
@@ -1669,6 +1720,12 @@ fn push_inline<'a>(
         return Ok(());
     }
     if is_atomic_inline(used.display) {
+        // An out-of-flow descendant whose in-flow ancestors are empty has its
+        // hypothetical inline position at this atomic box's position. The atomic
+        // is opaque to the inline item stream, so record that position here
+        // rather than incorrectly treating the missing anchor as zero.
+        let atomic_inherited = inherited.child(&used);
+        scan_atomic_static_marks(element, &atomic_inherited, origin, items, path, false)?;
         let mut item = InlineItem::new(
             origin,
             InlineBody::Atomic {
@@ -1737,6 +1794,60 @@ fn push_inline<'a>(
         stamp_rel_ends(items, before, origin, path, &used, emit.basis, &edges);
     }
     Ok(())
+}
+
+/// Records inline static positions for eligible out-of-flow descendants at the
+/// start of an otherwise empty atomic inline subtree.
+///
+/// Returns whether the scanned subtree has in-flow content. Once preceding
+/// content exists, the descendant's hypothetical inline position depends on
+/// that content and is left unrecorded rather than approximated. Nested atomic
+/// inlines are opaque for the same reason; their own layout is responsible for
+/// any positions inside them.
+fn scan_atomic_static_marks<'a>(
+    element: &'a ElementNode<'a>,
+    inherited: &Inherited,
+    origin: usize,
+    items: &mut Vec<InlineItem<'a>>,
+    prefix: &[usize],
+    mut blocked: bool,
+) -> Result<bool, LayoutError> {
+    let mut has_content = false;
+    for (index, child) in element.children.iter().enumerate() {
+        match child {
+            Node::Text(text) => {
+                if !text.trim().is_empty() {
+                    has_content = true;
+                    blocked = true;
+                }
+            }
+            Node::Element(nested) => {
+                let mut path = prefix.to_vec();
+                path.push(index);
+                let used = resolve(nested.style, inherited)?;
+                if used.display == Display::None {
+                    continue;
+                }
+                if used.position.is_out_of_flow() {
+                    if !blocked && static_position_inline_level(nested.style, used.display) {
+                        items.push(InlineItem::new(origin, InlineBody::StaticMark { path }));
+                    }
+                    continue;
+                }
+                let nested_has_content = if is_atomic_inline(used.display) {
+                    true
+                } else {
+                    let next = inherited.child(&used);
+                    scan_atomic_static_marks(nested, &next, origin, items, &path, blocked)?
+                };
+                if nested_has_content {
+                    has_content = true;
+                    blocked = true;
+                }
+            }
+        }
+    }
+    Ok(has_content)
 }
 
 /// A `br` is a line break. It is a void element, so its children are not boxes.
@@ -1856,7 +1967,10 @@ fn stamp_rel_ends(
             basis,
         )
         .unwrap_or(0.0);
-    if before >= items.len() {
+    let only_static_marks = items[before..]
+        .iter()
+        .all(|item| matches!(item.body, InlineBody::StaticMark { .. }));
+    if before >= items.len() || only_static_marks {
         let mut marker_edges = edges.to_vec();
         if let Some(edge) = marker_edges.iter_mut().find(|edge| edge.path == path) {
             edge.lead = lead;
@@ -2045,6 +2159,8 @@ fn layout_anonymous_run(
         name: "",
         style: &anon_style,
         node: parent.node,
+        first_line: None,
+        marker: None,
         children: Vec::new(),
     };
     layout_child(&anon, env, exclusions, state, Some(run), None)
@@ -2112,12 +2228,16 @@ fn place_block_child(
         }
     }
     let child_token = laid.break_token.clone();
+    // Clearance is ordered in the block formatting context: floats generated
+    // inside this child are following boxes, not preceding floats, so they must
+    // not introduce clearance for their own containing block. The child still
+    // mutates `exclusions` for its later siblings.
     adopt_child_at(
         laid,
         path_index,
         used.clear,
         env,
-        exclusions,
+        &snapshot,
         state,
         bfc_override,
     );
@@ -2509,11 +2629,30 @@ fn layout_child_in(
             .unwrap_or(0.0),
         )
     });
-    let bfc_block_y = if !state.placed_in_flow && collapse_top {
+    let mut bfc_block_y = if !state.placed_in_flow && collapse_top {
         state.cursor
     } else {
         state.cursor + state.pending.adjoin(own_top).size()
     };
+    if let Some(used) = child_used.as_ref() {
+        // Line fitting and float placement inside the child use absolute BFC
+        // coordinates. Clearance is decided from the floats that precede the
+        // child, so apply that final border-edge position before laying out
+        // the child rather than letting its lines probe the hypothetical
+        // position and then shifting their fragments afterwards.
+        let clear_limit = exclusions.clear_limit(used.clear);
+        if used.clear != Clear::None
+            && clear_limit > EPS
+            && bfc_origin.1 + bfc_block_y + EPS < clear_limit
+        {
+            let mut cleared = state.cursor + state.pending.size() + own_top.size();
+            let cleared_bfc = bfc_origin.1 + cleared;
+            if cleared_bfc < clear_limit {
+                cleared += clear_limit - cleared_bfc;
+            }
+            bfc_block_y = cleared;
+        }
+    }
     let constraint = ConstraintSpace {
         available_inline: metrics.solved.content,
         available_block: metrics.content_height,
@@ -2588,7 +2727,7 @@ fn adopt_child_at(
         for (mut path, mut anchor) in laid.static_anchors {
             path.insert(0, index);
             anchor.x += x;
-            anchor.y += border_y;
+            anchor.y = anchor.y.map(|y| y + border_y);
             state.static_anchors.insert(path, anchor);
         }
         for (mut path, mut rect) in laid.row_bounds {
@@ -3124,12 +3263,12 @@ fn place_out_of_flow(
             .static_anchors
             .get(walk.path.as_slice())
             .map(|anchor| AbsStatic {
-                inline: if anchor.ltr {
+                inline: Some(if anchor.ltr {
                     anchor.x - walk.origin.0
                 } else {
                     walk.origin.0 + walk.cb.width - anchor.x
-                },
-                block: anchor.y - walk.origin.1,
+                }),
+                block: anchor.y.map(|y| y - walk.origin.1),
                 ltr: anchor.ltr,
             })
     };
@@ -3394,6 +3533,71 @@ fn note_ifc_static_absolutes(
             record_static_after(index, &used, element, &items[..end], env, exclusions, state)?;
         }
     }
+    let horizontal = !matches!(
+        element.style.get("writing-mode"),
+        Some(PropertyValue::Keyword(mode)) if mode != "horizontal-tb"
+    );
+    if horizontal {
+        note_nested_inline_static_absolutes(element, &inherited, &[], env, state)?;
+    }
+    Ok(())
+}
+
+/// Records the inline-start static position of an out-of-flow block nested in
+/// non-atomic inline content.
+///
+/// A positioned descendant blockifies, so its hypothetical box breaks out of
+/// those inline ancestors. Its inline-start edge is therefore the containing
+/// block container's content edge even though its block position depends on
+/// the preceding split content. Recording only the inline component keeps the
+/// unknown block component honestly unsupported instead of guessing zero.
+fn note_nested_inline_static_absolutes(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    prefix: &[usize],
+    env: &BoxEnv<'_>,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    for (index, child) in element.children.iter().enumerate() {
+        let Node::Element(child) = child else {
+            continue;
+        };
+        let mut path = prefix.to_vec();
+        path.push(index);
+        let used = resolve(child.style, inherited)?;
+        if used.display == Display::None {
+            continue;
+        }
+        if used.position.is_out_of_flow() {
+            if prefix.is_empty() {
+                continue;
+            }
+            if static_block(&used) && !static_position_inline_level(child.style, used.display) {
+                let ltr = env.style.direction == ae_text::BaseDirection::Ltr;
+                let content_left = env.style.border.left + env.metrics.padding.left;
+                state.static_anchors.insert(
+                    path,
+                    StaticAnchor {
+                        x: if ltr {
+                            content_left
+                        } else {
+                            content_left + env.metrics.solved.content
+                        },
+                        y: None,
+                        ltr,
+                    },
+                );
+            }
+            continue;
+        }
+        if used.float_side.is_some()
+            || is_atomic_inline(used.display)
+            || used.display != Display::Inline
+        {
+            continue;
+        }
+        note_nested_inline_static_absolutes(child, &inherited.child(&used), &path, env, state)?;
+    }
     Ok(())
 }
 
@@ -3422,6 +3626,37 @@ fn note_grouped_static(
         return Ok(());
     }
     record_static_after(index, &used, parent, run, env, exclusions, state)
+}
+
+/// Whether the unpositioned box would have been inline-level. Its static
+/// position is the logical inline position at which that box would have
+/// started, rather than the block container's inline-start edge.
+fn static_position_inline_level(style: &ComputedStyle, display: Display) -> bool {
+    if let Some(original) = style.pre_blockified_display.as_deref() {
+        return matches!(
+            original,
+            "inline"
+                | "inline-block"
+                | "inline-flex"
+                | "inline-grid"
+                | "inline-table"
+                | "inline-grid-lanes"
+                | "inline grid-lanes"
+                | "ruby"
+                | "inline math"
+                | "math"
+        );
+    }
+    matches!(
+        display,
+        Display::Inline
+            | Display::InlineBlock
+            | Display::InlineFlex
+            | Display::InlineGrid
+            | Display::InlineTable
+            | Display::Ruby
+            | Display::Math
+    )
 }
 
 /// `position` is absolute or fixed, so the hypothetical box is block-level.
@@ -3509,7 +3744,7 @@ fn static_anchor(
             } else {
                 content_left + metrics.solved.content
             },
-            y: static_top(used, ctx, style, metrics, flow),
+            y: Some(static_top(used, ctx, style, metrics, flow)),
             ltr,
         },
     )

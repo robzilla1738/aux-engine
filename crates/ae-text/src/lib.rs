@@ -20,6 +20,7 @@ mod error;
 mod face;
 mod linebreak;
 mod shape;
+mod transform;
 
 pub use bidi::{BaseDirection, BidiParams, UnicodeBidi, resolved_levels};
 pub use builtin::builtin_mono_font;
@@ -39,6 +40,7 @@ pub use shape::{
     VerticalCluster, VerticalMetrics, glyph_orientation, shape_text, shape_text_with,
     shape_text_with_settings,
 };
+pub use transform::{CaseTransform, transform_case};
 
 /// Horizontal text metrics for one face at one used font size.
 ///

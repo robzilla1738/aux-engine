@@ -325,6 +325,8 @@ fn synthetic<'b>(
                         name: "",
                         style: hidden,
                         node: None,
+                        first_line: None,
+                        marker: None,
                         children: Vec::new(),
                     }),
                     Node::Text(_) => Node::Text(""),
@@ -336,6 +338,8 @@ fn synthetic<'b>(
         name: element.name,
         style: element.style,
         node: element.node,
+        first_line: element.first_line,
+        marker: element.marker,
         children,
     }
 }

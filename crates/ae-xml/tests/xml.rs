@@ -581,3 +581,29 @@ fn unparsed_entities_record_the_system_identifier() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn xhtml_doctype_enables_the_standard_entity_catalog() -> Result<(), String> {
+    let xhtml = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><p title="a&nbsp;b">&nbsp;&Alpha;&euro;</p></html>"#;
+    let doc = XmlParser::parse_xhtml(xhtml).map_err(|error| error.to_string())?;
+    let root = doc.root_element().ok_or("missing root")?;
+    let paragraph = doc.children(root).first().copied().ok_or("missing p")?;
+    if doc.attribute(paragraph, None, "title") != Some("a\u{a0}b") {
+        return Err(format!(
+            "wrong attribute expansion: {:?}",
+            doc.attribute(paragraph, None, "title")
+        ));
+    }
+    if doc.string_value(paragraph) != "\u{a0}\u{391}\u{20ac}" {
+        return Err(format!(
+            "wrong text expansion: {:?}",
+            doc.string_value(paragraph)
+        ));
+    }
+
+    let plain_xml = r#"<!DOCTYPE html PUBLIC "-//EXAMPLE//DTD other//EN" "http://example.test/other.dtd"><html><p>&nbsp;</p></html>"#;
+    if XmlParser::parse_document(plain_xml).is_ok() {
+        return Err("non-XHTML doctype unexpectedly enabled the catalog".into());
+    }
+    Ok(())
+}

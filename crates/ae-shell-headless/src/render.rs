@@ -57,7 +57,8 @@
 //!   scripts, `window.onload` or a `<body onload>` attribute runs, then a
 //!   `load` event is dispatched. `document.write` during these scripts is not
 //!   implemented. A script inserted by an earlier script is not re-scanned.
-//!   XHTML rendering does not run scripts.
+//!   XHTML documents use the same post-parse script lifecycle; incremental
+//!   parser-blocking execution is not implemented.
 //! - Linked stylesheets use the file or network loader. Without a loader,
 //!   [`RenderDiagnostics::inert_stylesheets`] counts inert links.
 //! - `@font-face` `url()` sources load through the same loader and are
@@ -98,13 +99,14 @@ use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
 use ae_runtime::dom::{DocumentView, DomHostError};
 
 use crate::net_loader::{self, NetLoader};
-use crate::page_loader::{FilePageLoader, PageLoader, ResourceFailure};
+use crate::page_loader::{FilePageLoader, PageLoader, ResourceFailure, SubdocumentLoad};
 
 pub use crate::net_loader::NetworkError;
 pub use crate::page_loader::ResourceFailureReason;
 use ae_style::{ComputedStyle, PropertyValue};
 use ae_text::TextError;
 use ae_text::{Face, FontQuery, FontSet, OutlineCommand};
+use ae_xml::{XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 /// Default layout viewport width in CSS pixels for [`RenderOptions`].
 pub const DEFAULT_VIEWPORT_WIDTH: f64 = 1024.0;
@@ -272,6 +274,10 @@ pub struct RenderDiagnostics {
     pub scripts_executed: usize,
     /// Classic inline scripts whose evaluation reported an exception or host error.
     pub script_errors: usize,
+    /// The document element still carries WPT's `reftest-wait` class after
+    /// scripts and the deterministic event loop reached idle. Upstream reftest
+    /// harnesses treat that state as a timeout rather than screenshotting.
+    pub reftest_wait: bool,
     /// `@font-face` rules with a family and sources that were not installed.
     ///
     /// Counted when `unicode-range` is not the whole codespace, when no `url()`
@@ -680,6 +686,240 @@ fn prepare_document_loop(
         .window()
         .set_document_html(html)
         .map_err(document_load_error)?;
+    drive_document_loop(event_loop, base, view, depth)
+}
+
+/// The XMLNS namespace, XML Names §3, used to recreate `xmlns` attributes.
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
+
+/// The XHTML namespace, WHATWG Infra §6.
+const XHTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+
+fn xml_qualified_name(name: &XmlName) -> String {
+    match &name.prefix {
+        Some(prefix) => format!("{prefix}:{}", name.local),
+        None => name.local.clone(),
+    }
+}
+
+fn insert_xml_parser_node(
+    document: &mut Document,
+    parents: &[NodeSlot],
+    child: NodeSlot,
+) -> Result<(), DomError> {
+    let parent = parents.last().copied().ok_or(DomError::InvalidState)?;
+    // Parser-produced nodes go after the open element's current last child.
+    // If a parser-blocking script appended nodes, they are already part of
+    // that current end position rather than being skipped by a frozen marker.
+    document.append_child(parent, child)?;
+    Ok(())
+}
+
+fn append_xml_parser_text(
+    document: &mut Document,
+    parents: &mut [NodeSlot],
+    data: &str,
+) -> Result<(), DomError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let parent = parents.last().copied().ok_or(DomError::InvalidState)?;
+    if let Some(neighbor) = document.last_child(parent)?
+        && document.node_type(neighbor)? == 3
+    {
+        let mut merged = document.text_content(neighbor)?;
+        merged.push_str(data);
+        document.set_text_content(neighbor, &merged)?;
+        return Ok(());
+    }
+    let text = document.create_text(data)?;
+    insert_xml_parser_node(document, parents, text)?;
+    Ok(())
+}
+
+/// Imports XHTML incrementally and runs each parser-inserted classic script at
+/// its end tag.
+///
+/// Spec: WHATWG HTML §4.12.1 and §13.2. A parser-inserted classic script is
+/// parser-blocking. XHTML uses the XML tokenizer rather than the HTML tree
+/// builder, but XML does not move the script's execution behind the rest of
+/// the document. This importer therefore interleaves tree construction and
+/// evaluation. Processing instructions have no `ae-dom` node kind and remain
+/// skipped, as in the batch XML importer.
+#[allow(clippy::too_many_lines)]
+fn import_xhtml_incrementally(
+    xhtml: &str,
+    event_loop: &mut ae_runtime::EventLoop,
+    document_ref: &ae_runtime::dom::DocumentRef,
+    opened: &RefCell<OpenedLoader>,
+) -> Result<ae_runtime::ClassicScriptReport, RenderError> {
+    let mut parser = XmlParser::new(xhtml);
+    let root = {
+        let document = document_ref.borrow();
+        document.root()
+    };
+    let mut parents = vec![root];
+    let mut source_cursor = 0usize;
+    let mut report = ae_runtime::ClassicScriptReport {
+        executed: 0,
+        errors: Vec::new(),
+    };
+    while let Some(event) = parser
+        .next_event()
+        .map_err(|error| RenderError::Xml(error.to_string()))?
+    {
+        match event {
+            XmlEvent::StartElement { .. } => {
+                let source = loop {
+                    source_cursor += 1;
+                    if source_cursor >= parser.document().node_count() {
+                        return Err(RenderError::Xml(
+                            "XML parser tree is missing a start element".to_owned(),
+                        ));
+                    }
+                    if parser.document().node_kind(source_cursor) == Some(XmlNodeKind::Element) {
+                        break parser
+                            .document()
+                            .element(source_cursor)
+                            .cloned()
+                            .ok_or_else(|| {
+                                RenderError::Xml("XML parser tree element is unreadable".to_owned())
+                            })?;
+                    }
+                };
+                let mut document = document_ref
+                    .try_borrow_mut()
+                    .map_err(|_| RenderError::Xml("XML document is already borrowed".to_owned()))?;
+                let element = document
+                    .create_element_ns_uri(
+                        source.name.namespace.as_deref(),
+                        &xml_qualified_name(&source.name),
+                    )
+                    .map_err(|error| RenderError::Xml(error.to_string()))?;
+                for attribute in &source.attributes {
+                    document
+                        .set_attribute_ns(
+                            element,
+                            attribute.name.namespace.as_deref(),
+                            &xml_qualified_name(&attribute.name),
+                            &attribute.value,
+                        )
+                        .map_err(|error| RenderError::Xml(error.to_string()))?;
+                }
+                for (prefix, namespace) in &source.namespace_declarations {
+                    let name = match prefix {
+                        Some(prefix) => format!("xmlns:{prefix}"),
+                        None => "xmlns".to_owned(),
+                    };
+                    document
+                        .set_attribute_ns(
+                            element,
+                            Some(XMLNS_NAMESPACE),
+                            &name,
+                            namespace.as_deref().unwrap_or(""),
+                        )
+                        .map_err(|error| RenderError::Xml(error.to_string()))?;
+                }
+                insert_xml_parser_node(&mut document, &parents, element)
+                    .map_err(|error| RenderError::Xml(error.to_string()))?;
+                drop(document);
+                parents.push(element);
+            }
+            XmlEvent::EndElement { name } => {
+                let Some(closed) = parents.pop() else {
+                    return Err(RenderError::Xml(
+                        "XML import stack underflowed at an end tag".to_owned(),
+                    ));
+                };
+                if name.local == "script" && name.namespace.as_deref() == Some(XHTML_NAMESPACE) {
+                    publish_window_named_elements(event_loop.window(), &mut report.errors);
+                    let item = event_loop
+                        .window()
+                        .run_classic_script_element_with(closed, |src| {
+                            load_classic_script(opened.borrow_mut().as_page().as_deref(), src)
+                        })
+                        .map_err(RenderError::Script)?;
+                    report.executed += item.executed;
+                    report.errors.extend(item.errors);
+                }
+            }
+            XmlEvent::Text(data) | XmlEvent::Cdata(data) => {
+                let mut document = document_ref
+                    .try_borrow_mut()
+                    .map_err(|_| RenderError::Xml("XML document is already borrowed".to_owned()))?;
+                append_xml_parser_text(&mut document, &mut parents, &data)
+                    .map_err(|error| RenderError::Xml(error.to_string()))?;
+            }
+            XmlEvent::Comment(data) => {
+                let mut document = document_ref
+                    .try_borrow_mut()
+                    .map_err(|_| RenderError::Xml("XML document is already borrowed".to_owned()))?;
+                let comment = document
+                    .create_comment(&data)
+                    .map_err(|error| RenderError::Xml(error.to_string()))?;
+                insert_xml_parser_node(&mut document, &parents, comment)
+                    .map_err(|error| RenderError::Xml(error.to_string()))?;
+            }
+            XmlEvent::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => {
+                let mut document = document_ref
+                    .try_borrow_mut()
+                    .map_err(|_| RenderError::Xml("XML document is already borrowed".to_owned()))?;
+                let doctype = document
+                    .create_document_type(
+                        &name,
+                        public_id.as_deref().unwrap_or(""),
+                        system_id.as_deref().unwrap_or(""),
+                    )
+                    .map_err(|error| RenderError::Xml(error.to_string()))?;
+                insert_xml_parser_node(&mut document, &parents, doctype)
+                    .map_err(|error| RenderError::Xml(error.to_string()))?;
+            }
+            XmlEvent::ProcessingInstruction { .. }
+            | XmlEvent::StartDocument
+            | XmlEvent::EndDocument => {}
+        }
+    }
+    Ok(report)
+}
+
+/// Parses XHTML incrementally in the live document so parser-inserted classic
+/// scripts observe exactly the tree available at their end tag, then gives the
+/// document the same load-event, nested-frame, and animation-frame lifecycle
+/// as a text/html document.
+fn prepare_xhtml_document_loop(
+    xhtml: &str,
+    base: &RenderOptions,
+    view: &Rc<PageView>,
+    depth: usize,
+) -> Result<(ae_runtime::EventLoop, ae_runtime::ClassicScriptReport), RenderError> {
+    let document = Document::new().map_err(RenderError::Html)?;
+    let mut event_loop = ae_runtime::EventLoop::for_document().map_err(RenderError::Script)?;
+    event_loop
+        .window()
+        .install_xml_document_with_view(document, "application/xhtml+xml", view.clone())
+        .map_err(RenderError::Script)?;
+    let document_ref = event_loop
+        .window()
+        .document_ref()
+        .ok_or_else(|| RenderError::Xml("installed XHTML document is missing".to_owned()))?;
+    let mut streaming =
+        import_xhtml_incrementally(xhtml, &mut event_loop, &document_ref, &view.opened)?;
+    let (event_loop, mut post_parse) = drive_document_loop(event_loop, base, view, depth)?;
+    streaming.executed += post_parse.executed;
+    streaming.errors.append(&mut post_parse.errors);
+    Ok((event_loop, streaming))
+}
+
+fn drive_document_loop(
+    mut event_loop: ae_runtime::EventLoop,
+    base: &RenderOptions,
+    view: &Rc<PageView>,
+    depth: usize,
+) -> Result<(ae_runtime::EventLoop, ae_runtime::ClassicScriptReport), RenderError> {
     let initial_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     // Named access has to precede the script that reads the bare name, and
     // again after scripts and `load` so a frame callback sees an id they added.
@@ -747,13 +987,32 @@ fn sync_nested_frames(
                 if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml") {
                     return Ok(());
                 }
-                let raw = match document.element_local_name(slot)? {
-                    "iframe" => document.attribute(slot, "src")?,
-                    "object" => document.attribute(slot, "data")?,
+                let candidate = match document.element_local_name(slot)? {
+                    "iframe" => {
+                        if let Some(src) = document
+                            .attribute(slot, "src")?
+                            .map(str::trim)
+                            .filter(|source| !source.is_empty())
+                        {
+                            Some((src.to_owned(), None))
+                        } else {
+                            document
+                                .attribute(slot, "srcdoc")?
+                                .filter(|source| !source.is_empty())
+                                .map(|source| {
+                                    (format!("srcdoc\0{source}"), Some(source.to_owned()))
+                                })
+                        }
+                    }
+                    "object" => document
+                        .attribute(slot, "data")?
+                        .map(str::trim)
+                        .filter(|source| !source.is_empty())
+                        .map(|source| (source.to_owned(), None)),
                     _ => None,
                 };
-                if let Some(attr) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-                    list.push((slot, attr.to_owned()));
+                if let Some(candidate) = candidate {
+                    list.push((slot, candidate.0, candidate.1));
                 }
                 Ok(())
             })
@@ -761,15 +1020,22 @@ fn sync_nested_frames(
         list
     };
     let mut newly_loaded = Vec::new();
-    for (slot, source) in candidates {
+    for (slot, source, inline_html) in candidates {
         if window.has_nested_source(slot, &source) {
             continue;
         }
-        let sub = view
-            .opened
-            .borrow()
-            .as_page_ref()
-            .and_then(|loader| loader.read_subdocument(&source));
+        let sub = if let Some(html) = inline_html {
+            Some(SubdocumentLoad {
+                html,
+                document_dir: base.document_dir.clone(),
+                document_url: base.document_url.clone(),
+            })
+        } else {
+            view.opened
+                .borrow()
+                .as_page_ref()
+                .and_then(|loader| loader.read_subdocument(&source))
+        };
         let Some(sub) = sub else {
             continue;
         };
@@ -806,12 +1072,55 @@ fn sync_nested_frames(
     Ok(newly_loaded)
 }
 
+/// Whether the document element still carries WPT's `reftest-wait` class.
+///
+/// The class is harness state rather than a web-platform rendering primitive;
+/// it is reported as diagnostics so the WPT runner can apply its timeout
+/// policy instead of treating an unfinished test as a screenshot.
+fn has_reftest_wait_class(document: &Document) -> Result<bool, RenderError> {
+    let mut child = document
+        .first_child(document.root())
+        .map_err(RenderError::Html)?;
+    while let Some(node) = child {
+        if document.node_type(node).map_err(RenderError::Html)? == 1 {
+            return Ok(document
+                .attribute(node, "class")
+                .map_err(RenderError::Html)?
+                .is_some_and(|class| {
+                    class
+                        .split_ascii_whitespace()
+                        .any(|token| token == "reftest-wait")
+                }));
+        }
+        child = document.next_sibling(node).map_err(RenderError::Html)?;
+    }
+    Ok(false)
+}
+
 fn render_html_with(
     html: &str,
     base: &RenderOptions,
     view: &Rc<PageView>,
 ) -> Result<RenderedPage, RenderError> {
-    let (mut event_loop, scripts) = prepare_document_loop(html, base, view, 0)?;
+    let (event_loop, scripts) = prepare_document_loop(html, base, view, 0)?;
+    render_prepared_document(event_loop, &scripts, base, view)
+}
+
+fn render_xhtml_with(
+    xhtml: &str,
+    base: &RenderOptions,
+    view: &Rc<PageView>,
+) -> Result<RenderedPage, RenderError> {
+    let (event_loop, scripts) = prepare_xhtml_document_loop(xhtml, base, view, 0)?;
+    render_prepared_document(event_loop, &scripts, base, view)
+}
+
+fn render_prepared_document(
+    mut event_loop: ae_runtime::EventLoop,
+    scripts: &ae_runtime::ClassicScriptReport,
+    base: &RenderOptions,
+    view: &Rc<PageView>,
+) -> Result<RenderedPage, RenderError> {
     let document = event_loop.window().document().ok_or(RenderError::Script(
         ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
     ))?;
@@ -820,6 +1129,7 @@ fn render_html_with(
         render_document_with_frames(&document, base, view.opened.borrow_mut().as_page(), &frames)?;
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
+    page.diagnostics.reftest_wait = has_reftest_wait_class(&document)?;
     Ok(page)
 }
 
@@ -878,6 +1188,33 @@ fn publish_window_named_elements(window: &mut ae_runtime::WindowProxy, errors: &
     }
 }
 
+/// Engine implementation hooks for the WPT `testdriver-vendor.js`
+/// extension point. The vendored file in an offline corpus is intentionally
+/// empty. `testdriver.js` installs passive manual-mode defaults before this
+/// file runs, so the hooks deliberately replace the operations this headless
+/// automation host implements.
+const TESTDRIVER_VENDOR_HOOKS: &str = r#"
+;(function () {
+  if (!window.test_driver) {
+    return;
+  }
+  var internal = window.test_driver_internal = window.test_driver_internal || {};
+  internal.in_automation = true;
+  internal.click = function (element) {
+    if (!element || typeof element.click !== "function") {
+      return Promise.reject(new Error("element click intercepted error"));
+    }
+    element.click();
+    return Promise.resolve();
+  };
+})();
+"#;
+
+fn is_testdriver_vendor_script(src: &str) -> bool {
+    let normalized = src.replace('\\', "/");
+    normalized == "testdriver-vendor.js" || normalized.ends_with("/resources/testdriver-vendor.js")
+}
+
 fn load_classic_script(
     loader: Option<&dyn PageLoader>,
     src: &str,
@@ -886,7 +1223,12 @@ fn load_classic_script(
         return ae_runtime::ClassicScriptLoad::Inert;
     };
     match loader.read_script(src) {
-        Some(source) => ae_runtime::ClassicScriptLoad::Source(source),
+        Some(mut source) => {
+            if is_testdriver_vendor_script(src) {
+                source.push_str(TESTDRIVER_VENDOR_HOOKS);
+            }
+            ae_runtime::ClassicScriptLoad::Source(source)
+        }
         None if loader.resolve_key(src).is_some() => ae_runtime::ClassicScriptLoad::Missing,
         None => ae_runtime::ClassicScriptLoad::Inert,
     }
@@ -957,16 +1299,20 @@ fn document_load_error(error: ae_runtime::RuntimeError) -> RenderError {
 
 /// Renders one XHTML document.
 ///
-/// The input is parsed as XML, so a stylesheet wrapped in `<![CDATA[ ... ]]>`
-/// is the style element's character data.
+/// The input is parsed as XML, so a stylesheet or classic script wrapped in
+/// `<![CDATA[ ... ]]>` is the element's character data. Scripts run after the
+/// well-formed document is installed, before style and layout.
 ///
 /// # Errors
 /// Returns [`RenderError::Xml`] when the document is not well-formed, and the
 /// same later-stage errors as [`render_html`].
 pub fn render_xhtml(xhtml: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let document = ae_runtime::dom::document_from_xhtml(xhtml).map_err(RenderError::Xml)?;
-    let mut opened = open_loader(base)?;
-    render_document(&document, base, opened.as_page())
+    let view = Rc::new(PageView {
+        options: base.clone(),
+        opened: RefCell::new(open_loader(base)?),
+        frames: RefCell::new(HashMap::new()),
+    });
+    render_xhtml_with(xhtml, base, &view)
 }
 
 fn collect_page_sheets(
@@ -1116,14 +1462,6 @@ fn first_html_body(document: &Document, root: NodeSlot) -> Result<Option<NodeSlo
         child = document.next_sibling(node)?;
     }
     Ok(None)
-}
-
-fn render_document(
-    document: &Document,
-    base: &RenderOptions,
-    loader: Option<&mut dyn PageLoader>,
-) -> Result<RenderedPage, RenderError> {
-    render_document_with_frames(document, base, loader, &HashMap::new())
 }
 
 fn collect_frame_viewports(
@@ -1294,6 +1632,7 @@ fn rasterize_document_image(
         font_faces_skipped,
         scripts_executed: 0,
         script_errors: 0,
+        reftest_wait: false,
         paint: *builder.diagnostics(),
         resource_failures: 0,
     };
@@ -2445,6 +2784,38 @@ mod tests {
             height: image.height(),
             rgba: image.rgba().to_vec(),
         })
+    }
+
+    #[test]
+    fn reftest_wait_is_reported_only_when_the_class_survives_idle() -> TestResult {
+        let waiting = render_html(
+            "<!doctype html><html class=\"reftest-wait\"><body>wait</body></html>",
+            &options(80.0),
+        )?;
+        assert!(waiting.diagnostics.reftest_wait);
+
+        let released = render_html(
+            "<!doctype html><html class=\"reftest-wait\"><script>             requestAnimationFrame(() => document.documentElement.classList.remove('reftest-wait'));             </script><body>ready</body></html>",
+            &options(80.0),
+        )?;
+        assert!(!released.diagnostics.reftest_wait);
+        Ok(())
+    }
+
+    #[test]
+    fn xhtml_inline_script_runs_before_layout() -> TestResult {
+        let xhtml = r#"<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><head>
+<style type="text/css">html,body{margin:0}#t{width:20px;height:20px;background-color:#000}</style>
+</head><body><div id="t"></div><script type="text/javascript"><![CDATA[
+document.getElementById('t').style.backgroundColor = 'green';
+]]></script></body></html>"#;
+        let page = render_xhtml(xhtml, &options(80.0))?;
+        assert_eq!(page.diagnostics.scripts_executed, 1);
+        assert_eq!(page.diagnostics.script_errors, 0);
+        let image = decode(&page)?;
+        assert_eq!(image.pixel(4, 4), [0, 128, 0, 255]);
+        Ok(())
     }
 
     #[test]

@@ -7756,34 +7756,45 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.require_map(this)?;
+        let _ = self.require_map(this)?;
         if !self.is_callable(callback)? {
             return Err(self.type_error("Map.prototype.forEach callback is not a function"));
         }
-        let mut index = 0usize;
-        loop {
-            let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
-            if index >= len {
-                break;
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let this_arg = vm.root_native(this_arg);
+            let mut index = 0usize;
+            loop {
+                vm.safepoint_poll()?;
+                let cell = vm.require_map(this.get(vm))?;
+                let len = vm.scope.get(cell).map_err(fail_gc)?.entries.len();
+                if index >= len {
+                    break;
+                }
+                let empty = vm
+                    .scope
+                    .get(cell)
+                    .map_err(fail_gc)?
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| entry.empty);
+                let current = index;
+                index += 1;
+                if empty {
+                    continue;
+                }
+                let key = vm.map_slot(cell, current, true)?;
+                let value = vm.map_slot(cell, current, false)?;
+                let _called = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, key, this.get(vm)],
+                    CallMode::Call,
+                )?;
             }
-            let empty = self
-                .scope
-                .get(cell)
-                .map_err(fail_gc)?
-                .entries
-                .get(index)
-                .is_some_and(|entry| entry.empty);
-            let current = index;
-            index += 1;
-            if empty {
-                continue;
-            }
-            let key = self.map_slot(cell, current, true)?;
-            let value = self.map_slot(cell, current, false)?;
-            let _called =
-                self.call_value(callback, this_arg, &[value, key, this], CallMode::Call)?;
-        }
-        Ok(Val::undef())
+            Ok(Val::undef())
+        })
     }
 
     /// `Map.prototype.keys` / `values` / `entries` (ECMA-262 §24.1.3.8, §24.1.3.11, §24.1.3.4).

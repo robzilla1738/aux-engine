@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token, ValueContext};
 use ae_style::computed::{ComputedStyle, PropertyValue, initial_value};
 use ae_style::is_inherited_property;
-use ae_text::{BaseDirection, FontQuery, UnicodeBidi};
+use ae_text::{BaseDirection, CaseTransform, FontQuery, UnicodeBidi};
 
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, FloatSide};
@@ -275,6 +275,7 @@ pub(crate) struct UsedStyle {
     pub word_break: WordBreak,
     pub overflow_wrap: OverflowWrap,
     pub text_align: TextAlign,
+    pub text_transform: Option<CaseTransform>,
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub text_indent: LengthPercentage,
@@ -350,6 +351,7 @@ pub(crate) fn resolve(
         word_break: word_break_of(style)?,
         overflow_wrap: overflow_wrap_of(style)?,
         text_align: text_align_of(style)?,
+        text_transform: text_transform_of(style)?,
         letter_spacing: spacing(style, "letter-spacing", font_size, inherited.root_font_size)?,
         word_spacing: spacing(style, "word-spacing", font_size, inherited.root_font_size)?,
         text_indent: read_padding(style, "text-indent")?,
@@ -1222,18 +1224,31 @@ fn definite_column_width(
 /// CSS Fonts 4 §6.3, §6.12 and §7.2. Apply kerning first, then let
 /// explicit feature settings override it before measuring or drawing text.
 fn font_features(style: &ComputedStyle) -> Result<BTreeMap<[u8; 4], u32>, LayoutError> {
-    let mut features = match style.get("font-feature-settings") {
-        None => BTreeMap::new(),
-        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => BTreeMap::new(),
-        Some(PropertyValue::Tokens(tokens)) => ae_style::properties::font_feature_settings(tokens)
-            .ok_or_else(|| LayoutError::unsupported("font-feature-settings", "invalid list"))?,
+    let mut features = BTreeMap::new();
+    // Spec: CSS Fonts 4 §6.6. The high-level caps variant enables these
+    // OpenType features before low-level `font-feature-settings` is applied,
+    // matching the precedence order in §7.2. Small-cap synthesis for a face
+    // that does not define the feature is a separate font-pipeline feature.
+    for tag in font_variant_caps_features(style)? {
+        features.insert(*tag, 1);
+    }
+    match style.get("font-feature-settings") {
+        None => {}
+        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => {}
+        Some(PropertyValue::Tokens(tokens)) => {
+            for (tag, value) in ae_style::properties::font_feature_settings(tokens)
+                .ok_or_else(|| LayoutError::unsupported("font-feature-settings", "invalid list"))?
+            {
+                features.insert(tag, value);
+            }
+        }
         Some(value) => {
             return Err(LayoutError::unsupported(
                 "font-feature-settings",
                 &value.serialize(),
             ));
         }
-    };
+    }
     let kerning = one_keyword(style, "font-kerning", "auto", &["auto", "normal", "none"])?;
     if kerning != "auto" {
         features
@@ -1241,6 +1256,31 @@ fn font_features(style: &ComputedStyle) -> Result<BTreeMap<[u8; 4], u32>, Layout
             .or_insert(u32::from(kerning == "normal"));
     }
     Ok(features)
+}
+
+fn font_variant_caps_features(style: &ComputedStyle) -> Result<&'static [[u8; 4]], LayoutError> {
+    const SMALL_CAPS: [[u8; 4]; 1] = [*b"smcp"];
+    const ALL_SMALL_CAPS: [[u8; 4]; 2] = [*b"c2sc", *b"smcp"];
+    const PETITE_CAPS: [[u8; 4]; 1] = [*b"pcap"];
+    const ALL_PETITE_CAPS: [[u8; 4]; 2] = [*b"c2pc", *b"pcap"];
+    const UNICASE: [[u8; 4]; 1] = [*b"unic"];
+    const TITLING_CAPS: [[u8; 4]; 1] = [*b"titl"];
+
+    let value = if style.get("font-variant-caps").is_some() {
+        keyword_or(style, "font-variant-caps", "normal")?
+    } else {
+        keyword_or(style, "font-variant", "normal")?
+    };
+    match value.as_str() {
+        "normal" | "none" => Ok(&[]),
+        "small-caps" => Ok(&SMALL_CAPS),
+        "all-small-caps" => Ok(&ALL_SMALL_CAPS),
+        "petite-caps" => Ok(&PETITE_CAPS),
+        "all-petite-caps" => Ok(&ALL_PETITE_CAPS),
+        "unicase" => Ok(&UNICASE),
+        "titling-caps" => Ok(&TITLING_CAPS),
+        other => Err(LayoutError::unsupported("font-variant-caps", other)),
+    }
 }
 
 fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
@@ -1253,12 +1293,38 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ("text-combine-upright", &["none"]),
         ("box-decoration-break", &["slice"]),
         ("font-variation-settings", &["normal"]),
-        ("text-transform", &["none"]),
+        (
+            "text-transform",
+            &["none", "capitalize", "uppercase", "lowercase"],
+        ),
         ("hanging-punctuation", &["none"]),
         ("initial-letter", &["normal"]),
-        ("font-variant", &["normal"]),
+        (
+            "font-variant",
+            &[
+                "normal",
+                "none",
+                "small-caps",
+                "all-small-caps",
+                "petite-caps",
+                "all-petite-caps",
+                "unicase",
+                "titling-caps",
+            ],
+        ),
         ("font-variant-ligatures", &["normal"]),
-        ("font-variant-caps", &["normal"]),
+        (
+            "font-variant-caps",
+            &[
+                "normal",
+                "small-caps",
+                "all-small-caps",
+                "petite-caps",
+                "all-petite-caps",
+                "unicase",
+                "titling-caps",
+            ],
+        ),
         ("font-variant-numeric", &["normal"]),
         ("font-variant-east-asian", &["normal"]),
         ("hyphens", &["manual", "none"]),
@@ -1477,6 +1543,22 @@ fn line_height_of(
     }))
 }
 
+/// Parses the case-changing `text-transform` keywords.
+///
+/// Spec: CSS Text 3 §2.1. `full-width` and `full-size-kana` are additional
+/// transformations, not case mappings, and remain unsupported here rather than
+/// being silently dropped.
+fn text_transform_of(style: &ComputedStyle) -> Result<Option<CaseTransform>, LayoutError> {
+    let value = keyword_or(style, "text-transform", "none")?;
+    match value.as_str() {
+        "none" => Ok(None),
+        "capitalize" => Ok(Some(CaseTransform::Capitalize)),
+        "uppercase" => Ok(Some(CaseTransform::Uppercase)),
+        "lowercase" => Ok(Some(CaseTransform::Lowercase)),
+        other => Err(LayoutError::unsupported("text-transform", other)),
+    }
+}
+
 fn spacing(
     style: &ComputedStyle,
     name: &str,
@@ -1559,6 +1641,36 @@ mod features {
         let features = font_features(&style)?;
         assert_eq!(features[b"kern"], 1);
         assert_eq!(features[b"ss02"], 2);
+        Ok(())
+    }
+    #[test]
+    fn caps_variants_feed_feature_resolution_in_order() -> Result<(), LayoutError> {
+        let mut style = ComputedStyle::default();
+        style.properties.insert(
+            "font-variant".into(),
+            PropertyValue::Keyword("small-caps".into()),
+        );
+        assert_eq!(font_features(&style)?[b"smcp"], 1);
+        style.properties.insert(
+            "font-feature-settings".into(),
+            compute_value(
+                "font-feature-settings",
+                &parse_component_values_str("'smcp' off"),
+            ),
+        );
+        assert_eq!(font_features(&style)?[b"smcp"], 0);
+        style.properties.insert(
+            "font-variant-caps".into(),
+            PropertyValue::Keyword("all-small-caps".into()),
+        );
+        style.properties.insert(
+            "font-variant".into(),
+            PropertyValue::Keyword("normal".into()),
+        );
+        style.properties.remove("font-feature-settings");
+        let features = font_features(&style)?;
+        assert_eq!(features[b"c2sc"], 1);
+        assert_eq!(features[b"smcp"], 1);
         Ok(())
     }
 }

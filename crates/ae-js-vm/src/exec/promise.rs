@@ -107,22 +107,34 @@ impl<'gc> Interp<'gc> {
         if !self.is_callable(executor)? {
             return Err(self.type_error("Promise resolver is not a function"));
         }
-        let promise = self.new_promise_object(new_target)?;
-        let resolving = self.create_resolving_functions(promise)?;
-        let completion = self.call_value(
-            executor,
-            Val::undef(),
-            &[resolving.resolve, resolving.reject],
-            CallMode::Call,
-        );
-        match completion {
-            Ok(_) => {}
-            Err(Fail::Throw(reason)) => {
-                self.call_value(resolving.reject, Val::undef(), &[reason], CallMode::Call)?;
+        self.with_native_roots(|vm| {
+            let executor = vm.root_native(executor);
+            let promise = vm.new_promise_object(new_target)?;
+            let promise = vm.root_native(promise);
+            let resolving = vm.create_resolving_functions(promise.get(vm))?;
+            let resolve = vm.root_native(resolving.resolve);
+            let reject = vm.root_native(resolving.reject);
+            let completion = vm.call_value(
+                executor.get(vm),
+                Val::undef(),
+                &[resolve.get(vm), reject.get(vm)],
+                CallMode::Call,
+            );
+            match completion {
+                Ok(_) => {}
+                Err(Fail::Throw(reason)) => {
+                    let reason = vm.root_native(reason);
+                    vm.call_value(
+                        reject.get(vm),
+                        Val::undef(),
+                        &[reason.get(vm)],
+                        CallMode::Call,
+                    )?;
+                }
+                Err(fail @ Fail::Host(_)) => return Err(fail),
             }
-            Err(fail @ Fail::Host(_)) => return Err(fail),
-        }
-        Ok(promise)
+            Ok(promise.get(vm))
+        })
     }
 
     /// `Promise.resolve ( x )` and `PromiseResolve ( C, x )`
@@ -150,16 +162,32 @@ impl<'gc> Interp<'gc> {
         constructor: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        if self.is_promise(value)? {
-            let value_constructor = self.get_str(value, "constructor")?;
-            if self.strict_eq(value_constructor, constructor)? {
-                return Ok(value);
+        self.with_native_roots(|vm| {
+            let constructor = vm.root_native(constructor);
+            let value = vm.root_native(value);
+            if vm.is_promise(value.get(vm))? {
+                let value_constructor = vm.get_str(value.get(vm), "constructor")?;
+                if vm.strict_eq(value_constructor, constructor.get(vm))? {
+                    return Ok(value.get(vm));
+                }
             }
-        }
-        let capability = self.new_promise_capability(constructor)?;
-        let (promise, resolve, _) = self.capability_parts(capability)?;
-        self.call_value(resolve, Val::undef(), &[value], CallMode::Call)?;
-        Ok(promise)
+            let capability = vm.new_promise_capability(constructor.get(vm))?;
+            let capability = vm.root_native(Val::from_cell(capability));
+            let capability_cell = capability
+                .get(vm)
+                .cell
+                .ok_or_else(|| host("promise capability is not an object"))?;
+            let (promise, resolve, _) = vm.capability_parts(capability_cell)?;
+            let promise = vm.root_native(promise);
+            let resolve = vm.root_native(resolve);
+            vm.call_value(
+                resolve.get(vm),
+                Val::undef(),
+                &[value.get(vm)],
+                CallMode::Call,
+            )?;
+            Ok(promise.get(vm))
+        })
     }
 
     /// A fresh rejected promise carrying `reason`.
@@ -370,26 +398,31 @@ impl<'gc> Interp<'gc> {
         iterator: Val<'gc>,
         reason: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let method = match self.get_str(iterator, "return") {
-            Ok(method) => method,
-            Err(Fail::Throw(error)) => return Ok(error),
-            Err(fail) => return Err(fail),
-        };
-        if self.is_nullish(method) {
-            return Ok(reason);
-        }
-        if !self.is_callable(method)? {
-            let error = match self.type_error("iterator return method is not callable") {
-                Fail::Throw(error) => error,
-                fail => return Err(fail),
+        self.with_native_roots(|vm| {
+            let iterator = vm.root_native(iterator);
+            let reason = vm.root_native(reason);
+            let method = match vm.get_str(iterator.get(vm), "return") {
+                Ok(method) => method,
+                Err(Fail::Throw(error)) => return Ok(error),
+                Err(fail) => return Err(fail),
             };
-            return Ok(error);
-        }
-        match self.call_value(method, iterator, &[], CallMode::Call) {
-            Ok(_) => Ok(reason),
-            Err(Fail::Throw(error)) => Ok(error),
-            Err(fail) => Err(fail),
-        }
+            if vm.is_nullish(method) {
+                return Ok(reason.get(vm));
+            }
+            if !vm.is_callable(method)? {
+                let error = match vm.type_error("iterator return method is not callable") {
+                    Fail::Throw(error) => error,
+                    fail => return Err(fail),
+                };
+                return Ok(error);
+            }
+            let method = vm.root_native(method);
+            match vm.call_value(method.get(vm), iterator.get(vm), &[], CallMode::Call) {
+                Ok(_) => Ok(reason.get(vm)),
+                Err(Fail::Throw(error)) => Ok(error),
+                Err(fail) => Err(fail),
+            }
+        })
     }
 
     fn afs_sync_iterator(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -764,22 +797,47 @@ impl<'gc> Interp<'gc> {
         rejection: bool,
         argument: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let (failed, outcome) = if self.is_undefined(handler) {
-            (rejection, argument)
-        } else {
-            match self.call_value(handler, Val::undef(), &[argument], CallMode::Call) {
-                Ok(value) => (false, value),
-                Err(Fail::Throw(reason)) => (true, reason),
-                Err(fail @ Fail::Host(_)) => return Err(fail),
+        self.with_native_roots(|vm| {
+            let handler = vm.root_native(handler);
+            let capability_root = vm.root_native(Val::from_cell(capability));
+            let argument = vm.root_native(argument);
+            let handler_value = handler.get(vm);
+            let argument_value = argument.get(vm);
+            let (failed, outcome) = if vm.is_undefined(handler_value) {
+                (rejection, argument_value)
+            } else {
+                match vm.call_value(
+                    handler_value,
+                    Val::undef(),
+                    &[argument_value],
+                    CallMode::Call,
+                ) {
+                    Ok(value) => (false, value),
+                    Err(Fail::Throw(reason)) => (true, reason),
+                    Err(fail @ Fail::Host(_)) => return Err(fail),
+                }
+            };
+            // The job was popped before its callback ran. Keep the spec record
+            // and completion rooted across the script callback: unlike bytecode
+            // frame registers, Rust locals are invisible to a moving safepoint.
+            let outcome = vm.root_native(outcome);
+            let capability_value = capability_root.get(vm);
+            let capability = capability_value
+                .cell
+                .ok_or_else(|| host("promise reaction lost its capability"))?;
+            let (_, resolve, reject) = vm.capability_parts(capability)?;
+            let resolve = vm.root_native(resolve);
+            let reject = vm.root_native(reject);
+            let outcome = outcome.get(vm);
+            if failed {
+                let reject = reject.get(vm);
+                vm.call_value(reject, Val::undef(), &[outcome], CallMode::Call)?;
+            } else {
+                let resolve = resolve.get(vm);
+                vm.call_value(resolve, Val::undef(), &[outcome], CallMode::Call)?;
             }
-        };
-        let (_, resolve, reject) = self.capability_parts(capability)?;
-        if failed {
-            self.call_value(reject, Val::undef(), &[outcome], CallMode::Call)?;
-        } else {
-            self.call_value(resolve, Val::undef(), &[outcome], CallMode::Call)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The job closure created by `NewPromiseResolveThenableJob`
@@ -791,21 +849,34 @@ impl<'gc> Interp<'gc> {
         thenable: Val<'gc>,
         then: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let resolving = self.create_resolving_functions(Val::from_cell(promise))?;
-        let completion = self.call_value(
-            then,
-            thenable,
-            &[resolving.resolve, resolving.reject],
-            CallMode::Call,
-        );
-        match completion {
-            Ok(_) => Ok(()),
-            Err(Fail::Throw(reason)) => {
-                self.call_value(resolving.reject, Val::undef(), &[reason], CallMode::Call)?;
-                Ok(())
+        self.with_native_roots(|vm| {
+            let promise = vm.root_native(Val::from_cell(promise));
+            let thenable = vm.root_native(thenable);
+            let then = vm.root_native(then);
+            let resolving = vm.create_resolving_functions(promise.get(vm))?;
+            let resolve = vm.root_native(resolving.resolve);
+            let reject = vm.root_native(resolving.reject);
+            let completion = vm.call_value(
+                then.get(vm),
+                thenable.get(vm),
+                &[resolve.get(vm), reject.get(vm)],
+                CallMode::Call,
+            );
+            match completion {
+                Ok(_) => Ok(()),
+                Err(Fail::Throw(reason)) => {
+                    let reason = vm.root_native(reason);
+                    vm.call_value(
+                        reject.get(vm),
+                        Val::undef(),
+                        &[reason.get(vm)],
+                        CallMode::Call,
+                    )?;
+                    Ok(())
+                }
+                Err(fail @ Fail::Host(_)) => Err(fail),
             }
-            Err(fail @ Fail::Host(_)) => Err(fail),
-        }
+        })
     }
 
     fn new_promise_object(&mut self, new_target: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -862,27 +933,37 @@ impl<'gc> Interp<'gc> {
         if !self.promise_is_constructor(constructor)? {
             return Err(self.type_error("Promise capability receiver is not a constructor"));
         }
-        let record = self
-            .scope
-            .alloc_with(|_| JsCell::blank(KIND_PROMISE_CAPABILITY))
-            .map_err(fail_gc)?;
-        let executor = self.native_promise_function(N_PROMISE_CAPABILITY_EXECUTOR, 2, record)?;
-        let promise = self.construct(constructor, vec![executor])?;
-        let Some(promise_cell) = promise.cell else {
-            return Err(host("Promise constructor did not produce an object"));
-        };
-        self.scope
-            .mutate_cell(record, |cell, token| {
-                cell.target = token.field(promise_cell);
-            })
-            .map_err(fail_gc)?;
-        let (_, resolve, reject) = self.capability_parts(record)?;
-        if !self.is_callable(resolve)? || !self.is_callable(reject)? {
-            return Err(
-                self.type_error("Promise constructor did not provide callable resolving functions")
-            );
-        }
-        Ok(record)
+        self.with_native_roots(|vm| {
+            let constructor = vm.root_native(constructor);
+            let record = vm
+                .scope
+                .alloc_with(|_| JsCell::blank(KIND_PROMISE_CAPABILITY))
+                .map_err(fail_gc)?;
+            let record_root = vm.root_native(Val::from_cell(record));
+            let executor = vm.native_promise_function(N_PROMISE_CAPABILITY_EXECUTOR, 2, record)?;
+            let executor = vm.root_native(executor);
+            let promise = vm.construct(constructor.get(vm), vec![executor.get(vm)])?;
+            let promise = vm.root_native(promise);
+            let record_value = record_root.get(vm);
+            let record = record_value
+                .cell
+                .ok_or_else(|| host("promise capability record missing"))?;
+            let Some(promise_cell) = promise.get(vm).cell else {
+                return Err(host("Promise constructor did not produce an object"));
+            };
+            vm.scope
+                .mutate_cell(record, |cell, token| {
+                    cell.target = token.field(promise_cell);
+                })
+                .map_err(fail_gc)?;
+            let (_, resolve, reject) = vm.capability_parts(record)?;
+            if !vm.is_callable(resolve)? || !vm.is_callable(reject)? {
+                return Err(vm.type_error(
+                    "Promise constructor did not provide callable resolving functions",
+                ));
+            }
+            Ok(record)
+        })
     }
 
     fn promise_is_constructor(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
@@ -990,31 +1071,46 @@ impl<'gc> Interp<'gc> {
         promise: Gc<'gc, JsCell>,
         resolution: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        if resolution.same_object(Val::from_cell(promise)) {
-            let error = self.make_error(
-                self.type_error_proto,
-                "TypeError",
-                "A promise cannot resolve to itself",
-            )?;
-            return self.reject_promise(promise, error);
-        }
-        if !self.is_object(resolution)? {
-            return self.fulfill_promise(promise, resolution);
-        }
-        let then = match self.get_str(resolution, "then") {
-            Ok(value) => value,
-            Err(Fail::Throw(reason)) => return self.reject_promise(promise, reason),
-            Err(fail @ Fail::Host(_)) => return Err(fail),
-        };
-        if !self.is_callable(then)? {
-            return self.fulfill_promise(promise, resolution);
-        }
-        self.microtasks.push_back(Microtask::Thenable {
-            promise,
-            thenable: resolution,
-            then,
-        });
-        Ok(())
+        self.with_native_roots(|vm| {
+            let promise = vm.root_native(Val::from_cell(promise));
+            let fresh_promise = |vm: &Interp<'gc>| {
+                promise
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("promise resolution lost its promise"))
+            };
+            let resolution = vm.root_native(resolution);
+            if resolution
+                .get(vm)
+                .same_object(Val::from_cell(fresh_promise(vm)?))
+            {
+                let error = vm.make_error(
+                    vm.type_error_proto,
+                    "TypeError",
+                    "A promise cannot resolve to itself",
+                )?;
+                return vm.reject_promise(fresh_promise(vm)?, error);
+            }
+            if !vm.is_object(resolution.get(vm))? {
+                return vm.fulfill_promise(fresh_promise(vm)?, resolution.get(vm));
+            }
+            let then = match vm.get_str(resolution.get(vm), "then") {
+                Ok(value) => value,
+                Err(Fail::Throw(reason)) => {
+                    return vm.reject_promise(fresh_promise(vm)?, reason);
+                }
+                Err(fail @ Fail::Host(_)) => return Err(fail),
+            };
+            if !vm.is_callable(then)? {
+                return vm.fulfill_promise(fresh_promise(vm)?, resolution.get(vm));
+            }
+            vm.microtasks.push_back(Microtask::Thenable {
+                promise: fresh_promise(vm)?,
+                thenable: resolution.get(vm),
+                then,
+            });
+            Ok(())
+        })
     }
 
     /// `FulfillPromise` (ECMA-262 §27.2.1.4).
@@ -3104,18 +3200,38 @@ impl<'gc> Interp<'gc> {
         generator: Gc<'gc, JsCell>,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        // Every yield value awaits through the promise machinery, primitives
-        // included — the unwrap hop is what makes resolution asynchronous,
-        // so reactions attached after the method returns still observe the
-        // queue order the requests settled in (ECMA-262 §27.6.3.7 steps 7-10).
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let resolved = self.promise_resolve_op(intrinsic, value)?;
-        // The closures carry the generator itself as their native target —
-        // `agen_yield_continue` reads exactly that slot.
-        let fulfill = self.native_promise_function(N_AGEN_YIELD_FULFILL, 1, generator)?;
-        let reject = self.native_promise_function(N_AGEN_YIELD_REJECT, 1, generator)?;
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(resolved, fulfill, reject, capability)
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("async generator is not an object"))
+            };
+            let value = vm.root_native(value);
+            // Every yield value awaits through the promise machinery, primitives
+            // included — the unwrap hop is what makes resolution asynchronous,
+            // so reactions attached after the method returns still observe the
+            // queue order the requests settled in (ECMA-262 §27.6.3.7 steps 7-10).
+            let intrinsic = vm.root_native(Val::from_cell(vm.promise_ctor));
+            let resolved = vm.promise_resolve_op(intrinsic.get(vm), value.get(vm))?;
+            let resolved = vm.root_native(resolved);
+            // The closures carry the generator itself as their native target —
+            // `agen_yield_continue` reads exactly that slot.
+            let fulfill =
+                vm.native_promise_function(N_AGEN_YIELD_FULFILL, 1, fresh_generator(vm)?)?;
+            let reject =
+                vm.native_promise_function(N_AGEN_YIELD_REJECT, 1, fresh_generator(vm)?)?;
+            let fulfill = vm.root_native(fulfill);
+            let reject = vm.root_native(reject);
+            let capability = vm.new_promise_capability(intrinsic.get(vm))?;
+            vm.perform_promise_then(
+                resolved.get(vm),
+                fulfill.get(vm),
+                reject.get(vm),
+                capability,
+            )
+        })
     }
 
     /// Continuation for a settled yield value: `state.target` is the generator
@@ -3164,23 +3280,43 @@ impl<'gc> Interp<'gc> {
         generator: Gc<'gc, JsCell>,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let resolved = match self.promise_resolve_op(intrinsic, value) {
-            Ok(resolved) => resolved,
-            Err(Fail::Throw(reason)) => {
-                // The unwrap itself broke — a throwing constructor or then
-                // getter. Nothing may escape synchronously: the queue head
-                // rejects with the failure instead (ECMA-262 §27.6.3.9 — the
-                // completed-state clause is infallible by construction).
-                self.agen_settle(generator, Err(reason))?;
-                return Ok(());
-            }
-            Err(fail) => return Err(fail),
-        };
-        let fulfill = self.native_promise_function(N_AGEN_RETURN_FULFILL, 1, generator)?;
-        let reject = self.native_promise_function(N_AGEN_YIELD_REJECT, 1, generator)?;
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(resolved, fulfill, reject, capability)
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("async generator is not an object"))
+            };
+            let value = vm.root_native(value);
+            let intrinsic = vm.root_native(Val::from_cell(vm.promise_ctor));
+            let resolved = match vm.promise_resolve_op(intrinsic.get(vm), value.get(vm)) {
+                Ok(resolved) => resolved,
+                Err(Fail::Throw(reason)) => {
+                    // The unwrap itself broke — a throwing constructor or then
+                    // getter. Nothing may escape synchronously: the queue head
+                    // rejects with the failure instead (ECMA-262 §27.6.3.9 — the
+                    // completed-state clause is infallible by construction).
+                    vm.agen_settle(fresh_generator(vm)?, Err(reason))?;
+                    return Ok(());
+                }
+                Err(fail) => return Err(fail),
+            };
+            let resolved = vm.root_native(resolved);
+            let fulfill =
+                vm.native_promise_function(N_AGEN_RETURN_FULFILL, 1, fresh_generator(vm)?)?;
+            let reject =
+                vm.native_promise_function(N_AGEN_YIELD_REJECT, 1, fresh_generator(vm)?)?;
+            let fulfill = vm.root_native(fulfill);
+            let reject = vm.root_native(reject);
+            let capability = vm.new_promise_capability(intrinsic.get(vm))?;
+            vm.perform_promise_then(
+                resolved.get(vm),
+                fulfill.get(vm),
+                reject.get(vm),
+                capability,
+            )
+        })
     }
 
     /// `AsyncGeneratorAwaitReturn` entry: unwrap the return value and wire
@@ -3192,23 +3328,45 @@ impl<'gc> Interp<'gc> {
         generator: Gc<'gc, JsCell>,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let resolved = match self.promise_resolve_op(intrinsic, value) {
-            Ok(resolved) => resolved,
-            Err(Fail::Throw(reason)) => {
-                // The unwrap itself broke — resume the generator with the
-                // failure as a throw completion so body-level catch clauses
-                // observe it.
-                let depth = self.frames.len();
-                let outcome = self.generator_drive(generator, reason, 1, depth, true);
-                return self.agen_drive_outcome(generator, outcome);
-            }
-            Err(fail) => return Err(fail),
-        };
-        let fulfill = self.native_promise_function(N_AGEN_RETURN_DRIVE_FULFILL, 1, generator)?;
-        let reject = self.native_promise_function(N_AGEN_RETURN_DRIVE_REJECT, 1, generator)?;
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(resolved, fulfill, reject, capability)
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("async generator is not an object"))
+            };
+            let value = vm.root_native(value);
+            let intrinsic = vm.root_native(Val::from_cell(vm.promise_ctor));
+            let resolved = match vm.promise_resolve_op(intrinsic.get(vm), value.get(vm)) {
+                Ok(resolved) => resolved,
+                Err(Fail::Throw(reason)) => {
+                    // The unwrap itself broke — resume the generator with the
+                    // failure as a throw completion so body-level catch clauses
+                    // observe it.
+                    let reason = vm.root_native(reason);
+                    let depth = vm.frames.len();
+                    let outcome =
+                        vm.generator_drive(fresh_generator(vm)?, reason.get(vm), 1, depth, true);
+                    return vm.agen_drive_outcome(fresh_generator(vm)?, outcome);
+                }
+                Err(fail) => return Err(fail),
+            };
+            let resolved = vm.root_native(resolved);
+            let fulfill =
+                vm.native_promise_function(N_AGEN_RETURN_DRIVE_FULFILL, 1, fresh_generator(vm)?)?;
+            let reject =
+                vm.native_promise_function(N_AGEN_RETURN_DRIVE_REJECT, 1, fresh_generator(vm)?)?;
+            let fulfill = vm.root_native(fulfill);
+            let reject = vm.root_native(reject);
+            let capability = vm.new_promise_capability(intrinsic.get(vm))?;
+            vm.perform_promise_then(
+                resolved.get(vm),
+                fulfill.get(vm),
+                reject.get(vm),
+                capability,
+            )
+        })
     }
 
     /// Continuation for the await-return unwrap: drive the generator with the
@@ -3220,19 +3378,31 @@ impl<'gc> Interp<'gc> {
         argument: Val<'gc>,
         rejection: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(function) = callee.cell else {
-            return Err(host("await-return continuation without a cell"));
-        };
-        let generator = self
-            .scope
-            .read_field(function, |cell| &cell.target)
-            .map_err(fail_gc)?
-            .ok_or_else(|| host("await-return continuation missing its generator"))?;
-        let mode = if rejection { 1 } else { 2 };
-        let depth = self.frames.len();
-        let outcome = self.generator_drive(generator, argument, mode, depth, true);
-        self.agen_drive_outcome(generator, outcome)?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let callee = vm.root_native(callee);
+            let argument = vm.root_native(argument);
+            let Some(function) = callee.get(vm).cell else {
+                return Err(host("await-return continuation without a cell"));
+            };
+            let generator = vm
+                .scope
+                .read_field(function, |cell| &cell.target)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("await-return continuation missing its generator"))?;
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("async generator is not an object"))
+            };
+            let mode = if rejection { 1 } else { 2 };
+            let depth = vm.frames.len();
+            let outcome =
+                vm.generator_drive(fresh_generator(vm)?, argument.get(vm), mode, depth, true);
+            vm.agen_drive_outcome(fresh_generator(vm)?, outcome)?;
+            Ok(Val::undef())
+        })
     }
 
     /// `DisposeAsync` stepper: the state object carries the remaining
@@ -3470,54 +3640,65 @@ impl<'gc> Interp<'gc> {
         mode: u8,
         has_argument: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        // Invalid receivers never throw synchronously — the methods return a
-        // promise rejected with the TypeError so the failure surfaces through
-        // the rejection handler like every other completion
-        // (ECMA-262 §27.6.3.3 step 6, §27.6.3.4 step 5).
-        let valid = match this.cell {
-            Some(gen_obj) => {
-                self.kind(gen_obj)? == KIND_GENERATOR && self.is_async_generator(gen_obj)?
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let argument = vm.root_native(argument);
+            // Invalid receivers never throw synchronously — the methods return a
+            // promise rejected with the TypeError so the failure surfaces through
+            // the rejection handler like every other completion
+            // (ECMA-262 §27.6.3.3 step 6, §27.6.3.4 step 5).
+            let valid = match this.get(vm).cell {
+                Some(gen_obj) => {
+                    vm.kind(gen_obj)? == KIND_GENERATOR && vm.is_async_generator(gen_obj)?
+                }
+                None => false,
+            };
+            let promise_cell = vm.new_async_promise()?;
+            let promise = vm.root_native(Val::from_cell(promise_cell));
+            if !valid {
+                let error = vm.make_error(
+                    vm.type_error_proto,
+                    "TypeError",
+                    "Async generator method on incompatible receiver",
+                )?;
+                vm.reject_promise(promise_cell, error)?;
+                return Ok(promise.get(vm));
             }
-            None => false,
-        };
-        let promise_cell = self.new_async_promise()?;
-        let promise = Val::from_cell(promise_cell);
-        if !valid {
-            let error = self.make_error(
-                self.type_error_proto,
-                "TypeError",
-                "Async generator method on incompatible receiver",
-            )?;
-            self.reject_promise(promise_cell, error)?;
-            return Ok(promise);
-        }
-        let Some(gen_obj) = this.cell else {
-            return Err(host("async generator receiver vanished"));
-        };
-        let resolving = self.create_resolving_functions(promise)?;
-        let request = self.new_object()?;
-        self.create_data_str(request, "mode", Val::number(f64::from(mode)))?;
-        self.create_data_str(request, "value", argument)?;
-        self.create_data_str(request, "hasArg", Val::bool(has_argument))?;
-        self.create_data_str(request, "promise", promise)?;
-        self.create_data_str(request, "resolve", resolving.resolve)?;
-        self.create_data_str(request, "reject", resolving.reject)?;
-        let queue = self.agen_queue(gen_obj)?;
-        self.agen_queue_push(queue, request)?;
-        let (_, running) = {
-            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
-            (cell.iter_index, cell.iter_done)
-        };
-        if !running {
-            // The drive itself is synchronous — the generator body runs
-            // through its first yield immediately so side effects order with
-            // the caller's own synchronous code. Only resolution is async:
-            // every yield value awaits through the promise-unwrap hop, which
-            // is what queues resolution behind later-attached reactions
-            // (ECMA-262 §27.6.3.7 steps 7-10).
-            self.agen_step(gen_obj)?;
-        }
-        Ok(promise)
+            let Some(gen_obj) = this.get(vm).cell else {
+                return Err(host("async generator receiver vanished"));
+            };
+            let generator = vm.root_native(Val::from_cell(gen_obj));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("async generator receiver vanished"))
+            };
+            let resolving = vm.create_resolving_functions(promise.get(vm))?;
+            let request = vm.new_object()?;
+            vm.create_data_str(request, "mode", Val::number(f64::from(mode)))?;
+            vm.create_data_str(request, "value", argument.get(vm))?;
+            vm.create_data_str(request, "hasArg", Val::bool(has_argument))?;
+            vm.create_data_str(request, "promise", promise.get(vm))?;
+            vm.create_data_str(request, "resolve", resolving.resolve)?;
+            vm.create_data_str(request, "reject", resolving.reject)?;
+            let queue = vm.agen_queue(fresh_generator(vm)?)?;
+            vm.agen_queue_push(queue, request)?;
+            let (_, running) = {
+                let cell = vm.scope.get(fresh_generator(vm)?).map_err(fail_gc)?;
+                (cell.iter_index, cell.iter_done)
+            };
+            if !running {
+                // The drive itself is synchronous — the generator body runs
+                // through its first yield immediately so side effects order with
+                // the caller's own synchronous code. Only resolution is async:
+                // every yield value awaits through the promise-unwrap hop, which
+                // is what queues resolution behind later-attached reactions
+                // (ECMA-262 §27.6.3.7 steps 7-10).
+                vm.agen_step(fresh_generator(vm)?)?;
+            }
+            Ok(promise.get(vm))
+        })
     }
 
     /// `AsyncGeneratorStart` / drain driver: initiate execution for the head
@@ -3525,65 +3706,81 @@ impl<'gc> Interp<'gc> {
     /// the yield, completion, and throw paths settle the head promise so
     /// await-parked execution resolves in exactly the same way.
     fn agen_step(&mut self, gen_obj: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
-        let (state, running) = {
-            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
-            (cell.iter_index, cell.iter_done)
-        };
-        if running {
-            return Ok(());
-        }
-        let queue = self.agen_queue(gen_obj)?;
-        let indices = self.agen_queue_indices(queue)?;
-        let Some(&head_index) = indices.first() else {
-            return Ok(());
-        };
-        let head = self.get_index(queue, head_index)?;
-        let mode_bits = self.get_str(head, "mode")?;
-        let mode = self.to_number(mode_bits)? as u8;
-        let value = self.get_str(head, "value")?;
-        let has_bits = self.get_str(head, "hasArg")?;
-        let has_argument = self.to_boolean(has_bits)?;
-        self.scope
-            .mutate_cell(gen_obj, |cell, _| cell.iter_done = true)
-            .map_err(fail_gc)?;
-        let depth = self.frames.len();
-        let outcome = if state == 2 {
-            // A completed generator never resumes — but the completion kind
-            // still shapes the settlement: return requests fulfill with the
-            // value they carried, throw requests reject with it, and plain
-            // nexts fulfill undefined (ECMA-262 §27.6.3.9
-            // AsyncGeneratorResumeNext completed-state clauses).
-            match mode {
-                1 => self.agen_settle(gen_obj, Err(value))?,
-                2 => self.agen_return_settle(gen_obj, value)?,
-                _ => self.agen_settle(gen_obj, Ok((Val::undef(), true)))?,
-            }
-            Ok(())
-        } else if mode == 2 {
-            // `AsyncGeneratorAwaitReturn`: the return value unwraps through
-            // the promise machinery BEFORE the generator resumes — the
-            // unwrapped value resumes as a return completion, and either an
-            // unwrap failure or a later rejection resumes it as a throw, so
-            // try/catch inside the body observes the failure (ECMA-262
-            // §27.6.3.6). The generator stays in its running state while the
-            // unwrap pends.
-            self.agen_await_return(gen_obj, value)?;
-            Ok(())
-        } else {
-            self.generator_drive(gen_obj, value, mode, depth, has_argument)
-        };
-        if let Err(fail) = outcome {
-            if matches!(fail, Fail::Throw(_)) {
-                let reason = match fail {
-                    Fail::Throw(reason) => reason,
-                    other => return Err(other),
-                };
-                self.agen_settle(gen_obj, Err(reason))?;
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(gen_obj));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("async generator is not an object"))
+            };
+            let (state, running) = {
+                let cell = vm.scope.get(fresh_generator(vm)?).map_err(fail_gc)?;
+                (cell.iter_index, cell.iter_done)
+            };
+            if running {
                 return Ok(());
             }
-            return Err(fail);
-        }
-        Ok(())
+            let queue = vm.agen_queue(fresh_generator(vm)?)?;
+            let indices = vm.agen_queue_indices(queue)?;
+            let Some(&head_index) = indices.first() else {
+                return Ok(());
+            };
+            let head = vm.get_index(queue, head_index)?;
+            let mode_bits = vm.get_str(head, "mode")?;
+            let mode = vm.to_number(mode_bits)? as u8;
+            let value = vm.get_str(head, "value")?;
+            let value = vm.root_native(value);
+            let has_bits = vm.get_str(head, "hasArg")?;
+            let has_argument = vm.to_boolean(has_bits)?;
+            vm.scope
+                .mutate_cell(fresh_generator(vm)?, |cell, _| cell.iter_done = true)
+                .map_err(fail_gc)?;
+            let depth = vm.frames.len();
+            let outcome = if state == 2 {
+                // A completed generator never resumes — but the completion kind
+                // still shapes the settlement: return requests fulfill with the
+                // value they carried, throw requests reject with it, and plain
+                // nexts fulfill undefined (ECMA-262 §27.6.3.9
+                // AsyncGeneratorResumeNext completed-state clauses).
+                match mode {
+                    1 => vm.agen_settle(fresh_generator(vm)?, Err(value.get(vm)))?,
+                    2 => vm.agen_return_settle(fresh_generator(vm)?, value.get(vm))?,
+                    _ => vm.agen_settle(fresh_generator(vm)?, Ok((Val::undef(), true)))?,
+                }
+                Ok(())
+            } else if mode == 2 {
+                // `AsyncGeneratorAwaitReturn`: the return value unwraps through
+                // the promise machinery BEFORE the generator resumes — the
+                // unwrapped value resumes as a return completion, and either an
+                // unwrap failure or a later rejection resumes it as a throw, so
+                // try/catch inside the body observes the failure (ECMA-262
+                // §27.6.3.6). The generator stays in its running state while the
+                // unwrap pends.
+                vm.agen_await_return(fresh_generator(vm)?, value.get(vm))?;
+                Ok(())
+            } else {
+                vm.generator_drive(
+                    fresh_generator(vm)?,
+                    value.get(vm),
+                    mode,
+                    depth,
+                    has_argument,
+                )
+            };
+            if let Err(fail) = outcome {
+                if matches!(fail, Fail::Throw(_)) {
+                    let reason = match fail {
+                        Fail::Throw(reason) => reason,
+                        other => return Err(other),
+                    };
+                    vm.agen_settle(fresh_generator(vm)?, Err(reason))?;
+                    return Ok(());
+                }
+                return Err(fail);
+            }
+            Ok(())
+        })
     }
 
     /// Shift the head request and settle its promise. `Ok((value, done))`
@@ -4325,80 +4522,97 @@ impl<'gc> Interp<'gc> {
         argument: Val<'gc>,
         rejection: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(function) = callee.cell else {
-            return Err(host("delegation continuation without a cell"));
-        };
-        let generator = self
-            .scope
-            .read_field(function, |cell| &cell.target)
-            .map_err(fail_gc)?
-            .ok_or_else(|| host("delegation continuation missing its generator"))?;
-        let mode = self.scope.get(function).map_err(fail_gc)?.primitive_id as u8;
-        if rejection {
-            let outcome = self.delegate_inject(generator, argument, 0);
-            self.agen_delegate_settle_escape(generator, outcome)?;
-            return Ok(Val::undef());
-        }
-        // Reading done/value after the await can itself throw — the abrupt
-        // completion injects at the suspension point so body try/catch
-        // observes it, exactly as a throw forwarded from the inner iterator
-        // would (ECMA-262 §27.6.3.6).
-        if !self.is_object(argument)? {
-            let proto = self.type_error_proto;
-            let error = self.make_error(proto, "TypeError", "Iterator result is not an object")?;
-            let outcome = self.delegate_inject(generator, error, 0);
-            self.agen_delegate_settle_escape(generator, outcome)?;
-            return Ok(Val::undef());
-        }
-        let reads = self.delegate_read_pair(argument);
-        let (done, value) = match reads {
-            Ok(pair) => pair,
-            Err(Fail::Throw(error)) => {
-                let outcome = self.delegate_inject(generator, error, 0);
-                self.agen_delegate_settle_escape(generator, outcome)?;
-                return Ok(Val::undef());
-            }
-            Err(fail) => return Err(fail),
-        };
-        let outcome = if mode == 2 && done {
-            if self.is_async_generator(generator)? && !self.delegate_async {
-                // A delegated return completion awaits the inner result's
-                // value before the return completion resumes the generator
-                // (ECMA-262 §14.4.4 YieldDelegate return branch, async kind).
-                // The delegation itself is finished, so it is cleared before
-                // the awaited value resumes the frame.
-                self.delegate_clear(generator)?;
-                self.agen_await_return(generator, value)?;
-                return Ok(Val::undef());
-            }
-            self.delegate_return(generator, value, 0)
-        } else if mode == 2 {
-            // Forwarded-return with a non-done result: re-yield and stay
-            // suspended in the delegation.
-            let written = self
+        self.with_native_roots(|vm| {
+            let callee = vm.root_native(callee);
+            let argument = vm.root_native(argument);
+            let Some(function) = callee.get(vm).cell else {
+                return Err(host("delegation continuation without a cell"));
+            };
+            let generator = vm
                 .scope
-                .mutate_cell(generator, |cell, token| {
-                    write_slot(token, &mut cell.promise_result, value);
-                })
-                .map_err(fail_gc);
-            match written {
-                Ok(()) => {
-                    if self.delegate_async {
-                        self.agen_settle(generator, Ok((value, false)))
-                    } else {
-                        // `return` forwarded through the async-from-sync
-                        // wrapper never closes on a rejected value promise
-                        // (`closeOnRejection` is false for `return`).
-                        self.agen_delegate_yield_settle(generator, value, false)
-                    }
-                }
-                Err(fail) => Err(fail),
+                .read_field(function, |cell| &cell.target)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("delegation continuation missing its generator"))?;
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("delegated generator is not an object"))
+            };
+            let mode = vm.scope.get(function).map_err(fail_gc)?.primitive_id as u8;
+            if rejection {
+                let outcome = vm.delegate_inject(fresh_generator(vm)?, argument.get(vm), 0);
+                vm.agen_delegate_settle_escape(fresh_generator(vm)?, outcome)?;
+                return Ok(Val::undef());
             }
-        } else {
-            self.delegate_result_core(generator, done, value, 0, true)
-        };
-        self.agen_delegate_settle_escape(generator, outcome)?;
-        Ok(Val::undef())
+            // Reading done/value after the await can itself throw — the abrupt
+            // completion injects at the suspension point so body try/catch
+            // observes it, exactly as a throw forwarded from the inner iterator
+            // would (ECMA-262 §27.6.3.6).
+            if !vm.is_object(argument.get(vm))? {
+                let proto = vm.type_error_proto;
+                let error =
+                    vm.make_error(proto, "TypeError", "Iterator result is not an object")?;
+                let outcome = vm.delegate_inject(fresh_generator(vm)?, error, 0);
+                vm.agen_delegate_settle_escape(fresh_generator(vm)?, outcome)?;
+                return Ok(Val::undef());
+            }
+            let reads = vm.delegate_read_pair(argument.get(vm));
+            let (done, value) = match reads {
+                Ok((done, value)) => (done, vm.root_native(value)),
+                Err(Fail::Throw(error)) => {
+                    let outcome = vm.delegate_inject(fresh_generator(vm)?, error, 0);
+                    vm.agen_delegate_settle_escape(fresh_generator(vm)?, outcome)?;
+                    return Ok(Val::undef());
+                }
+                Err(fail) => return Err(fail),
+            };
+            let outcome = if mode == 2 && done {
+                if vm.is_async_generator(fresh_generator(vm)?)? && !vm.delegate_async {
+                    // A delegated return completion awaits the inner result's
+                    // value before the return completion resumes the generator
+                    // (ECMA-262 §14.4.4 YieldDelegate return branch, async kind).
+                    // The delegation itself is finished, so it is cleared before
+                    // the awaited value resumes the frame.
+                    vm.delegate_clear(fresh_generator(vm)?)?;
+                    vm.agen_await_return(fresh_generator(vm)?, value.get(vm))?;
+                    return Ok(Val::undef());
+                }
+                vm.delegate_return(fresh_generator(vm)?, value.get(vm), 0)
+            } else if mode == 2 {
+                // Forwarded-return with a non-done result: re-yield and stay
+                // suspended in the delegation.
+                let written_value = value.get(vm);
+                let written = vm
+                    .scope
+                    .mutate_cell(fresh_generator(vm)?, |cell, token| {
+                        write_slot(token, &mut cell.promise_result, written_value);
+                    })
+                    .map_err(fail_gc);
+                match written {
+                    Ok(()) => {
+                        if vm.delegate_async {
+                            vm.agen_settle(fresh_generator(vm)?, Ok((value.get(vm), false)))
+                        } else {
+                            // `return` forwarded through the async-from-sync
+                            // wrapper never closes on a rejected value promise
+                            // (`closeOnRejection` is false for `return`).
+                            vm.agen_delegate_yield_settle(
+                                fresh_generator(vm)?,
+                                value.get(vm),
+                                false,
+                            )
+                        }
+                    }
+                    Err(fail) => Err(fail),
+                }
+            } else {
+                vm.delegate_result_core(fresh_generator(vm)?, done, value.get(vm), 0, true)
+            };
+            vm.agen_delegate_settle_escape(fresh_generator(vm)?, outcome)?;
+            Ok(Val::undef())
+        })
     }
 
     /// Await a delegated value exactly like [`Self::agen_yield_settle`], but
@@ -4413,35 +4627,57 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
         close_on_rejection: bool,
     ) -> Result<(), Fail<'gc>> {
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let resolved = match self.promise_resolve_op(intrinsic, value) {
-            Ok(resolved) => resolved,
-            Err(Fail::Throw(reason)) => {
-                let reason = if close_on_rejection {
-                    self.agen_delegate_close(generator, reason)?
-                } else {
-                    reason
-                };
-                self.agen_settle(generator, Err(reason))?;
-                return Ok(());
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("delegated generator is not an object"))
+            };
+            let value = vm.root_native(value);
+            let intrinsic = vm.root_native(Val::from_cell(vm.promise_ctor));
+            let resolved = match vm.promise_resolve_op(intrinsic.get(vm), value.get(vm)) {
+                Ok(resolved) => resolved,
+                Err(Fail::Throw(reason)) => {
+                    let reason = vm.root_native(reason);
+                    let reason = if close_on_rejection {
+                        let closed =
+                            vm.agen_delegate_close(fresh_generator(vm)?, reason.get(vm))?;
+                        vm.root_native(closed)
+                    } else {
+                        reason
+                    };
+                    vm.agen_settle(fresh_generator(vm)?, Err(reason.get(vm)))?;
+                    return Ok(());
+                }
+                Err(fail) => return Err(fail),
+            };
+            let resolved = vm.root_native(resolved);
+            let fulfill =
+                vm.native_promise_function(N_AGEN_YIELD_FULFILL, 1, fresh_generator(vm)?)?;
+            let reject = vm.native_promise_function(
+                crate::native::N_AGEN_DELEGATE_YIELD_REJECT,
+                1,
+                fresh_generator(vm)?,
+            )?;
+            if let Some(cell) = reject.cell {
+                vm.scope
+                    .mutate_cell(cell, |object, _| {
+                        object.primitive_id = u32::from(close_on_rejection);
+                    })
+                    .map_err(fail_gc)?;
             }
-            Err(fail) => return Err(fail),
-        };
-        let fulfill = self.native_promise_function(N_AGEN_YIELD_FULFILL, 1, generator)?;
-        let reject = self.native_promise_function(
-            crate::native::N_AGEN_DELEGATE_YIELD_REJECT,
-            1,
-            generator,
-        )?;
-        if let Some(cell) = reject.cell {
-            self.scope
-                .mutate_cell(cell, |object, _| {
-                    object.primitive_id = u32::from(close_on_rejection);
-                })
-                .map_err(fail_gc)?;
-        }
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(resolved, fulfill, reject, capability)
+            let fulfill = vm.root_native(fulfill);
+            let reject = vm.root_native(reject);
+            let capability = vm.new_promise_capability(intrinsic.get(vm))?;
+            vm.perform_promise_then(
+                resolved.get(vm),
+                fulfill.get(vm),
+                reject.get(vm),
+                capability,
+            )
+        })
     }
 
     /// Close the sync iterator a suspended delegation is iterating, letting
@@ -4451,14 +4687,22 @@ impl<'gc> Interp<'gc> {
         generator: Gc<'gc, JsCell>,
         reason: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let iterator = self
-            .scope
-            .read_field(generator, |cell| &cell.home)
-            .map_err(fail_gc)?;
-        let Some(iterator) = iterator else {
-            return Ok(reason);
-        };
-        self.afs_close_throw(Val::from_cell(iterator), reason)
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(generator));
+            let reason = vm.root_native(reason);
+            let generator_cell = generator
+                .get(vm)
+                .cell
+                .ok_or_else(|| host("delegated generator is not an object"))?;
+            let iterator = vm
+                .scope
+                .read_field(generator_cell, |cell| &cell.home)
+                .map_err(fail_gc)?;
+            let Some(iterator) = iterator else {
+                return Ok(reason.get(vm));
+            };
+            vm.afs_close_throw(Val::from_cell(iterator), reason.get(vm))
+        })
     }
 
     /// Rejection continuation for a delegated value promise: close the sync
@@ -4468,22 +4712,36 @@ impl<'gc> Interp<'gc> {
         callee: Val<'gc>,
         reason: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(function) = callee.cell else {
-            return Err(host("delegated yield rejection without a cell"));
-        };
-        let generator = self
-            .scope
-            .read_field(function, |cell| &cell.target)
-            .map_err(fail_gc)?
-            .ok_or_else(|| host("delegated yield rejection missing its generator"))?;
-        let close = self.scope.get(function).map_err(fail_gc)?.primitive_id != 0;
-        let reason = if close {
-            self.agen_delegate_close(generator, reason)?
-        } else {
-            reason
-        };
-        self.agen_settle(generator, Err(reason))?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let callee = vm.root_native(callee);
+            let reason = vm.root_native(reason);
+            let Some(function) = callee.get(vm).cell else {
+                return Err(host("delegated yield rejection without a cell"));
+            };
+            let generator = vm
+                .scope
+                .read_field(function, |cell| &cell.target)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("delegated yield rejection missing its generator"))?;
+            let generator = vm.root_native(Val::from_cell(generator));
+            let close = vm.scope.get(function).map_err(fail_gc)?.primitive_id != 0;
+            let reason = if close {
+                let generator_cell = generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("delegated generator is not an object"))?;
+                let closed = vm.agen_delegate_close(generator_cell, reason.get(vm))?;
+                vm.root_native(closed)
+            } else {
+                reason
+            };
+            let generator_cell = generator
+                .get(vm)
+                .cell
+                .ok_or_else(|| host("delegated generator is not an object"))?;
+            vm.agen_settle(generator_cell, Err(reason.get(vm)))?;
+            Ok(Val::undef())
+        })
     }
 
     /// Continuation for the awaited `return`-completion value of async
@@ -4497,21 +4755,32 @@ impl<'gc> Interp<'gc> {
         argument: Val<'gc>,
         rejection: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(function) = callee.cell else {
-            return Err(host("delegation return continuation without a cell"));
-        };
-        let generator = self
-            .scope
-            .read_field(function, |cell| &cell.target)
-            .map_err(fail_gc)?
-            .ok_or_else(|| host("delegation return continuation missing its generator"))?;
-        let outcome = if rejection {
-            self.delegate_inject(generator, argument, 0)
-        } else {
-            self.delegate_return(generator, argument, 0)
-        };
-        self.agen_delegate_settle_escape(generator, outcome)?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let callee = vm.root_native(callee);
+            let argument = vm.root_native(argument);
+            let Some(function) = callee.get(vm).cell else {
+                return Err(host("delegation return continuation without a cell"));
+            };
+            let generator = vm
+                .scope
+                .read_field(function, |cell| &cell.target)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("delegation return continuation missing its generator"))?;
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("delegated generator is not an object"))
+            };
+            let outcome = if rejection {
+                vm.delegate_inject(fresh_generator(vm)?, argument.get(vm), 0)
+            } else {
+                vm.delegate_return(fresh_generator(vm)?, argument.get(vm), 0)
+            };
+            vm.agen_delegate_settle_escape(fresh_generator(vm)?, outcome)?;
+            Ok(Val::undef())
+        })
     }
 
     /// Continuation for the awaited close result of the `yield*` throw path.
@@ -4526,27 +4795,38 @@ impl<'gc> Interp<'gc> {
         argument: Val<'gc>,
         rejection: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(function) = callee.cell else {
-            return Err(host("throw-close continuation without a cell"));
-        };
-        let generator = self
-            .scope
-            .read_field(function, |cell| &cell.target)
-            .map_err(fail_gc)?
-            .ok_or_else(|| host("throw-close continuation missing its generator"))?;
-        let error = if rejection {
-            argument
-        } else {
-            let proto = self.type_error_proto;
-            self.make_error(
-                proto,
-                "TypeError",
-                "The iterator does not provide a 'throw' method",
-            )?
-        };
-        let outcome = self.delegate_inject(generator, error, 0);
-        self.agen_delegate_settle_escape(generator, outcome)?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let callee = vm.root_native(callee);
+            let argument = vm.root_native(argument);
+            let Some(function) = callee.get(vm).cell else {
+                return Err(host("throw-close continuation without a cell"));
+            };
+            let generator = vm
+                .scope
+                .read_field(function, |cell| &cell.target)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("throw-close continuation missing its generator"))?;
+            let generator = vm.root_native(Val::from_cell(generator));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("delegated generator is not an object"))
+            };
+            let error = if rejection {
+                argument.get(vm)
+            } else {
+                let proto = vm.type_error_proto;
+                vm.make_error(
+                    proto,
+                    "TypeError",
+                    "The iterator does not provide a 'throw' method",
+                )?
+            };
+            let outcome = vm.delegate_inject(fresh_generator(vm)?, error, 0);
+            vm.agen_delegate_settle_escape(fresh_generator(vm)?, outcome)?;
+            Ok(Val::undef())
+        })
     }
 
     /// Read the done/value pair off an iterator result exactly once.
@@ -4585,27 +4865,238 @@ impl<'gc> Interp<'gc> {
         mode: u8,
         depth: usize,
     ) -> Result<(), Fail<'gc>> {
-        let result = match outcome {
-            Ok(result) => result,
-            Err(Fail::Throw(error)) => return self.delegate_inject(gen_obj, error, depth),
-            Err(fail) => return Err(fail),
-        };
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let resolved = self.promise_resolve_op(intrinsic, result)?;
-        let fulfill =
-            self.native_promise_function(crate::native::N_AGEN_DELEGATE_FULFILL, 1, gen_obj)?;
-        let reject =
-            self.native_promise_function(crate::native::N_AGEN_DELEGATE_REJECT, 1, gen_obj)?;
-        for function in [fulfill, reject] {
-            if let Some(cell) = function.cell {
-                self.scope
-                    .mutate_cell(cell, |c, _| c.primitive_id = u32::from(mode))
-                    .map_err(fail_gc)?;
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(gen_obj));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("delegated generator is not an object"))
+            };
+            let result = match outcome {
+                Ok(result) => result,
+                Err(Fail::Throw(error)) => {
+                    return vm.delegate_inject(fresh_generator(vm)?, error, depth);
+                }
+                Err(fail) => return Err(fail),
+            };
+            let result = vm.root_native(result);
+            let intrinsic = vm.root_native(Val::from_cell(vm.promise_ctor));
+            let resolved = vm.promise_resolve_op(intrinsic.get(vm), result.get(vm))?;
+            let resolved = vm.root_native(resolved);
+            let fulfill = vm.native_promise_function(
+                crate::native::N_AGEN_DELEGATE_FULFILL,
+                1,
+                fresh_generator(vm)?,
+            )?;
+            let reject = vm.native_promise_function(
+                crate::native::N_AGEN_DELEGATE_REJECT,
+                1,
+                fresh_generator(vm)?,
+            )?;
+            for function in [fulfill, reject] {
+                if let Some(cell) = function.cell {
+                    vm.scope
+                        .mutate_cell(cell, |c, _| c.primitive_id = u32::from(mode))
+                        .map_err(fail_gc)?;
+                }
             }
-        }
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(resolved, fulfill, reject, capability)?;
-        Ok(())
+            let fulfill = vm.root_native(fulfill);
+            let reject = vm.root_native(reject);
+            let capability = vm.new_promise_capability(intrinsic.get(vm))?;
+            vm.perform_promise_then(
+                resolved.get(vm),
+                fulfill.get(vm),
+                reject.get(vm),
+                capability,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Async-generator half of delegated resumption. Every value that crosses
+    /// an inner method, getter, or promise-resolution hook is pinned because
+    /// those operations can reach a moving safepoint before the continuation
+    /// is installed.
+    fn generator_drive_delegated_async(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        argument: Val<'gc>,
+        mode: u8,
+        depth: usize,
+        has_argument: bool,
+        iterator: Val<'gc>,
+        next: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let generator = vm.root_native(Val::from_cell(gen_obj));
+            let fresh_generator = |vm: &Interp<'gc>| {
+                generator
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("delegated generator is not an object"))
+            };
+            let argument = vm.root_native(argument);
+            let iterator = vm.root_native(iterator);
+            let next = vm.root_native(next);
+            // Async delegation: inner-method results are always awaited, so
+            // every outcome routes through promise resolution and the drive
+            // returns unsettled — the continuation settles the queue head
+            // when the inner promise resolves (ECMA-262 §27.6.3.6).
+            let outcome = match mode {
+                0 => {
+                    let argument_value = argument.get(vm);
+                    let argv = if has_argument {
+                        std::slice::from_ref(&argument_value)
+                    } else {
+                        &[]
+                    };
+                    vm.call_value(next.get(vm), iterator.get(vm), argv, CallMode::Call)
+                }
+                1 => {
+                    let throw_method = match vm.get_str(iterator.get(vm), "throw") {
+                        Ok(method) => method,
+                        Err(Fail::Throw(error)) => {
+                            return vm.delegate_inject(fresh_generator(vm)?, error, depth);
+                        }
+                        Err(fail) => return Err(fail),
+                    };
+                    if vm.is_callable(throw_method)? {
+                        vm.call_value(
+                            throw_method,
+                            iterator.get(vm),
+                            &[argument.get(vm)],
+                            CallMode::Call,
+                        )
+                    } else {
+                        // No inner `throw`: AsyncIteratorClose with a normal
+                        // completion runs first so the iterator can clean up.
+                        // An abrupt close replaces the mandated fresh
+                        // TypeError; only a clean close raises it
+                        // (ECMA-262 §14.4.4 YieldDelegate step b.ii with
+                        // §7.4.13 AsyncIteratorClose).
+                        let return_method = match vm.get_str(iterator.get(vm), "return") {
+                            Ok(method) => method,
+                            Err(Fail::Throw(error)) => {
+                                return vm.delegate_inject(fresh_generator(vm)?, error, depth);
+                            }
+                            Err(fail) => return Err(fail),
+                        };
+                        if vm.is_nullish(return_method) {
+                            let proto = vm.type_error_proto;
+                            let error = vm.make_error(
+                                proto,
+                                "TypeError",
+                                "The iterator does not provide a 'throw' method",
+                            )?;
+                            return vm.delegate_inject(fresh_generator(vm)?, error, depth);
+                        }
+                        if !vm.is_callable(return_method)? {
+                            let error =
+                                match vm.type_error("iterator return method is not callable") {
+                                    Fail::Throw(error) => error,
+                                    fail => return Err(fail),
+                                };
+                            return vm.delegate_inject(fresh_generator(vm)?, error, depth);
+                        }
+                        match vm.call_value(return_method, iterator.get(vm), &[], CallMode::Call) {
+                            Ok(value) => {
+                                let value = vm.root_native(value);
+                                let intrinsic = vm.root_native(Val::from_cell(vm.promise_ctor));
+                                match vm.promise_resolve_op(intrinsic.get(vm), value.get(vm)) {
+                                    Ok(resolved) => {
+                                        let resolved = vm.root_native(resolved);
+                                        let fulfill = vm.native_promise_function(
+                                            crate::native::N_AGEN_THROW_CLOSE_FULFILL,
+                                            1,
+                                            fresh_generator(vm)?,
+                                        )?;
+                                        let reject = vm.native_promise_function(
+                                            crate::native::N_AGEN_THROW_CLOSE_REJECT,
+                                            1,
+                                            fresh_generator(vm)?,
+                                        )?;
+                                        let fulfill = vm.root_native(fulfill);
+                                        let reject = vm.root_native(reject);
+                                        let capability =
+                                            vm.new_promise_capability(intrinsic.get(vm))?;
+                                        return vm.perform_promise_then(
+                                            resolved.get(vm),
+                                            fulfill.get(vm),
+                                            reject.get(vm),
+                                            capability,
+                                        );
+                                    }
+                                    Err(Fail::Throw(error)) => {
+                                        return vm.delegate_inject(
+                                            fresh_generator(vm)?,
+                                            error,
+                                            depth,
+                                        );
+                                    }
+                                    Err(fail) => return Err(fail),
+                                }
+                            }
+                            Err(Fail::Throw(error)) => {
+                                return vm.delegate_inject(fresh_generator(vm)?, error, depth);
+                            }
+                            Err(fail) => return Err(fail),
+                        }
+                    }
+                }
+                _ => {
+                    let return_method = match vm.get_str(iterator.get(vm), "return") {
+                        Ok(method) => method,
+                        Err(Fail::Throw(error)) => {
+                            return vm.delegate_inject(fresh_generator(vm)?, error, depth);
+                        }
+                        Err(fail) => return Err(fail),
+                    };
+                    if vm.is_callable(return_method)? {
+                        vm.call_value(
+                            return_method,
+                            iterator.get(vm),
+                            &[argument.get(vm)],
+                            CallMode::Call,
+                        )
+                    } else {
+                        // ECMA-262 §15.5.5 YieldDelegate step c.iii: with no
+                        // inner `return`, the received value is awaited once
+                        // before the return completion propagates.
+                        let intrinsic = vm.root_native(Val::from_cell(vm.promise_ctor));
+                        let resolved =
+                            match vm.promise_resolve_op(intrinsic.get(vm), argument.get(vm)) {
+                                Ok(resolved) => resolved,
+                                Err(Fail::Throw(reason)) => {
+                                    return vm.delegate_inject(fresh_generator(vm)?, reason, depth);
+                                }
+                                Err(fail) => return Err(fail),
+                            };
+                        let resolved = vm.root_native(resolved);
+                        let fulfill = vm.native_promise_function(
+                            crate::native::N_AGEN_DELEGATE_RETURN_FULFILL,
+                            1,
+                            fresh_generator(vm)?,
+                        )?;
+                        let reject = vm.native_promise_function(
+                            crate::native::N_AGEN_DELEGATE_RETURN_REJECT,
+                            1,
+                            fresh_generator(vm)?,
+                        )?;
+                        let fulfill = vm.root_native(fulfill);
+                        let reject = vm.root_native(reject);
+                        let capability = vm.new_promise_capability(intrinsic.get(vm))?;
+                        return vm.perform_promise_then(
+                            resolved.get(vm),
+                            fulfill.get(vm),
+                            reject.get(vm),
+                            capability,
+                        );
+                    }
+                }
+            };
+            vm.agen_delegate_route(fresh_generator(vm)?, outcome, mode, depth)
+        })
     }
 
     fn generator_drive_delegated(
@@ -4627,130 +5118,17 @@ impl<'gc> Interp<'gc> {
         let iterator = self.value_from_parts(0, iterator)?;
         let next = self.value_from_parts(next.0, next.1)?;
         if self.is_async_generator(gen_obj)? {
-            // Async delegation: inner-method results are always awaited, so
-            // every outcome routes through promise resolution and the drive
-            // returns unsettled — the continuation settles the queue head
-            // when the inner promise resolves (ECMA-262 §27.6.3.6).
-            let argv = if has_argument {
-                std::slice::from_ref(&argument)
-            } else {
-                &[]
-            };
-            let outcome = match mode {
-                0 => self.call_value(next, iterator, argv, CallMode::Call),
-                1 => {
-                    let throw_method = match self.get_str(iterator, "throw") {
-                        Ok(method) => method,
-                        Err(Fail::Throw(error)) => {
-                            return self.delegate_inject(gen_obj, error, depth);
-                        }
-                        Err(fail) => return Err(fail),
-                    };
-                    if self.is_callable(throw_method)? {
-                        self.call_value(throw_method, iterator, &[argument], CallMode::Call)
-                    } else {
-                        // No inner `throw`: AsyncIteratorClose with a normal
-                        // completion runs first so the iterator can clean up.
-                        // An abrupt close replaces the mandated fresh
-                        // TypeError; only a clean close raises it
-                        // (ECMA-262 §14.4.4 YieldDelegate step b.ii with
-                        // §7.4.13 AsyncIteratorClose).
-                        let return_method = match self.get_str(iterator, "return") {
-                            Ok(method) => method,
-                            Err(Fail::Throw(error)) => {
-                                return self.delegate_inject(gen_obj, error, depth);
-                            }
-                            Err(fail) => return Err(fail),
-                        };
-                        if self.is_nullish(return_method) {
-                            let proto = self.type_error_proto;
-                            let error = self.make_error(
-                                proto,
-                                "TypeError",
-                                "The iterator does not provide a 'throw' method",
-                            )?;
-                            return self.delegate_inject(gen_obj, error, depth);
-                        }
-                        if !self.is_callable(return_method)? {
-                            let error =
-                                match self.type_error("iterator return method is not callable") {
-                                    Fail::Throw(error) => error,
-                                    fail => return Err(fail),
-                                };
-                            return self.delegate_inject(gen_obj, error, depth);
-                        }
-                        match self.call_value(return_method, iterator, &[], CallMode::Call) {
-                            Ok(value) => {
-                                let intrinsic = Val::from_cell(self.promise_ctor);
-                                match self.promise_resolve_op(intrinsic, value) {
-                                    Ok(resolved) => {
-                                        let fulfill = self.native_promise_function(
-                                            crate::native::N_AGEN_THROW_CLOSE_FULFILL,
-                                            1,
-                                            gen_obj,
-                                        )?;
-                                        let reject = self.native_promise_function(
-                                            crate::native::N_AGEN_THROW_CLOSE_REJECT,
-                                            1,
-                                            gen_obj,
-                                        )?;
-                                        let capability = self.new_promise_capability(intrinsic)?;
-                                        return self.perform_promise_then(
-                                            resolved, fulfill, reject, capability,
-                                        );
-                                    }
-                                    Err(Fail::Throw(error)) => {
-                                        return self.delegate_inject(gen_obj, error, depth);
-                                    }
-                                    Err(fail) => return Err(fail),
-                                }
-                            }
-                            Err(Fail::Throw(error)) => {
-                                return self.delegate_inject(gen_obj, error, depth);
-                            }
-                            Err(fail) => return Err(fail),
-                        }
-                    }
-                }
-                _ => {
-                    let return_method = match self.get_str(iterator, "return") {
-                        Ok(method) => method,
-                        Err(Fail::Throw(error)) => {
-                            return self.delegate_inject(gen_obj, error, depth);
-                        }
-                        Err(fail) => return Err(fail),
-                    };
-                    if self.is_callable(return_method)? {
-                        self.call_value(return_method, iterator, &[argument], CallMode::Call)
-                    } else {
-                        // ECMA-262 §15.5.5 YieldDelegate step c.iii: with no
-                        // inner `return`, the received value is awaited once
-                        // before the return completion propagates.
-                        let intrinsic = Val::from_cell(self.promise_ctor);
-                        let resolved = match self.promise_resolve_op(intrinsic, argument) {
-                            Ok(resolved) => resolved,
-                            Err(Fail::Throw(reason)) => {
-                                return self.delegate_inject(gen_obj, reason, depth);
-                            }
-                            Err(fail) => return Err(fail),
-                        };
-                        let fulfill = self.native_promise_function(
-                            crate::native::N_AGEN_DELEGATE_RETURN_FULFILL,
-                            1,
-                            gen_obj,
-                        )?;
-                        let reject = self.native_promise_function(
-                            crate::native::N_AGEN_DELEGATE_RETURN_REJECT,
-                            1,
-                            gen_obj,
-                        )?;
-                        let capability = self.new_promise_capability(intrinsic)?;
-                        return self.perform_promise_then(resolved, fulfill, reject, capability);
-                    }
-                }
-            };
-            return self.agen_delegate_route(gen_obj, outcome, mode, depth);
+            return self.generator_drive_delegated_async(
+                gen_obj,
+                argument,
+                mode,
+                depth,
+                has_argument,
+                iterator,
+                next,
+            );
         }
+
         match mode {
             0 => {
                 // Forward the sent value to the inner `next`, preserving the

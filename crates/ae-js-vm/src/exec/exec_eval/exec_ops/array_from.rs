@@ -201,6 +201,353 @@ mod tests {
     }
 
     #[test]
+    fn for_each_callback_receiver_and_source_refresh_roots() -> Result<(), VmError> {
+        check_under_pressure(
+            r"
+            function pressure() {
+                for (let i = 0; i < 35; ++i) ('' + i).padStart(6, '0');
+            }
+            var source = [], seen = 0, receiver = {};
+            for (var i = 0; i < 96; ++i) source.push({ index: i });
+            var callback = function(value, index, object) {
+                pressure();
+                if (value.index === index && object === source && this === receiver) {
+                    seen++;
+                }
+            };
+            source.forEach(callback, receiver);
+            seen === source.length
+            ",
+            "true",
+        )
+    }
+
+    #[test]
+    fn callback_iteration_methods_refresh_receiver_source_and_accumulator_roots()
+    -> Result<(), VmError> {
+        check_under_pressure(
+            r"
+            function pressure() {
+                for (let i = 0; i < 35; ++i) ('' + i).padStart(6, '0');
+            }
+            var source = [], receiver = {}, ok = true;
+            for (var i = 0; i < 80; ++i) source.push({ index: i, keep: i % 2 === 0 });
+            var filtered = source.filter(function(value, index, object) {
+                pressure();
+                return value === source[index] && object === source && this === receiver && value.keep;
+            }, receiver);
+            ok = ok && filtered.length === 40 && filtered.every(function(value, index) {
+                return value.index === index * 2;
+            });
+
+            var initial = { initial: true }, last = null, reduceOk = true;
+            var reduced = source.reduce(function(acc, value, index, object) {
+                pressure();
+                if (object !== source) reduceOk = false;
+                if (index === 0 ? acc !== initial : acc !== last) reduceOk = false;
+                var next = { index: index, value: value };
+                last = next;
+                return next;
+            }, initial);
+            ok = ok && reduceOk && reduced === last && reduced.index === 79;
+
+            var scanOk = source.every(function(value, index, object) {
+                pressure();
+                return value === source[index] && object === source && this === receiver;
+            }, receiver);
+            scanOk = scanOk && source.some(function(value, index, object) {
+                pressure();
+                return value === source[index] && object === source && index === 79;
+            });
+            var found = source.find(function(value, index, object) {
+                pressure();
+                return object === source && value === source[index] && index === 31;
+            });
+            scanOk = scanOk && found === source[31];
+            var foundLast = source.findLast(function(value, index, object) {
+                pressure();
+                return object === source && value === source[index] && index === 30;
+            });
+            scanOk = scanOk && foundLast === source[30];
+            ok = ok && scanOk;
+            ok
+            ",
+            "true",
+        )
+    }
+
+    #[test]
+    fn flat_map_sort_and_locale_string_refresh_native_roots() -> Result<(), VmError> {
+        check_under_pressure(
+            r"
+            function pressure() {
+                for (let i = 0; i < 35; ++i) ('' + i).padStart(6, '0');
+            }
+            var source = [], receiver = {}, ok = true;
+            for (var i = 0; i < 60; ++i) source.push({ index: i, order: (i * 17) % 60 });
+            var flat = source.flatMap(function(value, index, object) {
+                pressure();
+                if (object !== source || this !== receiver) ok = false;
+                return index % 5 === 0 ? [[value]] : [value];
+            }, receiver);
+            ok = ok && flat.length === 60;
+            var structural = true;
+            for (var index2 = 0; index2 < source.length; ++index2) {
+                if (index2 % 5 === 0) {
+                    structural = structural && Array.isArray(flat[index2]) && flat[index2][0] === source[index2];
+                } else {
+                    structural = structural && flat[index2] === source[index2];
+                }
+            }
+            ok = ok && structural;
+
+            var sorted = source.slice().sort(function(left, right) {
+                pressure();
+                return left.order - right.order;
+            });
+            ok = ok && sorted.every(function(value, index) {
+                return value.order === index;
+            });
+
+            var localeSource = source.slice(0, 8);
+            localeSource.forEach(function(value) {
+                value.toLocaleString = function() {
+                    pressure();
+                    return '#' + this.index;
+                };
+            });
+            ok = ok && localeSource.toLocaleString() === '#0,#1,#2,#3,#4,#5,#6,#7';
+            ok
+            ",
+            "true",
+        )
+    }
+
+    #[test]
+    fn array_join_and_to_string_refresh_native_roots() -> Result<(), VmError> {
+        check_under_pressure(
+            r"
+            function pressure() {
+                for (let i = 0; i < 35; ++i) ('' + i).padStart(6, '0');
+            }
+            var source = [], ok = true;
+            for (var i = 0; i < 70; ++i) {
+                source.push({
+                    index: i,
+                    toString: function() {
+                        pressure();
+                        return 'v' + this.index;
+                    }
+                });
+            }
+            ok = ok && source.join('|') === Array.prototype.map.call(source, function(value) {
+                return 'v' + value.index;
+            }).join('|');
+            Object.defineProperty(source, 'join', {
+                get: function() {
+                    pressure();
+                    return function() {
+                        return this === source ? 'same-source' : 'wrong-source';
+                    };
+                }
+            });
+            ok = ok && source.toString() === 'same-source';
+            ok
+            ",
+            "true",
+        )
+    }
+
+    #[test]
+    fn copy_by_methods_refresh_source_output_and_argument_roots() -> Result<(), VmError> {
+        check_under_pressure(
+            r"
+            function pressure() {
+                for (let i = 0; i < 35; ++i) ('' + i).padStart(6, '0');
+            }
+            var values = [], source = [], replacement = { replacement: true }, ok = true;
+            for (var i = 0; i < 24; ++i) values.push({ index: i, order: (i * 11) % 24 });
+            values.forEach(function(value, index) {
+                Object.defineProperty(source, index, {
+                    configurable: true,
+                    get: function() {
+                        pressure();
+                        return value;
+                    }
+                });
+            });
+            source.length = 24;
+
+            var reversed = source.toReversed();
+            for (var r = 0; r < 24; ++r) ok = ok && reversed[r] === values[23 - r];
+
+            var withCopy = source.with(5, replacement);
+            ok = ok && withCopy[5] === replacement;
+            for (var w = 0; w < 24; ++w) if (w !== 5) ok = ok && withCopy[w] === values[w];
+
+            var sorted = source.toSorted(function(left, right) {
+                pressure();
+                return left.order - right.order;
+            });
+            ok = ok && sorted.every(function(value, index) {
+                return value.order === index;
+            });
+
+            var spliced = source.toSpliced(2, 3, replacement);
+            ok = ok && spliced.length === 22 && spliced[0] === values[0] &&
+                spliced[1] === values[1] && spliced[2] === replacement &&
+                spliced[3] === values[5] && spliced[21] === values[23];
+            ok
+            ",
+            "true",
+        )
+    }
+
+    #[test]
+    fn mutating_methods_refresh_receiver_value_and_argument_roots() -> Result<(), VmError> {
+        check_under_pressure(
+            r"
+            function pressure() {
+                for (let i = 0; i < 24; ++i) ('' + i).padStart(6, '0');
+            }
+            function makeSource() {
+                var values = [], array = [];
+                for (var i = 0; i < 12; ++i) values.push({ index: i });
+                values.forEach(function(value, index) {
+                    Object.defineProperty(array, index, {
+                        configurable: true,
+                        get: function() {
+                            pressure();
+                            Object.defineProperty(array, index, {
+                                value: value,
+                                writable: true,
+                                configurable: true
+                            });
+                            return value;
+                        },
+                        set: function(written) {
+                            Object.defineProperty(array, index, {
+                                value: written,
+                                writable: true,
+                                configurable: true
+                            });
+                        }
+                    });
+                });
+                array.length = 12;
+                return { array: array, values: values };
+            }
+            var ok = true;
+
+            var slicedInput = makeSource();
+            var sliced = slicedInput.array.slice(2, 8);
+            for (var si = 0; si < 6; ++si) ok = ok && sliced[si] === slicedInput.values[si + 2];
+
+            var reversedInput = makeSource();
+            var reversed = reversedInput.array.reverse();
+            ok = ok && reversed === reversedInput.array;
+            for (var ri = 0; ri < 12; ++ri) ok = ok && reversed[ri] === reversedInput.values[11 - ri];
+
+            var fillInput = makeSource(), fillValue = { fill: true };
+            var filled = fillInput.array.fill(fillValue, {
+                valueOf: function() { pressure(); return 3; }
+            }, {
+                valueOf: function() { pressure(); return 6; }
+            });
+            ok = ok && filled === fillInput.array;
+            for (var fi = 0; fi < 12; ++fi) {
+                ok = ok && (fi >= 3 && fi < 6 ? filled[fi] === fillValue : filled[fi] === fillInput.values[fi]);
+            }
+
+            var copyInput = makeSource();
+            var copied = copyInput.array.copyWithin({
+                valueOf: function() { pressure(); return 0; }
+            }, {
+                valueOf: function() { pressure(); return 1; }
+            }, {
+                valueOf: function() { pressure(); return 4; }
+            });
+            ok = ok && copied === copyInput.array &&
+                copied[0] === copyInput.values[1] &&
+                copied[1] === copyInput.values[2] &&
+                copied[2] === copyInput.values[3] &&
+                copied[3] === copyInput.values[3];
+            ok
+            ",
+            "true",
+        )
+    }
+
+    #[test]
+    fn splice_concat_and_lookup_methods_refresh_native_roots() -> Result<(), VmError> {
+        check_under_pressure(
+            r"
+            function pressure() {
+                for (let i = 0; i < 24; ++i) ('' + i).padStart(6, '0');
+            }
+            function makeSource() {
+                var values = [], array = [];
+                for (var i = 0; i < 12; ++i) values.push({ index: i });
+                values.forEach(function(value, index) {
+                    Object.defineProperty(array, index, {
+                        configurable: true,
+                        get: function() {
+                            pressure();
+                            Object.defineProperty(array, index, {
+                                value: value,
+                                writable: true,
+                                configurable: true
+                            });
+                            return value;
+                        },
+                        set: function(written) {
+                            Object.defineProperty(array, index, {
+                                value: written,
+                                writable: true,
+                                configurable: true
+                            });
+                        }
+                    });
+                });
+                array.length = 12;
+                return { array: array, values: values };
+            }
+            var ok = true;
+
+            var spliceInput = makeSource(), inserted = { inserted: true };
+            var removed = spliceInput.array.splice({
+                valueOf: function() { pressure(); return 2; }
+            }, {
+                valueOf: function() { pressure(); return 2; }
+            }, inserted);
+            ok = ok && removed[0] === spliceInput.values[2] && removed[1] === spliceInput.values[3] &&
+                spliceInput.array[0] === spliceInput.values[0] &&
+                spliceInput.array[1] === spliceInput.values[1] &&
+                spliceInput.array[2] === inserted &&
+                spliceInput.array[3] === spliceInput.values[4];
+
+            var concatInput = makeSource(), extra = { extra: true };
+            var concatenated = concatInput.array.concat(extra, [concatInput.values[0]]);
+            ok = ok && concatenated.length === 14 &&
+                concatenated[0] === concatInput.values[0] &&
+                concatenated[11] === concatInput.values[11] &&
+                concatenated[12] === extra &&
+                concatenated[13] === concatInput.values[0];
+
+            var lookupInput = makeSource();
+            ok = ok && lookupInput.array.indexOf(lookupInput.values[7]) === 7 &&
+                lookupInput.array.includes(lookupInput.values[8]) &&
+                lookupInput.array.lastIndexOf(lookupInput.values[9]) === 9 &&
+                lookupInput.array.at({
+                    valueOf: function() { pressure(); return 10; }
+                }) === lookupInput.values[10];
+            ok
+            ",
+            "true",
+        )
+    }
+
+    #[test]
     fn array_like_accessors_constructor_and_nested_mapping_refresh_roots() -> Result<(), VmError> {
         check_under_pressure(
             r"

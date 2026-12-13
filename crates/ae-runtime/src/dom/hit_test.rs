@@ -189,13 +189,34 @@ pub(super) fn unretargeted_element_from_point(
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, DomHostError> {
+    Ok(
+        unretargeted_elements_from_point(view, document, sheet_overrides, adopted_sheets, x, y)?
+            .first()
+            .copied(),
+    )
+}
+
+/// All unretargeted elements at the point, topmost first. The fragment walk
+/// is bottom-to-top paint order for this layout tree; reversing it preserves
+/// the same top element as `elementFromPoint` and exposes the rest of the
+/// stack for `elementsFromPoint`.
+pub(super) fn unretargeted_elements_from_point(
+    view: &dyn DocumentView,
+    document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    x: f64,
+    y: f64,
+) -> Result<Vec<NodeSlot>, DomHostError> {
     if !in_viewport(view.viewport(), x, y) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
-    let mut hit = None;
-    visit(&root, x, y, &styles, &mut hit);
-    Ok(hit)
+    let mut hits = Vec::new();
+    visit(&root, x, y, &styles, &mut hits);
+    hits.reverse();
+    hits.dedup();
+    Ok(hits)
 }
 
 pub(super) fn element_from_point(
@@ -213,6 +234,31 @@ pub(super) fn element_from_point(
     hit.map(|node| document.retarget(node, document.root()))
         .transpose()
         .map_err(dom_host_error)
+}
+
+/// CSSOM View §5 `Document.elementsFromPoint(x, y)`. Every hit is retargeted
+/// into the document tree before duplicates are removed, so a shadow host and
+/// its descendants cannot expose shadow-internal identity through this list.
+pub(super) fn elements_from_point(
+    view: &dyn DocumentView,
+    document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    x: f64,
+    y: f64,
+) -> Result<Vec<NodeSlot>, DomHostError> {
+    let hits =
+        unretargeted_elements_from_point(view, document, sheet_overrides, adopted_sheets, x, y)?;
+    let mut out = Vec::new();
+    for hit in hits {
+        let retargeted = document
+            .retarget(hit, document.root())
+            .map_err(dom_host_error)?;
+        if !out.contains(&retargeted) {
+            out.push(retargeted);
+        }
+    }
+    Ok(out)
 }
 
 /// CSSOM View §6. Snapshot all fragments in content order before deriving
@@ -707,15 +753,15 @@ impl DocumentView for FileDocumentView {
 
 /// Later fragments paint above earlier ones, so the last containing box wins.
 /// `::before` and `::after` boxes hit-test targeting their originating element.
-fn visit(fragment: &Fragment, x: f64, y: f64, styles: &StyleMap, hit: &mut Option<NodeSlot>) {
+fn visit(fragment: &Fragment, x: f64, y: f64, styles: &StyleMap, hits: &mut Vec<NodeSlot>) {
     if let Some(node) = hit_box(fragment)
         && contains(fragment.rect, x, y)
         && !pointer_events_none_for_fragment(styles, node, fragment.box_pseudo)
     {
-        *hit = Some(node);
+        hits.push(node);
     }
     for child in &fragment.children {
-        visit(child, x, y, styles, hit);
+        visit(child, x, y, styles, hits);
     }
 }
 

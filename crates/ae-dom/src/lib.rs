@@ -33,13 +33,14 @@ mod html_steps;
 mod ime;
 mod name;
 mod observe;
+mod parts;
 mod popover;
 mod slots;
 mod types;
 
 pub use canvas::{CanvasBitmap, CanvasColorSpace, CanvasFill, CanvasPutPixels};
 pub use dialog::dialog_command_valid;
-pub use document::{AttributeValue, Document};
+pub use document::{ActiveDisplayTransition, AttributeValue, Document, ElementTransitions};
 pub use editing::{
     BoundaryPoint, CollapseTo, CompareHow, ContentEditableState, DragOperation, EffectAllowed,
     LiveRangeId, Range, Selection, StaticRange,
@@ -50,6 +51,7 @@ pub use forms::{
 };
 pub use html_steps::RenderingUpdate;
 pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
+pub use parts::{PartAssignments, PartExposure};
 pub use slots::SlotAssignments;
 pub use types::{
     ClosedBy, CustomElementDefinition, CustomElementState, DetailsToggle, DialogEvent,

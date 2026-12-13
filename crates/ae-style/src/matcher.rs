@@ -26,6 +26,9 @@ pub struct MatchingContext<'a, E: Element> {
     /// Pseudo-element currently being resolved; element matching rejects pseudo-element
     /// selectors unless this matches exactly.
     pub pseudo: Option<&'a PseudoElement>,
+    /// Full tree-abiding pseudo-element chain being resolved, ending at `pseudo`.
+    /// Empty for an element or an unchained pseudo-element.
+    pub pseudo_chain: &'a [PseudoElement],
     /// Namespace prefix mappings from `@namespace` rules.
     pub namespaces: &'a HashMap<String, String>,
     /// Optional ancestor Bloom filter for descendant-combinator pruning.
@@ -42,6 +45,7 @@ impl<E: Element> Clone for MatchingContext<'_, E> {
         Self {
             scope: self.scope,
             pseudo: self.pseudo,
+            pseudo_chain: self.pseudo_chain,
             namespaces: self.namespaces,
             bloom: self.bloom,
             host: self.host,
@@ -57,6 +61,7 @@ impl<'a, E: Element> MatchingContext<'a, E> {
         Self {
             scope: None,
             pseudo: None,
+            pseudo_chain: &[],
             namespaces,
             bloom: None,
             host: None,
@@ -142,6 +147,86 @@ pub(crate) fn matches_slotted<E: Element>(
         .all(|simple| matches_simple(simple, slot, &slot_ctx))
         && matches_prefix(selector, selector.compounds.len() - 1, slot, &slot_ctx)
         && matches_compound(argument, assigned, &light_ctx)
+}
+
+/// Spec: CSS Shadow 1 §5.4. The selector prefix targets the originating
+/// shadow host in the outer tree, the `::part()` argument names an exposed
+/// element inside that host's shadow tree, and following pseudo-classes or a
+/// tree-abiding pseudo-element apply to that exposed element.
+pub(crate) fn matches_part<E: Element>(
+    selector: &ComplexSelector,
+    host: &E,
+    part: &E,
+    exposed_names: &[String],
+    ctx: &MatchingContext<'_, E>,
+) -> bool {
+    let Some(subject) = selector.subject() else {
+        return false;
+    };
+    let Some(part_index) = subject.simples.iter().position(|simple| {
+        matches!(
+            simple,
+            SimpleSelector::PseudoElement(PseudoElement::Part(_))
+        )
+    }) else {
+        return false;
+    };
+    let SimpleSelector::PseudoElement(PseudoElement::Part(wanted)) = &subject.simples[part_index]
+    else {
+        return false;
+    };
+    if !wanted
+        .iter()
+        .all(|name| exposed_names.iter().any(|exposed| exposed == name))
+    {
+        return false;
+    }
+
+    // The pseudo-element chain after `::part()` determines which box is being
+    // resolved. A base `::part()` rule must not leak onto `::before`, and a
+    // chained `::details-content::before` rule must not contribute to either the
+    // originating element or its unchained `::before` box.
+    let trailing = &subject.simples[part_index + 1..];
+    let trailing_pseudos: Vec<&PseudoElement> = trailing
+        .iter()
+        .filter_map(|simple| match simple {
+            SimpleSelector::PseudoElement(pseudo) => Some(pseudo),
+            _ => None,
+        })
+        .collect();
+    if ctx.pseudo_chain.is_empty() {
+        match (ctx.pseudo, trailing_pseudos.as_slice()) {
+            (None, []) => {}
+            (Some(resolving), [selected]) if resolving == *selected => {}
+            _ => return false,
+        }
+    } else {
+        let expected: Vec<&PseudoElement> = ctx.pseudo_chain.iter().collect();
+        if trailing_pseudos != expected {
+            return false;
+        }
+    }
+
+    // Simple selectors before `::part()` and every ancestor compound belong to
+    // the host in the outer tree. The pseudo being resolved does not.
+    let host_ctx = MatchingContext {
+        pseudo: None,
+        ..ctx.clone()
+    };
+    if !subject.simples[..part_index]
+        .iter()
+        .all(|simple| matches_simple(simple, host, &host_ctx))
+        || !matches_prefix(selector, selector.compounds.len() - 1, host, &host_ctx)
+    {
+        return false;
+    }
+
+    // Selectors after `::part()` describe the exposed element itself. Structural
+    // combinators cannot appear there by grammar; pseudo-classes and the one
+    // permitted sub-pseudo-element evaluate in the part element's own tree state.
+    trailing
+        .iter()
+        .all(|simple| matches_simple(simple, part, ctx))
 }
 
 /// Whether the subject compound contains `pseudo` itself, not inside a functional argument.
@@ -380,10 +465,14 @@ fn matches_simple<E: Element>(
         SimpleSelector::Attribute(attr) => matches_attribute(attr, element, ctx),
         SimpleSelector::PseudoClass(pseudo) => matches_pseudo_class(pseudo, element, ctx),
         SimpleSelector::PseudoElement(pe) => {
-            // A pseudo-element selector only "matches" when we are computing style for that
-            // exact pseudo-element. Legacy single-colon parsing already normalized into
-            // PseudoElement variants in the parser.
+            // The final pseudo-element matches the pseudo being resolved. Earlier
+            // tree-abiding pseudos in a valid chain are structural positions, not
+            // additional element predicates (`::details-content::before`).
             ctx.pseudo == Some(pe)
+                || ctx
+                    .pseudo_chain
+                    .split_last()
+                    .is_some_and(|(_, prefix)| prefix.contains(pe))
         }
         // CSS Nesting 1 §2.3: at the top level `&` is equivalent to `:scope` — the scoping
         // element when one is bound, otherwise the document root element.
@@ -684,7 +773,10 @@ fn matches_pseudo_class<E: Element>(
         PseudoClass::PopoverOpen => state.popover_open,
         PseudoClass::Modal => state.modal,
         PseudoClass::Fullscreen => state.fullscreen,
-        PseudoClass::PictureInPicture => false,
+        PseudoClass::PictureInPicture
+        | PseudoClass::ActiveViewTransition
+        | PseudoClass::ActiveViewTransitionType(_)
+        | PseudoClass::XrOverlay => false,
         PseudoClass::Enabled => state.enabled,
         PseudoClass::Disabled => state.disabled,
         PseudoClass::ReadOnly => state.read_only,
@@ -769,6 +861,7 @@ fn matches_relative<E: Element>(
     let scoped_ctx = MatchingContext {
         scope: ctx.scope,
         pseudo: None,
+        pseudo_chain: &[],
         namespaces: ctx.namespaces,
         bloom: None,
         host: ctx.host,
@@ -945,6 +1038,7 @@ fn complex_is_supported(selector: &ComplexSelector) -> bool {
                 pe,
                 PseudoElement::Before
                     | PseudoElement::After
+                    | PseudoElement::Part(_)
                     | PseudoElement::FirstLine
                     | PseudoElement::FirstLetter
                     | PseudoElement::Selection
@@ -952,6 +1046,19 @@ fn complex_is_supported(selector: &ComplexSelector) -> bool {
                     | PseudoElement::Placeholder
                     | PseudoElement::DetailsContent
                     | PseudoElement::FileSelectorButton
+                    | PseudoElement::Backdrop
+                    | PseudoElement::Cue
+                    | PseudoElement::CueRegion
+                    | PseudoElement::TargetText
+                    | PseudoElement::SearchText
+                    | PseudoElement::SpellingError
+                    | PseudoElement::GrammarError
+                    | PseudoElement::Highlight(_)
+                    | PseudoElement::ViewTransition
+                    | PseudoElement::ViewTransitionGroup(_)
+                    | PseudoElement::ViewTransitionImagePair(_)
+                    | PseudoElement::ViewTransitionOld(_)
+                    | PseudoElement::ViewTransitionNew(_)
                     | PseudoElement::Picker(_)
                     | PseudoElement::PickerIcon
                     | PseudoElement::ScrollMarkerGroup
@@ -977,22 +1084,17 @@ fn pseudo_class_is_supported(pseudo: &PseudoClass) -> bool {
         PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => {
             nth.of.as_ref().is_none_or(selector_list_is_supported)
         }
-        // Unimplemented subsystems: media element states, table columns, time-dimensional
-        // pseudo-classes, custom element states, and local-link URL
-        // comparison all honestly report unsupported.
+        // Unimplemented selector mechanics honestly report unsupported. State-dependent
+        // pseudo-classes are still supported selector syntax: their states may simply never
+        // become true in a document that lacks the corresponding subsystem.
         PseudoClass::Closed
         | PseudoClass::Seeking
         | PseudoClass::Buffering
         | PseudoClass::Stalled
         | PseudoClass::Muted
         | PseudoClass::VolumeLocked
-        | PseudoClass::PictureInPicture
         | PseudoClass::NthCol(_)
         | PseudoClass::NthLastCol(_)
-        | PseudoClass::Current
-        | PseudoClass::Past
-        | PseudoClass::Future
-        | PseudoClass::CustomState(_)
         | PseudoClass::LocalLink => false,
         _ => true,
     }
@@ -1262,6 +1364,7 @@ mod tests {
         let context = MatchingContext {
             scope: None,
             pseudo: None,
+            pseudo_chain: &[],
             namespaces: &namespaces,
             bloom: None,
             host: None,
@@ -1272,6 +1375,7 @@ mod tests {
         let context = MatchingContext {
             scope: None,
             pseudo: None,
+            pseudo_chain: &[],
             namespaces: &namespaces,
             bloom: None,
             host: None,
@@ -1336,6 +1440,7 @@ mod tests {
         let context = MatchingContext {
             scope: None,
             pseudo: None,
+            pseudo_chain: &[],
             namespaces: &ns,
             bloom: Some(&bloom),
             host: None,
@@ -1351,6 +1456,7 @@ mod tests {
         let no_bloom = MatchingContext {
             scope: None,
             pseudo: None,
+            pseudo_chain: &[],
             namespaces: &ns,
             bloom: None,
             host: None,
@@ -1504,6 +1610,7 @@ mod tests {
         let context = MatchingContext {
             scope: Some(&root_el),
             pseudo: None,
+            pseudo_chain: &[],
             namespaces: &ns,
             bloom: None,
             host: None,

@@ -943,12 +943,16 @@ mod tests {
             name: "",
             style: &ruby_style,
             node: None,
+            first_line: None,
+            marker: None,
             children: vec![
                 Node::Text("AB"),
                 Node::Element(ElementNode {
                     name: "",
                     style: &text_style,
                     node: None,
+                    first_line: None,
+                    marker: None,
                     children: vec![Node::Text("CD")],
                 }),
             ],
@@ -957,6 +961,8 @@ mod tests {
             name: "",
             style: &root_style,
             node: None,
+            first_line: None,
+            marker: None,
             children: vec![Node::Element(ruby)],
         };
 

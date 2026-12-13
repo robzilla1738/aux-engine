@@ -1139,6 +1139,8 @@ mod tests {
     fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode<'a> {
         ElementNode {
             node: None,
+            first_line: None,
+            marker: None,
             name: "",
             style,
             children,
@@ -1151,6 +1153,8 @@ mod tests {
     ) -> Result<FragmentTree, String> {
         let root = ElementNode {
             node: None,
+            first_line: None,
+            marker: None,
             name: "html",
             style: root_style,
             children,

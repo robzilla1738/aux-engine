@@ -89,6 +89,7 @@ impl<'a> Scope<'a> {
         MatchingContext {
             scope: self.element.as_ref(),
             pseudo: None,
+            pseudo_chain: &[],
             namespaces,
             bloom: None,
             host: self.host.as_ref(),
@@ -200,6 +201,7 @@ pub(crate) fn matches_selector(
     let context = MatchingContext {
         scope: Some(&element),
         pseudo: None,
+        pseudo_chain: &[],
         namespaces: &namespaces,
         bloom: None,
         host: host.as_ref(),
@@ -230,6 +232,7 @@ pub(crate) fn closest(
     let context = MatchingContext {
         scope: Some(&start),
         pseudo: None,
+        pseudo_chain: &[],
         namespaces: &namespaces,
         bloom: None,
         host: host.as_ref(),

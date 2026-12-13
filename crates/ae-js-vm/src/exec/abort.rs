@@ -835,24 +835,43 @@ impl<'gc> Interp<'gc> {
     /// steps"). The algorithm list is emptied before the event, so a listener
     /// cannot observe or repeat an algorithm.
     fn abort_run_steps(&mut self, signal: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
-        if let Some(algorithms) = self.abort_read_edge(signal, |cell| &cell.captured_this)? {
-            let length = self.abort_array_length(Val::from_cell(algorithms))?;
-            for index in 0..length {
-                let algorithm = self.get_str(Val::from_cell(algorithms), &index.to_string())?;
-                match self.call_value(algorithm, Val::from_cell(signal), &[], CallMode::Call) {
-                    Ok(_) => {}
-                    Err(Fail::Throw(value)) => self.abort_record_error(value)?,
-                    Err(fail) => return Err(fail),
+        self.with_native_roots(|vm| {
+            let signal_value = vm.root_native(Val::from_cell(signal));
+            let fresh_signal = |vm: &Interp<'gc>| {
+                signal_value
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("abort signal is not an object"))
+            };
+            if let Some(algorithms) =
+                vm.abort_read_edge(fresh_signal(vm)?, |cell| &cell.captured_this)?
+            {
+                let algorithms = vm.root_native(Val::from_cell(algorithms));
+                let length = vm.abort_array_length(algorithms.get(vm))?;
+                for index in 0..length {
+                    vm.safepoint_poll()?;
+                    let algorithm = vm.get_str(algorithms.get(vm), &index.to_string())?;
+                    let algorithm = vm.root_native(algorithm);
+                    match vm.call_value(
+                        algorithm.get(vm),
+                        signal_value.get(vm),
+                        &[],
+                        CallMode::Call,
+                    ) {
+                        Ok(_) => {}
+                        Err(Fail::Throw(value)) => vm.abort_record_error(value)?,
+                        Err(fail) => return Err(fail),
+                    }
                 }
+                vm.abort_write_edge(fresh_signal(vm)?, None, |cell| &mut cell.captured_this)?;
             }
-            self.abort_write_edge(signal, None, |cell| &mut cell.captured_this)?;
-        }
-        self.abort_dispatch(signal, None)?;
-        // Spec: WHATWG DOM §3.3.2 abort steps: every listener added with this
-        // signal as `AddEventListenerOptions.signal` is removed once the abort
-        // event has fired.
-        self.dom_remove_listeners_for_signal(Val::from_cell(signal))?;
-        Ok(())
+            vm.abort_dispatch(fresh_signal(vm)?, None)?;
+            // Spec: WHATWG DOM §3.3.2 abort steps: every listener added with this
+            // signal as `AddEventListenerOptions.signal` is removed once the abort
+            // event has fired.
+            vm.dom_remove_listeners_for_signal(signal_value.get(vm))?;
+            Ok(())
+        })
     }
 
     /// Signal abort (WHATWG DOM §3.3.2).
@@ -867,34 +886,50 @@ impl<'gc> Interp<'gc> {
         signal: Gc<'gc, JsCell>,
         reason: Option<Val<'gc>>,
     ) -> Result<(), Fail<'gc>> {
-        if self.abort_state(signal)? {
-            return Ok(());
-        }
-        let reason = match reason {
-            Some(value) => value,
-            None => self.abort_error_reason()?,
-        };
-        self.abort_set_reason(signal, reason)?;
-        let mut dependents_to_abort = Vec::new();
-        if let Some(dependents) = self.abort_read_edge(signal, |cell| &cell.parent)? {
-            let length = self.abort_array_length(Val::from_cell(dependents))?;
-            for index in 0..length {
-                let dependent = self.get_str(Val::from_cell(dependents), &index.to_string())?;
-                let Some(cell) = dependent.cell else {
-                    continue;
-                };
-                if !self.abort_is_signal(cell)? || self.abort_state(cell)? {
-                    continue;
-                }
-                self.abort_set_reason(cell, reason)?;
-                dependents_to_abort.push(cell);
+        self.with_native_roots(|vm| {
+            let signal_value = vm.root_native(Val::from_cell(signal));
+            let fresh_signal = |vm: &Interp<'gc>| {
+                signal_value
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("abort signal is not an object"))
+            };
+            if vm.abort_state(fresh_signal(vm)?)? {
+                return Ok(());
             }
-        }
-        self.abort_run_steps(signal)?;
-        for dependent in dependents_to_abort {
-            self.abort_run_steps(dependent)?;
-        }
-        Ok(())
+            let reason = match reason {
+                Some(value) => value,
+                None => vm.abort_error_reason()?,
+            };
+            let reason = vm.root_native(reason);
+            vm.abort_set_reason(fresh_signal(vm)?, reason.get(vm))?;
+            let mut dependents_to_abort = Vec::new();
+            if let Some(dependents) = vm.abort_read_edge(fresh_signal(vm)?, |cell| &cell.parent)? {
+                let dependents = vm.root_native(Val::from_cell(dependents));
+                let length = vm.abort_array_length(dependents.get(vm))?;
+                for index in 0..length {
+                    vm.safepoint_poll()?;
+                    let dependent = vm.get_str(dependents.get(vm), &index.to_string())?;
+                    let Some(cell) = dependent.cell else {
+                        continue;
+                    };
+                    if !vm.abort_is_signal(cell)? || vm.abort_state(cell)? {
+                        continue;
+                    }
+                    vm.abort_set_reason(cell, reason.get(vm))?;
+                    dependents_to_abort.push(vm.root_native(dependent));
+                }
+            }
+            vm.abort_run_steps(fresh_signal(vm)?)?;
+            for dependent in dependents_to_abort {
+                let cell = dependent
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("dependent abort signal is not an object"))?;
+                vm.abort_run_steps(cell)?;
+            }
+            Ok(())
+        })
     }
 
     /// Dispatches `event` at `signal`. A missing event mints the trusted `abort`
@@ -904,69 +939,104 @@ impl<'gc> Interp<'gc> {
         signal: Gc<'gc, JsCell>,
         event: Option<Val<'gc>>,
     ) -> Result<bool, Fail<'gc>> {
-        let event = match event {
-            Some(value) => value,
-            None => self.abort_event(signal)?,
-        };
-        let Some(event_cell) = event.cell else {
-            return Err(host("abort dispatch lost its event"));
-        };
-        let type_name = self.scope.get(event_cell).map_err(fail_gc)?.text.clone();
-        let signal_value = Val::from_cell(signal);
-        // The event cell's own target slots are host handles, and a signal is
-        // not a host node, so target/currentTarget/eventPhase are own data
-        // properties on this one event. They shadow the prototype accessors and
-        // are cleared the way `Event.dispatch` clears the dispatch state.
-        self.abort_def_own(event_cell, "target", signal_value)?;
-        self.abort_def_own(event_cell, "currentTarget", signal_value)?;
-        self.abort_def_own(event_cell, "eventPhase", Val::number(EVENT_PHASE_AT_TARGET))?;
-        self.abort_set_event_dispatching(event_cell, true)?;
-        if let Some(registry) = self.abort_read_edge(signal, |cell| &cell.target)? {
-            let length = self.abort_array_length(Val::from_cell(registry))?;
-            for capture in [true, false] {
-                for index in 0..length {
-                    if self.abort_stop_immediate(event_cell)? {
-                        break;
-                    }
-                    let record = self.get_str(Val::from_cell(registry), &index.to_string())?;
-                    if record.cell.is_none() {
-                        continue;
-                    }
-                    let flags = self.abort_record_flags(record)?;
-                    if flags & LISTENER_REMOVED != 0
-                        || (flags & LISTENER_CAPTURE != 0) != capture
-                        || self.abort_record_string(record, 0)? != type_name
-                    {
-                        continue;
-                    }
-                    if flags & LISTENER_ONCE != 0 {
-                        self.abort_set_record_flags(record, flags | LISTENER_REMOVED)?;
-                    }
-                    let callback = self.get_str(record, "1")?;
-                    let called = if self.is_callable(callback)? {
-                        self.call_value(callback, signal_value, &[event], CallMode::Call)
-                    } else {
-                        let method = self.get_str(callback, "handleEvent")?;
-                        if self.is_callable(method)? {
-                            self.call_value(method, callback, &[event], CallMode::Call)
-                        } else {
-                            Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let event = match event {
+                Some(value) => value,
+                None => vm.abort_event(signal)?,
+            };
+            let event = vm.root_native(event);
+            let signal_value = vm.root_native(Val::from_cell(signal));
+            let fresh_signal = |vm: &Interp<'gc>| {
+                signal_value
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("abort signal is not an object"))
+            };
+            let fresh_event = |vm: &Interp<'gc>| {
+                event
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("abort dispatch lost its event"))
+            };
+            let type_name = vm
+                .scope
+                .get(fresh_event(vm)?)
+                .map_err(fail_gc)?
+                .text
+                .clone();
+            // The event cell's own target slots are host handles, and a signal is
+            // not a host node, so target/currentTarget/eventPhase are own data
+            // properties on this one event. They shadow the prototype accessors and
+            // are cleared the way `Event.dispatch` clears the dispatch state.
+            vm.abort_def_own(fresh_event(vm)?, "target", signal_value.get(vm))?;
+            vm.abort_def_own(fresh_event(vm)?, "currentTarget", signal_value.get(vm))?;
+            vm.abort_def_own(
+                fresh_event(vm)?,
+                "eventPhase",
+                Val::number(EVENT_PHASE_AT_TARGET),
+            )?;
+            vm.abort_set_event_dispatching(fresh_event(vm)?, true)?;
+            if let Some(registry) = vm.abort_read_edge(fresh_signal(vm)?, |cell| &cell.target)? {
+                let registry = vm.root_native(Val::from_cell(registry));
+                let length = vm.abort_array_length(registry.get(vm))?;
+                for capture in [true, false] {
+                    for index in 0..length {
+                        vm.safepoint_poll()?;
+                        if vm.abort_stop_immediate(fresh_event(vm)?)? {
+                            break;
                         }
-                    };
-                    match called {
-                        Ok(_) => {}
-                        Err(Fail::Throw(value)) => self.abort_record_error(value)?,
-                        Err(fail) => return Err(fail),
+                        let record = vm.get_str(registry.get(vm), &index.to_string())?;
+                        if record.cell.is_none() {
+                            continue;
+                        }
+                        let flags = vm.abort_record_flags(record)?;
+                        if flags & LISTENER_REMOVED != 0
+                            || (flags & LISTENER_CAPTURE != 0) != capture
+                            || vm.abort_record_string(record, 0)? != type_name
+                        {
+                            continue;
+                        }
+                        if flags & LISTENER_ONCE != 0 {
+                            vm.abort_set_record_flags(record, flags | LISTENER_REMOVED)?;
+                        }
+                        let callback = vm.get_str(record, "1")?;
+                        let callback = vm.root_native(callback);
+                        let called = if vm.is_callable(callback.get(vm))? {
+                            vm.call_value(
+                                callback.get(vm),
+                                signal_value.get(vm),
+                                &[event.get(vm)],
+                                CallMode::Call,
+                            )
+                        } else {
+                            let method = vm.get_str(callback.get(vm), "handleEvent")?;
+                            if vm.is_callable(method)? {
+                                let method = vm.root_native(method);
+                                vm.call_value(
+                                    method.get(vm),
+                                    callback.get(vm),
+                                    &[event.get(vm)],
+                                    CallMode::Call,
+                                )
+                            } else {
+                                Ok(Val::undef())
+                            }
+                        };
+                        match called {
+                            Ok(_) => {}
+                            Err(Fail::Throw(value)) => vm.abort_record_error(value)?,
+                            Err(fail) => return Err(fail),
+                        }
                     }
                 }
             }
-        }
-        self.abort_set_event_dispatching(event_cell, false)?;
-        self.abort_def_own(event_cell, "currentTarget", Val::null())?;
-        self.abort_def_own(event_cell, "eventPhase", Val::number(0.0))?;
-        let prevented = self.get_str(event, "defaultPrevented")?;
-        let prevented = self.to_boolean(prevented)?;
-        Ok(!prevented)
+            vm.abort_set_event_dispatching(fresh_event(vm)?, false)?;
+            vm.abort_def_own(fresh_event(vm)?, "currentTarget", Val::null())?;
+            vm.abort_def_own(fresh_event(vm)?, "eventPhase", Val::number(0.0))?;
+            let prevented = vm.get_str(event.get(vm), "defaultPrevented")?;
+            let prevented = vm.to_boolean(prevented)?;
+            Ok(!prevented)
+        })
     }
 
     /// The trusted `abort` event for `signal`.

@@ -13,6 +13,7 @@ use crate::cell::{
     KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop, Slot,
 };
 use crate::date;
+use crate::exec::NativeRoot;
 use crate::exec::dom_nodes_interfaces::HTML_INTERFACES;
 use crate::exec::web_url::UrlPart;
 use crate::exec::{
@@ -416,6 +417,10 @@ pub(crate) const N_DOM_SIZES: u32 = 3171;
 pub(crate) const N_DOM_SANDBOX: u32 = 3172;
 /// `Element.htmlFor` getter (WHATWG HTML §4.6).
 pub(crate) const N_DOM_HTML_FOR: u32 = 3173;
+/// `Element.part` getter; also the `[PutForwards=value]` setter target.
+pub(crate) const N_DOM_PART: u32 = 24_000;
+/// `Element.part` setter (`[PutForwards=value]`).
+pub(crate) const N_DOM_PART_SET: u32 = 24_001;
 /// `HTMLDialogElement.open` getter/setter (WHATWG HTML §4.11).
 pub(crate) const N_DOM_DIALOG_OPEN: u32 = 3174;
 pub(crate) const N_DOM_DIALOG_OPEN_SET: u32 = 3175;
@@ -1042,6 +1047,12 @@ pub(crate) const N_DOM_OFFSET_LEFT: u32 = 3026;
 pub(crate) const N_DOM_OFFSET_TOP: u32 = 3027;
 pub(crate) const N_DOM_OFFSET_WIDTH: u32 = 3028;
 pub(crate) const N_DOM_OFFSET_HEIGHT: u32 = 3029;
+/// `Document.elementsFromPoint(x, y)`, CSSOM View §5.
+pub(crate) const N_DOM_ELEMENTS_FROM_POINT: u32 = 3030;
+/// `Window.innerWidth`, CSSOM View §4.
+pub(crate) const N_WINDOW_INNER_WIDTH: u32 = 3031;
+/// `Window.innerHeight`, CSSOM View §4.
+pub(crate) const N_WINDOW_INNER_HEIGHT: u32 = 3032;
 /// `Selection.anchorNode`.
 pub(crate) const N_DOM_SELECTION_ANCHOR_NODE: u32 = 2501;
 /// `Selection.anchorOffset`.
@@ -6161,6 +6172,8 @@ pub(crate) fn call<'gc>(
         N_DOM_SIZES => vm.dom_sizes(this),
         N_DOM_SANDBOX => vm.dom_sandbox(this),
         N_DOM_HTML_FOR => vm.dom_html_for(this),
+        N_DOM_PART => vm.dom_part(this),
+        N_DOM_PART_SET => vm.dom_set_part(this, arg(0)),
         N_DOM_DIALOG_OPEN => vm.dom_dialog_open(this),
         N_DOM_DIALOG_OPEN_SET => vm.dom_set_dialog_open(this, arg(0)),
         N_DOM_IFRAME_SRC => vm.dom_iframe_src(this),
@@ -6559,16 +6572,22 @@ fn array_ctor<'gc>(
             };
         }
     }
-    let array = vm.new_array()?;
-    for (index, value) in args.iter().copied().enumerate() {
-        let idx = u32::try_from(index).map_err(|_| host("array length overflow"))?;
-        vm.create_data_index(array, idx, value)?;
-    }
-    if construct {
-        apply_new_target(vm, array, new_target)
-    } else {
-        Ok(array)
-    }
+    vm.with_native_roots(|vm| {
+        let new_array = vm.new_array()?;
+        let array = vm.root_native(new_array);
+        let new_target = vm.root_native(new_target);
+        let args: Vec<_> = args.iter().map(|value| vm.root_native(*value)).collect();
+        for (index, value) in args.iter().enumerate() {
+            vm.safepoint_poll()?;
+            let idx = u32::try_from(index).map_err(|_| host("array length overflow"))?;
+            vm.create_data_index(array.get(vm), idx, value.get(vm))?;
+        }
+        if construct {
+            apply_new_target(vm, array.get(vm), new_target.get(vm))
+        } else {
+            Ok(array.get(vm))
+        }
+    })
 }
 
 fn string_ctor<'gc>(
@@ -7098,28 +7117,43 @@ fn array_to_locale_string<'gc>(
     options: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    let mut out = String::new();
-    let mut index = 0u32;
-    while index < len {
-        if index > 0 {
-            out.push(',');
-        }
-        let element = vm.get_index(this, index)?;
-        if !vm.is_nullish(element) {
-            let func = vm.get_str(element, "toLocaleString")?;
-            if !vm.is_callable(func)? {
-                return Err(vm.type_error("toLocaleString is not callable"));
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let locales = vm.root_native(locales);
+        let options = vm.root_native(options);
+        let len = array_len(vm, this.get(vm))?;
+        let mut element_slot = vm.native_slot(Val::undef());
+        let mut out = String::new();
+        let mut index = 0u32;
+        while index < len {
+            vm.safepoint_poll()?;
+            if index > 0 {
+                out.push(',');
             }
-            // Spec: ECMA-402 §20.1.1 step 6.c.i — the element conversion
-            // receives the caller's locales and options.
-            let rendered = vm.call_value(func, element, &[locales, options], CallMode::Call)?;
-            out.push_str(&vm.to_string(rendered)?);
+            let element = vm.get_index(this.get(vm), index)?;
+            element_slot.set(vm, element);
+            if !vm.is_nullish(element_slot.get(vm)) {
+                let func = vm.get_str(element_slot.get(vm), "toLocaleString")?;
+                if !vm.is_callable(func)? {
+                    return Err(vm.type_error("toLocaleString is not callable"));
+                }
+                let func = vm.root_native(func);
+                // Spec: ECMA-402 §20.1.1 step 6.c.i — the element conversion
+                // receives the caller's locales and options.
+                let rendered = vm.call_value(
+                    func.get(vm),
+                    element_slot.get(vm),
+                    &[locales.get(vm), options.get(vm)],
+                    CallMode::Call,
+                )?;
+                out.push_str(&vm.to_string(rendered)?);
+            }
+            index += 1;
         }
-        index += 1;
-    }
-    vm.new_string(&out)
+        vm.new_string(&out)
+    })
 }
+
 fn number_to_string_impl<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -7864,59 +7898,76 @@ fn array_push<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let mut len = array_len64(vm, this)?;
-    // `Set` operations for each appended element precede the length update,
-    // and the whole operation throws RangeError when the result would pass
-    // 2^53-1 (ECMA-262 §23.1.3.23 steps 2 and 6).
-    if len + args.len() as u64 > 9_007_199_254_740_991 {
-        return Err(vm.type_error("push exceeds the maximum length 2^53 - 1"));
-    }
-    for value in args {
-        vm.set_index64(this, len, *value)?;
-        len += 1;
-    }
-    let n = len as f64;
-    vm.set_length(this, n)?;
-    Ok(Val::number(n))
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let arguments: Vec<NativeRoot<'gc>> = args
+            .iter()
+            .map(|argument| vm.root_native(*argument))
+            .collect();
+        let mut len = array_len64(vm, this.get(vm))?;
+        // `Set` operations for each appended element precede the length update,
+        // and the whole operation throws RangeError when the result would pass
+        // 2^53-1 (ECMA-262 §23.1.3.23 steps 2 and 6).
+        if len + arguments.len() as u64 > 9_007_199_254_740_991 {
+            return Err(vm.type_error("push exceeds the maximum length 2^53 - 1"));
+        }
+        for value in arguments {
+            vm.safepoint_poll()?;
+            vm.set_index64(this.get(vm), len, value.get(vm))?;
+            len += 1;
+        }
+        let n = len as f64;
+        vm.set_length(this.get(vm), n)?;
+        Ok(Val::number(n))
+    })
 }
 
 fn array_pop<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    if len == 0 {
-        vm.set_length(this, 0.0)?;
-        return Ok(Val::undef());
-    }
-    let index = len - 1;
-    let value = vm.get_index64(this, index)?;
-    vm.delete_index64(this, index)?;
-    vm.set_length(this, index as f64)?;
-    Ok(value)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let len = array_len64(vm, this.get(vm))?;
+        if len == 0 {
+            vm.set_length(this.get(vm), 0.0)?;
+            return Ok(Val::undef());
+        }
+        let index = len - 1;
+        let value = vm.get_index64(this.get(vm), index)?;
+        let value = vm.root_native(value);
+        vm.delete_index64(this.get(vm), index)?;
+        vm.set_length(this.get(vm), index as f64)?;
+        Ok(value.get(vm))
+    })
 }
 
 fn array_shift<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    if len == 0 {
-        vm.set_length(this, 0.0)?;
-        return Ok(Val::undef());
-    }
-    let first = vm.get_index64(this, 0)?;
-    // Ascending mirror of the unshift event scan: positions are observable
-    // only where the source key exists or the destination delete removes a
-    // key (ECMA-262 §23.1.3.30).
-    let events = vm.scan_events_fwd(this, len, 1)?;
-    for index in events {
-        if vm.has_index64(this, index)? {
-            let value = vm.get_index64(this, index)?;
-            vm.set_index64(this, index - 1, value)?;
-        } else {
-            vm.delete_index64(this, index - 1)?;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let len = array_len64(vm, this.get(vm))?;
+        if len == 0 {
+            vm.set_length(this.get(vm), 0.0)?;
+            return Ok(Val::undef());
         }
-    }
-    vm.delete_index64(this, len - 1)?;
-    vm.set_length(this, (len - 1) as f64)?;
-    Ok(first)
+        let first = vm.get_index64(this.get(vm), 0)?;
+        let first = vm.root_native(first);
+        // Ascending mirror of the unshift event scan: positions are observable
+        // only where the source key exists or the destination delete removes a
+        // key (ECMA-262 §23.1.3.30).
+        let events = vm.scan_events_fwd(this.get(vm), len, 1)?;
+        for index in events {
+            vm.safepoint_poll()?;
+            if vm.has_index64(this.get(vm), index)? {
+                let value = vm.get_index64(this.get(vm), index)?;
+                vm.set_index64(this.get(vm), index - 1, value)?;
+            } else {
+                vm.delete_index64(this.get(vm), index - 1)?;
+            }
+        }
+        vm.delete_index64(this.get(vm), len - 1)?;
+        vm.set_length(this.get(vm), (len - 1) as f64)?;
+        Ok(first.get(vm))
+    })
 }
 
 fn array_unshift<'gc>(
@@ -7925,43 +7976,52 @@ fn array_unshift<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    let add = args.len() as u64;
-    // §23.1.3.36 step 4.a: the new length may not exceed 2^53-1.
-    if len as f64 + add as f64 > 9_007_199_254_740_991.0 {
-        return Err(vm.type_error("Invalid array length"));
-    }
-    if vm.sparse_scan_eligible(this)? {
-        // The spec scan descends k from len; a position is observable only when
-        // the source key exists (move) or the destination key exists (delete has
-        // an effect). Both families are sparse, so the scan processes exactly the
-        // union of the two event streams in descending order — every other
-        // position is a provable no-op (ECMA-262 §23.1.3.36).
-        let mut events = vm.scan_events_rev(this, len, add)?;
-        for index in events.drain(..) {
-            if vm.has_index64(this, index)? {
-                let value = vm.get_index64(this, index)?;
-                vm.set_index64(this, index + add, value)?;
-            } else {
-                vm.delete_index64(this, index + add)?;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let arguments: Vec<NativeRoot<'gc>> = args
+            .iter()
+            .map(|argument| vm.root_native(*argument))
+            .collect();
+        let len = array_len64(vm, this.get(vm))?;
+        let add = arguments.len() as u64;
+        // §23.1.3.36 step 4.a: the new length may not exceed 2^53-1.
+        if len as f64 + add as f64 > 9_007_199_254_740_991.0 {
+            return Err(vm.type_error("Invalid array length"));
+        }
+        if vm.sparse_scan_eligible(this.get(vm))? {
+            // The spec scan descends k from len; a position is observable only when
+            // the source key exists (move) or the destination key exists (delete has
+            // an effect). Both families are sparse, so the scan processes exactly the
+            // union of the two event streams in descending order — every other
+            // position is a provable no-op (ECMA-262 §23.1.3.36).
+            let mut events = vm.scan_events_rev(this.get(vm), len, add)?;
+            for index in events.drain(..) {
+                vm.safepoint_poll()?;
+                if vm.has_index64(this.get(vm), index)? {
+                    let value = vm.get_index64(this.get(vm), index)?;
+                    vm.set_index64(this.get(vm), index + add, value)?;
+                } else {
+                    vm.delete_index64(this.get(vm), index + add)?;
+                }
+            }
+        } else {
+            for index in (0..len).rev() {
+                vm.safepoint_poll()?;
+                if vm.has_index64(this.get(vm), index)? {
+                    let value = vm.get_index64(this.get(vm), index)?;
+                    vm.set_index64(this.get(vm), index + add, value)?;
+                } else {
+                    vm.delete_index64(this.get(vm), index + add)?;
+                }
             }
         }
-    } else {
-        for index in (0..len).rev() {
-            if vm.has_index64(this, index)? {
-                let value = vm.get_index64(this, index)?;
-                vm.set_index64(this, index + add, value)?;
-            } else {
-                vm.delete_index64(this, index + add)?;
-            }
+        for (offset, value) in arguments.iter().enumerate() {
+            vm.set_index64(this.get(vm), offset as u64, value.get(vm))?;
         }
-    }
-    for (offset, value) in args.iter().copied().enumerate() {
-        vm.set_index64(this, offset as u64, value)?;
-    }
-    let n = len as f64 + add as f64;
-    vm.set_length(this, n)?;
-    Ok(Val::number(n))
+        let n = len as f64 + add as f64;
+        vm.set_length(this.get(vm), n)?;
+        Ok(Val::number(n))
+    })
 }
 
 /// Splice over the extended u64 index domain, where materializing every
@@ -7969,20 +8029,23 @@ fn array_unshift<'gc>(
 /// result and receiver lengths still take the exact spec value.
 fn sparse_splice<'gc>(
     vm: &mut Interp<'gc>,
-    this: Val<'gc>,
+    this: NativeRoot<'gc>,
     len: f64,
-    args: &[Val<'gc>],
+    args: &[NativeRoot<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let start_n = if args.is_empty() {
         0.0
     } else {
-        vm.to_integer(args[0])?
+        vm.to_integer(args[0].get(vm))?
     };
     let start = clamp_index_f64(len, start_n);
     let delete = match args.len() {
         0 => 0.0,
         1 => len - start,
-        _ => vm.to_integer(args[1])?.max(0.0).min((len - start).max(0.0)),
+        _ => vm
+            .to_integer(args[1].get(vm))?
+            .max(0.0)
+            .min((len - start).max(0.0)),
     };
     let insert = args.len().saturating_sub(2);
     let new_len = (len - delete).max(0.0) + insert as f64;
@@ -7990,8 +8053,9 @@ fn sparse_splice<'gc>(
     if new_len > 9_007_199_254_740_991.0 {
         return Err(vm.type_error("Invalid array length"));
     }
-    let keys = vm.own_property_keys(this)?;
+    let keys = vm.own_property_keys(this.get(vm))?;
     let removed = vm.new_array()?;
+    let removed = vm.root_native(removed);
     let mut destinations = Vec::new();
     let mut indexes = Vec::new();
     for key in &keys {
@@ -8004,14 +8068,15 @@ fn sparse_splice<'gc>(
     }
     indexes.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (index, key) in indexes {
-        let value = vm.get(this, key, this)?;
+        vm.safepoint_poll()?;
+        let value = vm.get(this.get(vm), key, this.get(vm))?;
         vm.create_data_property_or_throw(
-            removed,
+            removed.get(vm),
             &crate::exec::PKey::Str(format!("{}", index - start)),
             value,
         )?;
     }
-    vm.set_length(removed, delete)?;
+    vm.set_length(removed.get(vm), delete)?;
     let mut tail = Vec::new();
     for key in &keys {
         if let Some(index) = numeric_key_index(key)
@@ -8027,12 +8092,13 @@ fn sparse_splice<'gc>(
         tail.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     for (index, key) in tail {
-        let value = vm.get(this, key.clone(), this)?;
-        vm.delete(this, key, true)?;
+        vm.safepoint_poll()?;
+        let value = vm.get(this.get(vm), key.clone(), this.get(vm))?;
+        vm.delete(this.get(vm), key, true)?;
         let destination = index - delete + insert as f64;
         destinations.push(destination);
         vm.create_data_property_or_throw(
-            this,
+            this.get(vm),
             &crate::exec::PKey::Str(format!("{destination}")),
             value,
         )?;
@@ -8041,14 +8107,14 @@ fn sparse_splice<'gc>(
         let destination = start + offset as f64;
         destinations.push(destination);
         vm.create_data_property_or_throw(
-            this,
+            this.get(vm),
             &crate::exec::PKey::Str(format!("{destination}")),
-            *value,
+            value.get(vm),
         )?;
     }
     // Destinations with no source value become holes, and the tail above the
     // new length is removed. Both classes still exist as stale own keys.
-    for key in vm.own_property_keys(this)? {
+    for key in vm.own_property_keys(this.get(vm))? {
         let Some(index) = numeric_key_index(&key) else {
             continue;
         };
@@ -8058,11 +8124,11 @@ fn sparse_splice<'gc>(
             index >= start && !destinations.contains(&index)
         };
         if stale {
-            vm.delete(this, key, true)?;
+            vm.delete(this.get(vm), key, true)?;
         }
     }
-    vm.set_length(this, new_len)?;
-    Ok(removed)
+    vm.set_length(this.get(vm), new_len)?;
+    Ok(removed.get(vm))
 }
 
 /// `Array.prototype.toString` (ECMA-262 §23.1.3.33): delegates to the
@@ -8071,13 +8137,17 @@ fn sparse_splice<'gc>(
 /// array-likes both observe the spec ordering.
 fn array_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let join = vm.get_str(this, "join")?;
-    if vm.is_callable(join)? {
-        return vm.call_value(join, this, &[], CallMode::Call);
-    }
-    let tag = vm.brand(this)?;
-    let text = format!("[object {tag}]");
-    vm.new_string(&text)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let join = vm.get_str(this.get(vm), "join")?;
+        if vm.is_callable(join)? {
+            let join = vm.root_native(join);
+            return vm.call_value(join.get(vm), this.get(vm), &[], CallMode::Call);
+        }
+        let tag = vm.brand(this.get(vm))?;
+        let text = format!("[object {tag}]");
+        vm.new_string(&text)
+    })
 }
 
 fn array_join<'gc>(
@@ -8086,48 +8156,55 @@ fn array_join<'gc>(
     sep: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    // §23.1.3.13 step 3 reads LengthOfArrayLike before the separator is
-    // converted; a separator that resizes a typed-array receiver therefore
-    // cannot change the number of visited indices.
-    let len = array_len(vm, this)?;
-    let sep = if vm.is_undefined(sep) {
-        ",".to_owned()
-    } else {
-        vm.to_string(sep)?
-    };
-    let mut out = String::new();
-    // Separators depend only on index, never on presence: exactly `index`
-    // separators precede the content at `index`, and `len - 1` total exist.
-    // Sparse jumping therefore needs only separator-count arithmetic.
-    let mut emitted: u32 = 0;
-    let mut index = 0u32;
-    while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
-                break;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let separator_value = vm.root_native(sep);
+        // §23.1.3.13 step 3 reads LengthOfArrayLike before the separator is
+        // converted; a separator that resizes a typed-array receiver therefore
+        // cannot change the number of visited indices.
+        let len = array_len(vm, this.get(vm))?;
+        let sep = if vm.is_undefined(separator_value.get(vm)) {
+            ",".to_owned()
+        } else {
+            vm.to_string(separator_value.get(vm))?
+        };
+        let mut out = String::new();
+        // Separators depend only on index, never on presence: exactly `index`
+        // separators precede the content at `index`, and `len - 1` total exist.
+        // Sparse jumping therefore needs only separator-count arithmetic.
+        let mut emitted: u32 = 0;
+        let mut index = 0u32;
+        let mut value_slot = vm.native_slot(Val::undef());
+        while index < len {
+            vm.safepoint_poll()?;
+            if let Some(jumped) = vm.sparse_jump(this.get(vm), index, len)? {
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
-            index = jumped;
+            let need = index.saturating_sub(emitted);
+            if need > 0 {
+                out.push_str(&sep.repeat(need as usize));
+                emitted = index;
+            }
+            if vm.has_index(this.get(vm), index)? {
+                let value = vm.get_index(this.get(vm), index)?;
+                value_slot.set(vm, value);
+                if !vm.is_nullish(value_slot.get(vm)) {
+                    out.push_str(&vm.to_string(value_slot.get(vm))?);
+                }
+            }
+            index = index.saturating_add(1);
         }
-        let need = index.saturating_sub(emitted);
-        if need > 0 {
-            out.push_str(&sep.repeat(need as usize));
-            emitted = index;
-        }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            if !vm.is_nullish(value) {
-                out.push_str(&vm.to_string(value)?);
+        if len > 0 {
+            let trailing = (len - 1).saturating_sub(emitted);
+            if trailing > 0 {
+                out.push_str(&sep.repeat(trailing as usize));
             }
         }
-        index = index.saturating_add(1);
-    }
-    if len > 0 {
-        let trailing = (len - 1).saturating_sub(emitted);
-        if trailing > 0 {
-            out.push_str(&sep.repeat(trailing as usize));
-        }
-    }
-    vm.new_string(&out)
+        vm.new_string(&out)
+    })
 }
 
 fn array_filter<'gc>(
@@ -8137,37 +8214,51 @@ fn array_filter<'gc>(
     this_arg: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    if !vm.is_callable(callback)? {
-        return Err(vm.type_error("Array.prototype.filter callback is not a function"));
-    }
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let callback = vm.root_native(callback);
+        let this_arg = vm.root_native(this_arg);
+        let len = array_len(vm, this.get(vm))?;
+        if !vm.is_callable(callback.get(vm))? {
+            return Err(vm.type_error("Array.prototype.filter callback is not a function"));
+        }
 
-    let out = vm.array_species_create(this, 0.0)?;
-    let mut next = 0u32;
-    let mut index = 0u32;
-    while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
-                break;
+        let out = vm.array_species_create(this.get(vm), 0.0)?;
+        let out = vm.root_native(out);
+        let mut value_slot = vm.native_slot(Val::undef());
+        let mut next = 0u32;
+        let mut index = 0u32;
+        while index < len {
+            vm.safepoint_poll()?;
+            let source = this.get(vm);
+            if let Some(jumped) = vm.sparse_jump(source, index, len)? {
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
-            index = jumped;
-        }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            let keep = vm.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(f64::from(index)), this],
-                CallMode::Call,
-            )?;
-            if vm.to_boolean(keep)? {
-                vm.create_data_index(out, next, value)?;
-                next = next.saturating_add(1);
+            if vm.has_index(this.get(vm), index)? {
+                let value = vm.get_index(this.get(vm), index)?;
+                value_slot.set(vm, value);
+                let keep = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[
+                        value_slot.get(vm),
+                        Val::number(f64::from(index)),
+                        this.get(vm),
+                    ],
+                    CallMode::Call,
+                )?;
+                if vm.to_boolean(keep)? {
+                    vm.create_data_index(out.get(vm), next, value_slot.get(vm))?;
+                    next = next.saturating_add(1);
+                }
             }
+            index = index.saturating_add(1);
         }
-        index = index.saturating_add(1);
-    }
-    Ok(out)
+        Ok(out.get(vm))
+    })
 }
 
 fn array_reduce<'gc>(
@@ -8177,35 +8268,56 @@ fn array_reduce<'gc>(
     initial: Option<Val<'gc>>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    if !vm.is_callable(callback)? {
-        return Err(vm.type_error("Array.prototype.reduce callback is not a function"));
-    }
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let callback = vm.root_native(callback);
+        let len = array_len(vm, this.get(vm))?;
+        if !vm.is_callable(callback.get(vm))? {
+            return Err(vm.type_error("Array.prototype.reduce callback is not a function"));
+        }
 
-    let mut acc = initial;
-    let mut index = 0u32;
-    while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
-                break;
+        let mut acc = vm.native_slot(initial.unwrap_or_else(Val::undef));
+        let mut has_acc = initial.is_some();
+        let mut value_slot = vm.native_slot(Val::undef());
+        let mut index = 0u32;
+        while index < len {
+            vm.safepoint_poll()?;
+            let source = this.get(vm);
+            if let Some(jumped) = vm.sparse_jump(source, index, len)? {
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
-            index = jumped;
+            if vm.has_index(this.get(vm), index)? {
+                let value = vm.get_index(this.get(vm), index)?;
+                value_slot.set(vm, value);
+                if has_acc {
+                    let reduced = vm.call_value(
+                        callback.get(vm),
+                        Val::undef(),
+                        &[
+                            acc.get(vm),
+                            value_slot.get(vm),
+                            Val::number(f64::from(index)),
+                            this.get(vm),
+                        ],
+                        CallMode::Call,
+                    )?;
+                    acc.set(vm, reduced);
+                } else {
+                    acc.set(vm, value_slot.get(vm));
+                    has_acc = true;
+                }
+            }
+            index = index.saturating_add(1);
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            acc = Some(match acc {
-                None => value,
-                Some(prev) => vm.call_value(
-                    callback,
-                    Val::undef(),
-                    &[prev, value, Val::number(f64::from(index)), this],
-                    CallMode::Call,
-                )?,
-            });
+        if has_acc {
+            Ok(acc.get(vm))
+        } else {
+            Err(vm.type_error("Reduce of empty array with no initial value"))
         }
-        index = index.saturating_add(1);
-    }
-    acc.ok_or_else(|| vm.type_error("Reduce of empty array with no initial value"))
+    })
 }
 
 fn array_each<'gc>(
@@ -8215,31 +8327,37 @@ fn array_each<'gc>(
     this_arg: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    if !vm.is_callable(callback)? {
-        return Err(vm.type_error("Array.prototype.forEach callback is not a function"));
-    }
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let callback = vm.root_native(callback);
+        let this_arg = vm.root_native(this_arg);
+        let len = array_len(vm, this.get(vm))?;
+        if !vm.is_callable(callback.get(vm))? {
+            return Err(vm.type_error("Array.prototype.forEach callback is not a function"));
+        }
 
-    let mut index = 0u32;
-    while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
-                break;
+        let mut index = 0u32;
+        while index < len {
+            vm.safepoint_poll()?;
+            if let Some(jumped) = vm.sparse_jump(this.get(vm), index, len)? {
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
-            index = jumped;
+            if vm.has_index(this.get(vm), index)? {
+                let value = vm.get_index(this.get(vm), index)?;
+                let _ = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, Val::number(f64::from(index)), this.get(vm)],
+                    CallMode::Call,
+                )?;
+            }
+            index = index.saturating_add(1);
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            let _ = vm.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(f64::from(index)), this],
-                CallMode::Call,
-            )?;
-        }
-        index = index.saturating_add(1);
-    }
-    Ok(Val::undef())
+        Ok(Val::undef())
+    })
 }
 
 fn array_slice<'gc>(
@@ -8250,71 +8368,79 @@ fn array_slice<'gc>(
     has_end: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let raw_len = vm.length_of(this)?;
-    let len = array_len(vm, this)?;
-    let start_n = vm.to_integer(start)?;
-    let end_n = if has_end && !vm.is_undefined(end) {
-        vm.to_integer(end)?
-    } else {
-        raw_len
-    };
-    // ECMA-262 §23.1.3.26 step 9: the species constructor receives the
-    // copied-element count computed from LengthOfArrayLike before any
-    // index clamping, so an over-long length still throws in ArrayCreate.
-    let clamped_len = if raw_len.is_nan() || raw_len <= 0.0 {
-        0.0
-    } else {
-        raw_len.min(9_007_199_254_740_991.0)
-    };
-    let start_f = clamp_index_f64(clamped_len, start_n);
-    let end_f = clamp_index_f64(clamped_len, end_n);
-    let count = (end_f - start_f).max(0.0);
-    if raw_len > f64::from(u32::MAX) {
-        let out = vm.array_species_create(this, count)?;
-        for key in vm.own_property_keys(this)? {
-            let Some(index) = numeric_key_index(&key) else {
-                continue;
-            };
-            if index < start_f || index >= end_f {
-                continue;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let start_value = vm.root_native(start);
+        let end_value = vm.root_native(end);
+        let raw_len = vm.length_of(this.get(vm))?;
+        let len = array_len(vm, this.get(vm))?;
+        let start_n = vm.to_integer(start_value.get(vm))?;
+        let end_n = if has_end && !vm.is_undefined(end_value.get(vm)) {
+            vm.to_integer(end_value.get(vm))?
+        } else {
+            raw_len
+        };
+        // ECMA-262 §23.1.3.26 step 9: the species constructor receives the
+        // copied-element count computed from LengthOfArrayLike before any
+        // index clamping, so an over-long length still throws in ArrayCreate.
+        let clamped_len = if raw_len.is_nan() || raw_len <= 0.0 {
+            0.0
+        } else {
+            raw_len.min(9_007_199_254_740_991.0)
+        };
+        let start_f = clamp_index_f64(clamped_len, start_n);
+        let end_f = clamp_index_f64(clamped_len, end_n);
+        let count = (end_f - start_f).max(0.0);
+        if raw_len > f64::from(u32::MAX) {
+            let out = vm.array_species_create(this.get(vm), count)?;
+            let out = vm.root_native(out);
+            for key in vm.own_property_keys(this.get(vm))? {
+                let Some(index) = numeric_key_index(&key) else {
+                    continue;
+                };
+                if index < start_f || index >= end_f {
+                    continue;
+                }
+                let value = vm.get(this.get(vm), key, this.get(vm))?;
+                vm.create_data_property_or_throw(
+                    out.get(vm),
+                    &crate::exec::PKey::Str(format!("{}", index - start_f)),
+                    value,
+                )?;
             }
-            let value = vm.get(this, key, this)?;
-            vm.create_data_property_or_throw(
-                out,
-                &crate::exec::PKey::Str(format!("{}", index - start_f)),
-                value,
-            )?;
+            vm.set_length(out.get(vm), count)?;
+            return Ok(out.get(vm));
         }
-        vm.set_length(out, count)?;
-        return Ok(out);
-    }
-    let from = clamp_index(len, start_n);
-    let to = if has_end {
-        clamp_index(len, end_n)
-    } else {
-        len
-    };
-    let to = to.max(from);
-    let out = vm.array_species_create(this, count)?;
-    let mut next = 0u32;
-    let mut index = from;
-    while index < to {
-        if let Some(jumped) = vm.sparse_jump(this, index, to)? {
-            if jumped >= to {
-                break;
+        let from = clamp_index(len, start_n);
+        let to = if has_end {
+            clamp_index(len, end_n)
+        } else {
+            len
+        };
+        let to = to.max(from);
+        let out = vm.array_species_create(this.get(vm), count)?;
+        let out = vm.root_native(out);
+        let mut next = 0u32;
+        let mut index = from;
+        while index < to {
+            vm.safepoint_poll()?;
+            if let Some(jumped) = vm.sparse_jump(this.get(vm), index, to)? {
+                if jumped >= to {
+                    break;
+                }
+                next = next.saturating_add(jumped.saturating_sub(index));
+                index = jumped;
             }
-            next = next.saturating_add(jumped.saturating_sub(index));
-            index = jumped;
+            if vm.has_index(this.get(vm), index)? {
+                let value = vm.get_index(this.get(vm), index)?;
+                vm.create_data_index(out.get(vm), next, value)?;
+            }
+            next = next.saturating_add(1);
+            index = index.saturating_add(1);
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            vm.create_data_index(out, next, value)?;
-        }
-        next = next.saturating_add(1);
-        index = index.saturating_add(1);
-    }
-    vm.set_length(out, f64::from(to - from))?;
-    Ok(out)
+        vm.set_length(out.get(vm), f64::from(to - from))?;
+        Ok(out.get(vm))
+    })
 }
 
 enum ArrayScan {
@@ -8335,57 +8461,70 @@ fn array_scan<'gc>(
     scan: ArrayScan,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    if !vm.is_callable(callback)? {
-        let name = match scan {
-            ArrayScan::Find => "find",
-            ArrayScan::FindIndex => "findIndex",
-            ArrayScan::Some => "some",
-            ArrayScan::Every => "every",
-        };
-        return Err(vm.type_error(&format!(
-            "Array.prototype.{name} callback is not a function"
-        )));
-    }
-    // `some` and `every` gate each index on HasProperty — holes never reach
-    // the callback. `find` and `findIndex` read every index through Get, so a
-    // hole invokes the callback with undefined at its exact position and no
-    // sparse skipping is observably legal.
-    let gated = matches!(scan, ArrayScan::Some | ArrayScan::Every);
-    let mut index = 0u32;
-    while index < len {
-        if gated {
-            if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-                if jumped >= len {
-                    break;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let callback = vm.root_native(callback);
+        let this_arg = vm.root_native(this_arg);
+        let len = array_len(vm, this.get(vm))?;
+        if !vm.is_callable(callback.get(vm))? {
+            let name = match scan {
+                ArrayScan::Find => "find",
+                ArrayScan::FindIndex => "findIndex",
+                ArrayScan::Some => "some",
+                ArrayScan::Every => "every",
+            };
+            return Err(vm.type_error(&format!(
+                "Array.prototype.{name} callback is not a function"
+            )));
+        }
+        // `some` and `every` gate each index on HasProperty — holes never reach
+        // the callback. `find` and `findIndex` read every index through Get, so a
+        // hole invokes the callback with undefined at its exact position and no
+        // sparse skipping is observably legal.
+        let gated = matches!(scan, ArrayScan::Some | ArrayScan::Every);
+        let mut value_slot = vm.native_slot(Val::undef());
+        let mut index = 0u32;
+        while index < len {
+            vm.safepoint_poll()?;
+            let source = this.get(vm);
+            if gated {
+                if let Some(jumped) = vm.sparse_jump(source, index, len)? {
+                    if jumped >= len {
+                        break;
+                    }
+                    index = jumped;
                 }
-                index = jumped;
             }
-        }
-        if !gated || vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            let hit = vm.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(f64::from(index)), this],
-                CallMode::Call,
-            )?;
-            let yes = vm.to_boolean(hit)?;
-            match scan {
-                ArrayScan::Find if yes => return Ok(value),
-                ArrayScan::FindIndex if yes => return Ok(Val::number(f64::from(index))),
-                ArrayScan::Some if yes => return Ok(Val::bool(true)),
-                ArrayScan::Every if !yes => return Ok(Val::bool(false)),
-                _ => {}
+            if !gated || vm.has_index(this.get(vm), index)? {
+                let value = vm.get_index(this.get(vm), index)?;
+                value_slot.set(vm, value);
+                let hit = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[
+                        value_slot.get(vm),
+                        Val::number(f64::from(index)),
+                        this.get(vm),
+                    ],
+                    CallMode::Call,
+                )?;
+                let yes = vm.to_boolean(hit)?;
+                match scan {
+                    ArrayScan::Find if yes => return Ok(value_slot.get(vm)),
+                    ArrayScan::FindIndex if yes => return Ok(Val::number(f64::from(index))),
+                    ArrayScan::Some if yes => return Ok(Val::bool(true)),
+                    ArrayScan::Every if !yes => return Ok(Val::bool(false)),
+                    _ => {}
+                }
             }
+            index = index.saturating_add(1);
         }
-        index = index.saturating_add(1);
-    }
-    Ok(match scan {
-        ArrayScan::Find => Val::undef(),
-        ArrayScan::FindIndex => Val::number(-1.0),
-        ArrayScan::Some => Val::bool(false),
-        ArrayScan::Every => Val::bool(true),
+        Ok(match scan {
+            ArrayScan::Find => Val::undef(),
+            ArrayScan::FindIndex => Val::number(-1.0),
+            ArrayScan::Some => Val::bool(false),
+            ArrayScan::Every => Val::bool(true),
+        })
     })
 }
 
@@ -8398,16 +8537,29 @@ fn array_flat<'gc>(
     depth: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    let depth = if vm.is_undefined(depth) {
-        1.0
-    } else {
-        let number = vm.to_integer(depth)?;
-        if number < 0.0 { 0.0 } else { number }
-    };
-    let out = vm.array_species_create(this, 0.0)?;
-    flatten_into(vm, out, this, len, depth, None, Val::undef())?;
-    Ok(out)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let depth_value = vm.root_native(depth);
+        let len = array_len(vm, this.get(vm))?;
+        let depth = if vm.is_undefined(depth_value.get(vm)) {
+            1.0
+        } else {
+            let number = vm.to_integer(depth_value.get(vm))?;
+            if number < 0.0 { 0.0 } else { number }
+        };
+        let out = vm.array_species_create(this.get(vm), 0.0)?;
+        let out = vm.root_native(out);
+        flatten_into(
+            vm,
+            out.get(vm),
+            this.get(vm),
+            len,
+            depth,
+            None,
+            Val::undef(),
+        )?;
+        Ok(out.get(vm))
+    })
 }
 
 /// `Array.prototype.flatMap` (ECMA-262 §23.1.3.14). The mapper runs first, then one level of flattening.
@@ -8418,13 +8570,27 @@ fn array_flat_map<'gc>(
     this_arg: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    if !vm.is_callable(mapper)? {
-        return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
-    }
-    let out = vm.array_species_create(this, 0.0)?;
-    flatten_into(vm, out, this, len, 1.0, Some(mapper), this_arg)?;
-    Ok(out)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let mapper_value = vm.root_native(mapper);
+        let receiver = vm.root_native(this_arg);
+        let len = array_len(vm, this.get(vm))?;
+        if !vm.is_callable(mapper_value.get(vm))? {
+            return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
+        }
+        let out = vm.array_species_create(this.get(vm), 0.0)?;
+        let out = vm.root_native(out);
+        flatten_into(
+            vm,
+            out.get(vm),
+            this.get(vm),
+            len,
+            1.0,
+            Some(mapper_value.get(vm)),
+            receiver.get(vm),
+        )?;
+        Ok(out.get(vm))
+    })
 }
 
 /// Spec: ECMA-262 §23.1.3.13.1 `FlattenIntoArray`.
@@ -8443,86 +8609,107 @@ fn flatten_into<'gc>(
     this_arg: Val<'gc>,
 ) -> Result<(), Fail<'gc>> {
     struct Frame<'gc> {
-        source: Val<'gc>,
+        source: NativeRoot<'gc>,
         len: u32,
         index: u32,
         depth: f64,
         map: bool,
     }
-    let mut stack = Vec::new();
-    stack
-        .try_reserve(1)
-        .map_err(|_| vm.type_error("Invalid array length"))?;
-    stack.push(Frame {
-        source,
-        len,
-        index: 0,
-        depth,
-        map: mapper.is_some(),
-    });
-    let mut target = 0u32;
-    while !stack.is_empty() {
-        let finished = stack.last().is_some_and(|top| top.index >= top.len);
-        if finished {
-            stack.pop();
-            continue;
-        }
-        let (index, source, depth, map) = match stack.last_mut() {
-            Some(top) => {
-                let read = (top.index, top.source, top.depth, top.map);
-                top.index += 1;
-                read
+
+    vm.with_native_roots(|vm| {
+        let out = vm.root_native(out);
+        let source = vm.root_native(source);
+        let mapper = mapper.map(|mapper| vm.root_native(mapper));
+        let this_arg = vm.root_native(this_arg);
+        let mut element_slot = vm.native_slot(Val::undef());
+        let mut stack = Vec::new();
+        stack
+            .try_reserve(1)
+            .map_err(|_| vm.type_error("Invalid array length"))?;
+        stack.push(Frame {
+            source,
+            len,
+            index: 0,
+            depth,
+            map: mapper.is_some(),
+        });
+        let mut target = 0u32;
+        while !stack.is_empty() {
+            vm.safepoint_poll()?;
+            let finished = stack.last().is_some_and(|top| top.index >= top.len);
+            if finished {
+                stack.pop();
+                continue;
             }
-            None => break,
-        };
-        if !vm.has_index(source, index)? {
-            continue;
-        }
-        let mut element = vm.get_index(source, index)?;
-        if map {
-            let Some(mapper) = mapper else {
-                return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
+            let (index, source, depth, map) = match stack.last_mut() {
+                Some(top) => {
+                    let read = (top.index, top.source, top.depth, top.map);
+                    top.index += 1;
+                    read
+                }
+                None => break,
             };
-            element = vm.call_value(
-                mapper,
-                this_arg,
-                &[element, Val::number(f64::from(index)), source],
-                CallMode::Call,
-            )?;
-        }
-        if depth > 0.0 && vm.is_array(element)? {
-            // A finite depth reaches 0. Only +∞ on a cycle recurses forever.
-            if depth.is_infinite() && stack.iter().any(|frame| frame.source.same_object(element)) {
-                return Err(vm.range_error("Maximum call stack size exceeded"));
+            if !vm.has_index(source.get(vm), index)? {
+                continue;
             }
-            let child_len = value::to_uint32(vm.length_of(element)?);
-            let child_depth = if depth.is_infinite() {
-                depth
-            } else {
-                depth - 1.0
+            let element = vm.get_index(source.get(vm), index)?;
+            element_slot.set(vm, element);
+            if map {
+                let Some(mapper) = mapper else {
+                    return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
+                };
+                let mapped = vm.call_value(
+                    mapper.get(vm),
+                    this_arg.get(vm),
+                    &[
+                        element_slot.get(vm),
+                        Val::number(f64::from(index)),
+                        source.get(vm),
+                    ],
+                    CallMode::Call,
+                )?;
+                element_slot.set(vm, mapped);
+            }
+            let element = element_slot.get(vm);
+            if depth > 0.0 && vm.is_array(element)? {
+                // A finite depth reaches 0. Only +∞ on a cycle recurses forever.
+                if depth.is_infinite()
+                    && stack
+                        .iter()
+                        .any(|frame| frame.source.get(vm).same_object(element))
+                {
+                    return Err(vm.range_error("Maximum call stack size exceeded"));
+                }
+                let child_len = value::to_uint32(vm.length_of(element)?);
+                let child_depth = if depth.is_infinite() {
+                    depth
+                } else {
+                    depth - 1.0
+                };
+                let child = vm.root_native(element_slot.get(vm));
+                stack
+                    .try_reserve(1)
+                    .map_err(|_| vm.type_error("Invalid array length"))?;
+                stack.push(Frame {
+                    source: child,
+                    len: child_len,
+                    index: 0,
+                    depth: child_depth,
+                    map: false,
+                });
+                continue;
+            }
+            let Some(next) = target.checked_add(1) else {
+                return Err(vm.type_error("Invalid array length"));
             };
-            stack
-                .try_reserve(1)
-                .map_err(|_| vm.type_error("Invalid array length"))?;
-            stack.push(Frame {
-                source: element,
-                len: child_len,
-                index: 0,
-                depth: child_depth,
-                map: false,
-            });
-            continue;
+            vm.create_data_index(out.get(vm), target, element_slot.get(vm))?;
+            target = next;
         }
-        let Some(next) = target.checked_add(1) else {
-            return Err(vm.type_error("Invalid array length"));
-        };
-        vm.create_data_index(out, target, element)?;
-        target = next;
-    }
-    // Flattened indices are contiguous from zero, so an array result tracks
-    // its own length through the index-definition exotic behavior — and a
-    // non-array species result must never gain a length property at all.
-    Ok(())
+        // Flattened indices are contiguous from zero, so an array result tracks
+        // its own length through the index-definition exotic behavior — and a
+        // non-array species result must never gain a length property at all.
+        Ok(())
+    })
 }
 
 /// `Array.prototype.at` (ECMA-262 §23.1.3.1). A negative index counts from the end.
@@ -8535,35 +8722,56 @@ fn array_reduce_right<'gc>(
     initial: Option<Val<'gc>>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    if !vm.is_callable(callback)? {
-        return Err(vm.type_error("Array.prototype.reduceRight callback is not a function"));
-    }
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let callback = vm.root_native(callback);
+        let len = array_len64(vm, this.get(vm))?;
+        if !vm.is_callable(callback.get(vm))? {
+            return Err(vm.type_error("Array.prototype.reduceRight callback is not a function"));
+        }
 
-    let mut acc = initial;
-    let mut index = len;
-    while index > 0 {
-        index -= 1;
-        if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
-            if jumped == u64::MAX {
-                break;
+        let mut acc = vm.native_slot(initial.unwrap_or_else(Val::undef));
+        let mut has_acc = initial.is_some();
+        let mut value_slot = vm.native_slot(Val::undef());
+        let mut index = len;
+        while index > 0 {
+            vm.safepoint_poll()?;
+            index -= 1;
+            let source = this.get(vm);
+            if let Some(jumped) = vm.sparse_jump_rev(source, index)? {
+                if jumped == u64::MAX {
+                    break;
+                }
+                index = jumped;
             }
-            index = jumped;
+            if vm.has_index64(this.get(vm), index)? {
+                let value = vm.get_index64(this.get(vm), index)?;
+                value_slot.set(vm, value);
+                if has_acc {
+                    let reduced = vm.call_value(
+                        callback.get(vm),
+                        Val::undef(),
+                        &[
+                            acc.get(vm),
+                            value_slot.get(vm),
+                            Val::number(index as f64),
+                            this.get(vm),
+                        ],
+                        CallMode::Call,
+                    )?;
+                    acc.set(vm, reduced);
+                } else {
+                    acc.set(vm, value_slot.get(vm));
+                    has_acc = true;
+                }
+            }
         }
-        if vm.has_index64(this, index)? {
-            let value = vm.get_index64(this, index)?;
-            acc = Some(match acc {
-                None => value,
-                Some(prev) => vm.call_value(
-                    callback,
-                    Val::undef(),
-                    &[prev, value, Val::number(index as f64), this],
-                    CallMode::Call,
-                )?,
-            });
+        if has_acc {
+            Ok(acc.get(vm))
+        } else {
+            Err(vm.type_error("Reduce of empty array with no initial value"))
         }
-    }
-    acc.ok_or_else(|| vm.type_error("Reduce of empty array with no initial value"))
+    })
 }
 
 /// `Array.prototype.lastIndexOf` (ECMA-262 §23.1.3.17). The fromIndex is
@@ -8639,54 +8847,59 @@ fn array_last_index_of<'gc>(
     this: Val<'gc>,
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let search = args.first().copied().unwrap_or_else(Val::undef);
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    if len == 0 {
-        return Ok(Val::number(-1.0));
-    }
-    // ECMA-262 §23.1.3.18 step 5: the fromIndex conversion is keyed on
-    // argument PRESENCE — an explicit undefined still coerces through
-    // ToIntegerOrInfinity into +0 rather than defaulting to len - 1.
-    let n = if args.len() < 2 {
-        len as f64 - 1.0
-    } else {
-        vm.to_integer(args[1])?
-    };
-    let len_f = len as f64;
-    let start = if n == f64::INFINITY || n >= len_f {
-        len - 1
-    } else if n == f64::NEG_INFINITY {
-        return Ok(Val::number(-1.0));
-    } else if n >= 0.0 {
-        (n as u64).min(len - 1)
-    } else {
-        let back = len_f + n;
-        if back < 0.0 {
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let search = vm.root_native(args.first().copied().unwrap_or_else(Val::undef));
+        let from_value = vm.root_native(args.get(1).copied().unwrap_or_else(Val::undef));
+        let len = array_len64(vm, this.get(vm))?;
+        if len == 0 {
             return Ok(Val::number(-1.0));
         }
-        back as u64
-    };
-    let mut index = start;
-    loop {
-        if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
-            if jumped == u64::MAX {
+        // ECMA-262 §23.1.3.18 step 5: the fromIndex conversion is keyed on
+        // argument PRESENCE — an explicit undefined still coerces through
+        // ToIntegerOrInfinity into +0 rather than defaulting to len - 1.
+        let n = if args.len() < 2 {
+            len as f64 - 1.0
+        } else {
+            vm.to_integer(from_value.get(vm))?
+        };
+        let len_f = len as f64;
+        let start = if n == f64::INFINITY || n >= len_f {
+            len - 1
+        } else if n == f64::NEG_INFINITY {
+            return Ok(Val::number(-1.0));
+        } else if n >= 0.0 {
+            (n as u64).min(len - 1)
+        } else {
+            let back = len_f + n;
+            if back < 0.0 {
+                return Ok(Val::number(-1.0));
+            }
+            back as u64
+        };
+        let mut index = start;
+        loop {
+            vm.safepoint_poll()?;
+            if let Some(jumped) = vm.sparse_jump_rev(this.get(vm), index)? {
+                if jumped == u64::MAX {
+                    break;
+                }
+                index = jumped;
+            }
+            if vm.has_index64(this.get(vm), index)? {
+                let value = vm.get_index64(this.get(vm), index)?;
+                if vm.strict_eq(value, search.get(vm))? {
+                    return Ok(Val::number(index as f64));
+                }
+            }
+            if index == 0 {
                 break;
             }
-            index = jumped;
+            index -= 1;
         }
-        if vm.has_index64(this, index)? {
-            let value = vm.get_index64(this, index)?;
-            if vm.strict_eq(value, search)? {
-                return Ok(Val::number(index as f64));
-            }
-        }
-        if index == 0 {
-            break;
-        }
-        index -= 1;
-    }
-    Ok(Val::number(-1.0))
+        Ok(Val::number(-1.0))
+    })
 }
 
 /// `Array.prototype.findLast` / `findLastIndex` (ECMA-262 §23.1.3.10-11).
@@ -8699,36 +8912,42 @@ fn array_scan_rev<'gc>(
     scan: ArrayScan,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    if !vm.is_callable(callback)? {
-        return Err(vm.type_error("Array.prototype.findLast callback is not a function"));
-    }
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let callback = vm.root_native(callback);
+        let this_arg = vm.root_native(this_arg);
+        let len = array_len64(vm, this.get(vm))?;
+        if !vm.is_callable(callback.get(vm))? {
+            return Err(vm.type_error("Array.prototype.findLast callback is not a function"));
+        }
 
-    let mut index = len;
-    while index > 0 {
-        index -= 1;
-        // `findLast`/`findLastIndex` read every index through Get in reverse —
-        // holes invoke the callback with undefined at their exact position, so
-        // neither sparse skipping nor a HasProperty gate is observably legal.
-        {
-            let value = vm.get_index64(this, index)?;
+        let mut value_slot = vm.native_slot(Val::undef());
+        let mut index = len;
+        while index > 0 {
+            vm.safepoint_poll()?;
+            index -= 1;
+            // `findLast`/`findLastIndex` read every index through Get in reverse —
+            // holes invoke the callback with undefined at their exact position, so
+            // neither sparse skipping nor a HasProperty gate is observably legal.
+            let value = vm.get_index64(this.get(vm), index)?;
+            value_slot.set(vm, value);
             let hit = vm.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(index as f64), this],
+                callback.get(vm),
+                this_arg.get(vm),
+                &[value_slot.get(vm), Val::number(index as f64), this.get(vm)],
                 CallMode::Call,
             )?;
             let yes = vm.to_boolean(hit)?;
             match scan {
-                ArrayScan::Find if yes => return Ok(value),
+                ArrayScan::Find if yes => return Ok(value_slot.get(vm)),
                 ArrayScan::FindIndex if yes => return Ok(Val::number(index as f64)),
                 _ => {}
             }
         }
-    }
-    Ok(match scan {
-        ArrayScan::Find => Val::undef(),
-        _ => Val::number(-1.0),
+        Ok(match scan {
+            ArrayScan::Find => Val::undef(),
+            _ => Val::number(-1.0),
+        })
     })
 }
 
@@ -8739,108 +8958,125 @@ fn array_scan_rev<'gc>(
 /// code can observe plain-data intermediate states.
 fn array_reverse<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let raw_len = vm.length_of(this)?;
-    if raw_len > f64::from(u32::MAX) {
-        let len = if raw_len.is_nan() || raw_len <= 0.0 {
-            0.0
-        } else {
-            raw_len.min(9_007_199_254_740_991.0).trunc()
-        };
-        let mut lower = 0.0_f64;
-        while lower < len / 2.0 {
-            let upper = len - 1.0 - lower;
-            let lower_index = lower as u64;
-            let upper_index = upper as u64;
-            let lower_exists = vm.has_index64(this, lower_index)?;
-            let lower_value = if lower_exists {
-                vm.get_index64(this, lower_index)?
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let raw_len = vm.length_of(this.get(vm))?;
+        if raw_len > f64::from(u32::MAX) {
+            let len = if raw_len.is_nan() || raw_len <= 0.0 {
+                0.0
             } else {
-                Val::undef()
+                raw_len.min(9_007_199_254_740_991.0).trunc()
             };
-            let upper_exists = vm.has_index64(this, upper_index)?;
-            let upper_value = if upper_exists {
-                vm.get_index64(this, upper_index)?
+            let mut lower = 0.0_f64;
+            let mut lower_value = vm.native_slot(Val::undef());
+            let mut upper_value = vm.native_slot(Val::undef());
+            while lower < len / 2.0 {
+                vm.safepoint_poll()?;
+                let upper = len - 1.0 - lower;
+                let lower_index = lower as u64;
+                let upper_index = upper as u64;
+                let lower_exists = vm.has_index64(this.get(vm), lower_index)?;
+                if lower_exists {
+                    let value = vm.get_index64(this.get(vm), lower_index)?;
+                    lower_value.set(vm, value);
+                } else {
+                    lower_value.set(vm, Val::undef());
+                }
+                let upper_exists = vm.has_index64(this.get(vm), upper_index)?;
+                if upper_exists {
+                    let value = vm.get_index64(this.get(vm), upper_index)?;
+                    upper_value.set(vm, value);
+                } else {
+                    upper_value.set(vm, Val::undef());
+                }
+                match (lower_exists, upper_exists) {
+                    (true, true) => {
+                        vm.set_index64(this.get(vm), lower_index, upper_value.get(vm))?;
+                        vm.set_index64(this.get(vm), upper_index, lower_value.get(vm))?;
+                    }
+                    (true, false) => {
+                        vm.delete_index64(this.get(vm), lower_index)?;
+                        vm.set_index64(this.get(vm), upper_index, lower_value.get(vm))?;
+                    }
+                    (false, true) => {
+                        vm.set_index64(this.get(vm), lower_index, upper_value.get(vm))?;
+                        vm.delete_index64(this.get(vm), upper_index)?;
+                    }
+                    (false, false) => {}
+                }
+                lower += 1.0;
+            }
+            return Ok(this.get(vm));
+        }
+        let len = u32_len(raw_len);
+        if len > 65536 && vm.sparse_jump(this.get(vm), 0, len)?.is_some() {
+            let mut present: Vec<(u32, NativeRoot<'gc>)> = Vec::new();
+            let mut index = 0u32;
+            while index < len {
+                vm.safepoint_poll()?;
+                if let Some(jumped) = vm.sparse_jump(this.get(vm), index, len)? {
+                    if jumped >= len {
+                        break;
+                    }
+                    index = jumped;
+                }
+                if vm.has_index(this.get(vm), index)? {
+                    let value = vm.get_index(this.get(vm), index)?;
+                    present.push((index, vm.root_native(value)));
+                }
+                index = index.saturating_add(1);
+            }
+            for (key, _) in &present {
+                vm.safepoint_poll()?;
+                vm.delete_index(this.get(vm), *key)?;
+            }
+            for (key, value) in present {
+                vm.safepoint_poll()?;
+                vm.set_index(this.get(vm), len - 1 - key, value.get(vm))?;
+            }
+            return Ok(this.get(vm));
+        }
+        let mut lower = 0u32;
+        let mut lower_value = vm.native_slot(Val::undef());
+        let mut upper_value = vm.native_slot(Val::undef());
+        while lower < len / 2 {
+            vm.safepoint_poll()?;
+            let upper = len - lower - 1;
+            let lower_exists = vm.has_index(this.get(vm), lower)?;
+            // §23.1.3.20 step 7.f: the lower Get happens before the upper Has,
+            // so a lower getter that truncates the array changes upperExists.
+            if lower_exists {
+                let value = vm.get_index(this.get(vm), lower)?;
+                lower_value.set(vm, value);
             } else {
-                Val::undef()
-            };
+                lower_value.set(vm, Val::undef());
+            }
+            let upper_exists = vm.has_index(this.get(vm), upper)?;
+            if upper_exists {
+                let value = vm.get_index(this.get(vm), upper)?;
+                upper_value.set(vm, value);
+            } else {
+                upper_value.set(vm, Val::undef());
+            }
             match (lower_exists, upper_exists) {
                 (true, true) => {
-                    vm.set_index64(this, lower_index, upper_value)?;
-                    vm.set_index64(this, upper_index, lower_value)?;
+                    vm.set_index(this.get(vm), lower, upper_value.get(vm))?;
+                    vm.set_index(this.get(vm), upper, lower_value.get(vm))?;
                 }
                 (true, false) => {
-                    vm.delete_index64(this, lower_index)?;
-                    vm.set_index64(this, upper_index, lower_value)?;
+                    vm.delete_index(this.get(vm), lower)?;
+                    vm.set_index(this.get(vm), upper, lower_value.get(vm))?;
                 }
                 (false, true) => {
-                    vm.set_index64(this, lower_index, upper_value)?;
-                    vm.delete_index64(this, upper_index)?;
+                    vm.set_index(this.get(vm), lower, upper_value.get(vm))?;
+                    vm.delete_index(this.get(vm), upper)?;
                 }
                 (false, false) => {}
             }
-            lower += 1.0;
+            lower += 1;
         }
-        return Ok(this);
-    }
-    let len = u32_len(raw_len);
-    if len > 65536 && vm.sparse_jump(this, 0, len)?.is_some() {
-        let mut present = Vec::new();
-        let mut index = 0u32;
-        while index < len {
-            if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-                if jumped >= len {
-                    break;
-                }
-                index = jumped;
-            }
-            if vm.has_index(this, index)? {
-                present.push((index, vm.get_index(this, index)?));
-            }
-            index = index.saturating_add(1);
-        }
-        for (key, _) in &present {
-            vm.delete_index(this, *key)?;
-        }
-        for (key, value) in present {
-            vm.set_index(this, len - 1 - key, value)?;
-        }
-        return Ok(this);
-    }
-    let mut lower = 0u32;
-    while lower < len / 2 {
-        let upper = len - lower - 1;
-        let lower_exists = vm.has_index(this, lower)?;
-        // §23.1.3.20 step 7.f: the lower Get happens before the upper Has,
-        // so a lower getter that truncates the array changes upperExists.
-        let lower_value = if lower_exists {
-            vm.get_index(this, lower)?
-        } else {
-            Val::undef()
-        };
-        let upper_exists = vm.has_index(this, upper)?;
-        let upper_value = if upper_exists {
-            vm.get_index(this, upper)?
-        } else {
-            Val::undef()
-        };
-        match (lower_exists, upper_exists) {
-            (true, true) => {
-                vm.set_index(this, lower, upper_value)?;
-                vm.set_index(this, upper, lower_value)?;
-            }
-            (true, false) => {
-                vm.delete_index(this, lower)?;
-                vm.set_index(this, upper, lower_value)?;
-            }
-            (false, true) => {
-                vm.set_index(this, lower, upper_value)?;
-                vm.delete_index(this, upper)?;
-            }
-            (false, false) => {}
-        }
-        lower += 1;
-    }
-    Ok(this)
+        Ok(this.get(vm))
+    })
 }
 
 /// `Array.prototype.fill` (ECMA-262 §23.1.3.6). Fills are dense writes: the
@@ -8853,29 +9089,36 @@ fn array_fill<'gc>(
     end: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    let start = clamp_index64(
-        len,
-        if vm.is_undefined(start) {
-            0.0
-        } else {
-            vm.to_integer(start)?
-        },
-    );
-    let end = clamp_index64(
-        len,
-        if vm.is_undefined(end) {
-            len as f64
-        } else {
-            vm.to_integer(end)?
-        },
-    );
-    let mut index = start;
-    while index < end {
-        vm.set_index64(this, index, value)?;
-        index += 1;
-    }
-    Ok(this)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let fill_value = vm.root_native(value);
+        let start_value = vm.root_native(start);
+        let end_value = vm.root_native(end);
+        let len = array_len64(vm, this.get(vm))?;
+        let start = clamp_index64(
+            len,
+            if vm.is_undefined(start_value.get(vm)) {
+                0.0
+            } else {
+                vm.to_integer(start_value.get(vm))?
+            },
+        );
+        let end = clamp_index64(
+            len,
+            if vm.is_undefined(end_value.get(vm)) {
+                len as f64
+            } else {
+                vm.to_integer(end_value.get(vm))?
+            },
+        );
+        let mut index = start;
+        while index < end {
+            vm.safepoint_poll()?;
+            vm.set_index64(this.get(vm), index, fill_value.get(vm))?;
+            index += 1;
+        }
+        Ok(this.get(vm))
+    })
 }
 
 /// `Array.prototype.copyWithin` (ECMA-262 §23.1.3.3). Copy direction is
@@ -8889,48 +9132,56 @@ fn array_copy_within<'gc>(
     end: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    let to = clamp_index64(len, vm.to_integer(target)?);
-    let from = clamp_index64(len, vm.to_integer(from)?);
-    let final_ = clamp_index64(
-        len,
-        if vm.is_undefined(end) {
-            len as f64
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let target_value = vm.root_native(target);
+        let from_value = vm.root_native(from);
+        let end_value = vm.root_native(end);
+        let len = array_len64(vm, this.get(vm))?;
+        let to = clamp_index64(len, vm.to_integer(target_value.get(vm))?);
+        let from = clamp_index64(len, vm.to_integer(from_value.get(vm))?);
+        let final_ = clamp_index64(
+            len,
+            if vm.is_undefined(end_value.get(vm)) {
+                len as f64
+            } else {
+                vm.to_integer(end_value.get(vm))?
+            },
+        );
+        let count = final_.saturating_sub(from).min(len - to.min(len));
+        if count == 0 || to >= len {
+            return Ok(this.get(vm));
+        }
+        let backward = from < to && to < from + count;
+        if backward {
+            let mut step = count;
+            while step > 0 {
+                vm.safepoint_poll()?;
+                step -= 1;
+                let from_i = from + step;
+                let to_i = to + step;
+                if vm.has_index64(this.get(vm), from_i)? {
+                    let value = vm.get_index64(this.get(vm), from_i)?;
+                    vm.set_index64(this.get(vm), to_i, value)?;
+                } else {
+                    vm.delete_index64(this.get(vm), to_i)?;
+                }
+            }
         } else {
-            vm.to_integer(end)?
-        },
-    );
-    let count = final_.saturating_sub(from).min(len - to.min(len));
-    if count == 0 || to >= len {
-        return Ok(this);
-    }
-    let backward = from < to && to < from + count;
-    if backward {
-        let mut step = count;
-        while step > 0 {
-            step -= 1;
-            let from_i = from + step;
-            let to_i = to + step;
-            if vm.has_index64(this, from_i)? {
-                let value = vm.get_index64(this, from_i)?;
-                vm.set_index64(this, to_i, value)?;
-            } else {
-                vm.delete_index64(this, to_i)?;
+            for step in 0..count {
+                vm.safepoint_poll()?;
+                let from_i = from + step;
+                let to_i = to + step;
+                if vm.has_index64(this.get(vm), from_i)? {
+                    let value = vm.get_index64(this.get(vm), from_i)?;
+                    vm.set_index64(this.get(vm), to_i, value)?;
+                } else {
+                    vm.delete_index64(this.get(vm), to_i)?;
+                }
             }
         }
-    } else {
-        for step in 0..count {
-            let from_i = from + step;
-            let to_i = to + step;
-            if vm.has_index64(this, from_i)? {
-                let value = vm.get_index64(this, from_i)?;
-                vm.set_index64(this, to_i, value)?;
-            } else {
-                vm.delete_index64(this, to_i)?;
-            }
-        }
-    }
-    Ok(this)
+        Ok(this.get(vm))
+    })
 }
 
 /// `Array.prototype.splice` (ECMA-262 §23.1.3.29). The deleted segment is
@@ -8943,135 +9194,152 @@ fn array_splice<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let raw_len = vm.length_of(this)?;
-    if raw_len > f64::from(u32::MAX) && vm.sparse_scan_eligible(this)? {
-        let len = if raw_len.is_nan() || raw_len <= 0.0 {
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let arguments: Vec<NativeRoot<'gc>> = args
+            .iter()
+            .map(|argument| vm.root_native(*argument))
+            .collect();
+        let raw_len = vm.length_of(this.get(vm))?;
+        if raw_len > f64::from(u32::MAX) && vm.sparse_scan_eligible(this.get(vm))? {
+            let len = if raw_len.is_nan() || raw_len <= 0.0 {
+                0.0
+            } else {
+                raw_len.min(9_007_199_254_740_991.0)
+            };
+            return sparse_splice(vm, this, len, &arguments);
+        }
+        let len = u32_len(raw_len);
+        let arg = |i: usize| {
+            arguments
+                .get(i)
+                .copied()
+                .unwrap_or(NativeRoot::Immediate(Val::undef()))
+        };
+        let start_n = if arguments.is_empty() {
             0.0
         } else {
-            raw_len.min(9_007_199_254_740_991.0)
+            vm.to_integer(arg(0).get(vm))?
         };
-        return sparse_splice(vm, this, len, args);
-    }
-    let len = u32_len(raw_len);
-    let arg = |i: usize| args.get(i).copied().unwrap_or_else(Val::undef);
-    let start_n = if args.is_empty() {
-        0.0
-    } else {
-        vm.to_integer(arg(0))?
-    };
-    let actual_start = clamp_index(len, start_n);
-    let raw_start = clamp_index_f64(raw_len, start_n);
-    let (insert_count, delete_count) = match args.len() {
-        0 => (0u32, 0u32),
-        1 => (0, len - actual_start),
-        n => {
-            // ECMA-262 §23.1.3.30 step 14: deleteCount clamps into
-            // [0, len - start] — negatives floor at zero rather than
-            // indexing relative to the end the way start positions do.
-            let raw_dc = vm.to_integer(arg(1))?.max(0.0);
-            let dc = clamp_index(len - actual_start, raw_dc).min(len - actual_start);
-            ((n - 2) as u32, dc)
-        }
-    };
-    // ECMA-262 §23.1.3.30 step 9: the species constructor receives the
-    // actual delete count computed from LengthOfArrayLike, so an over-long
-    // length still throws in ArrayCreate.
-    let raw_delete = match args.len() {
-        0 => 0.0,
-        1 => (raw_len - raw_start).max(0.0),
-        _ => vm
-            .to_integer(arg(1))?
-            .max(0.0)
-            .min((raw_len - raw_start).max(0.0)),
-    };
-    let removed = vm.array_species_create(this, raw_delete)?;
-    // Hole positions copy nothing, so the extraction scan walks present keys
-    // exactly rather than every position in the deleted range.
-    let extract_lo = u64::from(actual_start);
-    let extract_hi = extract_lo + u64::from(delete_count);
-    if vm.sparse_scan_eligible(this)? {
-        for key in vm.numeric_keys_in_range(this, extract_lo, extract_hi)? {
-            if vm.has_index64(this, key)? {
-                let value = vm.get_index64(this, key)?;
-                vm.create_data_index(removed, (key - extract_lo) as u32, value)?;
+        let actual_start = clamp_index(len, start_n);
+        let raw_start = clamp_index_f64(raw_len, start_n);
+        let (insert_count, delete_count) = match arguments.len() {
+            0 => (0u32, 0u32),
+            1 => (0, len - actual_start),
+            n => {
+                // ECMA-262 §23.1.3.30 step 14: deleteCount clamps into
+                // [0, len - start] — negatives floor at zero rather than
+                // indexing relative to the end the way start positions do.
+                let raw_dc = vm.to_integer(arg(1).get(vm))?.max(0.0);
+                let dc = clamp_index(len - actual_start, raw_dc).min(len - actual_start);
+                ((n - 2) as u32, dc)
+            }
+        };
+        // ECMA-262 §23.1.3.30 step 9: the species constructor receives the
+        // actual delete count computed from LengthOfArrayLike, so an over-long
+        // length still throws in ArrayCreate.
+        let raw_delete = match arguments.len() {
+            0 => 0.0,
+            1 => (raw_len - raw_start).max(0.0),
+            _ => vm
+                .to_integer(arg(1).get(vm))?
+                .max(0.0)
+                .min((raw_len - raw_start).max(0.0)),
+        };
+        let removed = vm.array_species_create(this.get(vm), raw_delete)?;
+        let removed = vm.root_native(removed);
+        // Hole positions copy nothing, so the extraction scan walks present keys
+        // exactly rather than every position in the deleted range.
+        let extract_lo = u64::from(actual_start);
+        let extract_hi = extract_lo + u64::from(delete_count);
+        if vm.sparse_scan_eligible(this.get(vm))? {
+            for key in vm.numeric_keys_in_range(this.get(vm), extract_lo, extract_hi)? {
+                vm.safepoint_poll()?;
+                if vm.has_index64(this.get(vm), key)? {
+                    let value = vm.get_index64(this.get(vm), key)?;
+                    vm.create_data_index(removed.get(vm), (key - extract_lo) as u32, value)?;
+                }
+            }
+        } else {
+            // A proxy observes Has/Get for every position, holes included. The
+            // spec loop stops only when a trap throws, which these tests do.
+            for offset in 0..delete_count {
+                vm.safepoint_poll()?;
+                let key = extract_lo + u64::from(offset);
+                if vm.has_index64(this.get(vm), key)? {
+                    let value = vm.get_index64(this.get(vm), key)?;
+                    vm.create_data_index(removed.get(vm), offset, value)?;
+                }
             }
         }
-    } else {
-        // A proxy observes Has/Get for every position, holes included. The
-        // spec loop stops only when a trap throws, which these tests do.
-        for offset in 0..delete_count {
-            let key = extract_lo + u64::from(offset);
-            if vm.has_index64(this, key)? {
-                let value = vm.get_index64(this, key)?;
-                vm.create_data_index(removed, offset, value)?;
+        vm.set_length(removed.get(vm), f64::from(delete_count))?;
+        if insert_count < delete_count {
+            let shift = delete_count - insert_count;
+            let lo = u64::from(actual_start);
+            let hi = u64::from(len - delete_count);
+            for k in vm.scan_events_range(
+                this.get(vm),
+                lo,
+                hi,
+                u64::from(delete_count),
+                u64::from(insert_count),
+                false,
+            )? {
+                vm.safepoint_poll()?;
+                let from = k + u64::from(delete_count);
+                let to = k + u64::from(insert_count);
+                if vm.has_index64(this.get(vm), from)? {
+                    let value = vm.get_index64(this.get(vm), from)?;
+                    vm.set_index64(this.get(vm), to, value)?;
+                } else {
+                    vm.delete_index64(this.get(vm), to)?;
+                }
+            }
+            // The vacated tail deletes are no-ops where already absent, so only
+            // present keys in the range need the operation.
+            let tail_lo = u64::from(len - shift);
+            for key in vm.numeric_keys_in_range(this.get(vm), tail_lo, u64::from(len))? {
+                vm.delete_index64(this.get(vm), key)?;
+            }
+        } else if insert_count > delete_count {
+            // Scan variable j = k - 1 reparametrizes the spec loop into
+            // `j in [start, len-delete)` descending with the same offsets.
+            let lo = u64::from(actual_start);
+            let hi = u64::from(len - delete_count);
+            for k in vm.scan_events_range(
+                this.get(vm),
+                lo,
+                hi,
+                u64::from(delete_count),
+                u64::from(insert_count),
+                true,
+            )? {
+                vm.safepoint_poll()?;
+                let from = k + u64::from(delete_count);
+                let to = k + u64::from(insert_count);
+                if vm.has_index64(this.get(vm), from)? {
+                    let value = vm.get_index64(this.get(vm), from)?;
+                    vm.set_index64(this.get(vm), to, value)?;
+                } else {
+                    vm.delete_index64(this.get(vm), to)?;
+                }
             }
         }
-    }
-    vm.set_length(removed, f64::from(delete_count))?;
-    if insert_count < delete_count {
-        let shift = delete_count - insert_count;
-        let lo = u64::from(actual_start);
-        let hi = u64::from(len - delete_count);
-        for k in vm.scan_events_range(
-            this,
-            lo,
-            hi,
-            u64::from(delete_count),
-            u64::from(insert_count),
-            false,
-        )? {
-            let from = k + u64::from(delete_count);
-            let to = k + u64::from(insert_count);
-            if vm.has_index64(this, from)? {
-                let value = vm.get_index64(this, from)?;
-                vm.set_index64(this, to, value)?;
-            } else {
-                vm.delete_index64(this, to)?;
-            }
-        }
-        // The vacated tail deletes are no-ops where already absent, so only
-        // present keys in the range need the operation.
-        let tail_lo = u64::from(len - shift);
-        for key in vm.numeric_keys_in_range(this, tail_lo, u64::from(len))? {
-            vm.delete_index64(this, key)?;
-        }
-    } else if insert_count > delete_count {
-        // Scan variable j = k - 1 reparametrizes the spec loop into
-        // `j in [start, len-delete)` descending with the same offsets.
-        let lo = u64::from(actual_start);
-        let hi = u64::from(len - delete_count);
-        for k in vm.scan_events_range(
-            this,
-            lo,
-            hi,
-            u64::from(delete_count),
-            u64::from(insert_count),
-            true,
-        )? {
-            let from = k + u64::from(delete_count);
-            let to = k + u64::from(insert_count);
-            if vm.has_index64(this, from)? {
-                let value = vm.get_index64(this, from)?;
-                vm.set_index64(this, to, value)?;
-            } else {
-                vm.delete_index64(this, to)?;
-            }
-        }
-    }
-    // ECMA-262 §23.1.3.28: `len + insertCount - actualDeleteCount` is a
-    // mathematical integer. Above 2^53-1 it is a TypeError, never a wrap.
-    let new_len = u64::from(len) - u64::from(delete_count) + u64::from(insert_count);
-    if new_len > 9_007_199_254_740_991 {
-        return Err(vm.type_error("Invalid array length"));
-    }
-    for (i, item) in args.iter().skip(2).enumerate() {
-        let Ok(offset) = u64::try_from(i) else {
+        // ECMA-262 §23.1.3.28: `len + insertCount - actualDeleteCount` is a
+        // mathematical integer. Above 2^53-1 it is a TypeError, never a wrap.
+        let new_len = u64::from(len) - u64::from(delete_count) + u64::from(insert_count);
+        if new_len > 9_007_199_254_740_991 {
             return Err(vm.type_error("Invalid array length"));
-        };
-        vm.set_index64(this, u64::from(actual_start) + offset, *item)?;
-    }
-    vm.set_length(this, new_len as f64)?;
-    Ok(removed)
+        }
+        for (i, item) in arguments.iter().skip(2).enumerate() {
+            let Ok(offset) = u64::try_from(i) else {
+                return Err(vm.type_error("Invalid array length"));
+            };
+            vm.set_index64(this.get(vm), u64::from(actual_start) + offset, item.get(vm))?;
+        }
+        vm.set_length(this.get(vm), new_len as f64)?;
+        Ok(removed.get(vm))
+    })
 }
 
 /// `Array.prototype.sort` (ECMA-262 §23.1.3.30). Present values are snapshotted
@@ -9088,81 +9356,97 @@ fn array_sort<'gc>(
         return Err(vm.type_error("Array.prototype.sort comparator is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    let mut items: Vec<Val<'gc>> = Vec::new();
-    let mut index = 0u32;
-    while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
-                break;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let comparator = vm.root_native(comparator);
+        let len = array_len(vm, this.get(vm))?;
+        let mut items: Vec<NativeRoot<'gc>> = Vec::new();
+        let mut index = 0u32;
+        while index < len {
+            vm.safepoint_poll()?;
+            let source = this.get(vm);
+            if let Some(jumped) = vm.sparse_jump(source, index, len)? {
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
-            index = jumped;
+            if vm.has_index(this.get(vm), index)? {
+                let value = vm.get_index(this.get(vm), index)?;
+                items.push(vm.root_native(value));
+            }
+            index = index.saturating_add(1);
         }
-        if vm.has_index(this, index)? {
-            items.push(vm.get_index(this, index)?);
-        }
-        index = index.saturating_add(1);
-    }
-    // Bottom-up stable merge sort driven manually so comparator errors
-    // propagate immediately: the first thrown error aborts the sort.
-    let mut failure: Option<Fail<'gc>> = None;
-    let mut list: Vec<Val<'gc>> = Vec::new();
-    list.extend_from_slice(&items);
-    let len_items = list.len();
-    let mut width = 1usize;
-    let mut scratch: Vec<Val<'gc>> = Vec::new();
-    scratch.extend_from_slice(&list);
-    'outer: while width < len_items {
-        let mut i = 0usize;
-        while i < len_items {
-            let mid = (i + width).min(len_items);
-            let end = (i + 2 * width).min(len_items);
-            let (mut l, mut r, mut w) = (i, mid, i);
-            while l < mid && r < end {
-                let ord = match sort_compare(vm, list[l], list[r], comparator, has_comparator) {
-                    Ok(ord) => ord,
-                    Err(err) => {
-                        failure = Some(err);
-                        break 'outer;
+        // Bottom-up stable merge sort driven manually so comparator errors
+        // propagate immediately: the first thrown error aborts the sort. Entries
+        // are native roots rather than raw value words because a comparator can
+        // move every object it is ordering.
+        let mut failure: Option<Fail<'gc>> = None;
+        let mut list = items;
+        let len_items = list.len();
+        let mut width = 1usize;
+        let mut scratch = list.clone();
+        'outer: while width < len_items {
+            let mut i = 0usize;
+            while i < len_items {
+                let mid = (i + width).min(len_items);
+                let end = (i + 2 * width).min(len_items);
+                let (mut l, mut r, mut w) = (i, mid, i);
+                while l < mid && r < end {
+                    vm.safepoint_poll()?;
+                    let ord = match sort_compare(
+                        vm,
+                        list[l].get(vm),
+                        list[r].get(vm),
+                        comparator.get(vm),
+                        has_comparator,
+                    ) {
+                        Ok(ord) => ord,
+                        Err(err) => {
+                            failure = Some(err);
+                            break 'outer;
+                        }
+                    };
+                    if ord == std::cmp::Ordering::Greater {
+                        scratch[w] = list[r];
+                        r += 1;
+                    } else {
+                        scratch[w] = list[l];
+                        l += 1;
                     }
-                };
-                if ord == std::cmp::Ordering::Greater {
-                    scratch[w] = list[r];
-                    r += 1;
-                } else {
+                    w += 1;
+                }
+                while l < mid {
                     scratch[w] = list[l];
                     l += 1;
+                    w += 1;
                 }
-                w += 1;
+                while r < end {
+                    scratch[w] = list[r];
+                    r += 1;
+                    w += 1;
+                }
+                i += 2 * width;
             }
-            while l < mid {
-                scratch[w] = list[l];
-                l += 1;
-                w += 1;
-            }
-            while r < end {
-                scratch[w] = list[r];
-                r += 1;
-                w += 1;
-            }
-            i += 2 * width;
+            list.copy_from_slice(&scratch);
+            width *= 2;
         }
-        list.copy_from_slice(&scratch);
-        width *= 2;
-    }
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    let count = list.len() as u32;
-    for (i, value) in list.iter().enumerate() {
-        vm.set_index(this, i as u32, *value)?;
-    }
-    let mut k = count;
-    while k < len {
-        vm.delete_index(this, k)?;
-        k += 1;
-    }
-    Ok(this)
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        let count = list.len() as u32;
+        for (i, value) in list.iter().enumerate() {
+            vm.safepoint_poll()?;
+            vm.set_index(this.get(vm), i as u32, value.get(vm))?;
+        }
+        let mut k = count;
+        while k < len {
+            vm.safepoint_poll()?;
+            vm.delete_index(this.get(vm), k)?;
+            k += 1;
+        }
+        Ok(this.get(vm))
+    })
 }
 
 /// The shared sort ordering (ECMA-262 §23.1.3.30 `SortCompare`): `undefined`
@@ -9186,38 +9470,53 @@ fn sort_compare<'gc>(
     if y_undef {
         return Ok(std::cmp::Ordering::Less);
     }
-    if has_comparator {
-        let result = vm.call_value(comparator, Val::undef(), &[x, y], CallMode::Call)?;
-        let n = vm.to_number(result)?;
-        if n == 0.0 || n.is_nan() {
-            return Ok(std::cmp::Ordering::Equal);
+    vm.with_native_roots(|vm| {
+        let x = vm.root_native(x);
+        let y = vm.root_native(y);
+        let comparator = vm.root_native(comparator);
+        if has_comparator {
+            let result = vm.call_value(
+                comparator.get(vm),
+                Val::undef(),
+                &[x.get(vm), y.get(vm)],
+                CallMode::Call,
+            )?;
+            let n = vm.to_number(result)?;
+            if n == 0.0 || n.is_nan() {
+                return Ok(std::cmp::Ordering::Equal);
+            }
+            return Ok(if n < 0.0 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            });
         }
-        return Ok(if n < 0.0 {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        });
-    }
-    let xs = vm.to_string(x)?;
-    let ys = vm.to_string(y)?;
-    let xu: Vec<u16> = xs.encode_utf16().collect();
-    let yu: Vec<u16> = ys.encode_utf16().collect();
-    Ok(xu.cmp(&yu))
+        let xs = vm.to_string(x.get(vm))?;
+        let ys = vm.to_string(y.get(vm))?;
+        let xu: Vec<u16> = xs.encode_utf16().collect();
+        let yu: Vec<u16> = ys.encode_utf16().collect();
+        Ok(xu.cmp(&yu))
+    })
 }
 
 /// Reads every index in `0..len` through the prototype chain — the copying
 /// semantics shared by the immutable array methods, whose outputs are dense
 /// even where the input has holes (ECMA-262 §23.1.3.34-38).
 fn dense_copy<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>, len: u32) -> Result<Val<'gc>, Fail<'gc>> {
-    let out = vm.new_array()?;
-    let mut index = 0u32;
-    while index < len {
-        let value = vm.get_index(this, index)?;
-        vm.create_data_index(out, index, value)?;
-        index = index.saturating_add(1);
-    }
-    vm.set_length(out, f64::from(len))?;
-    Ok(out)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let out = vm.new_array()?;
+        let out = vm.root_native(out);
+        let mut index = 0u32;
+        while index < len {
+            vm.safepoint_poll()?;
+            let value = vm.get_index(this.get(vm), index)?;
+            vm.create_data_index(out.get(vm), index, value)?;
+            index = index.saturating_add(1);
+        }
+        vm.set_length(out.get(vm), f64::from(len))?;
+        Ok(out.get(vm))
+    })
 }
 
 /// `Array.prototype.with` (ECMA-262 §23.1.3.38). Unlike `[[Set]]`, an
@@ -9229,53 +9528,65 @@ fn array_with<'gc>(
     value: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = checked_array_len(vm, this)?;
-    let n = vm.to_integer(index)?;
-    let len_f = f64::from(len);
-    let actual = if n >= 0.0 {
-        if n == f64::INFINITY || n >= len_f {
-            return Err(vm.range_error("Invalid index"));
-        }
-        value::to_uint32(n)
-    } else {
-        let back = len_f + n;
-        if n == f64::NEG_INFINITY || back < 0.0 {
-            return Err(vm.range_error("Invalid index"));
-        }
-        value::to_uint32(back)
-    };
-    // §23.1.3.39 step 5.b: the replaced index yields the argument, so its
-    // source property is never read.
-    let out = vm.new_array()?;
-    for k in 0..len {
-        let element = if k == actual {
-            value
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let index_value = vm.root_native(index);
+        let replacement = vm.root_native(value);
+        let len = checked_array_len(vm, this.get(vm))?;
+        let n = vm.to_integer(index_value.get(vm))?;
+        let len_f = f64::from(len);
+        let actual = if n >= 0.0 {
+            if n == f64::INFINITY || n >= len_f {
+                return Err(vm.range_error("Invalid index"));
+            }
+            value::to_uint32(n)
         } else {
-            vm.get_index(this, k)?
+            let back = len_f + n;
+            if n == f64::NEG_INFINITY || back < 0.0 {
+                return Err(vm.range_error("Invalid index"));
+            }
+            value::to_uint32(back)
         };
-        vm.create_data_index(out, k, element)?;
-    }
-    vm.set_length(out, f64::from(len))?;
-    Ok(out)
+        // §23.1.3.39 step 5.b: the replaced index yields the argument, so its
+        // source property is never read.
+        let out = vm.new_array()?;
+        let out = vm.root_native(out);
+        for k in 0..len {
+            vm.safepoint_poll()?;
+            let element = if k == actual {
+                replacement.get(vm)
+            } else {
+                vm.get_index(this.get(vm), k)?
+            };
+            vm.create_data_index(out.get(vm), k, element)?;
+        }
+        vm.set_length(out.get(vm), f64::from(len))?;
+        Ok(out.get(vm))
+    })
 }
 
 /// `Array.prototype.toReversed` (ECMA-262 §23.1.3.34). The copy is dense:
 /// holes reverse into `undefined` values, not holes.
 fn array_to_reversed<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = checked_array_len(vm, this)?;
-    let out = vm.new_array()?;
-    let mut index = 0u32;
-    // §23.1.3.34 reads the source from the last element to the first, which
-    // is observable when a getter mutates the array.
-    while index < len {
-        let from = len - 1 - index;
-        let value = vm.get_index(this, from)?;
-        vm.create_data_index(out, index, value)?;
-        index = index.saturating_add(1);
-    }
-    vm.set_length(out, f64::from(len))?;
-    Ok(out)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let len = checked_array_len(vm, this.get(vm))?;
+        let out = vm.new_array()?;
+        let out = vm.root_native(out);
+        let mut index = 0u32;
+        // §23.1.3.34 reads the source from the last element to the first, which
+        // is observable when a getter mutates the array.
+        while index < len {
+            vm.safepoint_poll()?;
+            let from = len - 1 - index;
+            let value = vm.get_index(this.get(vm), from)?;
+            vm.create_data_index(out.get(vm), index, value)?;
+            index = index.saturating_add(1);
+        }
+        vm.set_length(out.get(vm), f64::from(len))?;
+        Ok(out.get(vm))
+    })
 }
 
 /// `Array.prototype.toSorted` (ECMA-262 §23.1.3.35). Sorts a dense copy, so
@@ -9291,10 +9602,14 @@ fn array_to_sorted<'gc>(
         return Err(vm.type_error("Array.prototype.toSorted comparator is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = checked_array_len(vm, this)?;
-    let out = dense_copy(vm, this, len)?;
-    let sorted = array_sort(vm, out, comparator)?;
-    Ok(sorted)
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let comparator = vm.root_native(comparator);
+        let len = checked_array_len(vm, this.get(vm))?;
+        let out = dense_copy(vm, this.get(vm), len)?;
+        let out = vm.root_native(out);
+        array_sort(vm, out.get(vm), comparator.get(vm))
+    })
 }
 
 /// `Array.prototype.toSpliced` (ECMA-262 §23.1.3.36). Splices a dense copy;
@@ -9305,83 +9620,96 @@ fn array_to_spliced<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let raw_len = vm.length_of(this)?;
-    let len = if raw_len.is_nan() || raw_len <= 0.0 {
-        0.0
-    } else {
-        raw_len.min(9_007_199_254_740_991.0)
-    };
-    let start_n = if args.is_empty() {
-        0.0
-    } else {
-        vm.to_integer(args[0])?
-    };
-    let start = clamp_index_f64(len, start_n);
-    let delete = match args.len() {
-        0 => 0.0,
-        1 => len - start,
-        _ => vm.to_integer(args[1])?.max(0.0).min((len - start).max(0.0)),
-    };
-    let insert = args.len().saturating_sub(2);
-    let new_len = (len - delete).max(0.0) + insert as f64;
-    // §23.1.3.36 step 13: a new length above 2^53-1 is a TypeError; only
-    // then does ArrayCreate's 2^32-1 ceiling produce a RangeError.
-    if new_len > 9_007_199_254_740_991.0 {
-        return Err(vm.type_error("Invalid array length"));
-    }
-    if new_len > 4_294_967_295.0 {
-        return Err(vm.range_error("Invalid array length"));
-    }
-    let out = vm.new_array()?;
-    if len <= f64::from(u32::MAX) {
-        let len_u = len as u32;
-        let start_u = start as u32;
-        let delete_u = delete as u32;
-        for k in 0..start_u {
-            let value = vm.get_index(this, k)?;
-            vm.create_data_index(out, k, value)?;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let arguments: Vec<NativeRoot<'gc>> = args
+            .iter()
+            .map(|argument| vm.root_native(*argument))
+            .collect();
+        let raw_len = vm.length_of(this.get(vm))?;
+        let len = if raw_len.is_nan() || raw_len <= 0.0 {
+            0.0
+        } else {
+            raw_len.min(9_007_199_254_740_991.0)
+        };
+        let start_n = if arguments.is_empty() {
+            0.0
+        } else {
+            vm.to_integer(arguments[0].get(vm))?
+        };
+        let start = clamp_index_f64(len, start_n);
+        let delete = match arguments.len() {
+            0 => 0.0,
+            1 => len - start,
+            _ => vm
+                .to_integer(arguments[1].get(vm))?
+                .max(0.0)
+                .min((len - start).max(0.0)),
+        };
+        let insert = arguments.len().saturating_sub(2);
+        let new_len = (len - delete).max(0.0) + insert as f64;
+        // §23.1.3.36 step 13: a new length above 2^53-1 is a TypeError; only
+        // then does ArrayCreate's 2^32-1 ceiling produce a RangeError.
+        if new_len > 9_007_199_254_740_991.0 {
+            return Err(vm.type_error("Invalid array length"));
         }
-        for (offset, value) in args.iter().skip(2).enumerate() {
-            vm.create_data_index(out, start_u + offset as u32, *value)?;
+        if new_len > 4_294_967_295.0 {
+            return Err(vm.range_error("Invalid array length"));
         }
-        let end = start_u.saturating_add(delete_u);
-        for k in end..len_u {
-            let value = vm.get_index(this, k)?;
-            vm.create_data_index(out, start_u + insert as u32 + (k - end), value)?;
-        }
-    } else {
-        // Above the array-index domain only own keys can be read; discarded
-        // positions are never visited.
-        for key in vm.own_property_keys(this)? {
-            let Some(index) = numeric_key_index(&key) else {
-                continue;
-            };
-            let destination = if index < start {
-                Some(index)
-            } else if index >= start + delete && index < len {
-                Some(index - delete + insert as f64)
-            } else {
-                None
-            };
-            if let Some(destination) = destination {
-                let value = vm.get(this, key, this)?;
+        let out = vm.new_array()?;
+        let out = vm.root_native(out);
+        if len <= f64::from(u32::MAX) {
+            let len_u = len as u32;
+            let start_u = start as u32;
+            let delete_u = delete as u32;
+            for k in 0..start_u {
+                vm.safepoint_poll()?;
+                let value = vm.get_index(this.get(vm), k)?;
+                vm.create_data_index(out.get(vm), k, value)?;
+            }
+            for (offset, value) in arguments.iter().skip(2).enumerate() {
+                vm.create_data_index(out.get(vm), start_u + offset as u32, value.get(vm))?;
+            }
+            let end = start_u.saturating_add(delete_u);
+            for k in end..len_u {
+                vm.safepoint_poll()?;
+                let value = vm.get_index(this.get(vm), k)?;
+                vm.create_data_index(out.get(vm), start_u + insert as u32 + (k - end), value)?;
+            }
+        } else {
+            // Above the array-index domain only own keys can be read; discarded
+            // positions are never visited.
+            for key in vm.own_property_keys(this.get(vm))? {
+                let Some(index) = numeric_key_index(&key) else {
+                    continue;
+                };
+                let destination = if index < start {
+                    Some(index)
+                } else if index >= start + delete && index < len {
+                    Some(index - delete + insert as f64)
+                } else {
+                    None
+                };
+                if let Some(destination) = destination {
+                    let value = vm.get(this.get(vm), key, this.get(vm))?;
+                    vm.create_data_property_or_throw(
+                        out.get(vm),
+                        &crate::exec::PKey::Str(format!("{destination}")),
+                        value,
+                    )?;
+                }
+            }
+            for (offset, value) in arguments.iter().skip(2).enumerate() {
                 vm.create_data_property_or_throw(
-                    out,
-                    &crate::exec::PKey::Str(format!("{destination}")),
-                    value,
+                    out.get(vm),
+                    &crate::exec::PKey::Str(format!("{}", start + offset as f64)),
+                    value.get(vm),
                 )?;
             }
         }
-        for (offset, value) in args.iter().skip(2).enumerate() {
-            vm.create_data_property_or_throw(
-                out,
-                &crate::exec::PKey::Str(format!("{}", start + offset as f64)),
-                *value,
-            )?;
-        }
-    }
-    vm.set_length(out, new_len)?;
-    Ok(out)
+        vm.set_length(out.get(vm), new_len)?;
+        Ok(out.get(vm))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -10207,16 +10535,20 @@ fn array_at<'gc>(
     index: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    // Spec: ECMA-262 §7.1.25 `ToAbsoluteIndex`. Non-finite values stay put.
-    let mut k = vm.to_integer(index)?;
-    if k.is_finite() && k < 0.0 {
-        k += f64::from(len);
-    }
-    if !(0.0..f64::from(len)).contains(&k) {
-        return Ok(Val::undef());
-    }
-    vm.get_index(this, value::to_uint32(k))
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let index_value = vm.root_native(index);
+        let len = array_len(vm, this.get(vm))?;
+        // Spec: ECMA-262 §7.1.25 `ToAbsoluteIndex`. Non-finite values stay put.
+        let mut k = vm.to_integer(index_value.get(vm))?;
+        if k.is_finite() && k < 0.0 {
+            k += f64::from(len);
+        }
+        if !(0.0..f64::from(len)).contains(&k) {
+            return Ok(Val::undef());
+        }
+        vm.get_index(this.get(vm), value::to_uint32(k))
+    })
 }
 
 fn array_index_of<'gc>(
@@ -10226,34 +10558,40 @@ fn array_index_of<'gc>(
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
-    if len == 0 {
-        return Ok(Val::number(-1.0));
-    }
-    let mut index = clamp_index64(
-        len,
-        if vm.is_undefined(from) {
-            0.0
-        } else {
-            vm.to_integer(from)?
-        },
-    );
-    while index < len {
-        if let Some(jumped) = vm.sparse_jump_fwd64(this, index)? {
-            if jumped == u64::MAX || jumped >= len {
-                break;
-            }
-            index = jumped;
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let search = vm.root_native(search);
+        let from_value = vm.root_native(from);
+        let len = array_len64(vm, this.get(vm))?;
+        if len == 0 {
+            return Ok(Val::number(-1.0));
         }
-        if vm.has_index64(this, index)? {
-            let value = vm.get_index64(this, index)?;
-            if vm.strict_eq(value, search)? {
-                return Ok(Val::number(index as f64));
+        let mut index = clamp_index64(
+            len,
+            if vm.is_undefined(from_value.get(vm)) {
+                0.0
+            } else {
+                vm.to_integer(from_value.get(vm))?
+            },
+        );
+        while index < len {
+            vm.safepoint_poll()?;
+            if let Some(jumped) = vm.sparse_jump_fwd64(this.get(vm), index)? {
+                if jumped == u64::MAX || jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
+            if vm.has_index64(this.get(vm), index)? {
+                let value = vm.get_index64(this.get(vm), index)?;
+                if vm.strict_eq(value, search.get(vm))? {
+                    return Ok(Val::number(index as f64));
+                }
+            }
+            index = index.saturating_add(1);
         }
-        index = index.saturating_add(1);
-    }
-    Ok(Val::number(-1.0))
+        Ok(Val::number(-1.0))
+    })
 }
 
 fn array_includes<'gc>(
@@ -10263,75 +10601,81 @@ fn array_includes<'gc>(
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let raw_len = vm.length_of(this)?;
-    if raw_len > f64::from(u32::MAX) && vm.sparse_scan_eligible(this)? {
-        let len = if raw_len.is_nan() || raw_len <= 0.0 {
-            0.0
-        } else {
-            raw_len.min(9_007_199_254_740_991.0)
-        };
-        let from_n = if vm.is_undefined(from) {
-            0.0
-        } else {
-            vm.to_integer(from)?
-        };
-        let start = clamp_index_f64(len, from_n);
-        if start >= len {
+    vm.with_native_roots(|vm| {
+        let this = vm.root_native(this);
+        let search = vm.root_native(search);
+        let from_value = vm.root_native(from);
+        let raw_len = vm.length_of(this.get(vm))?;
+        if raw_len > f64::from(u32::MAX) && vm.sparse_scan_eligible(this.get(vm))? {
+            let len = if raw_len.is_nan() || raw_len <= 0.0 {
+                0.0
+            } else {
+                raw_len.min(9_007_199_254_740_991.0)
+            };
+            let from_n = if vm.is_undefined(from_value.get(vm)) {
+                0.0
+            } else {
+                vm.to_integer(from_value.get(vm))?
+            };
+            let start = clamp_index_f64(len, from_n);
+            if start >= len {
+                return Ok(Val::bool(false));
+            }
+            // An enormous range necessarily contains holes, which match an
+            // undefined search value.
+            if vm.is_undefined(search.get(vm)) {
+                return Ok(Val::bool(true));
+            }
+            for key in vm.own_property_keys(this.get(vm))? {
+                let Some(index) = numeric_key_index(&key) else {
+                    continue;
+                };
+                if index < start || index >= len {
+                    continue;
+                }
+                let value = vm.get(this.get(vm), key, this.get(vm))?;
+                if vm.same_value_zero(value, search.get(vm))? {
+                    return Ok(Val::bool(true));
+                }
+            }
             return Ok(Val::bool(false));
         }
-        // An enormous range necessarily contains holes, which match an
-        // undefined search value.
-        if vm.is_undefined(search) {
-            return Ok(Val::bool(true));
+        let len = u32_len(raw_len);
+        if len == 0 {
+            return Ok(Val::bool(false));
         }
-        for key in vm.own_property_keys(this)? {
-            let Some(index) = numeric_key_index(&key) else {
-                continue;
-            };
-            if index < start || index >= len {
-                continue;
+        let mut index = clamp_index(
+            len,
+            if vm.is_undefined(from_value.get(vm)) {
+                0.0
+            } else {
+                vm.to_integer(from_value.get(vm))?
+            },
+        );
+        while index < len {
+            vm.safepoint_poll()?;
+            // ECMA-262 §23.1.3.13 step 7: every index reads through `Get` — holes
+            // are not skipped, they read as undefined and match an undefined
+            // search element. Sparse scans skip hole spans in bulk, and the span
+            // is a match when undefined is the search value; eligibility screening
+            // guarantees no prototype chain contributes those indices.
+            if let Some(jumped) = vm.sparse_jump(this.get(vm), index, len)? {
+                if jumped > index && vm.is_undefined(search.get(vm)) {
+                    return Ok(Val::bool(true));
+                }
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
-            let value = vm.get(this, key, this)?;
-            if vm.same_value_zero(value, search)? {
+            let value = vm.get_index(this.get(vm), index)?;
+            if vm.same_value_zero(value, search.get(vm))? {
                 return Ok(Val::bool(true));
             }
+            index = index.saturating_add(1);
         }
-        return Ok(Val::bool(false));
-    }
-    let len = u32_len(raw_len);
-    if len == 0 {
-        return Ok(Val::bool(false));
-    }
-    let mut index = clamp_index(
-        len,
-        if vm.is_undefined(from) {
-            0.0
-        } else {
-            vm.to_integer(from)?
-        },
-    );
-    while index < len {
-        // ECMA-262 §23.1.3.13 step 7: every index reads through `Get` — holes
-        // are not skipped, they read as undefined and match an undefined
-        // search element. Sparse scans skip hole spans in bulk, and the span
-        // is a match when undefined is the search value; eligibility screening
-        // guarantees no prototype chain contributes those indices.
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped > index && vm.is_undefined(search) {
-                return Ok(Val::bool(true));
-            }
-            if jumped >= len {
-                break;
-            }
-            index = jumped;
-        }
-        let value = vm.get_index(this, index)?;
-        if vm.same_value_zero(value, search)? {
-            return Ok(Val::bool(true));
-        }
-        index = index.saturating_add(1);
-    }
-    Ok(Val::bool(false))
+        Ok(Val::bool(false))
+    })
 }
 
 fn array_concat<'gc>(
@@ -10343,63 +10687,73 @@ fn array_concat<'gc>(
     // before anything else — a primitive this contributes its wrapper as
     // the first element and species resolution reads the wrapper.
     let o = vm.to_object(this)?;
-    let out = vm.array_species_create(o, 0.0)?;
-    let mut next = 0u32;
-    let mut parts = vec![o];
-    parts.extend_from_slice(args);
-    for part in parts {
-        // ECMA-262 §22.1.3.1 IsConcatSpreadable: @@isConcatSpreadable when
-        // present overrides the default IsArray test — either direction.
-        let mut spreadable = vm.is_array(part)?;
-        if vm.is_object(part)? {
-            let mark = vm.get(part, crate::exec::PKey::Sym(SYM_IS_CONCAT_SPREADABLE), part)?;
-            if !vm.is_undefined(mark) {
-                spreadable = vm.to_boolean(mark)?;
+    vm.with_native_roots(|vm| {
+        let receiver = vm.root_native(o);
+        let out = vm.array_species_create(receiver.get(vm), 0.0)?;
+        let out = vm.root_native(out);
+        let mut next = 0u32;
+        let mut parts = vec![receiver];
+        parts.extend(args.iter().map(|argument| vm.root_native(*argument)));
+        for part in parts {
+            vm.safepoint_poll()?;
+            // ECMA-262 §22.1.3.1 IsConcatSpreadable: @@isConcatSpreadable when
+            // present overrides the default IsArray test — either direction.
+            let mut spreadable = vm.is_array(part.get(vm))?;
+            if vm.is_object(part.get(vm))? {
+                let mark = vm.get(
+                    part.get(vm),
+                    crate::exec::PKey::Sym(SYM_IS_CONCAT_SPREADABLE),
+                    part.get(vm),
+                )?;
+                if !vm.is_undefined(mark) {
+                    spreadable = vm.to_boolean(mark)?;
+                }
             }
-        }
-        if spreadable {
-            // ECMA-262 §7.1.15 ToLength: negative and NaN lengths clamp to
-            // zero — raw ToUint32 would wrap them into huge positives.
-            let raw_len = vm.length_of(part)?.max(0.0);
-            // §23.1.3.1 step 5.c.iii: the result length may not pass
-            // 2^53 - 1 — check before the u32 iteration truncates the count.
-            if f64::from(next) + raw_len > 9007199254740991.0 {
-                return Err(
-                    vm.type_error("Array.prototype.concat result length exceeds the integer limit")
-                );
-            }
-            let len = value::to_uint32(raw_len);
-            let mut index = 0u32;
-            while index < len {
-                if let Some(jumped) = vm.sparse_jump(part, index, len)? {
-                    if jumped >= len {
-                        // The trailing holes write nothing yet still span the
-                        // result — the final length depends on every skipped
-                        // position, not only the ones carrying values.
-                        next = next.saturating_add(len.saturating_sub(index));
-                        break;
+            if spreadable {
+                // ECMA-262 §7.1.15 ToLength: negative and NaN lengths clamp to
+                // zero — raw ToUint32 would wrap them into huge positives.
+                let raw_len = vm.length_of(part.get(vm))?.max(0.0);
+                // §23.1.3.1 step 5.c.iii: the result length may not pass
+                // 2^53 - 1 — check before the u32 iteration truncates the count.
+                if f64::from(next) + raw_len > 9007199254740991.0 {
+                    return Err(vm.type_error(
+                        "Array.prototype.concat result length exceeds the integer limit",
+                    ));
+                }
+                let len = value::to_uint32(raw_len);
+                let mut index = 0u32;
+                while index < len {
+                    vm.safepoint_poll()?;
+                    if let Some(jumped) = vm.sparse_jump(part.get(vm), index, len)? {
+                        if jumped >= len {
+                            // The trailing holes write nothing yet still span the
+                            // result — the final length depends on every skipped
+                            // position, not only the ones carrying values.
+                            next = next.saturating_add(len.saturating_sub(index));
+                            break;
+                        }
+                        next = next.saturating_add(jumped.saturating_sub(index));
+                        index = jumped;
                     }
-                    next = next.saturating_add(jumped.saturating_sub(index));
-                    index = jumped;
+                    if vm.has_index(part.get(vm), index)? {
+                        let value = vm.get_index(part.get(vm), index)?;
+                        vm.create_data_index(out.get(vm), next, value)?;
+                    }
+                    next = next.saturating_add(1);
+                    index = index.saturating_add(1);
                 }
-                if vm.has_index(part, index)? {
-                    let value = vm.get_index(part, index)?;
-                    vm.create_data_index(out, next, value)?;
-                }
+            } else {
+                vm.create_data_index(out.get(vm), next, part.get(vm))?;
                 next = next.saturating_add(1);
-                index = index.saturating_add(1);
             }
-        } else {
-            vm.create_data_index(out, next, part)?;
-            next = next.saturating_add(1);
         }
-    }
-    // Holes never materialize writes, yet the result length still spans
-    // them: spreading a length-6 source with three trailing holes answers
-    // a length-6 array. Indexed writes alone cannot express that, so the
-    // final position lands on the length explicitly.
-    vm.set_length(out, f64::from(next))?;
-    Ok(out)
+        // Holes never materialize writes, yet the result length still spans
+        // them: spreading a length-6 source with three trailing holes answers
+        // a length-6 array. Indexed writes alone cannot express that, so the
+        // final position lands on the length explicitly.
+        vm.set_length(out.get(vm), f64::from(next))?;
+        Ok(out.get(vm))
+    })
 }
 
 fn make_iterator<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -14030,14 +14384,12 @@ fn install_css_style_declaration<'gc>(
 /// script cannot construct a forged wrapper: only the host can supply a handle,
 /// and the receiver brand is the [`KIND_DOM_NODE`] cell kind.
 ///
-/// `document_element` and `body` are defined only when the host reported them
-/// at installation. Their accessors call the host on every read, so they stay
-/// live; a host without either exposes no property rather than `null`.
+/// `documentElement` and `body` accessors call the host on every read, so
+/// they stay live as parsing or script mutation adds and removes elements; a
+/// host without either answers `null`.
 pub(crate) fn install_dom(
     scope: &mut GcScope<'_>,
     document_handle: u64,
-    document_element: Option<u64>,
-    body: Option<u64>,
 ) -> Result<InstalledDom, GcError> {
     let global = scope.handle_from_named_root::<JsCell>("global")?;
     let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
@@ -14704,6 +15056,12 @@ pub(crate) fn install_dom(
         Some(class_list_get),
         Some(class_list_set),
     )?;
+    // CSS Shadow Parts §5.1: `[SameObject, PutForwards=value] readonly
+    // attribute DOMTokenList part`. As with `classList`, the visible setter is
+    // the PutForwards target rather than a replaceable object reference.
+    let part_get = make_fn(scope, "get part", 0, N_DOM_PART, function_proto, false)?;
+    let part_set = make_fn(scope, "set part", 1, N_DOM_PART_SET, function_proto, false)?;
+    def_enumerable_accessor_pair(scope, element_proto, "part", Some(part_get), Some(part_set))?;
     // WHATWG HTML §4.6 token-list reflections. Installed on `Element.prototype`
     // with rule-based getters so unsupported pairs answer `undefined` exactly
     // where `DOMTokenList-coverage-for-attributes` requires it (`td.relList`,
@@ -15025,6 +15383,11 @@ pub(crate) fn install_dom(
             Method {
                 name: "elementFromPoint",
                 id: N_DOM_ELEMENT_FROM_POINT,
+                length: 2,
+            },
+            Method {
+                name: "elementsFromPoint",
+                id: N_DOM_ELEMENTS_FROM_POINT,
                 length: 2,
             },
         ],
@@ -17478,6 +17841,24 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
+    // WHATWG HTML §7.3 and Web IDL §3.7.1: the realm global is the `Window`
+    // platform object. Its prototype chain passes through `Window.prototype`
+    // and then `EventTarget.prototype`, and the non-constructible interface
+    // object is exposed as `window.Window`. Besides being the correct object
+    // model, the presence of this interface object is how the Web IDL harness
+    // recognizes a window global when applying `[Exposed=Window]`.
+    let window_proto = ordinary(scope)?;
+    set_proto(scope, window_proto, event_target_proto)?;
+    def_brand(scope, window_proto, string_proto, "Window")?;
+    let window_ctor = def_interface(
+        scope,
+        "Window",
+        window_proto,
+        function_proto,
+        Some(event_target_ctor),
+    )?;
+    set_proto(scope, global, window_proto)?;
+    def_gc(scope, global, "Window", window_ctor, true, false, true)?;
     // Per-document identities are keyed by handle on a null-prototype object.
     let font_sets = ordinary(scope)?;
     let font_set_proto = ordinary(scope)?;
@@ -17646,18 +18027,14 @@ pub(crate) fn install_dom(
     // WHATWG HTML `Document.documentElement` and `Document.body` are prototype
     // accessors, not own data on the realm's document object: a second Document
     // (`DOMParser`, `createHTMLDocument`) answers from its own receiver handle.
-    if document_element.is_some() {
-        def_accessor(
-            scope,
-            document_proto,
-            "documentElement",
-            N_DOM_DOCUMENT_ELEMENT,
-            function_proto,
-        )?;
-    }
-    if body.is_some() {
-        def_accessor(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
-    }
+    def_accessor(
+        scope,
+        document_proto,
+        "documentElement",
+        N_DOM_DOCUMENT_ELEMENT,
+        function_proto,
+    )?;
+    def_accessor(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
     // `Document.head` answers from the receiver's own tree, so a second
     // document (`DOMParser`, `createHTMLDocument`) reports its own head.
     def_accessor(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
@@ -17764,6 +18141,22 @@ pub(crate) fn install_dom(
         true,
         false,
         true,
+    )?;
+    // CSSOM View §4: viewport dimensions in CSS pixels. These are accessor
+    // properties of the window object rather than author-replaceable data.
+    def_accessor(
+        scope,
+        global,
+        "innerWidth",
+        N_WINDOW_INNER_WIDTH,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        global,
+        "innerHeight",
+        N_WINDOW_INNER_HEIGHT,
+        function_proto,
     )?;
     let get_computed_style = make_fn(
         scope,

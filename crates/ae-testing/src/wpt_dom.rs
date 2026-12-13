@@ -83,10 +83,11 @@
 //! `test_driver` (WPT `resources/testdriver.js`) is installed as a thin delegate
 //! to `window.test_driver_internal`, the same contract a WPT vendor build uses.
 //! The prelude installs only the hooks the DOM bridge can perform: `click` is an
-//! element-targeted `click` event dispatch (no pointer input, hit testing, or
-//! activation). `get_computed_label`, `get_computed_role`, and `send_keys` stay
-//! absent because the bridge exposes no accessibility tree and no focused key
-//! input; a call is `UNSUPPORTED` and names `test_driver_internal.<method>` in
+//! element-targeted `click` event dispatch (no pointer input or activation), and
+//! `get_computed_label`/`get_computed_role` compute HTML-AAM/AccName semantics
+//! over the live document tree. `send_keys` stays absent because the bridge has
+//! no focused key input; a call is `UNSUPPORTED` and names
+//! `test_driver_internal.<method>` in
 //! `missing_apis`. The delegate resolves the hook on every call, so a test or an
 //! embedder that installs `window.test_driver_internal` is honored.
 //!
@@ -891,7 +892,18 @@ fn resolve_include(root: &Path, test_dir: &Path, reference: &ExternalReference) 
     } else {
         test_dir
     };
-    let Some(path) = normalize_under(root, &base.join(target.trim_start_matches('/'))) else {
+    let requested = base.join(target.trim_start_matches('/'));
+    // Current WPT checkouts ship the parser implementation as
+    // `resources/webidl2/lib/webidl2.js`, while many tests still include the
+    // historical `/resources/WebIDLParser.js` compatibility path. Map that
+    // resource name to the vendored parser in the pinned corpus without
+    // modifying the corpus itself.
+    let mapped = if target.trim_start_matches('/') == "resources/WebIDLParser.js" {
+        root.join("resources/webidl2/lib/webidl2.js")
+    } else {
+        requested
+    };
+    let Some(path) = normalize_under(root, &mapped) else {
         return ResolvedOutcome::EscapedRoot;
     };
     if is_harness_resource(&path) {
@@ -1193,13 +1205,14 @@ fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     if extracted.blocks.is_empty() && !includes.iter().any(ResolvedInclude::is_loaded) {
         return result;
     }
+    let offline_idl = offline_idl_bootstrap(root, &source);
     let Some(mut window) = open_window(&mut result, test_dir, root) else {
         return result;
     };
     if !is_any_js(path) {
         load_document(&mut window, &source, &mut result);
     }
-    if !install_harness(&mut window, &mut result, label) {
+    if !install_harness(&mut window, &mut result, label, offline_idl.as_deref()) {
         return result;
     }
     let mut harness_rows = Vec::new();
@@ -1308,12 +1321,241 @@ fn load_document(window: &mut WindowProxy, source: &str, result: &mut FileResult
     }
 }
 
-fn install_harness(window: &mut WindowProxy, result: &mut FileResult, label: &str) -> bool {
+/// Builds the deterministic offline `fetch`/`Response` surface needed by
+/// `resources/idlharness.js` for one test file.
+///
+/// The WPT server serves `/interfaces/<spec>.idl` from the repository's
+/// `interfaces/` directory. There is no network in this runner and no general
+/// Fetch implementation yet, so an `idl_test` file receives a narrow,
+/// deterministic implementation backed by files already inside the pinned
+/// corpus. It is installed only when the file's own source calls `idl_test`;
+/// other tests continue to report the production `fetch` surface honestly.
+/// Interface names are read from the first two array arguments of every
+/// `idl_test(...)` call, so this is data-driven WPT resource resolution rather
+/// than a test-file allowlist.
+fn offline_idl_bootstrap(root: &Path, source: &str) -> Option<String> {
+    let names = idl_test_spec_names(source);
+    if names.is_empty() {
+        return None;
+    }
+    let mut entries = String::new();
+    for name in &names {
+        let relative = format!("interfaces/{name}.idl");
+        let candidate = root.join(&relative);
+        let Some(path) = normalize_under(root, &candidate) else {
+            continue;
+        };
+        if let Ok(text) = fs::read_to_string(path) {
+            if !entries.is_empty() {
+                entries.push(',');
+            }
+            let _ = write!(
+                entries,
+                "{}:{}",
+                js_string_literal(name),
+                js_string_literal(&text)
+            );
+        }
+    }
+    Some(format!(
+        r##";(function(){{
+  var texts = {{{entries}}};
+  function OfflineResponse(text, status, url) {{
+    this._text = text;
+    this.status = status;
+    this.statusText = status === 200 ? "OK" : "Not Found";
+    this.ok = status >= 200 && status < 300;
+    this.url = url;
+  }}
+  OfflineResponse.prototype.text = function() {{ return Promise.resolve(this._text); }};
+  OfflineResponse.prototype.json = function() {{
+    var self = this;
+    return this.text().then(function(text) {{ return JSON.parse(text); }});
+  }};
+  OfflineResponse.prototype.arrayBuffer = function() {{
+    var text = this._text;
+    return Promise.resolve(text);
+  }};
+  OfflineResponse.prototype.clone = function() {{
+    return new OfflineResponse(this._text, this.status, this.url);
+  }};
+  function offlineFetch(input) {{
+    var url = String(input && input.url !== undefined ? input.url : input);
+    var path = url.split("#")[0].split("?")[0];
+    var match = /^\/interfaces\/([^\/]+)\.idl$/.exec(path);
+    if (match && Object.prototype.hasOwnProperty.call(texts, match[1])) {{
+      return Promise.resolve(new OfflineResponse(texts[match[1]], 200, url));
+    }}
+    return Promise.resolve(new OfflineResponse("", 404, url));
+  }}
+  if (typeof window.Response !== "function") {{
+    window.Response = OfflineResponse;
+  }}
+  if (typeof window.fetch !== "function") {{
+    window.fetch = offlineFetch;
+  }}
+}})();"##
+    ))
+}
+
+/// Extracts source/dependency spec names from literal array arguments of every
+/// `idl_test([...], [...], ...)` invocation. The parser is intentionally small
+/// but lexical: nested brackets inside the arrays are balanced and quoted
+/// strings support backslash escapes.
+fn idl_test_spec_names(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut names = Vec::<String>::new();
+    let mut offset = 0usize;
+    while let Some(found) = source[offset..].find("idl_test") {
+        let mut pos = offset + found + "idl_test".len();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'(' {
+            offset += found + 1;
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let Some((first, end)) = parse_js_array_strings(source, pos) else {
+            offset += found + 1;
+            continue;
+        };
+        pos = end;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b',' {
+            offset += found + 1;
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let Some((second, _)) = parse_js_array_strings(source, pos) else {
+            offset += found + 1;
+            continue;
+        };
+        for name in first.into_iter().chain(second) {
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name);
+            }
+        }
+        offset = pos + 1;
+    }
+    names
+}
+
+/// Parses one JavaScript array literal beginning at `start` and returns the
+/// string literal contents in source order plus the byte offset after the
+/// closing bracket. Non-string entries are ignored, matching this extractor's
+/// narrow purpose: WPT `idl_test` source/dependency lists are literal strings.
+fn parse_js_array_strings(source: &str, start: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = start + 1;
+    let mut depth = 1usize;
+    while pos < bytes.len() && depth > 0 {
+        match bytes[pos] {
+            b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b']' => {
+                depth -= 1;
+                pos += 1;
+            }
+            quote @ (b'\'' | b'"') => {
+                let (text, end) = parse_js_string_at(source, pos, quote)?;
+                if depth == 1 {
+                    out.push(text);
+                }
+                pos = end;
+            }
+            b'`' => {
+                // Template interpolations cannot name a static corpus resource;
+                // skip the balanced template body conservatively.
+                pos += 1;
+                while pos < bytes.len() && bytes[pos] != b'`' {
+                    if bytes[pos] == b'\\' {
+                        pos += 1;
+                    }
+                    pos += 1;
+                }
+                pos += usize::from(pos < bytes.len());
+            }
+            _ => pos += 1,
+        }
+    }
+    (depth == 0).then_some((out, pos))
+}
+
+/// Parses one simple quoted JavaScript string beginning at `start`. Only the
+/// escapes needed for resource names are materialised; unknown escapes keep
+/// their escaped character, which is adequate for the identifier-like spec
+/// names used by `idl_test` arrays.
+fn parse_js_string_at(source: &str, start: usize, quote: u8) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&quote) {
+        return None;
+    }
+    let mut text = String::new();
+    let mut pos = start + 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            byte if byte == quote => return Some((text, pos + 1)),
+            b'\\' if pos + 1 < bytes.len() => {
+                pos += 1;
+                let escaped = bytes[pos];
+                match escaped {
+                    b'n' => text.push('\n'),
+                    b'r' => text.push('\r'),
+                    b't' => text.push('\t'),
+                    other => text.push(other as char),
+                }
+                pos += 1;
+            }
+            byte if byte < 0x80 => {
+                text.push(byte as char);
+                pos += 1;
+            }
+            _ => {
+                let ch = source[pos..].chars().next()?;
+                text.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn install_harness(
+    window: &mut WindowProxy,
+    result: &mut FileResult,
+    label: &str,
+    offline_idl_bootstrap: Option<&str>,
+) -> bool {
     if let Err(message) = evaluate(window, HARNESS_PRELUDE) {
         result.subtests.push(harness_row(
             "<harness>",
             SubtestStatus::Error,
             format!("harness prelude failed: {message}"),
+        ));
+        return false;
+    }
+    if let Some(bootstrap) = offline_idl_bootstrap
+        && let Err(message) = evaluate(window, bootstrap)
+    {
+        result.subtests.push(harness_row(
+            "<harness>",
+            SubtestStatus::Error,
+            format!("offline IDL bootstrap failed: {message}"),
         ));
         return false;
     }
@@ -3429,27 +3671,66 @@ test(function () {
     }
 
     #[test]
+    fn computed_roles_and_labels_use_document_tree_semantics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = run_scripts(
+            r#"
+promise_test(function () {
+  var label = document.createElement("span");
+  label.id = "shared-label";
+  label.style.display = "contents";
+  label.appendChild(document.createTextNode("shared"));
+  var button = document.createElement("button");
+  button.style.display = "contents";
+  button.setAttribute("aria-labelledby", "shared-label");
+  var heading = document.createElement("h3");
+  heading.style.display = "contents";
+  heading.appendChild(document.createTextNode("heading name"));
+  var row = document.createElement("tr");
+  row.style.display = "contents";
+  var gridCell = document.createElement("div");
+  gridCell.setAttribute("role", "gridcell");
+  gridCell.style.display = "contents";
+  document.body.appendChild(label);
+  document.body.appendChild(button);
+  document.body.appendChild(heading);
+  document.body.appendChild(row);
+  document.body.appendChild(gridCell);
+  return test_driver.get_computed_label(button).then(function (value) {
+    assert_equals(value, "shared", "aria-labelledby uses a display:contents source");
+    return test_driver.get_computed_role(button);
+  }).then(function (value) {
+    assert_equals(value, "button", "button role survives display:contents");
+    return test_driver.get_computed_label(heading);
+  }).then(function (value) {
+    assert_equals(value, "heading name", "headings are named from contents");
+    return test_driver.get_computed_role(row);
+  }).then(function (value) {
+    assert_equals(value, "row", "tr keeps its implicit row role");
+    return test_driver.get_computed_role(gridCell);
+  }).then(function (value) {
+    assert_equals(value, "gridcell", "explicit ARIA role wins");
+  });
+}, "computed roles and labels use document-tree semantics");
+"#,
+        )?;
+        let row = single_row(&rows);
+        assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        Ok(())
+    }
+
+    #[test]
     fn absent_test_driver_hooks_are_unsupported_and_named() -> Result<(), Box<dyn std::error::Error>>
     {
         let rows = run_scripts(
             r#"
 test(function () {
-  test_driver.get_computed_label(document.createElement("div"));
-}, "get_computed_label needs the accessibility tree");
-test(function () {
-  test_driver.get_computed_role(document.createElement("div"));
-}, "get_computed_role needs the accessibility tree");
-test(function () {
   test_driver.send_keys(document.createElement("input"), "abc");
 }, "send_keys needs focused key input");
 "#,
         )?;
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        let expected = [
-            "test_driver_internal.get_computed_label",
-            "test_driver_internal.get_computed_role",
-            "test_driver_internal.send_keys",
-        ];
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let expected = ["test_driver_internal.send_keys"];
         for (row, name) in rows.iter().zip(expected) {
             assert_eq!(row.status, SubtestStatus::Unsupported, "{row:?}");
             assert_eq!(row.error_name, "TypeError");

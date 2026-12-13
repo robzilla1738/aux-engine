@@ -61,6 +61,7 @@ mod oracle;
 mod scoped;
 #[cfg(test)]
 mod tests;
+mod transitions;
 mod walk;
 
 pub use scoped::ScopedBuildOptions;
@@ -105,7 +106,14 @@ pub struct StyleMap {
     before_cssom: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// Cascaded `::after` styles for CSSOM (`getComputedStyle`), regardless of `content`.
     after_cssom: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// Cascaded styles of non-generating pseudo-elements, keyed first by
+    /// originating element and then by canonical pseudo-element spelling.
+    other_pseudos: HashMap<NodeSlot, HashMap<String, Arc<ComputedStyle>>>,
     content_boxes: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// `::details-content::before` styles, regardless of generated content.
+    content_befores: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// `::details-content::after` styles, regardless of generated content.
+    content_afters: HashMap<NodeSlot, Arc<ComputedStyle>>,
     traversal_errors: usize,
     shadow_roots_skipped: usize,
     assignments: HashMap<NodeSlot, Vec<NodeSlot>>,
@@ -116,6 +124,11 @@ impl StyleMap {
     #[must_use]
     pub fn style(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
         self.styles.get(&node)
+    }
+
+    /// Every element slot with a principal computed style in this map.
+    pub fn style_nodes(&self) -> impl Iterator<Item = NodeSlot> + '_ {
+        self.styles.keys().copied()
     }
 
     /// `::first-line` style for `node`, when a rule set an applicable property.
@@ -148,6 +161,25 @@ impl StyleMap {
         self.afters.get(&node)
     }
 
+    /// Cascaded style of a non-generating pseudo-element by canonical key
+    /// (`::marker`, `::selection`, `::highlight(name)`, ...).
+    #[must_use]
+    pub fn other_pseudo(&self, node: NodeSlot, key: &str) -> Option<&Arc<ComputedStyle>> {
+        self.other_pseudos.get(&node)?.get(key)
+    }
+
+    /// `::details-content::before` style for `node`.
+    #[must_use]
+    pub fn content_before(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
+        self.content_befores.get(&node)
+    }
+
+    /// `::details-content::after` style for `node`.
+    #[must_use]
+    pub fn content_after(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
+        self.content_afters.get(&node)
+    }
+
     /// Style of a tree-abiding pseudo box on an originating element.
     #[must_use]
     pub fn pseudo_style(&self, node: NodeSlot, pseudo: BoxPseudo) -> Option<&Arc<ComputedStyle>> {
@@ -155,6 +187,7 @@ impl StyleMap {
             BoxPseudo::Before => self.before(node),
             BoxPseudo::After => self.after(node),
             BoxPseudo::FirstLetter => self.first_letter(node),
+            BoxPseudo::Marker => self.other_pseudo(node, "::marker"),
             BoxPseudo::DetailsContent | BoxPseudo::Placeholder | BoxPseudo::FileSelectorButton => {
                 self.content_boxes
                     .get(&node)
@@ -179,7 +212,7 @@ impl StyleMap {
         if raw.is_empty() {
             return Some(Arc::clone(orig));
         }
-        let lower = raw.trim_ascii().to_ascii_lowercase();
+        let lower = cssom_pseudo_lookup_key(raw);
         let found = match lower.as_str() {
             "::before" | ":before" => self
                 .before_cssom
@@ -195,6 +228,8 @@ impl StyleMap {
                 .content_boxes
                 .get(&node)
                 .filter(|s| s.box_pseudo == Some(BoxPseudo::DetailsContent)),
+            "::details-content::before" => self.content_befores.get(&node),
+            "::details-content::after" => self.content_afters.get(&node),
             "::placeholder" => self
                 .content_boxes
                 .get(&node)
@@ -203,7 +238,15 @@ impl StyleMap {
                 .content_boxes
                 .get(&node)
                 .filter(|s| s.box_pseudo == Some(BoxPseudo::FileSelectorButton)),
-            "::backdrop" | "::marker" | "::selection" => None,
+            "::backdrop" | "::marker" | "::selection" | "::target-text" | "::search-text"
+            | "::spelling-error" | "::grammar-error" => self
+                .other_pseudos
+                .get(&node)
+                .and_then(|styles| styles.get(lower.as_str())),
+            _ if lower.starts_with("::highlight(") && lower.ends_with(')') => self
+                .other_pseudos
+                .get(&node)
+                .and_then(|styles| styles.get(lower.as_str())),
             _ => return None,
         };
         if let Some(style) = found {
@@ -315,6 +358,12 @@ impl StyleBuilder {
             }
             self.map.content_boxes.insert(node, style);
         }
+        if let Some(style) = resolved.content_before {
+            self.map.content_befores.insert(node, style);
+        }
+        if let Some(style) = resolved.content_after {
+            self.map.content_afters.insert(node, style);
+        }
         if let Some(style) = resolved.first_line {
             self.map.first_lines.insert(node, style);
         }
@@ -333,11 +382,18 @@ impl StyleBuilder {
         if let Some(style) = resolved.after_cssom {
             self.map.after_cssom.insert(node, style);
         }
+        if !resolved.other_pseudos.is_empty() {
+            self.map.other_pseudos.insert(node, resolved.other_pseudos);
+        }
         self.map.styles.insert(node, resolved.element);
         Ok(())
     }
 
     fn finish(mut self, document: &Document) -> StyleMap {
+        // CSS Transitions 2 §2. The natural cascade is complete at this point;
+        // diffing and patching here keeps transitions out of the cascade inputs,
+        // so detection never feeds back into itself.
+        transitions::apply_display_transitions(document, &mut self.map);
         // Inject layout-only hints after inheritance. A nested cell must not
         // inherit the enclosing cell's synthetic row or column span.
         for &node in &self.cells {
@@ -389,7 +445,7 @@ impl StyleBuilder {
         };
 
         let nodes: Vec<NodeSlot> = self.map.styles.keys().copied().collect();
-        let mut updates: Vec<(NodeSlot, &'static str, bool)> = Vec::new();
+        let mut updates: Vec<(NodeSlot, &'static str, bool, String)> = Vec::new();
 
         for node in nodes {
             let Some(style) = self.map.styles.get(&node) else {
@@ -428,7 +484,12 @@ impl StyleBuilder {
                     }
                     in_flex_or_grid = matches!(
                         anc_display.as_str(),
-                        "flex" | "inline-flex" | "grid" | "inline-grid"
+                        "flex"
+                            | "inline-flex"
+                            | "grid"
+                            | "inline-grid"
+                            | "grid-lanes"
+                            | "inline-grid-lanes"
                     );
                     break;
                 }
@@ -438,6 +499,7 @@ impl StyleBuilder {
                 let blockified = match own_display {
                     "inline-flex" => Some("flex"),
                     "inline-grid" => Some("grid"),
+                    "inline-grid-lanes" | "inline grid-lanes" => Some("grid-lanes"),
                     "inline-table" => Some("table"),
                     "inline math" => Some("block math"),
                     "inline"
@@ -458,15 +520,23 @@ impl StyleBuilder {
                     _ => None,
                 };
                 if blockified.is_some() || (out_of_flow && floated) {
-                    updates.push((node, blockified.unwrap_or(""), out_of_flow && floated));
+                    updates.push((
+                        node,
+                        blockified.unwrap_or(""),
+                        out_of_flow && floated,
+                        own_display.to_owned(),
+                    ));
                 }
             }
         }
 
-        for (node, new_display, clear_float) in updates {
+        for (node, new_display, clear_float, original_display) in updates {
             if let Some(entry) = self.map.styles.get_mut(&node) {
                 let mut owned = (**entry).clone();
                 if !new_display.is_empty() {
+                    if owned.pre_blockified_display.is_none() {
+                        owned.pre_blockified_display = Some(original_display);
+                    }
                     owned.properties.insert(
                         "display".to_owned(),
                         PropertyValue::Keyword(new_display.to_owned()),
@@ -790,6 +860,7 @@ impl RenderTree {
                 None,
                 None,
                 &[],
+                &[],
                 &|ancestor| builder.map.style(slot_of(ancestor)).cloned(),
             );
             builder.insert(document, slot, styles)
@@ -994,6 +1065,19 @@ fn inherited_only_from_originating(originating: &ComputedStyle) -> ComputedStyle
 /// Spec: CSS Display 3 §2.7 and CSS Pseudo-Elements 4 §2.2 — blockify floated
 /// `::first-letter` and floated, out-of-flow, or flex/grid-child `::before`/`::after`
 /// computed `display` values for `getComputedStyle(element, pseudoElt)`.
+/// Canonical lookup key for a CSSOM pseudo-element argument. Pseudo-element
+/// names are ASCII case-insensitive, while a custom highlight name is an
+/// identifier and keeps its case.
+fn cssom_pseudo_lookup_key(raw: &str) -> String {
+    let trimmed = raw.trim_ascii();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("::highlight(") && lower.ends_with(')') {
+        let name = &trimmed["::highlight(".len()..trimmed.len() - 1];
+        return format!("::highlight({name})");
+    }
+    lower
+}
+
 fn blockify_cssom_pseudo_style(
     originating: &Arc<ComputedStyle>,
     pseudo_style: &Arc<ComputedStyle>,
@@ -1021,7 +1105,7 @@ fn blockify_cssom_pseudo_style(
         && matches!(
             originating.get("display"),
             Some(PropertyValue::Keyword(d))
-                if matches!(d.as_str(), "flex" | "inline-flex" | "grid" | "inline-grid")
+                if matches!(d.as_str(), "flex" | "inline-flex" | "grid" | "inline-grid" | "grid-lanes" | "inline-grid-lanes")
         );
     if !floated && !out_of_flow && !in_flex_or_grid {
         return Arc::clone(pseudo_style);
@@ -1033,6 +1117,7 @@ fn blockify_cssom_pseudo_style(
     let blockified = match own_display {
         "inline-flex" => Some("flex"),
         "inline-grid" => Some("grid"),
+        "inline-grid-lanes" | "inline grid-lanes" => Some("grid-lanes"),
         "inline-table" => Some("table"),
         "inline math" => Some("block math"),
         "inline"
@@ -1057,6 +1142,9 @@ fn blockify_cssom_pseudo_style(
     }
     let mut owned = (**pseudo_style).clone();
     if let Some(new_display) = blockified {
+        if owned.pre_blockified_display.is_none() {
+            owned.pre_blockified_display = Some(own_display.to_owned());
+        }
         owned.properties.insert(
             "display".to_owned(),
             PropertyValue::Keyword(new_display.to_owned()),

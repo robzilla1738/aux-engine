@@ -73,6 +73,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+use ae_css::parser::ComponentValue;
+use ae_css::tokenizer::Token;
 use ae_css::values::{LengthPercentage, LengthUnit};
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, ElementNode, LayoutError, LayoutResult, Node};
@@ -167,6 +169,14 @@ struct OwnedElement {
     style: Arc<ComputedStyle>,
     /// DOM slot of the element that generated this box, copied onto its fragments.
     node: NodeSlot,
+    /// Computed `::first-line` style when this element is its originating block container.
+    first_line: Option<Arc<ComputedStyle>>,
+    /// Computed `::marker` style when this element is a list item.
+    marker: Option<Arc<ComputedStyle>>,
+    /// Whether a `display: run-in` box was reparented into its following block.
+    /// Legacy run-ins that stay in place become block boxes; reparented ones
+    /// become inline boxes. Box construction leaves this false.
+    ran_in: bool,
     /// Children in source order.
     children: Vec<OwnedNode>,
 }
@@ -208,6 +218,8 @@ impl OwnedNode {
                     name: "",
                     style,
                     node: Some(*parent),
+                    first_line: None,
+                    marker: None,
                     children: vec![Node::Text(&text.data)],
                 }),
             },
@@ -244,6 +256,8 @@ impl OwnedElement {
             name: &self.name,
             style: &self.style,
             node: Some(self.node),
+            first_line: self.first_line.as_deref(),
+            marker: self.marker.as_deref(),
             children: self.children.iter().map(OwnedNode::view).collect(),
         }
     }
@@ -314,9 +328,13 @@ impl LayoutArena {
             styles,
             images,
             hidden: 0,
+            counters: std::collections::HashMap::new(),
+            quote_depth: 0,
         };
         let style = builder.style(root_slot)?;
-        let root = builder.element(root_slot, style)?;
+        let mut root = builder.element(root_slot, style)?;
+        insert_inside_markers(&mut root);
+        apply_run_in_layout(&mut root);
         let mut slots = Vec::new();
         let texts = root.record_slots(&mut slots);
         Ok(Self {
@@ -397,6 +415,20 @@ struct Builder<'a> {
     /// Intrinsic sizes of decoded image resources, keyed by DOM slot.
     images: &'a std::collections::HashMap<NodeSlot, (u32, u32)>,
     hidden: usize,
+    /// Counter scopes visible at the current document-order position.
+    counters: std::collections::HashMap<String, Vec<CounterScope>>,
+    /// Open generated-content quote nesting depth (CSS 2.2 §12.3.2).
+    quote_depth: usize,
+}
+
+/// One scoped CSS counter object.
+#[derive(Debug, Clone, Copy)]
+struct CounterScope {
+    value: i64,
+    /// Element whose end tag ends this object's scope. For a counter created
+    /// on an element, this is that element's parent: CSS counter scope also
+    /// covers following siblings inside the same parent.
+    owner: NodeSlot,
 }
 
 impl Builder<'_> {
@@ -416,6 +448,7 @@ impl Builder<'_> {
     ) -> Result<OwnedElement, LayoutTreeError> {
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
+        self.apply_counter_actions(slot, &style)?;
         if let Some(value) = generated_content(&style) {
             if html
                 && style.replacement_url().is_some()
@@ -473,10 +506,14 @@ impl Builder<'_> {
             reject_unsupported_element(&name)?;
         }
         let children = self.children(slot)?;
+        self.close_counter_scopes_owned_by(slot);
         let mut element = OwnedElement {
             name,
             style,
             node: slot,
+            first_line: self.styles.first_line(slot).cloned(),
+            marker: self.styles.other_pseudo(slot, "::marker").cloned(),
+            ran_in: false,
             children,
         };
         if html && element.name == "fieldset" {
@@ -566,6 +603,9 @@ impl Builder<'_> {
             name: String::new(),
             node: fieldset.node,
             style,
+            first_line: None,
+            marker: None,
+            ran_in: false,
             children,
         };
         table_boxes::normalize(&mut content);
@@ -658,6 +698,9 @@ impl Builder<'_> {
             name: "select".to_owned(),
             style,
             node: slot,
+            first_line: None,
+            marker: None,
+            ran_in: false,
             children,
         })
     }
@@ -689,6 +732,9 @@ impl Builder<'_> {
                             name: "optgroup".to_owned(),
                             style: child_style,
                             node: child,
+                            first_line: None,
+                            marker: None,
+                            ran_in: false,
                             children: group_children,
                         }));
                     } else {
@@ -764,6 +810,9 @@ impl Builder<'_> {
                 name: "summary".to_owned(),
                 style: anonymous_style(&details_style, "block"),
                 node: parent,
+                first_line: None,
+                marker: None,
+                ran_in: false,
                 children: vec![OwnedNode::Text(OwnedText {
                     node: parent,
                     data: "Details".to_owned(),
@@ -771,23 +820,34 @@ impl Builder<'_> {
                 })],
             }));
         }
-        if !self.document.details_open(parent)?
-            || matches!(style.get("display"), Some(PropertyValue::Keyword(display)) if display == "none")
+        if matches!(style.get("display"), Some(PropertyValue::Keyword(display)) if display == "none")
         {
             return Ok(());
         }
         let boxless = matches!(style.get("display"), Some(PropertyValue::Keyword(value)) if value == "contents");
         let mut content = Vec::new();
-        let mut cursor = self.document.first_child(parent)?;
-        while let Some(node) = cursor {
-            if Some(node) != summary {
-                self.child(
-                    node,
-                    boxless.then_some((parent, style.as_ref())),
-                    &mut content,
-                )?;
+        if let Some(before) = self.styles.content_before(parent) {
+            self.push_generated_style(parent, before, true, &mut content);
+        }
+        // WHATWG HTML §4.11.1 hides a closed disclosure's contents with
+        // `content-visibility: hidden`, not `display: none`: the
+        // `::details-content` box itself still exists, so its explicit sizing,
+        // padding, and borders contribute while its children are skipped.
+        if self.document.details_open(parent)? {
+            let mut cursor = self.document.first_child(parent)?;
+            while let Some(node) = cursor {
+                if Some(node) != summary {
+                    self.child(
+                        node,
+                        boxless.then_some((parent, style.as_ref())),
+                        &mut content,
+                    )?;
+                }
+                cursor = self.document.next_sibling(node)?;
             }
-            cursor = self.document.next_sibling(node)?;
+        }
+        if let Some(after) = self.styles.content_after(parent) {
+            self.push_generated_style(parent, after, false, &mut content);
         }
         if boxless {
             children.extend(content);
@@ -797,6 +857,9 @@ impl Builder<'_> {
             name: "details-content".to_owned(),
             style: Arc::clone(style),
             node: parent,
+            first_line: None,
+            marker: None,
+            ran_in: false,
             children: content,
         }));
         Ok(())
@@ -807,16 +870,26 @@ impl Builder<'_> {
     /// Spec: CSS Generated Content 3 §1. The box inherits through the pseudo's
     /// computed style and uses the originating element's slot. Non-string values
     /// such as `open-quote` produce no box.
-    fn push_generated(&self, parent: NodeSlot, before: bool, children: &mut Vec<OwnedNode>) {
+    fn push_generated(&mut self, parent: NodeSlot, before: bool, children: &mut Vec<OwnedNode>) {
         let style = if before {
             self.styles.before(parent)
         } else {
             self.styles.after(parent)
         };
-        let Some(style) = style else {
-            return;
-        };
-        let Some(text) = ae_style::computed::generated_string_content(style) else {
+        if let Some(style) = style {
+            self.push_generated_style(parent, style, before, children);
+        }
+    }
+
+    /// Inserts one generated-content box with an already resolved pseudo style.
+    fn push_generated_style(
+        &mut self,
+        parent: NodeSlot,
+        style: &Arc<ComputedStyle>,
+        before: bool,
+        children: &mut Vec<OwnedNode>,
+    ) {
+        let Some(text) = self.generated_text(style) else {
             return;
         };
         // CSS Display §2.5. A boxless pseudo still contributes a styled
@@ -855,8 +928,192 @@ impl Builder<'_> {
             },
             style: Arc::clone(style),
             node: parent,
+            first_line: None,
+            marker: None,
+            ran_in: false,
             children: generated_children,
         }));
+    }
+
+    /// Applies the element's counter reset/set/increment declarations.
+    ///
+    /// Spec: CSS 2.2 §12.4. Resets are processed first, then sets, then
+    /// increments. A created counter is owned by the element's parent scope so
+    /// it remains visible to following siblings, as counter scope requires.
+    fn apply_counter_actions(
+        &mut self,
+        slot: NodeSlot,
+        style: &ComputedStyle,
+    ) -> Result<(), LayoutTreeError> {
+        let owner = self
+            .document
+            .parent(slot)?
+            .unwrap_or_else(|| self.document.root());
+        for (property, default, operation) in [
+            ("counter-reset", 0, CounterOperation::Reset),
+            ("counter-set", 0, CounterOperation::Set),
+            ("counter-increment", 1, CounterOperation::Increment),
+        ] {
+            for (name, value) in counter_actions(style, property, default) {
+                match operation {
+                    CounterOperation::Reset => {
+                        self.counters
+                            .entry(name)
+                            .or_default()
+                            .push(CounterScope { value, owner });
+                    }
+                    CounterOperation::Set | CounterOperation::Increment => {
+                        let scopes = self.counters.entry(name).or_default();
+                        if scopes.is_empty() {
+                            scopes.push(CounterScope { value: 0, owner });
+                        }
+                        let Some(scope) = scopes.last_mut() else {
+                            continue;
+                        };
+                        scope.value = match operation {
+                            CounterOperation::Set => value,
+                            CounterOperation::Increment => scope.value.saturating_add(value),
+                            CounterOperation::Reset => scope.value,
+                        };
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends scopes created by direct children of `slot`.
+    fn close_counter_scopes_owned_by(&mut self, slot: NodeSlot) {
+        for scopes in self.counters.values_mut() {
+            scopes.retain(|scope| scope.owner != slot);
+        }
+        self.counters.retain(|_, scopes| !scopes.is_empty());
+    }
+
+    /// Evaluates a textual generated-content value at this document-order position.
+    ///
+    /// Unsupported non-text components still produce no box rather than a
+    /// partial string. `counter()` names outside every scope represent zero.
+    fn generated_text(&mut self, style: &ComputedStyle) -> Option<String> {
+        let Some(PropertyValue::Tokens(tokens)) = style.get("content") else {
+            return None;
+        };
+        let mut output = String::new();
+        let mut saw_text = false;
+        for token in tokens {
+            match token {
+                ComponentValue::PreservedToken(Token::Whitespace) => {}
+                ComponentValue::PreservedToken(Token::String(text)) => {
+                    output.push_str(text);
+                    saw_text = true;
+                }
+                ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                    let quote = match ident.as_str() {
+                        "open-quote" => QuoteUse::Open,
+                        "close-quote" => QuoteUse::Close,
+                        "no-open-quote" => QuoteUse::NoOpen,
+                        "no-close-quote" => QuoteUse::NoClose,
+                        _ => return None,
+                    };
+                    output.push_str(&self.quote_text(style, quote));
+                    saw_text = true;
+                }
+                ComponentValue::Function { name, value } => {
+                    let text = if name.eq_ignore_ascii_case("counter") {
+                        self.counter_function_text(value, false)
+                    } else if name.eq_ignore_ascii_case("counters") {
+                        self.counter_function_text(value, true)
+                    } else {
+                        return None;
+                    }?;
+                    output.push_str(&text);
+                    saw_text = true;
+                }
+                _ => return None,
+            }
+        }
+        saw_text.then_some(output)
+    }
+
+    /// Resolves one generated-content quote keyword and updates quote depth.
+    fn quote_text(&mut self, style: &ComputedStyle, quote: QuoteUse) -> String {
+        match quote {
+            QuoteUse::Open | QuoteUse::NoOpen => {
+                let depth = self.quote_depth;
+                self.quote_depth = self.quote_depth.saturating_add(1);
+                if quote == QuoteUse::NoOpen {
+                    return String::new();
+                }
+                quote_pairs(style)
+                    .and_then(|pairs| pairs.get(depth).map(|pair| pair.0.clone()))
+                    .unwrap_or_default()
+            }
+            QuoteUse::Close | QuoteUse::NoClose => {
+                self.quote_depth = self.quote_depth.saturating_sub(1);
+                if quote == QuoteUse::NoClose {
+                    return String::new();
+                }
+                quote_pairs(style)
+                    .and_then(|pairs| pairs.get(self.quote_depth).map(|pair| pair.1.clone()))
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// Evaluates `counter()` or `counters()` for the decimal counter style.
+    fn counter_function_text(&self, values: &[ComponentValue], nested: bool) -> Option<String> {
+        let significant: Vec<&ComponentValue> = values
+            .iter()
+            .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+            .collect();
+        let Some(ComponentValue::PreservedToken(Token::Ident(name))) = significant.first() else {
+            return None;
+        };
+        if nested {
+            let Some(ComponentValue::PreservedToken(Token::Comma)) = significant.get(1) else {
+                return None;
+            };
+            let Some(ComponentValue::PreservedToken(Token::String(separator))) = significant.get(2)
+            else {
+                return None;
+            };
+            let style_index = 3;
+            if let Some(style) = significant.get(style_index)
+                && !counter_style_is_decimal(style)
+            {
+                return None;
+            }
+            let scopes = self.counters.get(name)?;
+            if scopes.is_empty() {
+                return Some("0".to_owned());
+            }
+            return Some(
+                scopes
+                    .iter()
+                    .map(|scope| scope.value.to_string())
+                    .collect::<Vec<_>>()
+                    .join(separator),
+            );
+        }
+        if let Some(style) = significant.get(2)
+            && !counter_style_is_decimal(style)
+        {
+            return None;
+        }
+        if significant.len() > 1
+            && !matches!(
+                significant.get(1),
+                Some(ComponentValue::PreservedToken(Token::Comma))
+            )
+        {
+            return None;
+        }
+        let value = self
+            .counters
+            .get(name)
+            .and_then(|scopes| scopes.last())
+            .map_or(0, |scope| scope.value);
+        Some(value.to_string())
     }
 
     /// Appends `slot` to `children` when it generates a box, and skips it otherwise.
@@ -936,6 +1193,562 @@ impl Builder<'_> {
     }
 }
 
+/// Inserts inside list markers after the whole box tree exists.
+///
+/// Spec: CSS Lists 3 §§3–4. An inside marker is the first inline-level box of
+/// the list item's principal box, so it must participate in inline layout rather
+/// than being positioned after layout like an outside marker. Ordinal assignment
+/// follows the same source-order list counting as outside markers.
+#[allow(clippy::too_many_lines)]
+fn insert_inside_markers(root: &mut OwnedElement) {
+    fn keyword<'a>(style: &'a ComputedStyle, property: &str) -> Option<&'a str> {
+        match style.get(property) {
+            Some(PropertyValue::Keyword(word)) => Some(word),
+            _ => None,
+        }
+    }
+    fn is_list(element: &OwnedElement) -> bool {
+        matches!(element.name.as_str(), "ol" | "ul" | "menu")
+    }
+    fn is_list_item(style: &ComputedStyle) -> bool {
+        matches!(
+            keyword(style, "display"),
+            Some("list-item" | "flow-root list-item")
+        )
+    }
+    fn count_items(element: &OwnedElement) -> i32 {
+        let mut count = 0_i32;
+        for child in &element.children {
+            let (OwnedNode::Element(child) | OwnedNode::Anonymous(child)) = child else {
+                continue;
+            };
+            if keyword(&child.style, "display") == Some("none") {
+                continue;
+            }
+            if is_list_item(&child.style) {
+                count = count.saturating_add(1);
+            }
+            if !is_list(child) {
+                count = count.saturating_add(count_items(child));
+            }
+        }
+        count
+    }
+    fn make_marker(element: &OwnedElement, ordinal: i32) -> Option<OwnedElement> {
+        if !is_list_item(&element.style)
+            || keyword(&element.style, "list-style-position") != Some("inside")
+        {
+            return None;
+        }
+        let text = ComputedStyle::marker_text_with_pseudo(
+            &element.style,
+            element.marker.as_deref(),
+            ordinal,
+        )?;
+        if text.is_empty() {
+            return None;
+        }
+        let base = element.marker.as_ref().unwrap_or(&element.style);
+        let mut style = (**base).clone();
+        // The marker participates as an inline box regardless of the list item's
+        // principal display. Its font, foreground, and content come from ::marker
+        // when that pseudo-style exists.
+        style.properties.insert(
+            "display".to_owned(),
+            PropertyValue::Keyword("inline".to_owned()),
+        );
+        style.box_pseudo = Some(ae_style::computed::BoxPseudo::Marker);
+        Some(OwnedElement {
+            name: "marker".to_owned(),
+            style: Arc::new(style),
+            node: element.node,
+            first_line: None,
+            marker: None,
+            ran_in: false,
+            children: vec![OwnedNode::Text(OwnedText {
+                node: element.node,
+                data: text,
+                inline: None,
+            })],
+        })
+    }
+    struct Counter {
+        next: i32,
+        step: i32,
+    }
+    fn visit(element: &mut OwnedElement, counter: &mut Counter) {
+        let display = keyword(&element.style, "display");
+        if display == Some("none") {
+            return;
+        }
+        let item_ordinal = if is_list_item(&element.style) {
+            let ordinal = if element.name == "li" {
+                element.style.list_ordinal.unwrap_or(counter.next)
+            } else {
+                counter.next
+            };
+            counter.next = ordinal.saturating_add(counter.step);
+            Some(ordinal)
+        } else {
+            None
+        };
+        let mut local;
+        let scope = if is_list(element) {
+            let reversed = element.name == "ol" && element.style.reversed_list;
+            local = Counter {
+                next: element
+                    .style
+                    .list_ordinal
+                    .unwrap_or_else(|| if reversed { count_items(element) } else { 1 }),
+                step: if reversed { -1 } else { 1 },
+            };
+            &mut local
+        } else {
+            counter
+        };
+        for child in &mut element.children {
+            match child {
+                OwnedNode::Element(child) | OwnedNode::Anonymous(child) => visit(child, scope),
+                OwnedNode::Text(_) => {}
+            }
+        }
+        if let Some(ordinal) = item_ordinal
+            && let Some(marker) = make_marker(element, ordinal)
+        {
+            element.children.insert(0, OwnedNode::Element(marker));
+        }
+    }
+    visit(root, &mut Counter { next: 1, step: 1 });
+}
+
+/// Applies the legacy `display: run-in` box-tree transformation.
+///
+/// Spec: CSS Display 3 §5. A run-in sequence moves ahead of the first
+/// inline-level content of a following block box that continues its block
+/// formatting context. The WPT run-in suite was written against the earlier
+/// CSS basic-box model referenced by CSS 2.1 §9.2.3: under that model a
+/// run-in containing an in-flow block-level descendant does not run in. The
+/// transformation is deliberately done on this owned box tree rather than in
+/// the cascade, because computed style still serializes `display: run-in`;
+/// only the generated box changes sides of the block/inline boundary.
+fn apply_run_in_layout(root: &mut OwnedElement) {
+    block_run_ins_before_run_ins_recursive(root);
+    prevent_contained_run_ins(root);
+    reparent_run_in_sequences(root);
+    finish_run_in_boxes(root);
+}
+
+fn display_of_style(style: &ComputedStyle) -> Option<&str> {
+    match style.get("display") {
+        Some(PropertyValue::Keyword(keyword)) => Some(keyword.as_str()),
+        _ => None,
+    }
+}
+
+fn is_run_in_display_value(display: &str) -> bool {
+    display == "run-in" || display.strip_prefix("run-in ").is_some()
+}
+
+fn is_run_in_display(style: &ComputedStyle) -> bool {
+    display_of_style(style).is_some_and(is_run_in_display_value)
+}
+
+fn is_out_of_flow(style: &ComputedStyle) -> bool {
+    let positioned = matches!(
+        style.get("position"),
+        Some(PropertyValue::Keyword(position)) if matches!(position.as_str(), "absolute" | "fixed")
+    );
+    let floated = matches!(
+        style.get("float"),
+        Some(PropertyValue::Keyword(float)) if matches!(float.as_str(), "left" | "right")
+    );
+    positioned || floated
+}
+
+/// Display values that are block-level in flow layout and therefore prevent
+/// the legacy run-in behavior when they occur inside a flow run-in.
+fn is_run_in_blocking_display(display: &str) -> bool {
+    matches!(
+        display,
+        "block"
+            | "list-item"
+            | "flow-root"
+            | "flow-root list-item"
+            | "table"
+            | "flex"
+            | "grid"
+            | "grid-lanes"
+            | "block ruby"
+            | "block math"
+    )
+}
+
+/// Whether a flow run-in contains an in-flow block-level descendant.
+///
+/// Absolutely positioned and floating descendants do not participate in the
+/// inline formatting context, so they do not inhibit running in. Table/ruby
+/// internal boxes are layout-internal rather than block-level flow boxes;
+/// their anonymous-table fixup happens independently.
+fn contains_run_in_blocking_box(element: &OwnedElement) -> bool {
+    fn visit_children(children: &[OwnedNode]) -> bool {
+        children.iter().any(|child| {
+            let (OwnedNode::Element(child) | OwnedNode::Anonymous(child)) = child else {
+                return false;
+            };
+            if is_out_of_flow(&child.style) {
+                return false;
+            }
+            let Some(display) = display_of_style(&child.style) else {
+                return false;
+            };
+            if is_run_in_display(&child.style) || is_run_in_blocking_display(display) {
+                return true;
+            }
+            if matches!(display, "inline" | "ruby") {
+                return visit_children(&child.children);
+            }
+            false
+        })
+    }
+    visit_children(&element.children)
+}
+
+fn set_display(style: &mut Arc<ComputedStyle>, display: &str) {
+    Arc::make_mut(style).properties.insert(
+        "display".to_owned(),
+        PropertyValue::Keyword(display.to_owned()),
+    );
+}
+
+/// Converts a legacy flow run-in containing a block into its final block box.
+/// Children are inspected before they are rewritten, so a nested run-in still
+/// inhibits its ancestor even when the nested box itself later becomes inline.
+fn prevent_contained_run_ins(element: &mut OwnedElement) {
+    if display_of_style(&element.style) == Some("run-in")
+        && !is_out_of_flow(&element.style)
+        && contains_run_in_blocking_box(element)
+    {
+        set_display(&mut element.style, "block");
+    }
+    for child in &mut element.children {
+        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+            prevent_contained_run_ins(child);
+        }
+    }
+}
+
+fn preserves_white_space(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("white-space"),
+        Some(PropertyValue::Keyword(value))
+            if matches!(value.as_str(), "pre" | "pre-wrap" | "break-spaces")
+    )
+}
+
+/// Collapsible separator white space is not a box and does not inhibit a
+/// run-in. Preserved white space is inline-level content and does.
+fn is_white_space_only(node: &OwnedNode, parent_style: &ComputedStyle) -> bool {
+    match node {
+        OwnedNode::Text(text) => {
+            ae_layout::is_document_white_space(&text.data)
+                && !preserves_white_space(
+                    text.inline
+                        .as_ref()
+                        .map_or(parent_style, |(_, style)| style.as_ref()),
+                )
+        }
+        OwnedNode::Element(_) | OwnedNode::Anonymous(_) => false,
+    }
+}
+
+fn is_intervening_out_of_flow(node: &OwnedNode) -> bool {
+    match node {
+        OwnedNode::Element(element) | OwnedNode::Anonymous(element) => {
+            is_out_of_flow(&element.style)
+        }
+        OwnedNode::Text(_) => false,
+    }
+}
+
+/// Whether `style` continues its parent block formatting context instead of
+/// establishing a new one. This projection implements the properties that can
+/// appear in the run-in tests; unsupported values remain explicit elsewhere
+/// in layout rather than being silently approximated here.
+fn continues_block_formatting_context(style: &ComputedStyle) -> bool {
+    let multicol = style.get("column-count").is_some_and(
+        |value| !matches!(value, PropertyValue::Keyword(keyword) if keyword == "auto"),
+    ) || style.get("column-width").is_some_and(
+        |value| !matches!(value, PropertyValue::Keyword(keyword) if keyword == "auto"),
+    );
+    if multicol {
+        return false;
+    }
+    let contained = match style.get("contain") {
+        Some(PropertyValue::Keyword(value)) => value
+            .split_whitespace()
+            .any(|part| matches!(part, "strict" | "content" | "size" | "layout" | "paint")),
+        Some(_) => true,
+        None => false,
+    };
+    !contained
+}
+
+/// A target block must be an in-flow block box that does not establish a new
+/// block formatting context (CSS Display 3 §5).
+fn is_run_in_target(node: &OwnedNode) -> bool {
+    let (OwnedNode::Element(element) | OwnedNode::Anonymous(element)) = node else {
+        return false;
+    };
+    if is_out_of_flow(&element.style) {
+        return false;
+    }
+    matches!(
+        display_of_style(&element.style),
+        Some("block" | "list-item")
+    ) && continues_block_formatting_context(&element.style)
+}
+
+fn is_run_in_box(node: &OwnedNode) -> bool {
+    match node {
+        OwnedNode::Element(element) | OwnedNode::Anonymous(element) => {
+            is_run_in_display(&element.style) && !is_out_of_flow(&element.style)
+        }
+        OwnedNode::Text(_) => false,
+    }
+}
+
+/// Finds the movable boxes of the sequence beginning at `start`, and the
+/// following target candidate. White-space-only text is ignored as a separator
+/// but is not moved: in the source block formatting context it collapses away
+/// between block-level siblings, and moving it would incorrectly add a space
+/// between the run-in and the target's first text. Trailing out-of-flow boxes
+/// are likewise ignored as separators but left behind in the source position.
+fn run_in_sequence_and_target(
+    children: &[OwnedNode],
+    start: usize,
+    parent_style: &ComputedStyle,
+) -> Option<(Vec<usize>, usize)> {
+    if !is_run_in_box(&children[start]) {
+        return None;
+    }
+    let indices = vec![start];
+    let mut cursor = start + 1;
+    while cursor < children.len() {
+        let node = &children[cursor];
+        if is_white_space_only(node, parent_style) {
+            cursor += 1;
+            continue;
+        }
+        if is_intervening_out_of_flow(node) {
+            // A trailing out-of-flow box is ignored when finding the target,
+            // but stays in its original formatting position. The legacy WPT
+            // behavior only reparents the run-in box itself; had this float or
+            // abspos box moved too, it would incorrectly shrink or otherwise
+            // affect the target's first line.
+            cursor += 1;
+            continue;
+        }
+        // The legacy WPT model processes each run-in greedily: a following
+        // run-in is itself the first in-flow blocker, never part of this
+        // sequence. It is considered separately on a later pass.
+        if is_run_in_box(node) {
+            break;
+        }
+        break;
+    }
+    (cursor < children.len() && is_run_in_target(&children[cursor])).then_some((indices, cursor))
+}
+
+fn clear_keyword(style: &ComputedStyle) -> &str {
+    match style.get("clear") {
+        Some(PropertyValue::Keyword(keyword)) => keyword.as_str(),
+        _ => "none",
+    }
+}
+
+fn merged_clear(first: &str, second: &str) -> String {
+    if first == "none" {
+        return second.to_owned();
+    }
+    if second == "none" || first == second || second == "both" {
+        return if second == "both" { second } else { first }.to_owned();
+    }
+    if first == "both" {
+        return first.to_owned();
+    }
+    "both".to_owned()
+}
+
+/// Legacy run-in clearance moves to the block the run-in joins. This is why a
+/// clearing run-in can push the whole following block below a preceding float.
+fn propagate_run_in_clear(target: &mut OwnedElement, run_in: &OwnedElement) {
+    let incoming = clear_keyword(&run_in.style);
+    if incoming == "none" {
+        return;
+    }
+    let merged = merged_clear(clear_keyword(&target.style), incoming);
+    Arc::make_mut(&mut target.style)
+        .properties
+        .insert("clear".to_owned(), PropertyValue::Keyword(merged));
+}
+
+fn marker_insertion_index(target: &OwnedElement) -> usize {
+    target
+        .children
+        .iter()
+        .take_while(|child| {
+            matches!(child, OwnedNode::Element(element) | OwnedNode::Anonymous(element) if element.name == "marker")
+        })
+        .count()
+}
+
+/// Whether the target's first generated content box is itself a run-in.
+///
+/// The legacy WPT model keeps the incoming run-in inside the target but as a
+/// block in this collision case: it is inside the target's border, while the
+/// target's own run-in content starts on the next line.
+fn target_begins_with_run_in(target: &OwnedElement) -> bool {
+    target.children.iter().find_map(|child| {
+        if is_white_space_only(child, &target.style) {
+            return None;
+        }
+        Some(is_run_in_box(child))
+    }) == Some(true)
+}
+
+/// Moves the first reparentable sequence in `children`. Repetition reaches a
+/// fixed point without recursively borrowing the child vector being edited.
+fn move_one_run_in_sequence(children: &mut Vec<OwnedNode>, parent_style: &ComputedStyle) -> bool {
+    for start in 0..children.len() {
+        let Some((indices, target_index)) =
+            run_in_sequence_and_target(children, start, parent_style)
+        else {
+            continue;
+        };
+        let mut moved = Vec::with_capacity(indices.len());
+        for &index in indices.iter().rev() {
+            moved.push(children.remove(index));
+        }
+        moved.reverse();
+        let shifted_target = target_index - indices.len();
+        let (OwnedNode::Element(target) | OwnedNode::Anonymous(target)) =
+            &mut children[shifted_target]
+        else {
+            return false;
+        };
+        let insertion = marker_insertion_index(target);
+        let collision = target_begins_with_run_in(target);
+        for (offset, mut node) in moved.into_iter().enumerate() {
+            if let OwnedNode::Element(run_in) | OwnedNode::Anonymous(run_in) = &mut node
+                && is_run_in_display(&run_in.style)
+            {
+                propagate_run_in_clear(target, run_in);
+                run_in.ran_in = true;
+                if collision && offset == 0 {
+                    set_display(&mut run_in.style, "block");
+                }
+            }
+            target.children.insert(insertion + offset, node);
+        }
+        return true;
+    }
+    false
+}
+
+/// A run-in followed by another run-in never catches up after that following
+/// box moves. Its inhibition is part of the original sibling order, so mark it
+/// before any reparenting pass mutates that order.
+fn block_run_ins_before_run_ins(children: &mut [OwnedNode], parent_style: &ComputedStyle) {
+    for start in 0..children.len() {
+        if !is_run_in_box(&children[start]) {
+            continue;
+        }
+        let mut cursor = start + 1;
+        while cursor < children.len() {
+            let node = &children[cursor];
+            if is_white_space_only(node, parent_style) || is_intervening_out_of_flow(node) {
+                cursor += 1;
+                continue;
+            }
+            break;
+        }
+        if cursor < children.len() && is_run_in_box(&children[cursor]) {
+            let (OwnedNode::Element(run_in) | OwnedNode::Anonymous(run_in)) = &mut children[start]
+            else {
+                continue;
+            };
+            set_display(&mut run_in.style, "block");
+        }
+    }
+}
+
+fn block_run_ins_before_run_ins_recursive(element: &mut OwnedElement) {
+    block_run_ins_before_run_ins(&mut element.children, &element.style);
+    for child in &mut element.children {
+        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+            block_run_ins_before_run_ins_recursive(child);
+        }
+    }
+}
+
+fn reparent_run_in_sequences(element: &mut OwnedElement) {
+    while move_one_run_in_sequence(&mut element.children, &element.style) {}
+    for child in &mut element.children {
+        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+            reparent_run_in_sequences(child);
+        }
+    }
+}
+
+/// Converts the surviving run-in display values into their used equivalents.
+/// Reparented flow run-ins are inline; flow run-ins that stay in place use the
+/// legacy block behavior asserted by the WPT run-in suite. Floating and
+/// absolutely positioned boxes are blockified by CSS Display 3 §2.7 before
+/// run-in layout, so they use the block-side equivalent.
+fn finish_run_in_boxes(element: &mut OwnedElement) {
+    for child in &mut element.children {
+        if let OwnedNode::Element(child) | OwnedNode::Anonymous(child) = child {
+            finish_run_in_boxes(child);
+        }
+    }
+    let Some(display) = display_of_style(&element.style).map(str::to_owned) else {
+        return;
+    };
+    if !is_run_in_display(&element.style) {
+        return;
+    }
+    let ran_in = element.ran_in;
+    let replacement = if is_out_of_flow(&element.style) {
+        match display.as_str() {
+            "run-in" | "run-in list-item" | "run-in flow-root" | "run-in flow-root list-item" => {
+                Some("block")
+            }
+            "run-in table" => Some("table"),
+            "run-in flex" => Some("flex"),
+            "run-in grid" => Some("grid"),
+            "run-in grid-lanes" => Some("grid-lanes"),
+            "run-in ruby" => Some("block ruby"),
+            "run-in math" => Some("block math"),
+            _ => None,
+        }
+    } else {
+        match display.as_str() {
+            "run-in" | "run-in list-item" => Some(if ran_in { "inline" } else { "block" }),
+            "run-in flow-root" | "run-in flow-root list-item" => Some("inline-block"),
+            "run-in table" => Some("inline-table"),
+            "run-in flex" => Some("inline-flex"),
+            "run-in grid" => Some("inline-grid"),
+            "run-in grid-lanes" => Some("inline grid-lanes"),
+            "run-in ruby" => Some("ruby"),
+            "run-in math" => Some("inline math"),
+            _ => None,
+        }
+    };
+    if let Some(replacement) = replacement {
+        set_display(&mut element.style, replacement);
+    }
+}
+
 /// Wraps contiguous text runs inside flex and grid containers in anonymous
 /// block boxes. Spec: CSS Flexbox §4 and CSS Grid §6. Runs made solely
 /// of document whitespace do not generate items, even across boxless parents.
@@ -999,6 +1812,9 @@ fn append_text_item(
         name: String::new(),
         style: anonymous_style(&container.style, "block"),
         node: container.node,
+        first_line: None,
+        marker: None,
+        ran_in: false,
         children: std::mem::take(run),
     }));
 }
@@ -1086,6 +1902,9 @@ fn apply_first_letter(
                         name: "first-letter".to_owned(),
                         style: Arc::new(fl_style),
                         node: originating,
+                        first_line: None,
+                        marker: None,
+                        ran_in: false,
                         children: vec![OwnedNode::Text(OwnedText {
                             node: node_slot,
                             data: letter.to_owned(),
@@ -1216,6 +2035,9 @@ fn atomic_replaced(
         name: name.to_owned(),
         style: Arc::new(owned),
         node: slot,
+        first_line: None,
+        marker: None,
+        ran_in: false,
         children: Vec::new(),
     }
 }
@@ -1241,17 +2063,25 @@ fn canvas_bitmap_px(
 /// element or widget have the used value inline. Represent that atomic
 /// inline as an inline-block in layout, without changing computed style.
 fn adjust_atomic_display(style: &mut ComputedStyle) {
-    let atomic = match style.get("display") {
-        None => true,
-        Some(PropertyValue::Keyword(display)) => {
-            display == "inline" || display.starts_with("table-") || display.starts_with("ruby-")
-        }
-        _ => false,
+    let display = match style.get("display") {
+        Some(PropertyValue::Keyword(display)) => Some(display.as_str()),
+        _ => None,
     };
-    if atomic {
+    let replacement = match display {
+        // A replaced box has no flow children for run-in layout. The internal
+        // `flow-root` inner marker survives the run-in scan and finishes as
+        // `inline-block`, which is the atomic inline box CSS Display requires.
+        Some(value) if is_run_in_display_value(value) => Some("run-in flow-root"),
+        None | Some("inline") => Some("inline-block"),
+        Some(value) if value.starts_with("table-") || value.starts_with("ruby-") => {
+            Some("inline-block")
+        }
+        Some(_) => None,
+    };
+    if let Some(replacement) = replacement {
         style.properties.insert(
             "display".to_owned(),
-            PropertyValue::Keyword("inline-block".to_owned()),
+            PropertyValue::Keyword(replacement.to_owned()),
         );
     }
 }
@@ -1321,6 +2151,108 @@ fn reject_unsupported_element(name: &str) -> Result<(), LayoutTreeError> {
         return Err(unsupported("element", name));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CounterOperation {
+    Reset,
+    Set,
+    Increment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteUse {
+    Open,
+    Close,
+    NoOpen,
+    NoClose,
+}
+
+/// Parses a counter property into `(name, integer)` actions.
+///
+/// The grammar is one or more custom-ident/integer pairs, or `none`.
+/// Omitted integers use `default` (zero for reset/set, one for increment).
+fn counter_actions(style: &ComputedStyle, property: &str, default: i64) -> Vec<(String, i64)> {
+    let Some(value) = style.get(property) else {
+        return Vec::new();
+    };
+    if matches!(value, PropertyValue::Keyword(keyword) if keyword == "none") {
+        return Vec::new();
+    }
+    // Computed-value canonicalization folds a one-ident declaration into a
+    // keyword. That is still one counter name with the property's default
+    // integer; multi-component declarations remain token streams.
+    if let PropertyValue::Keyword(name) = value {
+        return vec![(name.clone(), default)];
+    }
+    let Some(PropertyValue::Tokens(tokens)) = Some(value) else {
+        return Vec::new();
+    };
+    let significant: Vec<&ComponentValue> = tokens
+        .iter()
+        .filter(|token| !matches!(token, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    let mut actions = Vec::new();
+    let mut index = 0;
+    while index < significant.len() {
+        let Some(ComponentValue::PreservedToken(Token::Ident(name))) = significant.get(index)
+        else {
+            break;
+        };
+        index += 1;
+        let mut amount = default;
+        if let Some(ComponentValue::PreservedToken(Token::Number {
+            int_value: Some(integer),
+            ..
+        })) = significant.get(index)
+        {
+            amount = *integer;
+            index += 1;
+        }
+        actions.push((name.clone(), amount));
+    }
+    actions
+}
+
+/// Whether an optional counter-style argument is the initial `decimal`.
+fn counter_style_is_decimal(value: &ComponentValue) -> bool {
+    matches!(
+        value,
+        ComponentValue::PreservedToken(Token::Ident(style)) if style == "decimal"
+    )
+}
+
+/// Parses the inherited `quotes` pairs.
+///
+/// The initial value is UA-dependent `auto`; this engine uses the CSS
+/// specification's customary curly double/single nesting pairs. `none` has no
+/// strings, while the depth-changing quote keywords still update depth.
+fn quote_pairs(style: &ComputedStyle) -> Option<Vec<(String, String)>> {
+    match style.get("quotes") {
+        None => Some(vec![
+            ("\u{201C}".to_owned(), "\u{201D}".to_owned()),
+            ("\u{2018}".to_owned(), "\u{2019}".to_owned()),
+        ]),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Some(Vec::new()),
+        Some(PropertyValue::Tokens(tokens)) => {
+            let strings: Vec<&str> = tokens
+                .iter()
+                .filter_map(|token| match token {
+                    ComponentValue::PreservedToken(Token::String(value)) => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect();
+            Some(
+                strings
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| (pair[0].to_owned(), pair[1].to_owned()))
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// The serialized `content` value that replaces an element's contents, if any.

@@ -11,9 +11,9 @@
 //! ancestors, or black when none is set. Stylesheet `color` rules are not read.
 
 use ae_css::color::{Rgba, parse_color};
+use ae_css::parse_animation_timing_function;
 use ae_css::parser::parse_component_values_str;
 use ae_css::parser::{parse_declaration_list, serialize_component_values};
-use ae_css::{EasingFunction, parse_animation_timing_function};
 use ae_gc::{Gc, GcError, GcScope};
 
 use super::exec_run::fail_gc;
@@ -31,6 +31,7 @@ const TIME_SET: u32 = 2;
 const CANCELLED: u32 = 4;
 const LIST_IMAGE: u32 = 8;
 const FORWARDS: u32 = 16;
+const DISPLAY: u32 = 256;
 const BACKWARDS: u32 = 32;
 const ANIMATION_PROTO: &str = "waAnimationProto";
 const COMPUTED_PROTO: &str = "waComputedProto";
@@ -173,6 +174,34 @@ impl Effect {
         eased_progress(&self.easing, raw).unwrap_or(raw)
     }
 
+    /// Whether this explicit seek is inside the effect's fill window.
+    fn applies(&self) -> bool {
+        self.flags & (CANCELLED | TIME_SET) == TIME_SET
+            && (self.current_time >= 0.0 || self.flags & BACKWARDS != 0)
+            && (self.current_time < self.duration || self.flags & FORWARDS != 0)
+    }
+
+    fn seeked_progress(&self) -> f64 {
+        if self.duration == 0.0 && self.current_time >= 0.0 {
+            eased_progress(&self.easing, 1.0).unwrap_or(1.0)
+        } else {
+            self.progress()
+        }
+    }
+
+    /// Spec: CSS Display 3 §2.7. Display interpolates discretely, except that
+    /// a `none` endpoint yields the non-`none` value throughout the interior.
+    fn display_value(self) -> Option<String> {
+        if !self.applies() {
+            return None;
+        }
+        Some(ae_css::interpolate_display(
+            &self.from,
+            &self.to,
+            self.seeked_progress(),
+        ))
+    }
+
     /// Spec: CSS Lists 3 §3.3. Marker images switch discretely at 50%.
     fn marker_value(self) -> Option<String> {
         if self.flags & (CANCELLED | TIME_SET) != TIME_SET
@@ -193,22 +222,10 @@ impl Effect {
 /// Spec: CSS Easing 2 §2.1.2. At a jump, use the last coincident point.
 fn eased_progress(easing: &str, input: f64) -> Option<f64> {
     let parsed = parse_animation_timing_function(&parse_component_values_str(easing)).ok()?;
-    let stops = match parsed.as_slice() {
-        [EasingFunction::Linear] => return Some(input),
-        [EasingFunction::LinearStops(stops)] => stops.canonicalized(),
-        _ => return None,
-    };
-    if let [only] = stops.as_slice() {
-        return Some(only.output);
+    match parsed.as_slice() {
+        [easing] => Some(easing.evaluate(input)),
+        _ => None,
     }
-    let index = stops.partition_point(|p| p.input <= input);
-    let right = index.clamp(1, stops.len().checked_sub(1)?);
-    let (a, b) = (stops[right - 1], stops[right]);
-    let width = b.input - a.input;
-    if width == 0.0 {
-        return Some(if index == 0 { a.output } else { b.output });
-    }
-    Some(a.output + (input - a.input) / width * (b.output - a.output))
 }
 
 impl<'gc> Interp<'gc> {
@@ -301,7 +318,7 @@ impl<'gc> Interp<'gc> {
             Val::from_cell(animation),
             true,
         )?;
-        self.sync_marker_sample(Val::from_cell(animation))?;
+        self.sync_samples(Val::from_cell(animation))?;
         Ok(Val::from_cell(animation))
     }
 
@@ -316,6 +333,7 @@ impl<'gc> Interp<'gc> {
         for (name, property) in [
             ("listStyleImage", LIST_IMAGE),
             ("list-style-image", LIST_IMAGE),
+            ("display", DISPLAY),
             ("backgroundColor", 0),
             ("background-color", 0),
         ] {
@@ -347,6 +365,20 @@ impl<'gc> Interp<'gc> {
                 })
             {
                 return Err(self.type_error("invalid list-style-image endpoint"));
+            }
+            if property == DISPLAY {
+                let mut canonical = Vec::new();
+                for value in [&from, &to] {
+                    let Some(display) =
+                        ae_css::canonical_display_value(&parse_component_values_str(value))
+                    else {
+                        return Err(self.type_error("invalid display endpoint"));
+                    };
+                    canonical.push(display);
+                }
+                let to = canonical.pop().unwrap_or_default();
+                let from = canonical.pop().unwrap_or_default();
+                return Ok((from, to, property));
             }
             return Ok((from, to, property));
         }
@@ -399,6 +431,31 @@ impl<'gc> Interp<'gc> {
         self.dom_host_call(|dom| dom.set_animated_list_image(element, sample))
     }
 
+    /// The latest seeked display animation owns the element's sampled display.
+    fn sync_display_sample(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let cell = self.animation_cell(this)?;
+        let view = self.scope.get(cell).map_err(fail_gc)?;
+        if view.primitive_id & DISPLAY == 0 {
+            return Ok(());
+        }
+        let element = view
+            .text
+            .parse::<u64>()
+            .map_err(|_| host("invalid animation target"))?;
+        let cache = self.dom_cache()?;
+        let current = self.get_str(cache, &animation_key(element, DISPLAY))?;
+        if !self.strict_eq(current, this)? {
+            return Ok(());
+        }
+        let sample = self.read_effect(this)?.and_then(Effect::display_value);
+        self.dom_host_call(|dom| dom.set_animated_display(element, sample))
+    }
+
+    fn sync_samples(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        self.sync_marker_sample(this)?;
+        self.sync_display_sample(this)
+    }
+
     fn animation_duration(&mut self, options: Val<'gc>) -> Result<f64, Fail<'gc>> {
         if self.is_nullish(options) {
             return Ok(0.0);
@@ -421,7 +478,7 @@ impl<'gc> Interp<'gc> {
                 object.primitive_id |= PAUSED;
             })
             .map_err(fail_gc)?;
-        self.sync_marker_sample(this)?;
+        self.sync_samples(this)?;
         Ok(Val::undef())
     }
 
@@ -432,7 +489,7 @@ impl<'gc> Interp<'gc> {
                 object.primitive_id |= CANCELLED;
             })
             .map_err(fail_gc)?;
-        self.sync_marker_sample(this)?;
+        self.sync_samples(this)?;
         Ok(Val::undef())
     }
 
@@ -475,7 +532,7 @@ impl<'gc> Interp<'gc> {
                 object.primitive_id |= TIME_SET;
             })
             .map_err(fail_gc)?;
-        self.sync_marker_sample(this)?;
+        self.sync_samples(this)?;
         Ok(Val::undef())
     }
 

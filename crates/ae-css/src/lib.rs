@@ -12,6 +12,7 @@ pub mod color_mix;
 pub mod conditional;
 pub mod contain;
 pub mod counter_style;
+pub mod display;
 pub mod font_face;
 pub mod media;
 pub mod parser;
@@ -22,6 +23,7 @@ pub mod starting_style;
 pub mod stylesheet;
 pub mod timeline;
 pub mod tokenizer;
+pub mod transition;
 pub mod values;
 pub mod view_transition;
 
@@ -71,6 +73,8 @@ pub use contain::{
     parse_contain, parse_contain_intrinsic_size, parse_content_visibility,
     parse_intrinsic_size_axis,
 };
+
+pub use display::{canonical_display_value, interpolate_display, is_valid_display_value};
 
 pub use counter_style::{
     AdditiveTuple, CounterRange, CounterRangeValue, CounterStyleDescriptor,

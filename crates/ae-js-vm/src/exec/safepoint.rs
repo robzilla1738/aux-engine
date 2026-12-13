@@ -21,13 +21,13 @@ use crate::value;
 /// for the enclosing `with_native_roots` call. Only immediate values can
 /// be reused directly across a callback.
 #[derive(Clone, Copy)]
-pub(super) enum NativeRoot<'gc> {
+pub(crate) enum NativeRoot<'gc> {
     Immediate(Val<'gc>),
     Pinned(usize),
 }
 
 impl<'gc> NativeRoot<'gc> {
-    pub(super) fn get(self, vm: &Interp<'gc>) -> Val<'gc> {
+    pub(crate) fn get(self, vm: &Interp<'gc>) -> Val<'gc> {
         match self {
             Self::Immediate(value) => value,
             Self::Pinned(index) => Val::from_cell(vm.resume_pins[index]),
@@ -35,10 +35,38 @@ impl<'gc> NativeRoot<'gc> {
     }
 }
 
+/// One mutable native local. Object values are exchanged through a pinned cell
+/// slot so updating the local does not leak one resume pin per loop iteration;
+/// immediate values are stored directly because collection never moves them.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeSlot<'gc> {
+    index: usize,
+    immediate: Option<Val<'gc>>,
+}
+
+impl<'gc> NativeSlot<'gc> {
+    pub(crate) fn get(self, vm: &Interp<'gc>) -> Val<'gc> {
+        self.immediate
+            .unwrap_or_else(|| Val::from_cell(vm.resume_pins[self.index]))
+    }
+
+    pub(crate) fn set(&mut self, vm: &mut Interp<'gc>, value: Val<'gc>) {
+        if let Some(cell) = value.cell() {
+            vm.resume_pins[self.index] = cell;
+            self.immediate = None;
+        } else {
+            // Keep the pin itself valid while the slot names an immediate. The
+            // global is already a root, so this placeholder retains nothing.
+            vm.resume_pins[self.index] = vm.global;
+            self.immediate = Some(value);
+        }
+    }
+}
+
 impl<'gc> Interp<'gc> {
     /// Spec: Aux Engine SPEC §9. Native calls can nest through accessors,
     /// proxies and callbacks. Release only this scope's roots on either exit.
-    pub(super) fn with_native_roots<T>(
+    pub(crate) fn with_native_roots<T>(
         &mut self,
         body: impl FnOnce(&mut Self) -> Result<T, Fail<'gc>>,
     ) -> Result<T, Fail<'gc>> {
@@ -48,7 +76,7 @@ impl<'gc> Interp<'gc> {
         outcome
     }
 
-    pub(super) fn root_native(&mut self, value: Val<'gc>) -> NativeRoot<'gc> {
+    pub(crate) fn root_native(&mut self, value: Val<'gc>) -> NativeRoot<'gc> {
         if let Some(cell) = value.cell() {
             let index = self.resume_pins.len();
             self.resume_pins.push(cell);
@@ -56,6 +84,18 @@ impl<'gc> Interp<'gc> {
         } else {
             NativeRoot::Immediate(value)
         }
+    }
+
+    /// Creates one mutable native local inside the enclosing root scope.
+    pub(crate) fn native_slot(&mut self, initial: Val<'gc>) -> NativeSlot<'gc> {
+        let index = self.resume_pins.len();
+        self.resume_pins.push(self.global);
+        let mut slot = NativeSlot {
+            index,
+            immediate: None,
+        };
+        slot.set(self, initial);
+        slot
     }
 
     /// Polls the nursery trigger on bytecode backedges and in native loops

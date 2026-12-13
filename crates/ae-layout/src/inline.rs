@@ -22,10 +22,10 @@
 use ae_base::NodeSlot;
 use ae_css::LengthPercentage;
 use ae_style::ComputedStyle;
-use ae_style::computed::PropertyValue;
+use ae_style::computed::{PropertyValue, is_inherited_property};
 use ae_text::{
     BaseDirection, BidiParams, Cluster, FontQuery, FontSet, resolved_levels,
-    shape_text_with_settings,
+    shape_text_with_settings, transform_case,
 };
 
 use crate::block::{BlockContext, collect_inline_items, layout_block};
@@ -104,6 +104,12 @@ pub(crate) enum InlineBody<'a> {
     },
     /// A relative inline with no in-flow content. It still generates a box.
     Marker,
+    /// Zero-width logical position an inline-level out-of-flow box would have
+    /// occupied. It never paints and never contributes inline size.
+    StaticMark {
+        /// Element path used to match the position when the absolute box is placed.
+        path: Vec<usize>,
+    },
     /// A `br` element. Zero width. Ends the line it sits on.
     Break {
         element: &'a ElementNode<'a>,
@@ -125,6 +131,12 @@ pub(crate) struct LineContext<'a> {
     pub content_width: f64,
     pub content_x: f64,
     pub content_y: f64,
+    /// Computed `::first-line` style of the block container, when one applies.
+    pub first_line: Option<&'a ComputedStyle>,
+    /// Style object of the block container that owns `first_line`. Direct
+    /// character data must use the pseudo style as-is; only descendants merge
+    /// their own declarations over it.
+    pub first_line_origin: Option<&'a ComputedStyle>,
 }
 
 pub(crate) struct LineLayout {
@@ -134,6 +146,8 @@ pub(crate) struct LineLayout {
     pub break_token: Option<BreakToken>,
     /// Padding edges of relative inlines that generated one box.
     pub inline_bounds: Vec<(Vec<usize>, PhysicalRect)>,
+    /// Inline-start positions of inline-level out-of-flow boxes in this IFC.
+    pub static_marks: Vec<(Vec<usize>, f64)>,
 }
 
 struct ShapedRun {
@@ -223,6 +237,19 @@ impl VerticalAlign {
     }
 }
 
+/// Metrics and shaped text the same run has when `::first-line` applies.
+///
+/// The first formatted line is known only after fitting, so shaping keeps a
+/// parallel form rather than destructively restyling the run. Cluster indexes
+/// may differ between the two shapes; the first line's end is converted back
+/// through byte offsets before later lines are fitted.
+struct FirstLineRun {
+    shaped: ShapedRun,
+    font_size: f64,
+    line_height: Option<f64>,
+    align: VerticalAlign,
+}
+
 struct Run {
     is_float: bool,
     is_marker: bool,
@@ -234,6 +261,7 @@ struct Run {
     box_pseudo: Option<ae_style::computed::BoxPseudo>,
     text_box: ae_style::computed::TextBoxOrigin,
     shaped: Option<ShapedRun>,
+    first_line: Option<FirstLineRun>,
     atomic: Option<AtomicBox>,
     lead: f64,
     tail: f64,
@@ -247,6 +275,9 @@ struct Run {
     font_size: f64,
     /// Used `line-height` of the box; `None` is `normal`.
     line_height: Option<f64>,
+    /// Element path when this run is only the logical position of an
+    /// inline-level out-of-flow box.
+    static_mark: Option<Vec<usize>>,
     /// UAX #9 level for a non-text unit (atomic box or marker).
     level: u8,
 }
@@ -262,6 +293,7 @@ impl Run {
             box_pseudo: None,
             text_box: ae_style::computed::TextBoxOrigin::Principal,
             shaped: None,
+            first_line: None,
             atomic: None,
             lead: 0.0,
             tail: 0.0,
@@ -271,6 +303,7 @@ impl Run {
             align: VerticalAlign::Baseline,
             font_size: 0.0,
             line_height: None,
+            static_mark: None,
             level: 0,
         }
     }
@@ -282,6 +315,7 @@ struct Cursor {
     cluster: usize,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn layout_lines(
     items: &[InlineItem<'_>],
     ctx: &LineContext<'_>,
@@ -297,6 +331,8 @@ pub(crate) fn layout_lines(
     let mut lines = Vec::new();
     let mut floats = Vec::new();
     let mut spans = Vec::new();
+    let mut static_marks = Vec::new();
+    let mut placed_floats = std::collections::BTreeSet::new();
     let mut first_line = resume.is_none();
     loop {
         if cursor.item >= runs.len() {
@@ -304,8 +340,10 @@ pub(crate) fn layout_lines(
         }
         if runs[cursor.item].is_float {
             let index = runs[cursor.item].element.unwrap_or(cursor.item);
-            let fragment = place_item_float(items, index, ctx, exclusions, local_y)?;
-            floats.push(fragment);
+            if placed_floats.insert(cursor.item) {
+                let fragment = place_item_float(items, index, ctx, exclusions, local_y)?;
+                floats.push(fragment);
+            }
             cursor.item += 1;
             cursor.cluster = 0;
             continue;
@@ -336,7 +374,30 @@ pub(crate) fn layout_lines(
             0.0
         };
         let available = (band.width - indent).max(0.0);
-        let fitted = fit_line(&runs, cursor, available, &strut);
+        let use_first_line = first_line && ctx.first_line.is_some();
+        let mut band = band;
+        let mut fitted = fit_line(&runs, cursor, available, &strut, use_first_line);
+        // A float is out of flow, but the point where its marker occurs does
+        // not split the inline formatting context. Fit once, place floats the
+        // line reaches, then refit against their exclusions. Iterating also
+        // reaches floats that become visible to the narrower or wider retry.
+        for _ in 0..runs.len() {
+            let pending: Vec<usize> = (cursor.item..fitted.end.item)
+                .filter(|index| runs[*index].is_float && !placed_floats.contains(index))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for item in pending {
+                placed_floats.insert(item);
+                let index = runs[item].element.unwrap_or(item);
+                let fragment = place_item_float(items, index, ctx, exclusions, local_y)?;
+                floats.push(fragment);
+            }
+            band = line_band(ctx, exclusions, local_y, probe);
+            let available = (band.width - indent).max(0.0);
+            fitted = fit_line(&runs, cursor, available, &strut, use_first_line);
+        }
         if let Some(limit) = ctx.constraint.fragmentainer_block_size
             && !lines.is_empty()
             && local_y + fitted.height.max(strut_height) > limit + EPS
@@ -347,6 +408,7 @@ pub(crate) fn layout_lines(
                 end_y: local_y,
                 break_token: Some(token_at(&runs, cursor)),
                 inline_bounds: single_line_bounds(spans),
+                static_marks,
             });
         }
         let height = fitted.height.max(strut_height);
@@ -358,12 +420,18 @@ pub(crate) fn layout_lines(
             height,
             ascent,
             ctx,
+            first_line: use_first_line,
         };
-        let (fragment, line_spans) = build_line(&runs, cursor, &fitted, &frame);
+        let (fragment, line_spans, line_static_marks) = build_line(&runs, cursor, &fitted, &frame);
         spans.extend(line_spans);
+        static_marks.extend(line_static_marks);
         lines.push(fragment);
         local_y += height;
-        cursor = fitted.end;
+        cursor = if use_first_line {
+            normal_cursor_after_first_line(&runs, fitted.end)
+        } else {
+            fitted.end
+        };
         first_line = false;
         if fitted.stuck {
             break;
@@ -375,6 +443,7 @@ pub(crate) fn layout_lines(
         end_y: local_y,
         break_token: None,
         inline_bounds: single_line_bounds(spans),
+        static_marks,
     })
 }
 
@@ -434,6 +503,7 @@ impl CollapseState {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Run>, LayoutError> {
     let mut runs = Vec::new();
     let mut collapse_state = CollapseState::new();
@@ -443,6 +513,11 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
             InlineBody::Float(_) => {
                 let mut run = Run::new(true, false, Some(index));
                 run.edges = Vec::new();
+                runs.push(run);
+            }
+            InlineBody::StaticMark { path } => {
+                let mut run = Run::new(false, false, Some(index));
+                run.static_mark = Some(path.clone());
                 runs.push(run);
             }
             InlineBody::Marker => {
@@ -493,12 +568,34 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
             } => {
                 let used = resolve(style, inherited)?;
                 let align = inline_align(style, &used)?;
+                let first_line = ctx
+                    .first_line
+                    .map(|first_line| {
+                        let merged;
+                        let pseudo_style = if ctx
+                            .first_line_origin
+                            .is_some_and(|origin| std::ptr::eq(origin, *style))
+                        {
+                            first_line
+                        } else {
+                            merged = merged_first_line_style(style, first_line);
+                            &merged
+                        };
+                        let used = resolve(pseudo_style, inherited)?;
+                        let align = inline_align(pseudo_style, &used)?;
+                        Ok::<_, LayoutError>((used, align))
+                    })
+                    .transpose()?;
                 push_shaped_text(
                     &mut runs,
                     ctx.fonts,
                     &ShapedText {
                         text,
                         used: &used,
+                        first_line: first_line.as_ref().map(|(used, align)| FirstLineText {
+                            used,
+                            align: *align,
+                        }),
                         box_pseudo: style.box_pseudo,
                         text_box: style.text_box,
                         node: *node,
@@ -517,6 +614,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                     &ShapedText {
                         text,
                         used,
+                        first_line: None,
                         box_pseudo: None,
                         text_box: ae_style::computed::TextBoxOrigin::Principal,
                         node: *node,
@@ -533,16 +631,38 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
     Ok(runs)
 }
 
+struct FirstLineText<'a> {
+    used: &'a UsedStyle,
+    align: VerticalAlign,
+}
+
 struct ShapedText<'a> {
     box_pseudo: Option<ae_style::computed::BoxPseudo>,
     text_box: ae_style::computed::TextBoxOrigin,
     text: &'a str,
     used: &'a UsedStyle,
+    first_line: Option<FirstLineText<'a>>,
     node: Option<NodeSlot>,
     align: VerticalAlign,
     lead: f64,
     tail: f64,
     edges: &'a [RelEdge],
+}
+
+/// Composes an inline element's style over the block container's `::first-line`
+/// style. Inherited properties win only when the inline element actually declared
+/// them; non-inherited properties always belong to the inline box itself.
+///
+/// Spec: CSS Pseudo-Elements 4 §2.1 — `::first-line` behaves like a pseudo-element
+/// wrapped around the first formatted line's inline content.
+fn merged_first_line_style(style: &ComputedStyle, first_line: &ComputedStyle) -> ComputedStyle {
+    let mut merged = first_line.clone();
+    for (name, value) in &style.properties {
+        if style.specified.contains(name) || !is_inherited_property(name) {
+            merged.properties.insert(name.clone(), value.clone());
+        }
+    }
+    merged
 }
 
 fn push_shaped_text(
@@ -551,10 +671,21 @@ fn push_shaped_text(
     text: &ShapedText<'_>,
     collapse_state: &mut CollapseState,
 ) -> Result<(), LayoutError> {
+    if text
+        .first_line
+        .as_ref()
+        .is_some_and(|first_line| first_line.used.text_transform != text.used.text_transform)
+    {
+        return Err(LayoutError::unsupported(
+            "text-transform",
+            "different first-line value",
+        ));
+    }
     let prepared = prepare_text_in_context(
         text.text,
         text.used.white_space,
         text.used.tab_size,
+        text.used.text_transform,
         collapse_state,
     );
     if prepared.is_empty() {
@@ -580,6 +711,28 @@ fn push_shaped_text(
         wraps: wraps(text.used.white_space),
         preserve_spaces: preserves_spaces(text.used.white_space),
     });
+    if let Some(first_line) = &text.first_line {
+        let shaped = shape_text_with_settings(
+            &prepared,
+            &first_line.used.font,
+            fonts,
+            &first_line.used.features,
+        )?;
+        run.first_line = Some(FirstLineRun {
+            shaped: ShapedRun {
+                clusters: shaped.clusters,
+                letter_spacing: first_line.used.letter_spacing,
+                word_spacing: first_line.used.word_spacing,
+                word_break: first_line.used.word_break,
+                overflow_wrap: first_line.used.overflow_wrap,
+                wraps: wraps(first_line.used.white_space),
+                preserve_spaces: preserves_spaces(first_line.used.white_space),
+            },
+            font_size: first_line.used.font_size,
+            line_height: first_line.used.line_height,
+            align: first_line.align,
+        });
+    }
     runs.push(run);
     Ok(())
 }
@@ -860,7 +1013,7 @@ struct LineBreak {
     ink: f64,
 }
 
-fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut) -> Fit {
+fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_line: bool) -> Fit {
     let mut line = LineInk {
         end: start,
         content_end: start,
@@ -874,7 +1027,20 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut) -> Fit {
     };
     while line.end.item < runs.len() {
         if runs[line.end.item].is_float {
-            break;
+            line.end.item += 1;
+            line.end.cluster = 0;
+            if line.progressed {
+                line.content_end = line.end;
+            }
+            continue;
+        }
+        if runs[line.end.item].static_mark.is_some() {
+            line.end.item += 1;
+            line.end.cluster = 0;
+            if line.progressed {
+                line.content_end = line.end;
+            }
+            continue;
         }
         if runs[line.end.item].is_break {
             let ascent = runs[line.end.item].box_ascent;
@@ -921,11 +1087,11 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut) -> Fit {
             line.content_end = line.end;
             continue;
         }
-        if !consume_text(runs, &mut line, available, strut) {
+        if !consume_text(runs, &mut line, available, strut, first_line) {
             break;
         }
     }
-    if !line.progressed && cluster_of(runs, &start).is_none() {
+    if !line.progressed && cluster_of_styled(runs, &start, first_line).is_none() {
         return Fit {
             end: start,
             content_end: start,
@@ -946,11 +1112,17 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut) -> Fit {
     }
 }
 
-fn consume_text(runs: &[Run], line: &mut LineInk, available: f64, strut: &Strut) -> bool {
-    let Some(cluster) = cluster_of(runs, &line.end) else {
+fn consume_text(
+    runs: &[Run],
+    line: &mut LineInk,
+    available: f64,
+    strut: &Strut,
+    first_line: bool,
+) -> bool {
+    let Some(cluster) = cluster_of_styled(runs, &line.end, first_line) else {
         return false;
     };
-    let Some(shaped) = runs[line.end.item].shaped.as_ref() else {
+    let Some(shaped) = shaped_for(&runs[line.end.item], first_line) else {
         return false;
     };
     let at_start = !line.progressed;
@@ -1001,12 +1173,21 @@ fn consume_text(runs: &[Run], line: &mut LineInk, available: f64, strut: &Strut)
         // Spec: CSS 2.2 §10.8.1. `top` and `bottom` align to the finished
         // line box, so those boxes do not contribute to it.
         if !(boxless && strut.fixed_line_height) {
-            let lh = if boxless { None } else { run.line_height };
+            let lh = if boxless {
+                None
+            } else {
+                run_line_height(run, first_line)
+            };
             let (ascent, descent) = cluster_extent(cluster, lh);
-            if run.align.detached() {
+            let align = run_align(run, first_line);
+            if align.detached() {
                 line.detached_height = line.detached_height.max(ascent + descent);
             } else {
-                let shift = run.align.shift(ascent, descent, &align_basis(run, strut));
+                let shift = align.shift(
+                    ascent,
+                    descent,
+                    &align_basis_for_font(run_font_size(run, first_line), strut),
+                );
                 line.ascent = line.ascent.max(ascent + shift);
                 line.descent = line.descent.max(descent - shift);
             }
@@ -1018,16 +1199,13 @@ fn consume_text(runs: &[Run], line: &mut LineInk, available: f64, strut: &Strut)
         return false;
     }
     let mut tail = 0.0;
-    let continued = if cluster_of(runs, &line.end).is_some() {
+    let continued = if cluster_of_styled(runs, &line.end, first_line).is_some() {
         true
     } else {
         tail = runs[line.end.item].tail;
         line.ink += tail;
         let next_item = line.end.item + 1;
-        if runs.get(next_item).is_some_and(|run| {
-            !run.is_float
-                && (run.shaped.is_some() || run.atomic.is_some() || run.is_marker || run.is_break)
-        }) {
+        if runs.get(next_item).is_some() {
             line.end = Cursor {
                 item: next_item,
                 cluster: 0,
@@ -1137,9 +1315,9 @@ fn cluster_extent(cluster: &Cluster, line_height: Option<f64>) -> (f64, f64) {
     }
 }
 
-fn align_basis(run: &Run, strut: &Strut) -> AlignBasis {
+fn align_basis_for_font(font_size: f64, strut: &Strut) -> AlignBasis {
     AlignBasis {
-        font_size: run.font_size,
+        font_size,
         parent_ascent: strut.ascent,
         parent_descent: strut.descent,
         parent_font_size: strut.font_size,
@@ -1148,12 +1326,21 @@ fn align_basis(run: &Run, strut: &Strut) -> AlignBasis {
     }
 }
 
+fn align_basis(run: &Run, strut: &Strut) -> AlignBasis {
+    align_basis_for_font(run.font_size, strut)
+}
+
 /// Alignment basis for painting, where the finished line box is known.
-fn painted_basis(run: &Run, strut: &Strut, line_ascent: f64, line_height: f64) -> AlignBasis {
+fn painted_basis_for_font(
+    font_size: f64,
+    strut: &Strut,
+    line_ascent: f64,
+    line_height: f64,
+) -> AlignBasis {
     AlignBasis {
         line_ascent,
         line_height,
-        ..align_basis(run, strut)
+        ..align_basis_for_font(font_size, strut)
     }
 }
 
@@ -1180,10 +1367,83 @@ fn absorb_atomic(
     Some(ink + atomic.margin_width)
 }
 
-fn cluster_of<'a>(runs: &'a [Run], cursor: &Cursor) -> Option<&'a Cluster> {
+fn shaped_for(run: &Run, first_line: bool) -> Option<&ShapedRun> {
+    if first_line && let Some(alternate) = &run.first_line {
+        return Some(&alternate.shaped);
+    }
+    run.shaped.as_ref()
+}
+
+fn cluster_of_styled<'a>(
+    runs: &'a [Run],
+    cursor: &Cursor,
+    first_line: bool,
+) -> Option<&'a Cluster> {
     runs.get(cursor.item)
-        .and_then(|run| run.shaped.as_ref())
+        .and_then(|run| shaped_for(run, first_line))
         .and_then(|shaped| shaped.clusters.get(cursor.cluster))
+}
+
+fn run_line_height(run: &Run, first_line: bool) -> Option<f64> {
+    if first_line && let Some(alternate) = &run.first_line {
+        return alternate.line_height;
+    }
+    run.line_height
+}
+
+fn run_font_size(run: &Run, first_line: bool) -> f64 {
+    if first_line && let Some(alternate) = &run.first_line {
+        return alternate.font_size;
+    }
+    run.font_size
+}
+
+fn run_align(run: &Run, first_line: bool) -> VerticalAlign {
+    if first_line && let Some(alternate) = &run.first_line {
+        return alternate.align;
+    }
+    run.align
+}
+
+/// Converts a cursor in the parallel first-line shaping back to the normal
+/// shaping for subsequent lines. Byte boundaries are stable even when a font
+/// change forms different ligatures; if a boundary falls inside one normal
+/// cluster, that indivisible cluster moves to the next line.
+fn normal_cursor_after_first_line(runs: &[Run], cursor: Cursor) -> Cursor {
+    if cursor.cluster == 0 {
+        return cursor;
+    }
+    let Some(run) = runs.get(cursor.item) else {
+        return cursor;
+    };
+    let Some(alternate) = run.first_line.as_ref() else {
+        return cursor;
+    };
+    let Some(normal) = run.shaped.as_ref() else {
+        return cursor;
+    };
+    let byte = if cursor.cluster >= alternate.shaped.clusters.len() {
+        alternate
+            .shaped
+            .clusters
+            .last()
+            .map_or(0, |cluster| cluster.end)
+    } else {
+        alternate.shaped.clusters[cursor.cluster].start
+    };
+    let cluster = if byte == 0 {
+        0
+    } else {
+        normal
+            .clusters
+            .iter()
+            .position(|cluster| cluster.start >= byte)
+            .unwrap_or(normal.clusters.len())
+    };
+    Cursor {
+        item: cursor.item,
+        cluster,
+    }
 }
 
 fn can_break(cluster: &Cluster, run: &ShapedRun) -> bool {
@@ -1227,6 +1487,7 @@ struct LineFrame<'a> {
     height: f64,
     ascent: f64,
     ctx: &'a LineContext<'a>,
+    first_line: bool,
 }
 
 /// One painted unit of a line, in logical order.
@@ -1239,14 +1500,19 @@ struct Unit {
     cluster: Option<usize>,
 }
 
+/// Inline-box padding spans painted on one line: flat box paths to their rects.
+type LineSpans = Vec<(Vec<usize>, PhysicalRect)>;
+/// Static-position marks for absolutely positioned descendants of one line.
+type StaticMarks = Vec<(Vec<usize>, f64)>;
+
 fn build_line(
     runs: &[Run],
     start: Cursor,
     fitted: &Fit,
     frame: &LineFrame<'_>,
-) -> (Fragment, Vec<(Vec<usize>, PhysicalRect)>) {
-    let units = line_units(runs, start, fitted.content_end);
-    let levels = unit_levels(runs, &units, frame.ctx.block.direction);
+) -> (Fragment, LineSpans, StaticMarks) {
+    let units = line_units(runs, start, fitted.content_end, frame.first_line);
+    let levels = unit_levels(runs, &units, frame.ctx.block.direction, frame.first_line);
     let mut painter = Painter::new(runs, units, visual_order(&levels), frame, fitted.ink);
     painter.paint();
     let mut line = Fragment::new(
@@ -1261,7 +1527,7 @@ fn build_line(
         .into_iter()
         .map(|(path, span)| (path, inline_padding_box(&span, painter.baseline)))
         .collect();
-    (line, spans)
+    (line, spans, painter.static_marks)
 }
 
 /// Paints one line's units in visual order.
@@ -1282,6 +1548,7 @@ struct Painter<'a, 'b> {
     pen: f64,
     baseline: f64,
     children: Vec<Fragment>,
+    static_marks: Vec<(Vec<usize>, f64)>,
     open: std::collections::BTreeMap<Vec<usize>, OpenInline>,
 }
 
@@ -1302,7 +1569,7 @@ impl<'a, 'b> Painter<'a, 'b> {
             }
             last[run] = slot;
         }
-        let extents = run_extents(runs, &units);
+        let extents = run_extents(runs, &units, frame.first_line);
         let free = (frame.band.width - frame.indent - ink).max(0.0);
         let align = align_offset(frame.ctx.block.text_align, frame.ctx.block, free);
         Self {
@@ -1317,6 +1584,7 @@ impl<'a, 'b> Painter<'a, 'b> {
             pen: frame.band.x + frame.indent + align,
             baseline: frame.y + frame.ascent,
             children: Vec::new(),
+            static_marks: Vec::new(),
             open: std::collections::BTreeMap::new(),
         }
     }
@@ -1352,12 +1620,16 @@ impl<'a, 'b> Painter<'a, 'b> {
     }
 
     fn place_box(&mut self, run: usize) {
+        if let Some(path) = self.runs[run].static_mark.as_ref() {
+            self.static_marks.push((path.clone(), self.pen));
+            return;
+        }
         let Some(atomic) = self.runs[run].atomic.as_ref() else {
             // A marker only generates a zero-width inline box.
             return;
         };
-        let basis = painted_basis(
-            &self.runs[run],
+        let basis = painted_basis_for_font(
+            self.runs[run].font_size,
             &self.strut,
             self.frame.ascent,
             self.frame.height,
@@ -1377,19 +1649,21 @@ impl<'a, 'b> Painter<'a, 'b> {
 
     /// Paints successive visual units of one text run as one fragment.
     fn paint_text(&mut self, run: usize, slot: &mut usize) {
-        let Some(shaped) = self.runs[run].shaped.as_ref() else {
+        let Some(shaped) = shaped_for(&self.runs[run], self.frame.first_line) else {
             *slot += 1;
             return;
         };
         let origin = self.pen;
         let mut glyphs = Vec::new();
-        let basis = painted_basis(
-            &self.runs[run],
+        let first_line = self.frame.first_line;
+        let basis = painted_basis_for_font(
+            run_font_size(&self.runs[run], first_line),
             &self.strut,
             self.frame.ascent,
             self.frame.height,
         );
-        let line_height = self.runs[run].line_height;
+        let line_height = run_line_height(&self.runs[run], first_line);
+        let align = run_align(&self.runs[run], first_line);
         while *slot < self.order.len() {
             let next = self.units[self.order[*slot]];
             if next.run != run {
@@ -1403,7 +1677,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                 continue;
             };
             let (ascent, descent) = cluster_extent(cluster, line_height);
-            let shift = self.runs[run].align.shift(ascent, descent, &basis);
+            let shift = align.shift(ascent, descent, &basis);
             paint_cluster(
                 cluster,
                 &mut self.pen,
@@ -1428,14 +1702,19 @@ impl<'a, 'b> Painter<'a, 'b> {
 }
 
 /// Logical units of the line between `start` and `end`.
-fn line_units(runs: &[Run], start: Cursor, end: Cursor) -> Vec<Unit> {
+fn line_units(runs: &[Run], start: Cursor, end: Cursor, first_line: bool) -> Vec<Unit> {
     let mut units = Vec::new();
     let mut cursor = start;
     while cursor.item < end.item || (cursor.item == end.item && cursor.cluster < end.cluster) {
         let Some(run) = runs.get(cursor.item) else {
             break;
         };
-        if run.is_marker || run.atomic.is_some() {
+        if run.is_float {
+            cursor.item += 1;
+            cursor.cluster = 0;
+            continue;
+        }
+        if run.is_marker || run.static_mark.is_some() || run.atomic.is_some() {
             units.push(Unit {
                 run: cursor.item,
                 cluster: None,
@@ -1444,7 +1723,7 @@ fn line_units(runs: &[Run], start: Cursor, end: Cursor) -> Vec<Unit> {
             cursor.cluster = 0;
             continue;
         }
-        let Some(shaped) = run.shaped.as_ref() else {
+        let Some(shaped) = shaped_for(run, first_line) else {
             break;
         };
         let stop = if cursor.item == end.item {
@@ -1466,7 +1745,7 @@ fn line_units(runs: &[Run], start: Cursor, end: Cursor) -> Vec<Unit> {
 
 /// `(starts_here, ends_here)` per run: whether the line carries the run's
 /// first and last unit, so edge padding is added once per fragment.
-fn run_extents(runs: &[Run], units: &[Unit]) -> Vec<(bool, bool)> {
+fn run_extents(runs: &[Run], units: &[Unit], first_line: bool) -> Vec<(bool, bool)> {
     let mut min = vec![usize::MAX; runs.len()];
     let mut max = vec![0usize; runs.len()];
     let mut solid = vec![false; runs.len()];
@@ -1487,10 +1766,8 @@ fn run_extents(runs: &[Run], units: &[Unit]) -> Vec<(bool, bool)> {
             if min[run] == usize::MAX {
                 return (false, false);
             }
-            let total = runs[run]
-                .shaped
-                .as_ref()
-                .map_or(0, |shaped| shaped.clusters.len());
+            let total =
+                shaped_for(&runs[run], first_line).map_or(0, |shaped| shaped.clusters.len());
             (min[run] == 0, max[run] + 1 >= total)
         })
         .collect()
@@ -1502,14 +1779,17 @@ fn run_extents(runs: &[Run], units: &[Unit]) -> Vec<(bool, bool)> {
 /// resolved. An inline-level box is a neutral object at its own level. Rule
 /// L1 then resets line-end white space and the terminating newline to the
 /// paragraph level so they do not drag the line's direction with them.
-fn unit_levels(runs: &[Run], units: &[Unit], direction: BaseDirection) -> Vec<u8> {
+fn unit_levels(
+    runs: &[Run],
+    units: &[Unit],
+    direction: BaseDirection,
+    first_line: bool,
+) -> Vec<u8> {
     let base = u8::from(direction == BaseDirection::Rtl);
     let mut levels: Vec<u8> = units
         .iter()
         .map(|unit| match unit.cluster {
-            Some(index) => runs[unit.run]
-                .shaped
-                .as_ref()
+            Some(index) => shaped_for(&runs[unit.run], first_line)
                 .and_then(|shaped| shaped.clusters.get(index))
                 .map_or(base, |cluster| cluster.level),
             None if runs[unit.run].is_marker => base,
@@ -1518,9 +1798,7 @@ fn unit_levels(runs: &[Run], units: &[Unit], direction: BaseDirection) -> Vec<u8
         .collect();
     for (slot, unit) in units.iter().enumerate().rev() {
         let trailing = unit.cluster.is_some_and(|index| {
-            runs[unit.run]
-                .shaped
-                .as_ref()
+            shaped_for(&runs[unit.run], first_line)
                 .and_then(|shaped| shaped.clusters.get(index))
                 .is_some_and(|cluster| cluster.is_space || cluster.is_newline)
         });
@@ -1760,10 +2038,11 @@ fn prepare_text_in_context(
     text: &str,
     white_space: WhiteSpace,
     tab_size: f64,
+    transform: Option<ae_text::CaseTransform>,
     state: &mut CollapseState,
 ) -> String {
     let normalized = normalize_breaks(text);
-    match white_space {
+    let prepared = match white_space {
         WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => {
             let expanded = expand_tabs(&normalized, tab_size);
             if let Some(last) = expanded.chars().last() {
@@ -1777,6 +2056,11 @@ fn prepare_text_in_context(
         }
         WhiteSpace::Normal | WhiteSpace::Nowrap => collapse_in_context(&normalized, false, state),
         WhiteSpace::PreLine => collapse_in_context(&normalized, true, state),
+    };
+    if let Some(kind) = transform {
+        transform_case(&prepared, kind)
+    } else {
+        prepared
     }
 }
 
@@ -2081,6 +2365,10 @@ fn layout_ruby_part(
         content_width: 1_000_000.0,
         content_x: 0.0,
         content_y: 0.0,
+        // Ruby base/annotation interiors are separate inline formatting
+        // contexts; the containing block's ::first-line does not reach them.
+        first_line: None,
+        first_line_origin: None,
     };
     layout_lines(items, &part, &mut ExclusionSpace::new(), None)
 }
@@ -2138,7 +2426,13 @@ pub(crate) fn measure_text_in_context(
     fonts: &FontSet,
     state: &mut CollapseState,
 ) -> Result<TextMeasure, LayoutError> {
-    let prepared = prepare_text_in_context(text, style.white_space, style.tab_size, state);
+    let prepared = prepare_text_in_context(
+        text,
+        style.white_space,
+        style.tab_size,
+        style.text_transform,
+        state,
+    );
     if prepared.is_empty() {
         return Ok(TextMeasure {
             min_content: 0.0,

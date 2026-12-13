@@ -474,13 +474,14 @@ pub(crate) struct AbsUsed {
 /// `inline` is static `left` in LTR and static `right` in RTL according to the
 /// direction of the hypothetical box’s containing block. `block` is
 /// static `top`. Both are distances from the containing block's padding edge.
-/// A missing value is not guessed as `0`.
+/// Either distance may be unknown when the box is nested inside inline content;
+/// a missing value is not guessed as `0`.
 ///
 /// Spec: CSS 2.2 §10.3.7 and §10.6.4.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AbsStatic {
-    pub inline: f64,
-    pub block: f64,
+    pub inline: Option<f64>,
+    pub block: Option<f64>,
     pub ltr: bool,
 }
 
@@ -556,7 +557,7 @@ pub(crate) fn solve_absolute_basis(
                 min: "min-width",
                 max: "max-width",
             },
-            static_inset: static_pos.map(|pos| pos.inline),
+            static_inset: static_pos.and_then(|pos| pos.inline),
             static_start: static_ltr,
             prefer_start: cb.ltr,
             size_basis: width_basis,
@@ -585,7 +586,7 @@ pub(crate) fn solve_absolute_basis(
                 min: "min-height",
                 max: "max-height",
             },
-            static_inset: static_pos.map(|pos| pos.block),
+            static_inset: static_pos.and_then(|pos| pos.block),
             static_start: true,
             prefer_start: true,
             size_basis: height_basis,

@@ -278,6 +278,81 @@ impl CubicBezier {
     }
 }
 
+impl CubicBezier {
+    /// Evaluates the easing output for input progress `input`.
+    ///
+    /// Spec: W3C CSS Easing Functions Level 2 §2.2. The input is the x
+    /// coordinate; inversion of the Bézier x curve chooses the parameter whose
+    /// y coordinate is the eased output. Newton iteration is used first, with
+    /// bisection as the monotone fallback.
+    #[must_use]
+    pub fn evaluate(&self, input: f64) -> f64 {
+        fn sample(a1: f64, a2: f64, t: f64) -> f64 {
+            let inverse = 1.0 - t;
+            3.0 * inverse * inverse * t * a1 + 3.0 * inverse * t * t * a2 + t * t * t
+        }
+        fn derivative(a1: f64, a2: f64, t: f64) -> f64 {
+            let inverse = 1.0 - t;
+            3.0 * inverse * inverse * a1 + 6.0 * inverse * t * (a2 - a1) + 3.0 * t * t * (1.0 - a2)
+        }
+        if !input.is_finite() {
+            return input;
+        }
+        // Endpoints need no special case: each tangent line passes through its
+        // endpoint, so the extended branches are exact at `input` 0 and 1.
+        if input <= 0.0 {
+            if self.x1 > 0.0 {
+                return input * self.y1 / self.x1;
+            }
+            if self.x2 > 0.0 {
+                return input * self.y2 / self.x2;
+            }
+            return 0.0;
+        }
+        if input >= 1.0 {
+            if self.x2 < 1.0 {
+                return 1.0 + (input - 1.0) * (1.0 - self.y2) / (1.0 - self.x2);
+            }
+            if self.x1 < 1.0 {
+                return 1.0 + (input - 1.0) * (1.0 - self.y1) / (1.0 - self.x1);
+            }
+            return 1.0;
+        }
+        let mut t = input;
+        for _ in 0..8 {
+            let x = sample(self.x1, self.x2, t) - input;
+            if x.abs() < 1e-7 {
+                return sample(self.y1, self.y2, t);
+            }
+            let slope = derivative(self.x1, self.x2, t);
+            if slope.abs() < 1e-7 {
+                break;
+            }
+            let next = t - x / slope;
+            if !(0.0..=1.0).contains(&next) {
+                break;
+            }
+            t = next;
+        }
+        let mut low = 0.0;
+        let mut high = 1.0;
+        t = input.clamp(0.0, 1.0);
+        for _ in 0..40 {
+            let x = sample(self.x1, self.x2, t);
+            if (x - input).abs() < 1e-7 {
+                break;
+            }
+            if x < input {
+                low = t;
+            } else {
+                high = t;
+            }
+            t = f64::midpoint(low, high);
+        }
+        sample(self.y1, self.y2, t)
+    }
+}
+
 /// A `steps()` easing function.
 ///
 /// Spec: W3C CSS Easing Functions Level 2 §2.3 (`steps(<integer>, <step-position>?)`).
@@ -458,6 +533,106 @@ pub enum EasingFunction {
     Steps(StepsEasing),
     /// A `linear()` function with explicit control points.
     LinearStops(LinearEasing),
+}
+
+impl EasingFunction {
+    /// Evaluates this easing at input progress `input`.
+    ///
+    /// Spec: W3C CSS Easing Functions Level 2 §2. Step functions are evaluated
+    /// with the specification's before flag unset; callers that fill before an
+    /// animation interval must account for that flag separately.
+    #[must_use]
+    pub fn evaluate(&self, input: f64) -> f64 {
+        match self {
+            Self::Linear => input,
+            Self::Ease => CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            }
+            .evaluate(input),
+            Self::EaseIn => CubicBezier {
+                x1: 0.42,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 1.0,
+            }
+            .evaluate(input),
+            Self::EaseOut => CubicBezier {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 0.58,
+                y2: 1.0,
+            }
+            .evaluate(input),
+            Self::EaseInOut => CubicBezier {
+                x1: 0.42,
+                y1: 0.0,
+                x2: 0.58,
+                y2: 1.0,
+            }
+            .evaluate(input),
+            Self::CubicBezier(bezier) => bezier.evaluate(input),
+            Self::Steps(steps) => evaluate_steps(input, *steps),
+            Self::LinearStops(linear) => evaluate_linear_stops(input, &linear.canonicalized()),
+        }
+    }
+}
+
+fn evaluate_steps(input: f64, easing: StepsEasing) -> f64 {
+    if !input.is_finite() {
+        return input;
+    }
+    // CSS Easing 1 §2.3.1, with the before flag unset: calculate the current
+    // step, apply the position-dependent jump, clamp only at the interval
+    // edges, and divide by the number of jumps.
+    let count = f64::from(easing.steps);
+    let mut current = (input * count).floor();
+    if matches!(
+        easing.position,
+        StepPosition::Start | StepPosition::JumpStart | StepPosition::JumpBoth
+    ) {
+        current += 1.0;
+    }
+    if input >= 0.0 && current < 0.0 {
+        current = 0.0;
+    }
+    let jumps = match easing.position {
+        StepPosition::Start
+        | StepPosition::JumpStart
+        | StepPosition::End
+        | StepPosition::JumpEnd => count,
+        StepPosition::JumpNone => count - 1.0,
+        StepPosition::JumpBoth => count + 1.0,
+    };
+    if input <= 1.0 && current > jumps {
+        current = jumps;
+    }
+    current / jumps
+}
+
+fn evaluate_linear_stops(input: f64, stops: &[LinearControlPoint]) -> f64 {
+    if stops.is_empty() {
+        return input;
+    }
+    if stops.len() == 1 {
+        return stops[0].output;
+    }
+    let index = stops.partition_point(|point| point.input <= input);
+    if index == 0 {
+        return stops[0].output;
+    }
+    if index >= stops.len() {
+        return stops[stops.len() - 1].output;
+    }
+    let a = stops[index - 1];
+    let b = stops[index];
+    let width = b.input - a.input;
+    if width == 0.0 {
+        return b.output;
+    }
+    a.output + (input - a.input) / width * (b.output - a.output)
 }
 
 /// The specified timing of one animation, as produced by the `animation` shorthand.
@@ -1467,6 +1642,40 @@ mod tests {
                 "{invalid} must be rejected"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn evaluates_cubic_bezier_by_inverting_x_and_extending_tangents()
+    -> Result<(), AnimationParseError> {
+        let harness = parse_animation_timing_function(&values(
+            "cubic-bezier(0, 0.2333333333333333, 1, 0.2333333333333333)",
+        ))?;
+        let eased = harness[0].evaluate(0.5);
+        assert!(
+            (eased - 0.3).abs() < 1e-7,
+            "harness easing produced {eased}"
+        );
+
+        let tangent = parse_animation_timing_function(&values("cubic-bezier(0.5, 2, 0.5, 2)"))?;
+        assert!(close(tangent[0].evaluate(-0.25), -1.0));
+        assert!(close(tangent[0].evaluate(2.0), -1.0));
+        Ok(())
+    }
+
+    #[test]
+    fn evaluates_steps_with_the_specification_jump_counts() -> Result<(), AnimationParseError> {
+        let easings = parse_animation_timing_function(&values(
+            "steps(2, end), steps(2, start), steps(2, jump-none), steps(2, jump-both)",
+        ))?;
+        assert!(close(easings[0].evaluate(0.49), 0.0));
+        assert!(close(easings[0].evaluate(0.5), 0.5));
+        assert!(close(easings[0].evaluate(1.0), 1.0));
+        assert!(close(easings[1].evaluate(0.0), 0.5));
+        assert!(close(easings[1].evaluate(0.5), 1.0));
+        assert!(close(easings[1].evaluate(1.0), 1.0));
+        assert!(close(easings[2].evaluate(0.5), 1.0));
+        assert!(close(easings[3].evaluate(0.0), 1.0 / 3.0));
         Ok(())
     }
 

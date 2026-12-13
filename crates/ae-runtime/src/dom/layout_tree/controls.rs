@@ -39,6 +39,9 @@ impl Builder<'_> {
                     name: label.to_owned(),
                     style: Arc::clone(part),
                     node,
+                    first_line: None,
+                    marker: None,
+                    ran_in: false,
                     children: vec![text_node(data)],
                 }));
             }
@@ -85,19 +88,28 @@ impl Builder<'_> {
             ("height", lines, LengthUnit::Lh),
         ] {
             if is_auto_size(style.properties.get(axis)) {
-                style.properties.insert(
-                    axis.to_owned(),
-                    PropertyValue::LengthPercentage(LengthPercentage::Length(
-                        f64::from(extent),
-                        unit,
-                    )),
-                );
+                let value = PropertyValue::LengthPercentage(LengthPercentage::Length(
+                    f64::from(extent),
+                    unit,
+                ));
+                if axis == "height" {
+                    // Form-control intrinsic block size is a minimum, not a hard
+                    // replaced-element height: a tree-abiding pseudo box such as
+                    // ::file-selector-button can be taller than the one-line
+                    // default and then sizes the control (CSS Pseudo-Elements 4 §4.5).
+                    style.properties.insert("min-height".to_owned(), value);
+                } else {
+                    style.properties.insert(axis.to_owned(), value);
+                }
             }
         }
         Ok(OwnedElement {
             name: name.to_owned(),
             node,
             style: Arc::new(style),
+            first_line: None,
+            marker: None,
+            ran_in: false,
             children,
         })
     }

@@ -76,13 +76,16 @@ evidence for this revision.
 
 ## Measured rendering
 
-The [runner](../crates/ae-testing/src/bin/wpt_reftest_runner.rs) discovers
-top-level HTML files with one positive reference or a matching sibling
-reference. The counts exclude nested suites, XHTML test discovery,
-mismatch comparisons and testharness assertions. Multiple positive
-references are reported as skips. The four directories also contain 126
-top-level HTML files that load `testharness.js` outside these pairs.
-That count measures files, each of which can contain multiple assertions.
+The [runner](../crates/ae-testing/src/bin/wpt_reftest_runner.rs) scans each
+suite recursively for `.html`, `.xht`, `.xhtml` and `.xml` documents with one
+positive reference or a matching sibling reference. Mismatch comparisons are
+reported as explicit skips. Multiple positive references are reported as
+skips. On 2026-12-13 discovery expanded from top-level files only to the
+full nested tree, adding XHTML documents and their streaming script execution;
+the evidence receipts below are the recursive measurements. Every case of the
+former top-level baselines (267 `css-color`, 91 `css-display`, 17 `css-nesting`,
+107 `css-shadow`, 482 in total) still passes inside the recursive lanes with
+zero regressions.
 
 The [WPT results](../evidence/reftests/) use an 800×600 viewport
 and zero command-line tolerance. The runner honors each pair's WPT fuzzy
@@ -92,30 +95,63 @@ increases in measured differences even inside an allowed range.
 
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
-| [CSS Color](../evidence/reftests/css-color.json) | 267/267 | 266 | 0 / 0 / 0 |
-| [CSS Display](../evidence/reftests/css-display.json) | 91/91 | 91 | 0 / 0 / 0 |
+| [CSS Color](../evidence/reftests/css-color.json) | 308/321 | 307 | 9 / 3 / 1 |
+| [CSS Display](../evidence/reftests/css-display.json) | 224/226 | 224 | 2 / 0 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
-| [CSS Shadow](../evidence/reftests/css-shadow.json) | 107/107 | 107 | 0 / 0 / 0 |
+| [CSS Shadow](../evidence/reftests/css-shadow.json) | 114/114 | 114 | 0 / 0 / 0 |
 
-Across 482 pairs, all 482 pass the pixel check and 481 match exactly.
-Outside those 482 reftest pairs, [`wpt_dom_runner`](../crates/ae-testing/src/bin/wpt_dom_runner.rs) executes all 126 top-level `testharness.js` HTML files across the four CSS directories, passing **633/638** subtests (**99.2%**, 0 errors):
+Across the four suites 663 of 678 pairs pass and 662 match exactly.
+`css-nesting` and `css-shadow` are fully green including their nested
+directories. The remaining cases are tracked reduction targets, not
+regressions:
+
+- `css-color`: the `animation/` rows need opacity and `contrast-color()`
+  interpolation, and the legacy `t3*`/`t42*` XHTML rows need CSS 2.1 color
+  parsing and z-order/stacking details. `t31-color-text-a.xht` is a skip
+  because `rel=mismatch` comparisons are not yet supported.
+- `css-display`: `run-in/run-in-float-between-002.xht` and
+  `run-in/run-in-replaced-001.xht` mismatch references that do not match
+  shipping browsers either; the upstream inconsistency analysis is pending.
+- `css-shadow` `part/exportparts-layered.html` passes vacuously (blank on
+  both sides) because paint drops glyph runs whose computed `font-size` is a
+  root-relative length: the cascade keeps `rem` unresolved by design and the
+  paint face reconstruction cannot resolve it. The reference uses `2rem`.
+  Any `font-size` in `rem` currently paints no text; the fix is planned
+  cascade work, not a threshold change.
+
+Outside the reftest pairs, [`wpt_dom_runner`](../crates/ae-testing/src/bin/wpt_dom_runner.rs) executes the `testharness.js` HTML files across the four CSS directories. The top-level lanes pass **645/648** subtests (**99.5%**):
 
 | Suite (`testharness.js`) | Files | Passed | Failed / errors / unsupported |
 | --- | ---: | ---: | ---: |
 | [CSS Color](../evidence/wpt-css-testharness-css-color.json) | 22 | 246/246 | 0 / 0 / 0 |
 | [CSS Display](../evidence/wpt-css-testharness-css-display.json) | 24 | 55/55 | 0 / 0 / 0 |
 | [CSS Nesting](../evidence/wpt-css-testharness-css-nesting.json) | 24 | 126/126 | 0 / 0 / 0 |
-| [CSS Shadow](../evidence/wpt-css-testharness-css-shadow.json) | 56 | 206/211 | 4 / 0 / 1 |
+| [CSS Shadow](../evidence/wpt-css-testharness-css-shadow.json) | 57 | 218/223 | 4 / 1 / 0 |
 
-`css-color` (`246/246`), `css-display` (`55/55`), and `css-nesting` (`126/126`) pass at `100.0%` with zero script errors. `css-shadow` passes `206/211` (`97.6%`) with zero non-tentative failures: the remaining five non-passing subtests are the four upstream tentative `has-slotted-functional-changing-001..004.tentative.html` assertions (which contain `'rgb(0, 0,  255)'` spacing typos and inverted `:not(:has-slotted(div))` expectations) and `idlharness.html` (`1` unsupported async `fetch('/interfaces/css-scoping.idl')`).
+`css-color` (`246/246`), `css-display` (`55/55`), and `css-nesting` (`126/126`) pass at `100.0%` with zero script errors. `css-shadow` passes `218/223` (`97.8%`): the four upstream tentative `has-slotted-functional-changing-001..004.tentative.html` assertions fail (they contain `'rgb(0, 0,  255)'` spacing typos and inverted `:not(:has-slotted(div))` expectations), and `slotted-text-with-flex.html` — a reftest file whose probe script this lane executes — reports one script error because the declarative shadow root is not yet attached when the parser-inserted script after the host element runs. The `idlharness.html` row now passes 12/12 offline.
 
-All 482 passing pairs have visible non-blank content. `display-contents-details-001.html`
+Recursive `testharness.js` measurement (nested directories included, first
+full scan on 2026-12-13): `css-display` passes **712/714** subtests across 47
+files — the two failures are the `<dc-listbox>` custom-element rows of
+`accessibility/display-contents-widget-container-roles.html`, which need
+`ElementInternals` role/label reflection — and the `animations/` lane
+(`display-interpolation.html` + `display-interpolation-none.html`) passes
+**67/67** covering Web Animations, CSS Animations, and CSS Transitions rows
+of discrete `display` interpolation. `css-nesting` passes **126/126** and
+`css-shadow` passes **403/407** recursively (the same four upstream tentative
+`has-slotted` rows). The recursive `css-color` scan reaches 74 files and
+12,469 subtests with 8,733 passing; the bulk failures are the nested
+serialization, `color-mix()`, relative-color, and animation rows already
+tracked as reduction targets.
+
+Every passing pair outside the one documented vacuous case has visible non-blank
+content, including all 482 formerly top-level baseline cases. `display-contents-details-001.html`
 now synthesizes the default `"Details"` summary legend when a `<details>` element has no
 direct `<summary>` child (498 non-background pixels per side, verified against an independent
 summary control in `replaced_elements.rs`). Three formerly blank SVG text pairs have
 2,400, 6,000 and 1,600 non-background pixels per side.
 
-All 91 `css-display` pairs match pixel-identically, including all 22 `display-contents-dynamic-`
+In `css-display` all 224 passing pairs match pixel-identically, including all 22 `display-contents-dynamic-`
 pairs, `::first-letter` inheritance across inline and `display: contents` ancestors, collapsed
 top-margin BFC float offsets under `::first-line`, `<select>`/`<optgroup>`/`<option>` layout,
 and nested `<iframe>`/`<object>` browsing contexts (`contentDocument`/`contentWindow`, isolated
@@ -474,12 +510,13 @@ Array.from({ length: 512 }, () => "".padStart(2, "0")).length
 ```
 
 [`Array.from`](../crates/ae-js-vm/src/exec/exec_eval/exec_ops/array_from.rs)
-and [`Array.prototype.map`](../crates/ae-js-vm/src/exec/exec_eval/exec_ops/array_map.rs)
-poll for collection between iterations. They keep live objects rooted
-across callbacks, accessors, proxy traps and constructors, then reload
-the moved handles. Tests exercise nested calls, species constructors,
-iterator cleanup and throwing callbacks. Other native methods still
-need independent stress coverage.
+and the `Array.prototype` iteration methods poll for collection between
+iterations. They keep live objects rooted across callbacks, accessors,
+proxy traps and constructors, then reload the moved handles. Regression
+tests refresh receiver, source, accumulator, argument and output roots for
+the callback methods (`map`, `filter`, `every`, `some`, `flatMap`, `forEach`,
+lookup and reduce families), the copy methods, `join`/`toString`, `splice`,
+`concat`, `sort` and `toLocaleString` under moving collection.
 
 ## Offline and network rendering
 
@@ -592,6 +629,28 @@ These changes are on `main`. Node acceptance remains separate.
   squares, color-only `image()` and single-stop linear gradients. Timeline
   playback, stacked effects, URL markers, inside placement and vertical
   writing modes remain open.
+- `display` animates discretely across all three timing surfaces. The WAAPI
+  effect sampler canonicalizes endpoints and feeds the cascade as an
+  animation-origin value (CSS Cascade 5 §6.1), keyframe interpolation applies
+  the `none`-preference rule (CSS Display 3 §2.7), and a lazy transition
+  machine diffs per-element natural values after each cascade with
+  `transition-behavior: allow-discrete` (CSS Transitions 2 §§2–3). Easing
+  evaluation implements the CSS Easing 1 §2.3.1 step positions and
+  endpoint-tangent cubic Bézier extrapolation. Animation samples participate
+  in style sharing identity, so elements with different effects never share
+  one computed style.
+- Midline floats no longer split the inline formatting context: the inline
+  formatter fits once, places the floats the line reaches, and refits against
+  their exclusions. Inline-level out-of-flow boxes occupy zero-width logical
+  positions and feed static-position marks to absolutely positioned
+  descendants. Run-in boxes merge into a following sibling block per CSS
+  Display 3 §3.1.
+- `text-transform` case mapping (`uppercase`, `lowercase`, `capitalize`)
+  applies at shaping time. XHTML documents under the standard public doctypes
+  expand the XHTML 1.0 §A.2 named entities without fetching the external DTD,
+  and the streaming parser runs parser-inserted classic scripts at their end
+  tags. `::part()` forwarding carries context depth through nested shadow
+  trees.
 - Canvas 2D `getContext("2d", { colorSpace })` (`srgb` and `display-p3` RGBA8 backing stores) with perceptual Oklch gamut-mapped `fillStyle`, `fillRect`, `clearRect`, `getContextAttributes`, `getImageData`, `createImageData`, `putImageData`, and `ImageData`, including canvases reached by `id` on `window`.
 - Element ids are copied onto `window` before classic scripts.
 - Classic scripts run, then `load`, before the first paint.
@@ -609,7 +668,6 @@ These changes are on `main`. Node acceptance remains separate.
 
 - `goal/batch-color` (`95fb736c20`) resolves color in a way that disagrees
   with the WPT literals.
-- `goal/batch-transition` is not on `main`.
 - Do not lower reftest thresholds or widen `wpt-exclusions.toml` to make a
   suite green.
 - Do not mark N20 or N21 accepted from a green `cargo xtask verify`.

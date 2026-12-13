@@ -8,14 +8,15 @@ use super::{Fail, Interp, PKey, Val, fail_gc, host};
 use crate::ClientRect;
 use crate::cell::{JsCell, KIND_DOM_RECT_LIST};
 use crate::native::{
-    DOM_RECT_LIST_PROTO_ROOT, N_DOM_ELEMENT_FROM_POINT, N_DOM_GET_BOUNDING_CLIENT_RECT,
-    N_DOM_GET_CLIENT_RECTS, N_DOM_OFFSET_HEIGHT, N_DOM_OFFSET_LEFT, N_DOM_OFFSET_PARENT,
-    N_DOM_OFFSET_TOP, N_DOM_OFFSET_WIDTH, N_DOM_RECT_LIST_ITEM, N_DOM_RECT_LIST_LENGTH,
+    DOM_RECT_LIST_PROTO_ROOT, N_DOM_ELEMENT_FROM_POINT, N_DOM_ELEMENTS_FROM_POINT,
+    N_DOM_GET_BOUNDING_CLIENT_RECT, N_DOM_GET_CLIENT_RECTS, N_DOM_OFFSET_HEIGHT, N_DOM_OFFSET_LEFT,
+    N_DOM_OFFSET_PARENT, N_DOM_OFFSET_TOP, N_DOM_OFFSET_WIDTH, N_DOM_RECT_LIST_ITEM,
+    N_DOM_RECT_LIST_LENGTH, N_WINDOW_INNER_HEIGHT, N_WINDOW_INNER_WIDTH,
 };
 
 /// Whether `id` is a hit-testing native.
 pub(crate) fn owns(id: u32) -> bool {
-    matches!(id, N_DOM_ELEMENT_FROM_POINT..=N_DOM_OFFSET_HEIGHT)
+    matches!(id, N_DOM_ELEMENT_FROM_POINT..=N_WINDOW_INNER_HEIGHT)
 }
 
 /// Dispatches the hit-testing natives.
@@ -28,6 +29,9 @@ pub(crate) fn call<'gc>(
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
         N_DOM_ELEMENT_FROM_POINT => vm.element_from_point(this, arg(0), arg(1)),
+        N_DOM_ELEMENTS_FROM_POINT => vm.elements_from_point(this, arg(0), arg(1)),
+        N_WINDOW_INNER_WIDTH => vm.window_viewport_dimension(true),
+        N_WINDOW_INNER_HEIGHT => vm.window_viewport_dimension(false),
         N_DOM_GET_BOUNDING_CLIENT_RECT => vm.bounding_client_rect(this),
         N_DOM_GET_CLIENT_RECTS => vm.client_rect_list(this),
         N_DOM_RECT_LIST_LENGTH => vm.rect_list_length(this).map(Val::number),
@@ -71,6 +75,44 @@ impl<'gc> Interp<'gc> {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
+    }
+
+    /// `Document.elementsFromPoint(x, y)`, CSSOM View §5.
+    fn elements_from_point(
+        &mut self,
+        this: Val<'gc>,
+        x: Val<'gc>,
+        y: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let x = self.to_number(x)?;
+        let y = self.to_number(y)?;
+        let handles = self.dom_host_call(|host| host.elements_from_point(document, x, y))?;
+        let array = self.new_array()?;
+        self.with_native_roots(|vm| {
+            let array = vm.root_native(array);
+            for (index, handle) in handles.into_iter().enumerate() {
+                vm.safepoint_poll()?;
+                let index =
+                    u32::try_from(index).map_err(|_| host("elementsFromPoint list too long"))?;
+                let element = vm.dom_wrap(handle)?;
+                vm.create_data_index(array.get(vm), index, element)?;
+            }
+            Ok(array.get(vm))
+        })
+    }
+
+    /// `Window.innerWidth` / `Window.innerHeight`, CSSOM View §4.
+    fn window_viewport_dimension(&mut self, width: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        let (viewport_width, viewport_height) = self.dom_host_call(|host| {
+            let size = host.viewport_size();
+            Ok::<(f64, f64), crate::DomHostError>(size)
+        })?;
+        Ok(Val::number(if width {
+            viewport_width
+        } else {
+            viewport_height
+        }))
     }
 
     /// `Element.getBoundingClientRect()`, CSSOM View §6.

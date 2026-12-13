@@ -44,6 +44,7 @@ export default defineConfig({
           "__oracleErrorClass",
           "__wpt",
           "__wpt_status",
+          "__aeSetPointer",
         ],
       },
     ],

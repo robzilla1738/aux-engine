@@ -104,6 +104,14 @@ fn float_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Quantizes one sRGB channel to the 8-bit grid and back to `[0.0, 1.0]`.
+///
+/// Spec: CSS Color Module Level 4 §7.1 (legacy `hsl()`/`hsla()` convert to
+/// sRGB) and §15 (legacy sRGB colors serialize rounded to 8-bit integers).
+fn quantize_srgb_channel(v: f32) -> f32 {
+    f32::from(float_to_u8(v)) / 255.0
+}
+
 #[allow(clippy::cast_possible_truncation)]
 const fn f64_to_f32(v: f64) -> f32 {
     v as f32
@@ -792,7 +800,23 @@ impl CssColor {
             // become black or white. Every other out-of-gamut color
             // channel-clips, which is the literal the css-color reftests paint
             // on the reference side.
-            Self::Srgb(rgba) if in_srgb_gamut(*rgba) => rgba.clamp(),
+            //
+            // Legacy sRGB RGB channels are quantized to the 8-bit grid at
+            // this used-value boundary (alpha is left untouched), so paint
+            // sees the same values the 8-bit legacy serialization produces
+            // rather than off-grid floats such as the exact `0.5` from
+            // `hsl(120, 100%, 25%)`.
+            // Spec: CSS Color Module Level 4 §7.1 (hsl-to-sRGB conversion)
+            // and §15 (legacy sRGB serialization rounding).
+            Self::Srgb(rgba) if in_srgb_gamut(*rgba) => {
+                let clamped = rgba.clamp();
+                Rgba::new(
+                    quantize_srgb_channel(clamped.r),
+                    quantize_srgb_channel(clamped.g),
+                    quantize_srgb_channel(clamped.b),
+                    clamped.a,
+                )
+            }
             Self::CurrentColor => current_color.clamp(),
             Self::WithMissing { inner, .. } => inner.resolve(current_color, is_dark),
             Self::ContrastColor { .. } => {
@@ -4172,6 +4196,67 @@ mod tests {
             let got = parse_color(expr)?.resolve(Rgba::BLACK, false).to_u8_rgba();
             assert_eq!(got, expected, "{expr}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_quantizes_legacy_srgb_channels_to_the_8bit_grid() -> Result<(), ColorParseError> {
+        // CSS Color 4 §7.1: hsl(120, 100%, 25%) computes green as exactly
+        // 0.5; §15 legacy serialization rounds it to 128, and resolve()
+        // must hand paint that same on-grid value.
+        let green = parse_color("hsl(120, 100%, 25%)")?.resolve(Rgba::BLACK, false);
+        assert_eq!(green, Rgba::from_u8(0, 128, 0, 255));
+
+        // .5-boundary table, computed from the §7.1 hsl-to-sRGB formula:
+        // hsl(30, 12.5%, 50%) = (0.5625, 0.5, 0.4375) = (143.4375, 127.5,
+        // 111.5625) in 8-bit units.
+        let cases = [
+            ("hsl(120 0% 50%)", [128, 128, 128, 255]),
+            ("hsl(0, 100%, 25%)", [128, 0, 0, 255]),
+            ("hsl(30, 12.5%, 50%)", [143, 128, 112, 255]),
+            ("rgb(50%, 50%, 50%)", [128, 128, 128, 255]),
+        ];
+        for (expr, expected) in cases {
+            let got = parse_color(expr)?.resolve(Rgba::BLACK, false);
+            assert_eq!(got.to_u8_rgba(), expected, "{expr}");
+            assert_eq!(
+                got,
+                Rgba::from_u8(expected[0], expected[1], expected[2], expected[3]),
+                "{expr} must land exactly on the 8-bit grid"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_quantization_is_identity_for_on_grid_hex_channels() -> Result<(), ColorParseError> {
+        for i in 0..=255_u8 {
+            let expr = format!("#{i:02x}{i:02x}{i:02x}");
+            let got = parse_color(&expr)?.resolve(Rgba::BLACK, false);
+            assert_eq!(got, Rgba::from_u8(i, i, i, 255), "{expr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_quantization_preserves_alpha() -> Result<(), ColorParseError> {
+        let got = parse_color("hsla(120, 100%, 25%, 0.5)")?.resolve(Rgba::BLACK, false);
+        assert_eq!(got.r, 0.0);
+        assert_eq!(got.g, Rgba::from_u8(0, 128, 0, 255).g);
+        assert_eq!(got.b, 0.0);
+        assert_eq!(got.a, 0.5_f32);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_does_not_quantize_relative_hsl_colors() -> Result<(), ColorParseError> {
+        // Relative colors resolve through the XYZ branch (CSS Color 5 §4),
+        // which must keep full float precision; only the legacy Srgb arm
+        // is quantized. Re-expressing the same hsl() channels relatively
+        // must therefore not be snapped to the 8-bit grid.
+        let got = parse_color("hsl(from hsl(120 100% 25%) h s l)")?.resolve(Rgba::BLACK, false);
+        assert_eq!(got.to_u8_rgba(), [0, 128, 0, 255]);
+        assert_ne!(got.g, Rgba::from_u8(0, 128, 0, 255).g);
         Ok(())
     }
 }

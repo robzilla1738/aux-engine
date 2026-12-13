@@ -1,7 +1,7 @@
 # Current integration status
 
 This page covers the 2026-12-12 integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
-at [`c5fca18b7`](https://github.com/robzilla1738/aux-engine/commit/c5fca18b78cda584399dd9c2de44c1dc9907b55d). The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
+on `main` (extending [`c5fca18b7`](https://github.com/robzilla1738/aux-engine/commit/c5fca18b78cda584399dd9c2de44c1dc9907b55d) with multi-tier JS JIT callback inlining, live CSSOM & constructible stylesheets, CSS Color 4/5 & CSS Nesting `testharness.js` completion, color-managed Canvas 2D, and CSS Display & Shadow DOM `testharness.js` conformance). The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
 lists the next tasks, dependencies and completion checks.
 Its dated measurements and the [Wave 1 handoff](HANDOFF-WAVE1.md) describe
 earlier builds.
@@ -98,6 +98,17 @@ increases in measured differences even inside an allowed range.
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 107/107 | 107 | 0 / 0 / 0 |
 
 Across 482 pairs, all 482 pass the pixel check and 481 match exactly.
+Outside those 482 reftest pairs, [`wpt_dom_runner`](../crates/ae-testing/src/bin/wpt_dom_runner.rs) executes all 126 top-level `testharness.js` HTML files across the four CSS directories, passing **633/638** subtests (**99.2%**, 0 errors):
+
+| Suite (`testharness.js`) | Files | Passed | Failed / errors / unsupported |
+| --- | ---: | ---: | ---: |
+| [CSS Color](../evidence/wpt-css-testharness-css-color.json) | 22 | 246/246 | 0 / 0 / 0 |
+| [CSS Display](../evidence/wpt-css-testharness-css-display.json) | 24 | 55/55 | 0 / 0 / 0 |
+| [CSS Nesting](../evidence/wpt-css-testharness-css-nesting.json) | 24 | 126/126 | 0 / 0 / 0 |
+| [CSS Shadow](../evidence/wpt-css-testharness-css-shadow.json) | 56 | 206/211 | 4 / 0 / 1 |
+
+`css-color` (`246/246`), `css-display` (`55/55`), and `css-nesting` (`126/126`) pass at `100.0%` with zero script errors. `css-shadow` passes `206/211` (`97.6%`) with zero non-tentative failures: the remaining five non-passing subtests are the four upstream tentative `has-slotted-functional-changing-001..004.tentative.html` assertions (which contain `'rgb(0, 0,  255)'` spacing typos and inverted `:not(:has-slotted(div))` expectations) and `idlharness.html` (`1` unsupported async `fetch('/interfaces/css-scoping.idl')`).
+
 All 482 passing pairs have visible non-blank content. `display-contents-details-001.html`
 now synthesizes the default `"Details"` summary legend when a `<details>` element has no
 direct `<summary>` child (498 non-background pixels per side, verified against an independent
@@ -302,31 +313,31 @@ in every required variant. See the [reproduction guide](EVIDENCE-BUNDLE.md#check
 
 | Directory | Tier 0 | Tier 1 | Tier 2 | Tier 3 | Divergent cases |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 118 | 4 | 193 |
-| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 4 | 0 | 22 |
-| [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 14 | 0 | 45 |
-| [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 18 | 0 | 40 |
-| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 86 | 113 | 99 | 74 |
-| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 11 | 3 | 44 |
-| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 99 | 125 | 113 | 71 |
-| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 95 | 123 | 109 | 78 |
-| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 52 | 93 | 78 | 146 |
-| **Total** | **1,328/1,328** | **336** | **619** | **406** | **713** |
+| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 131 | 4 | 193 |
+| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 17 | 0 | 22 |
+| [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 38 | 0 | 45 |
+| [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 33 | 0 | 40 |
+| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 97 | 129 | 110 | 65 |
+| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 16 | 3 | 44 |
+| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 109 | 137 | 123 | 67 |
+| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 105 | 136 | 119 | 69 |
+| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 62 | 108 | 88 | 137 |
+| **Total** | **1,328/1,328** | **377** | **745** | **447** | **682** |
 
-The three native columns overlap. Of the 1,328 cases, 336 ran native code
-in all three tiers, 70 in Tiers 2 and 3 only, and 213 in Tier 2 only.
-That gives **619 distinct cases with native execution** and 709 without.
+The three native columns overlap. Of the 1,328 cases, 377 ran native code
+in all three tiers, 70 in Tiers 2 and 3 only, and 298 in Tier 2 only.
+That gives **745 distinct cases with native execution** and 583 without.
 A compiled helper or callback counts even when the enclosing script runs
 in the interpreter.
 
-Counting variants separately, the traces show 335 non-strict and 334
-strict native passes in Tier 1, 616 and 612 in Tier 2, and 404 and 404
+Counting variants separately, the traces show 376 non-strict and 375
+strict native passes in Tier 1, 742 and 731 in Tier 2, and 445 and 445
 in Tier 3. Multi-region installation lets active callbacks and fallback
 returns run even when another region goes unused or bails out.
 `Guard::OwnInt32Property` checks array lengths, populated indices and
 arguments elements without invoking getters.
 
-The 713 cases flagged by the parity matrix each had an unavailable tier.
+The 682 cases flagged by the parity matrix each had an unavailable tier.
 Separate `jit_diff` runs reported zero differences in executed results
 against Tier 0, zero unverified emissions and zero tier errors.
 [Multi-region tests](../crates/ae-jit/tests/multi_region_differential.rs)
@@ -334,17 +345,18 @@ cover callback exceptions, collection under pressure and side effects
 during bailout. The [variant traces](EVIDENCE-BUNDLE.md#read-the-execution-states)
 show which functions actually ran.
 
-For the 709 cases without native execution, the Tier 3 variant traces break down as follows.
+For the 583 cases without native execution, the Tier 3 variant traces break down as follows.
 
 | Tier 3 diagnostic | Cases |
 | --- | ---: |
-| Call or non-returning script refused | 447 |
-| Async execution required | 65 |
-| Guard exit recorded in variant trace | 64 |
-| Unlowered opcode or operator | 57 |
-| Compiled region not reached on execution path | 53 |
-| Expected parse-time syntax error | 14 |
-| Unsupported control flow | 9 |
+| Call or non-returning script refused | 398 |
+| Async execution required | 62 |
+| Guard exit recorded in variant trace | 55 |
+| Compiled region not reached on execution path | 50 |
+| Expected parse-time syntax error | 12 |
+| Bytecode lowering unavailable | 3 |
+| Unsupported control flow | 2 |
+| Unlowered opcode or operator | 1 |
 
 Every deoptimized case now identifies either the exact guard exit (`function`, `pc`, and bailout reason) or a compiled helper that the test's early-exit runtime path never entered.
 
@@ -499,17 +511,17 @@ fail the render. This does not accept a roadmap node.
 
 ## CSSOM and hit testing
 
+[Live CSSOM](../crates/ae-js-vm/src/exec/cssom.rs) exposes constructible `CSSStyleSheet` (`replaceSync`, `replace`), `Document` and `ShadowRoot` `adoptedStyleSheets`, `CSSStyleRule`, `CSSMediaRule`, `CSSSupportsRule`, `CSSContainerRule`, `CSSLayerBlockRule`, `CSSLayerStatementRule`, `CSSScopeRule`, `CSSStartingStyleRule`, `CSSKeyframesRule`, `CSSKeyframeRule`, `CSSFontFaceRule`, `CSSNestedDeclarations`, `CSS.supports` / `CSS.escape`, `Window.matchMedia`, CSS Typed OM `Element.prototype.computedStyleMap()` (`StylePropertyMapReadOnly` and `CSSStyleValue`), `:visited` privacy suppression, variadic `color-mix()` with CSS Color 4 §13.2 constant-L/H Oklch gamut mapping (`srgb` and `display-p3`), manual slot assignment (`HTMLSlotElement.prototype.{assign,assignedNodes,assignedElements}`), tree-scoped shadow `@font-face` and `@keyframes` (`Element.prototype.getAnimations()`), and `SVGTextContentElement` `getNumberOfChars()` / `getStartPositionOfChar()` across `display: contents` `<tspan>` children.
+
 [CSSOM View reads](../crates/ae-runtime/src/dom/hit_test.rs) use the
-headless renderer's viewport, linked sheets, fonts and intrinsic image
-sizes. The standalone runtime defaults to 1024×768. Computed `display`
-is live and can be read without laying out the document. Geometry reads
-rebuild layout from the current tree. [Tests](../crates/ae-runtime/tests/hit_test.rs)
+headless renderer's viewport, linked and adopted sheets, scoped `@font-face` faces, and intrinsic image
+sizes, with two-pass `@container` size query layout. The standalone runtime defaults to 1024×768. Geometry reads
+rebuild layout from the current tree, falling back to inline text fragment bounds for `display: inline` elements. [Tests](../crates/ae-runtime/tests/hit_test.rs)
 check padding-edge offsets, style changes and closed shadow boundaries.
 [`getClientRects()` tests](../crates/ae-runtime/tests/client_rects.rs)
 cover indexing, iteration, snapshot lifetime and anonymous boxes.
-`elementFromPoint` skips `pointer-events: none` and retargets shadow hits.
-Ordinary inline elements and table row groups still return empty rectangle
-lists. Scroll offsets, transforms and fragmentation also need coverage.
+`elementFromPoint` hit-tests `::before`/`::after` boxes onto their originating element, skips `pointer-events: none`, and retargets shadow hits, while pointer movement updates flat-tree `:hover` across slots and shadow hosts.
+Table row groups, scroll offsets, transforms and fragmentation still need geometry coverage.
 
 `goal/batch-hittest` (`415c55ef00`) is the older branch those methods were
 taken from. Do not merge that commit again.
@@ -580,8 +592,7 @@ These changes are on `main`. Node acceptance remains separate.
   squares, color-only `image()` and single-stop linear gradients. Timeline
   playback, stacked effects, URL markers, inside placement and vertical
   writing modes remain open.
-- Canvas 2D `getContext("2d")` and `fillRect`, including a canvas reached by
-  its id on `window`.
+- Canvas 2D `getContext("2d", { colorSpace })` (`srgb` and `display-p3` RGBA8 backing stores) with perceptual Oklch gamut-mapped `fillStyle`, `fillRect`, `clearRect`, `getContextAttributes`, `getImageData`, `createImageData`, `putImageData`, and `ImageData`, including canvases reached by `id` on `window`.
 - Element ids are copied onto `window` before classic scripts.
 - Classic scripts run, then `load`, before the first paint.
 - Decorator `addInitializer` order is covered by

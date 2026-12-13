@@ -664,6 +664,7 @@ impl CssColor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn eval_detailed(&self, current_color: Rgba, is_dark: bool) -> DetailedXyz {
         match self {
             Self::Srgb(rgba) => {
@@ -742,11 +743,19 @@ impl CssColor {
                 let origin_d = origin.eval_detailed(current_color, is_dark);
                 let origin_alpha = origin_d.alpha.unwrap_or(0.0);
                 let origin_channels = xyz_to_relative_channels(*space, origin_d.xyz);
-                let built = build_relative_channels(*space, origin_channels, origin_alpha, channels);
+                let built =
+                    build_relative_channels(*space, origin_channels, origin_alpha, channels);
                 let is_hue_missing = matches!(
                     (space, &channels[0], &channels[2]),
-                    (RelativeSpace::Hsl | RelativeSpace::Hwb, RelativeChannel::None, _)
-                        | (RelativeSpace::Lch | RelativeSpace::Oklch, _, RelativeChannel::None)
+                    (
+                        RelativeSpace::Hsl | RelativeSpace::Hwb,
+                        RelativeChannel::None,
+                        _
+                    ) | (
+                        RelativeSpace::Lch | RelativeSpace::Oklch,
+                        _,
+                        RelativeChannel::None
+                    )
                 );
                 let built_alpha = match alpha {
                     RelativeAlpha::Origin | RelativeAlpha::Component => origin_d.alpha,
@@ -1088,12 +1097,13 @@ fn relative_pct_number_scale(space: RelativeSpace, index: Option<usize>) -> Opti
         (RelativeSpace::Hsl | RelativeSpace::Hwb, 0)
         | (RelativeSpace::Lch | RelativeSpace::Oklch, 2) => None,
         (RelativeSpace::Rgb, _) => Some(255.0),
-        (RelativeSpace::Hsl | RelativeSpace::Hwb, _) | (RelativeSpace::Lab | RelativeSpace::Lch, 0) => {
-            Some(100.0)
-        }
+        (RelativeSpace::Hsl | RelativeSpace::Hwb, _)
+        | (RelativeSpace::Lab | RelativeSpace::Lch, 0) => Some(100.0),
         (RelativeSpace::Lab, _) => Some(125.0),
         (RelativeSpace::Lch, _) => Some(150.0),
-        (RelativeSpace::Oklab | RelativeSpace::Oklch, 0) | (RelativeSpace::Color(_), _) => Some(1.0),
+        (RelativeSpace::Oklab | RelativeSpace::Oklch, 0) | (RelativeSpace::Color(_), _) => {
+            Some(1.0)
+        }
         (RelativeSpace::Oklab | RelativeSpace::Oklch, _) => Some(0.4),
     }
 }
@@ -1275,8 +1285,8 @@ fn parse_relative_calc_atom(
                 "-infinity" => Ok(RelativeCalcExpr::Number(f64::NEG_INFINITY)),
                 "nan" => Ok(RelativeCalcExpr::Number(f64::NAN)),
                 _ => {
-                    let comp =
-                        RelativeComponent::from_ident(ident).ok_or(ColorParseError::InvalidSyntax)?;
+                    let comp = RelativeComponent::from_ident(ident)
+                        .ok_or(ColorParseError::InvalidSyntax)?;
                     if !comp.is_legal_in(space) {
                         return Err(ColorParseError::InvalidSyntax);
                     }
@@ -1940,11 +1950,16 @@ fn parse_color_mix_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseErr
     if parts.is_empty() {
         return Err(ColorParseError::InvalidSyntax);
     }
-    let ((space, hue_method, explicit_hue), color_parts) = if slice_starts_with_in_keyword(parts[0]) {
+    let ((space, hue_method, explicit_hue), color_parts) = if slice_starts_with_in_keyword(parts[0])
+    {
         (parse_color_interpolation_method(parts[0])?, &parts[1..])
     } else {
         (
-            (InterpolationColorSpace::Oklab, HueInterpolationMethod::Shorter, false),
+            (
+                InterpolationColorSpace::Oklab,
+                HueInterpolationMethod::Shorter,
+                false,
+            ),
             parts.as_slice(),
         )
     };
@@ -2729,7 +2744,10 @@ fn mix_variadic_hues(
     match hues.len() {
         0 => (0.0, true),
         1 => (hues[0].unwrap_or(0.0), hues[0].is_none()),
-        2 => (interpolate_hue(hues[0], hues[1], weights[1], hue_method), false),
+        2 => (
+            interpolate_hue(hues[0], hues[1], weights[1], hue_method),
+            false,
+        ),
         _ => {
             let mut acc_h = hues[0];
             let mut acc_w = weights[0];
@@ -2768,7 +2786,10 @@ fn mix_variadic_polar_lab(
     let chroma = mix_variadic_scalar(&cs, weights, alphas, interp_alpha);
     let (hue_deg, missing_hue) = mix_variadic_hues(&hs, weights, hue_method);
     let hue_rad = hue_deg.to_radians();
-    ([light, chroma * hue_rad.cos(), chroma * hue_rad.sin()], missing_hue)
+    (
+        [light, chroma * hue_rad.cos(), chroma * hue_rad.sin()],
+        missing_hue,
+    )
 }
 
 /// Evaluates CSS Color 5 variadic `color-mix()` in any rectangular or polar interpolation space.
@@ -2849,7 +2870,10 @@ fn mix_variadic_in_space(
             .map(|(d, _)| d.alpha.unwrap_or(carried))
             .collect();
         let interp: f64 = pcts.iter().zip(&eff_alphas).map(|(w, a)| w * a).sum();
-        (eff_alphas, Some((interp * alpha_multiplier).clamp(0.0, 1.0)))
+        (
+            eff_alphas,
+            Some((interp * alpha_multiplier).clamp(0.0, 1.0)),
+        )
     };
     let interp_alpha: f64 = pcts.iter().zip(&alphas).map(|(w, a)| w * a).sum();
 
@@ -2859,7 +2883,10 @@ fn mix_variadic_in_space(
             .map(|(d, _)| xyz_d65_to_space(predef, d.xyz))
             .collect();
         (
-            space_to_xyz_d65(predef, mix_variadic_rect(&triples, &pcts, &alphas, interp_alpha)),
+            space_to_xyz_d65(
+                predef,
+                mix_variadic_rect(&triples, &pcts, &alphas, interp_alpha),
+            ),
             false,
         )
     };
@@ -2877,7 +2904,10 @@ fn mix_variadic_in_space(
         InterpolationColorSpace::XyzD50 => mix_predef(PredefinedColorSpace::XyzD50),
         InterpolationColorSpace::XyzD65 => {
             let triples: Vec<[f64; 3]> = items.iter().map(|(d, _)| d.xyz).collect();
-            (mix_variadic_rect(&triples, &pcts, &alphas, interp_alpha), false)
+            (
+                mix_variadic_rect(&triples, &pcts, &alphas, interp_alpha),
+                false,
+            )
         }
         InterpolationColorSpace::Lab => {
             let triples: Vec<[f64; 3]> = items
@@ -2895,10 +2925,8 @@ fn mix_variadic_in_space(
             )
         }
         InterpolationColorSpace::Oklab => {
-            let triples: Vec<[f64; 3]> = items
-                .iter()
-                .map(|(d, _)| xyz_d65_to_oklab(d.xyz))
-                .collect();
+            let triples: Vec<[f64; 3]> =
+                items.iter().map(|(d, _)| xyz_d65_to_oklab(d.xyz)).collect();
             (
                 oklab_to_xyz_d65(mix_variadic_rect(&triples, &pcts, &alphas, interp_alpha)),
                 false,
@@ -3298,11 +3326,10 @@ pub fn lookup_system_color(lower_name: &str) -> Option<Rgba> {
         "visitedtext" => Rgba::from_u8(85, 26, 139, 255),
         "activetext" => Rgba::from_u8(255, 0, 0, 255),
         "buttonface" => Rgba::from_u8(239, 239, 239, 255),
-        "buttonborder" => Rgba::from_u8(118, 118, 118, 255),
+        "buttonborder" | "graytext" | "greytext" => Rgba::from_u8(118, 118, 118, 255),
         "highlight" | "accentcolor" => Rgba::from_u8(26, 115, 232, 255),
         "selecteditem" => Rgba::from_u8(0, 102, 204, 255),
         "mark" => Rgba::from_u8(255, 255, 0, 255),
-        "graytext" | "greytext" => Rgba::from_u8(118, 118, 118, 255),
         _ => return None,
     };
     Some(modern)
@@ -3336,10 +3363,9 @@ pub fn lookup_system_color_for_scheme(lower_name: &str, is_dark: bool) -> Option
         return lookup_system_color(canonical);
     }
     let dark = match canonical {
-        "canvas" | "field" => Rgba::BLACK,
-        "marktext" => Rgba::BLACK,
-        "canvastext" | "buttontext" | "fieldtext" | "highlighttext"
-        | "selecteditemtext" | "accentcolortext" => Rgba::WHITE,
+        "canvas" | "field" | "marktext" => Rgba::BLACK,
+        "canvastext" | "buttontext" | "fieldtext" | "highlighttext" | "selecteditemtext"
+        | "accentcolortext" => Rgba::WHITE,
         "linktext" => Rgba::from_u8(158, 158, 255, 255),
         "visitedtext" => Rgba::from_u8(208, 173, 240, 255),
         "activetext" => Rgba::from_u8(255, 110, 110, 255),
@@ -3604,7 +3630,10 @@ fn serialize_relative_arg_token(cv: &ComponentValue) -> String {
                     other => other.clone(),
                 })
                 .collect();
-            format!("{lower}({})", crate::parser::serialize_component_values(&inner))
+            format!(
+                "{lower}({})",
+                crate::parser::serialize_component_values(&inner)
+            )
         }
         _ => crate::parser::serialize_component_values(std::slice::from_ref(cv)),
     }

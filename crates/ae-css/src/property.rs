@@ -847,18 +847,16 @@ fn canonicalize_resolved_image(
                             rebuilt.push(ComponentValue::PreservedToken(Token::Whitespace));
                         }
                         let first = &opt_trimmed[0];
-                        let resolved_first = if matches!(
-                            first,
-                            ComponentValue::PreservedToken(Token::String(_))
-                        ) {
-                            first.clone()
-                        } else {
-                            resolve_single_image_or_none(
-                                std::slice::from_ref(first),
-                                dark,
-                                depth + 1,
-                            )?
-                        };
+                        let resolved_first =
+                            if matches!(first, ComponentValue::PreservedToken(Token::String(_))) {
+                                first.clone()
+                            } else {
+                                resolve_single_image_or_none(
+                                    std::slice::from_ref(first),
+                                    dark,
+                                    depth + 1,
+                                )?
+                            };
                         rebuilt.push(resolved_first);
                         rebuilt.extend_from_slice(&opt_trimmed[1..]);
                     }
@@ -951,8 +949,7 @@ fn canonicalize_resolved_image(
                                 crate::color::parse_color_from_values(std::slice::from_ref(tok))
                                 && !parsed_color.uses_currentcolor()
                             {
-                                let rgba =
-                                    parsed_color.resolve(crate::color::Rgba::BLACK, dark);
+                                let rgba = parsed_color.resolve(crate::color::Rgba::BLACK, dark);
                                 let css = crate::color::serialize_cssom_rgba(rgba);
                                 rebuilt.extend(crate::parser::parse_component_values_str(&css));
                             } else {

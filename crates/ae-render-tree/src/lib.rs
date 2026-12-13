@@ -356,6 +356,7 @@ impl StyleBuilder {
     /// out-of-flow, floated, and in-flow flex/grid child boxes (walking up the flat
     /// tree through `display: contents` and `<slot>` elements) blockify their
     /// computed `display` value.
+    #[allow(clippy::too_many_lines)]
     fn apply_computed_display_blockification(&mut self, document: &Document) {
         use ae_style::computed::PropertyValue;
 
@@ -1030,7 +1031,6 @@ fn blockify_cssom_pseudo_style(
         _ => "inline",
     };
     let blockified = match own_display {
-        "none" | "contents" => None,
         "inline-flex" => Some("flex"),
         "inline-grid" => Some("grid"),
         "inline-table" => Some("table"),
@@ -1063,9 +1063,10 @@ fn blockify_cssom_pseudo_style(
         );
     }
     if out_of_flow && floated {
-        owned
-            .properties
-            .insert("float".to_owned(), PropertyValue::Keyword("none".to_owned()));
+        owned.properties.insert(
+            "float".to_owned(),
+            PropertyValue::Keyword("none".to_owned()),
+        );
     }
     Arc::new(owned)
 }

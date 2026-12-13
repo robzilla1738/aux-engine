@@ -19,6 +19,7 @@ use ae_style::computed::PropertyValue;
 mod effects;
 mod text;
 use text::Presentation;
+pub use text::text_char_positions;
 
 use super::SVG_NAMESPACE_URI;
 use super::layout_tree::LayoutTreeError;

@@ -318,7 +318,10 @@ impl<'gc> Interp<'gc> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.keys.first().cloned())
     }
 
-    fn style_owner_rule(&mut self, cell: Gc<'gc, JsCell>) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+    fn style_owner_rule(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         let raw = self.scope.get(cell).map_err(fail_gc)?.target.raw();
         if raw.is_null() {
             Ok(None)
@@ -394,10 +397,7 @@ impl<'gc> Interp<'gc> {
         if !self.validate_style_declaration(&next.name, &next.value)? {
             return Ok(false);
         }
-        if let Some(existing) = decls
-            .iter_mut()
-            .find(|d| names_equal(&d.name, &property))
-        {
+        if let Some(existing) = decls.iter_mut().find(|d| names_equal(&d.name, &property)) {
             *existing = next;
         } else {
             decls.push(next);
@@ -475,10 +475,12 @@ impl<'gc> Interp<'gc> {
             host.computed_property_value(element, pseudo.as_deref(), property)
         }) {
             Ok(value) => Ok(value),
-            Err(Fail::Throw(_)) | Err(Fail::Host(_)) => {
+            Err(Fail::Throw(_) | Fail::Host(_)) => {
                 // Check whether the host simply lacks a style resolver (e.g. unit-test mock host).
                 let raw_result = match self.dom_host.as_mut() {
-                    Some(host) => host.computed_property_value(element, pseudo.as_deref(), property),
+                    Some(host) => {
+                        host.computed_property_value(element, pseudo.as_deref(), property)
+                    }
                     None => Err(DomHostError::NotSupported("no dom".to_owned())),
                 };
                 if matches!(raw_result, Err(DomHostError::NotSupported(_))) {
@@ -785,7 +787,25 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
     ) -> Result<Vec<String>, Fail<'gc>> {
         if self.style_mode(cell)? == STYLE_COMPUTED {
-            let names = self.computed_names_for(cell)?;
+            let mut names = self.computed_names_for(cell)?;
+            if names.is_empty() {
+                for base in [
+                    "background-color",
+                    "color",
+                    "display",
+                    "font-family",
+                    "font-size",
+                    "height",
+                    "line-height",
+                    "list-style-image",
+                    "opacity",
+                    "position",
+                    "visibility",
+                    "width",
+                ] {
+                    names.push(base.to_owned());
+                }
+            }
             return Ok(supported_names_from_properties(&names, true));
         }
         let decls = self.read_style(cell)?;

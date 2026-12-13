@@ -937,6 +937,9 @@ pub(crate) const N_DOM_ELEMENT_SHEET: u32 = 2334;
 /// WHATWG HTML §4.12.4. `HTMLSlotElement.name`.
 pub(crate) const N_DOM_SLOT_NAME: u32 = 2336;
 pub(crate) const N_DOM_SLOT_NAME_SET: u32 = 2337;
+pub(crate) const N_DOM_SLOT_ASSIGN: u32 = 2338;
+pub(crate) const N_DOM_SLOT_ASSIGNED_NODES: u32 = 2339;
+pub(crate) const N_DOM_SLOT_ASSIGNED_ELEMENTS: u32 = 2365;
 /// `Document.forms`, WHATWG HTML §4.10.4.
 pub(crate) const N_DOM_FORMS: u32 = 2400;
 /// `HTMLFormElement.elements`, WHATWG HTML §4.10.4.
@@ -6099,6 +6102,9 @@ pub(crate) fn call<'gc>(
         N_DOM_ELEMENT_SHEET => vm.dom_element_sheet(this),
         N_DOM_SLOT_NAME => vm.dom_slot_name(this),
         N_DOM_SLOT_NAME_SET => vm.dom_set_slot_name(this, arg(0)),
+        N_DOM_SLOT_ASSIGN => vm.dom_slot_assign(this, args),
+        N_DOM_SLOT_ASSIGNED_NODES => vm.dom_slot_assigned(this, arg(0), false),
+        N_DOM_SLOT_ASSIGNED_ELEMENTS => vm.dom_slot_assigned(this, arg(0), true),
         N_DOM_TOGGLE_ATTRIBUTE => vm.dom_toggle_attribute_observed(this, arg(0), arg(1)),
         N_DOM_NODE_VALUE => vm.dom_node_value(this),
         N_DOM_NODE_VALUE_SET => vm.dom_set_node_value(this, arg(0)),
@@ -13920,7 +13926,15 @@ fn install_canvas_context<'gc>(
         function_proto,
         None,
     )?;
-    def_gc(scope, global, "ImageData", image_data_ctor, true, false, true)?;
+    def_gc(
+        scope,
+        global,
+        "ImageData",
+        image_data_ctor,
+        true,
+        false,
+        true,
+    )?;
     Ok((proto, image_data_proto))
 }
 
@@ -14396,6 +14410,30 @@ pub(crate) fn install_dom(
                 N_DOM_SLOT_NAME,
                 Some(N_DOM_SLOT_NAME_SET),
                 function_proto,
+            )?;
+            install(
+                scope,
+                html_interface_protos[index],
+                object_proto,
+                string_proto,
+                function_proto,
+                &[
+                    Method {
+                        name: "assign",
+                        id: N_DOM_SLOT_ASSIGN,
+                        length: 0,
+                    },
+                    Method {
+                        name: "assignedNodes",
+                        id: N_DOM_SLOT_ASSIGNED_NODES,
+                        length: 0,
+                    },
+                    Method {
+                        name: "assignedElements",
+                        id: N_DOM_SLOT_ASSIGNED_ELEMENTS,
+                        length: 0,
+                    },
+                ],
             )?;
         }
         if matches!(interface.name, "HTMLStyleElement" | "HTMLLinkElement") {

@@ -304,7 +304,9 @@ impl<'gc> Interp<'gc> {
             raw_sh
         };
         let (Ok(sw), Ok(sh)) = (u32::try_from(sw_i64), u32::try_from(sh_i64)) else {
-            return Err(self.dom_exception("IndexSizeError", "getImageData dimensions out of range"));
+            return Err(
+                self.dom_exception("IndexSizeError", "getImageData dimensions out of range")
+            );
         };
         let element = self.context_element(cell)?;
         let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
@@ -316,7 +318,7 @@ impl<'gc> Interp<'gc> {
         if src_p3 != target_p3 {
             let from = predefined_space(src_p3);
             let to = predefined_space(target_p3);
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 if px[3] == 0 && px[0] == 0 && px[1] == 0 && px[2] == 0 {
                     continue;
                 }
@@ -372,8 +374,9 @@ impl<'gc> Interp<'gc> {
         ) else {
             return Err(self.dom_exception("IndexSizeError", "ImageData dimensions out of range"));
         };
-        let len = checked_image_bytes(sw, sh)
-            .ok_or_else(|| self.dom_exception("IndexSizeError", "ImageData dimensions too large"))?;
+        let len = checked_image_bytes(sw, sh).ok_or_else(|| {
+            self.dom_exception("IndexSizeError", "ImageData dimensions too large")
+        })?;
         self.build_image_data_object(sw, sh, target_p3, vec![0u8; len], Val::undef())
     }
 
@@ -404,8 +407,9 @@ impl<'gc> Interp<'gc> {
             self.to_string(cs_val)? == "display-p3"
         };
         let data_val = self.get_str(img, "data")?;
-        let expected_len = checked_image_bytes(sw, sh)
-            .ok_or_else(|| self.dom_exception("IndexSizeError", "ImageData dimensions too large"))?;
+        let expected_len = checked_image_bytes(sw, sh).ok_or_else(|| {
+            self.dom_exception("IndexSizeError", "ImageData dimensions too large")
+        })?;
         let mut rgba = Vec::with_capacity(expected_len);
         for idx in 0..expected_len {
             let v = self.get_str(data_val, &idx.to_string())?;
@@ -424,7 +428,7 @@ impl<'gc> Interp<'gc> {
         if src_p3 != context_p3 {
             let from = predefined_space(src_p3);
             let to = predefined_space(context_p3);
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 let mapped = convert_pixel_color_space([px[0], px[1], px[2], px[3]], from, to);
                 px.copy_from_slice(&mapped);
             }
@@ -457,7 +461,9 @@ impl<'gc> Interp<'gc> {
         construct: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if !construct {
-            return Err(self.type_error("Failed to construct 'ImageData': Please use the 'new' operator"));
+            return Err(
+                self.type_error("Failed to construct 'ImageData': Please use the 'new' operator")
+            );
         }
         if args.len() < 2 {
             return Err(self.type_error("ImageData constructor requires at least 2 arguments"));
@@ -490,10 +496,9 @@ impl<'gc> Interp<'gc> {
                     "ImageData data length is not a multiple of (4 * width)",
                 ));
             }
-            let computed_sh =
-                u32::try_from(total_pixels / sw_usize).map_err(|_| {
-                    self.dom_exception("IndexSizeError", "ImageData height out of range")
-                })?;
+            let computed_sh = u32::try_from(total_pixels / sw_usize).map_err(|_| {
+                self.dom_exception("IndexSizeError", "ImageData height out of range")
+            })?;
             let sh = if let Some(&sh_arg) = args.get(2)
                 && !self.is_undefined(sh_arg)
             {
@@ -516,8 +521,9 @@ impl<'gc> Interp<'gc> {
         let sw = self.nonzero_image_edge(first)?;
         let sh = self.nonzero_image_edge(arg(args, 1))?;
         let display_p3 = self.parse_color_space_settings(args.get(2).copied(), false)?;
-        let len = checked_image_bytes(sw, sh)
-            .ok_or_else(|| self.dom_exception("IndexSizeError", "ImageData dimensions too large"))?;
+        let len = checked_image_bytes(sw, sh).ok_or_else(|| {
+            self.dom_exception("IndexSizeError", "ImageData dimensions too large")
+        })?;
         self.build_image_data_object(sw, sh, display_p3, vec![0u8; len], new_target)
     }
 
@@ -556,7 +562,14 @@ impl<'gc> Interp<'gc> {
                 .write_field(obj_cell, |c| &c.proto, Some(proto_cell))
                 .map_err(fail_gc)?;
             let cs = self.new_string(color_space_str(display_p3))?;
-            self.def_val(obj_cell, &PKey::Str("data".to_owned()), data, false, true, false)?;
+            self.def_val(
+                obj_cell,
+                &PKey::Str("data".to_owned()),
+                data,
+                false,
+                true,
+                false,
+            )?;
             self.def_val(
                 obj_cell,
                 &PKey::Str("width".to_owned()),

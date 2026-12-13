@@ -1026,14 +1026,14 @@ fn validate_structural(name: &str, values: &[ComponentValue]) -> bool {
             "baseline",
             "auto",
         ],
-        "font" => &[
-            "caption",
-            "icon",
-            "menu",
-            "message-box",
-            "small-caption",
-            "status-bar",
-        ],
+        "font" => {
+            return !crate::cascade::expand_shorthands(&[ae_css::parser::RawDeclaration {
+                name: "font".to_owned(),
+                value: values.to_vec(),
+                important: false,
+            }])
+            .is_empty();
+        }
         "background-attachment" => &["scroll", "fixed", "local"],
         "background-clip" => &["border-box", "padding-box", "content-box", "text"],
         "background-origin" => &["padding-box", "border-box", "content-box"],
@@ -1080,13 +1080,18 @@ fn validate_structural(name: &str, values: &[ComponentValue]) -> bool {
         }
         _ => return true,
     };
+    let accepts_color_ident = matches!(
+        name,
+        "background" | "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
+    );
     // Typed tokens, whitespace, and compound values are grammar-shaped; unknown bare
     // keywords are the corruption class this validation rejects.
     !values.iter().any(|value| {
         matches!(
             value,
             ComponentValue::PreservedToken(Token::Ident(ident))
-                if !keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw))
+                if !(keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw))
+                    || (accepts_color_ident && is_color(std::slice::from_ref(value))))
         )
     })
 }

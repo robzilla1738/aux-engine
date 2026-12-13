@@ -239,9 +239,15 @@ fn parse_supports_function(name: &str, args: &[ComponentValue]) -> Option<Suppor
         }
     };
     match name {
-        "selector" => parse_selector_list(args, SelectorParseOptions::default())
-            .ok()
-            .map(SupportsCondition::Selector),
+        "selector" => parse_selector_list(
+            args,
+            SelectorParseOptions {
+                unforgiving: true,
+                ..SelectorParseOptions::default()
+            },
+        )
+        .ok()
+        .map(SupportsCondition::Selector),
         "font-tech" => single_ident().map(SupportsCondition::FontTech),
         "font-format" => single_ident().map(SupportsCondition::FontFormat),
         "at-rule" => single_ident().map(SupportsCondition::AtRule),

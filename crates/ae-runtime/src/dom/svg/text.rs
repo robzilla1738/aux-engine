@@ -354,3 +354,146 @@ impl<'a> Viewport<'a> {
         Ok(())
     }
 }
+
+/// Computes user-space `(x, y)` start positions for every addressable UTF-16
+/// code unit rendered within `target` (an SVG `<text>` or `<tspan>` element),
+/// flattening `display: contents` `<tspan>` children per SVG 2 §11.15.2 and
+/// CSS Display 3 Appendix B.2.
+///
+/// # Errors
+/// Returns [`LayoutTreeError`] when DOM traversal encounters an invalid node slot.
+#[allow(clippy::too_many_lines)]
+pub fn text_char_positions(
+    document: &ae_dom::Document,
+    styles: &ae_render_tree::StyleMap,
+    fonts: &ae_text::FontSet,
+    target: NodeSlot,
+) -> Result<Vec<(f64, f64)>, LayoutTreeError> {
+    let mut text_root = None;
+    let mut cursor_anc = Some(target);
+    while let Some(node) = cursor_anc {
+        if document.node_type(node)? == 1 {
+            if styles.style(node).is_some_and(|s| {
+                matches!(
+                    s.get("display"),
+                    Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("none")
+                )
+            }) {
+                return Ok(Vec::new());
+            }
+            if is_svg(document, node, "text")? {
+                text_root = Some(node);
+                break;
+            }
+        }
+        cursor_anc = document.parent(node)?;
+    }
+    let Some(root) = text_root else {
+        return Ok(Vec::new());
+    };
+    let ids = std::collections::HashMap::new();
+    let viewport = Viewport {
+        document,
+        styles,
+        fonts,
+        scope: None,
+        ids: &ids,
+        root: Vec::new(),
+        bounds: ae_layout::PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 150.0,
+        },
+    };
+    if viewport.hidden(root) {
+        return Ok(Vec::new());
+    }
+    let units = viewport.user_units();
+    let mut pen = Cursor::default();
+    let shift = viewport
+        .position(root, units, &mut pen, 0.0)?
+        .unwrap_or(0.0);
+    let context = viewport.presentation(root, Presentation::default(), false)?;
+    let root_matches = root == target;
+    let mut out = Vec::new();
+    let mut budget = 65_536usize;
+    let mut pending = vec![(
+        document.first_child(root)?,
+        root,
+        context,
+        shift,
+        root_matches,
+    )];
+    while let Some((Some(node), parent, presentation, shift, in_target)) = pending.pop() {
+        let Some(rem) = budget.checked_sub(1) else {
+            break;
+        };
+        budget = rem;
+        if let Some(next) = document.next_sibling(node)? {
+            pending.push((Some(next), parent, presentation, shift, in_target));
+        }
+        match document.node_type(node)? {
+            1 if document.element_namespace_uri(node)? == Some(SVG_NAMESPACE_URI) => {
+                if viewport.hidden(node) {
+                    continue;
+                }
+                match document.element_local_name(node)? {
+                    "tspan" | "a" => {}
+                    _ => continue,
+                }
+                let child_in_target = in_target || node == target;
+                let contents = viewport.contents(node)?;
+                let pres = viewport.presentation(node, presentation, contents)?;
+                let baseline = if contents {
+                    shift
+                } else {
+                    viewport
+                        .position(node, units, &mut pen, shift)?
+                        .unwrap_or(shift)
+                };
+                if let Some(first) = document.first_child(node)? {
+                    pending.push((Some(first), node, pres, baseline, child_in_target));
+                }
+            }
+            3 => {
+                let raw = document.character_data(node)?;
+                let Some(rem) = budget.checked_sub(raw.len()) else {
+                    break;
+                };
+                budget = rem;
+                let text = pen.collapse(raw);
+                if text.is_empty() {
+                    continue;
+                }
+                let Some(style) = styles.style(parent) else {
+                    continue;
+                };
+                for ch in text.chars() {
+                    let pos = (pen.x, pen.y - shift);
+                    if in_target {
+                        for _ in 0..ch.len_utf16() {
+                            out.push(pos);
+                        }
+                    }
+                    if presentation.size != Some(0.0) {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        if let Ok(run) = SvgTextRun::shape(
+                            s,
+                            presentation.text_style(style, Rgba::BLACK),
+                            fonts,
+                            pen.x,
+                            pen.y - shift,
+                            1.0,
+                        ) {
+                            pen.x += run.advance();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}

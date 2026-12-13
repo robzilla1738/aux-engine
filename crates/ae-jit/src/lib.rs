@@ -505,6 +505,7 @@ pub fn tier2(source: &str) -> Result<Result<Tier1Program, UnsupportedReason>, Ba
 ///
 /// # Errors
 /// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+#[allow(clippy::too_many_lines)]
 pub fn tier2_regions(
     source: &str,
 ) -> Result<(Vec<Tier1Program>, Vec<FunctionRefusal>), BaselineError> {
@@ -682,15 +683,7 @@ pub fn tier1_returns(
             continue;
         }
         let templates = region::baseline_returns_all(function, func, &program.constants);
-        if !templates.is_empty() {
-            for plan in templates {
-                let code = publish(&plan.leaf)?;
-                programs.push(Tier1Program {
-                    plan: plan.region,
-                    code,
-                });
-            }
-        } else {
+        if templates.is_empty() {
             let reason = region::plan_for(
                 function,
                 func,
@@ -704,6 +697,14 @@ pub fn tier1_returns(
                 function_name: func.name.clone(),
                 reason,
             });
+        } else {
+            for plan in templates {
+                let code = publish(&plan.leaf)?;
+                programs.push(Tier1Program {
+                    plan: plan.region,
+                    code,
+                });
+            }
         }
     }
     Ok((programs, refusals))

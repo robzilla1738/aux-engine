@@ -2392,6 +2392,122 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn assign_slot(&mut self, slot_handle: u64, nodes: &[u64]) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(slot_handle);
+        let mut unpacked = Vec::with_capacity(nodes.len());
+        for &h in nodes {
+            let (node_doc, node_slot) = unpack(h);
+            if node_doc == index {
+                unpacked.push(node_slot);
+            }
+        }
+        self.with_at(index, |doc| doc.assign_slot(slot, &unpacked))
+    }
+
+    fn slot_assigned_nodes(
+        &mut self,
+        slot_handle: u64,
+        flatten: bool,
+    ) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(slot_handle);
+        let nodes = self.read_at(index, |doc| doc.slot_assigned_nodes(slot, flatten))?;
+        Ok(nodes.into_iter().map(|s| pack_in(index, s)).collect())
+    }
+
+    fn slot_assigned_elements(
+        &mut self,
+        slot_handle: u64,
+        flatten: bool,
+    ) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(slot_handle);
+        let nodes = self.read_at(index, |doc| doc.slot_assigned_elements(slot, flatten))?;
+        Ok(nodes.into_iter().map(|s| pack_in(index, s)).collect())
+    }
+
+    fn active_css_animations(&mut self, element: u64) -> Result<Vec<String>, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(Vec::new());
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |doc| {
+            if !doc.is_connected(slot).map_err(dom_host_error)? {
+                return Ok(Vec::new());
+            }
+            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
+            Ok(styles
+                .style(slot)
+                .map(|s| s.active_animations.clone())
+                .unwrap_or_default())
+        })
+    }
+
+    fn svg_text_char_count(&mut self, element: u64) -> Result<u32, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(0);
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |doc| {
+            if !doc.is_connected(slot).map_err(dom_host_error)? {
+                return Ok(0);
+            }
+            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
+            let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
+                .map_err(|e| DomHostError::Host(e.to_string()))?;
+            Ok(u32::try_from(positions.len()).unwrap_or(u32::MAX))
+        })
+    }
+
+    fn svg_text_char_start_pos(
+        &mut self,
+        element: u64,
+        char_index: u32,
+    ) -> Result<(f64, f64), DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Err(DomHostError::IndexSize(
+                "charnum is out of bounds".to_owned(),
+            ));
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |doc| {
+            if !doc.is_connected(slot).map_err(dom_host_error)? {
+                return Err(DomHostError::IndexSize(
+                    "charnum is out of bounds".to_owned(),
+                ));
+            }
+            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
+            let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
+                .map_err(|e| DomHostError::Host(e.to_string()))?;
+            let idx = usize::try_from(char_index).unwrap_or(usize::MAX);
+            positions
+                .get(idx)
+                .copied()
+                .ok_or_else(|| DomHostError::IndexSize("charnum is out of bounds".to_owned()))
+        })
+    }
+
+    fn set_pointer_position(&mut self, x: f64, y: f64) -> Result<(), DomHostError> {
+        let (overrides, adopted) = self.cssom_state_for_doc(0)?;
+        let hit = self.read_host_at(0, |doc| {
+            hit_test::unretargeted_element_from_point(
+                self.view.as_ref(),
+                doc,
+                &overrides,
+                &adopted,
+                x,
+                y,
+            )
+        })?;
+        self.with_at(0, |doc| {
+            doc.set_hovered_element(hit);
+            Ok(())
+        })
+    }
+
     fn css_supports_condition(&mut self, condition: &str) -> bool {
         ae_style::supports_condition_text(condition)
     }
@@ -2425,11 +2541,7 @@ impl DomHost for RuntimeDomHost {
         self.read_host_at(index, |doc| self.view.sheet_css_text(doc, slot, &overrides))
     }
 
-    fn set_style_sheet_css_text(
-        &mut self,
-        owner: u64,
-        css_text: &str,
-    ) -> Result<(), DomHostError> {
+    fn set_style_sheet_css_text(&mut self, owner: u64, css_text: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(owner);
         let is_owner = self.read_at(index, |doc| {
             Ok(doc.is_connected(slot)? && stylesheets::is_sheet_owner(doc, slot)?)

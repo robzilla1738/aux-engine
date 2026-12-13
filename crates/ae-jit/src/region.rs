@@ -1747,6 +1747,7 @@ enum LiveOut {
 /// Over-approximating liveness only refuses candidates; under-approximating
 /// would let Tier 0 re-read a stale skipped write, so every successor edge
 /// (jumps, iterator exits, `try` is refused above) joins with a union.
+#[allow(clippy::too_many_lines)]
 fn value_live_in(func: &ByteFunc, goal: Goal) -> Option<LiveOut> {
     if func.is_async || func.is_generator {
         return None;

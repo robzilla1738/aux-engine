@@ -573,6 +573,27 @@
     }
   }
 
+  function promise_setup(func, maybe_properties) {
+    if (maybe_properties !== undefined) {
+      setup(null, maybe_properties);
+    }
+    if (typeof func !== "function") {
+      var bad = begin("promise_setup()", "harness");
+      settle(bad, "ERROR", "promise_setup requires a function", "TypeError");
+      return;
+    }
+    try {
+      var p = func();
+      Promise.resolve(p).then(undefined, function (error) {
+        var entry = begin("promise_setup()", "harness");
+        settle(entry, "ERROR", error_message(error), error_name(error));
+      });
+    } catch (error) {
+      var entry2 = begin("promise_setup()", "harness");
+      settle(entry2, "ERROR", error_message(error), error_name(error));
+    }
+  }
+
   function done() {
     if (state.single !== null) {
       state.singleDone = true;
@@ -1240,15 +1261,57 @@
   var test_driver_internal = {
     click: function (element) {
       require_element(element, "click");
-      // A real activation is strictly closer to a driver click than a dispatched
-      // event, so use `HTMLElement.click()` once the bridge grows one.
-      if (element.click !== undefined && element.click !== null) {
-        element.click();
+      var target = element;
+      if (
+        typeof element.getBoundingClientRect === "function" &&
+        typeof document.elementFromPoint === "function" &&
+        (!element.getRootNode || element.getRootNode() === document)
+      ) {
+        var r = element.getBoundingClientRect();
+        if (r && r.width > 0 && r.height > 0) {
+          var hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (hit !== null && hit !== undefined) {
+            target = hit;
+          }
+        }
+      }
+      if (target.click !== undefined && target.click !== null) {
+        target.click();
         return undefined;
       }
-      // Defaults from UI Events: `click` bubbles and is cancelable, and it is
-      // composed so it would cross a shadow boundary if this tier had one.
-      element.dispatchEvent(new Event("click", { bubbles: true, cancelable: true, composed: true }));
+      target.dispatchEvent(new Event("click", { bubbles: true, cancelable: true, composed: true }));
+      return undefined;
+    },
+    action_sequence: function (actions) {
+      if (!Array.isArray(actions)) {
+        throw unsupported_hook("action_sequence");
+      }
+      for (var i = 0; i < actions.length; i++) {
+        var seq = actions[i];
+        if (!seq || (seq.type !== "pointer" && seq.type !== "none")) {
+          throw unsupported_hook("action_sequence");
+        }
+        var steps = seq.actions || [];
+        for (var j = 0; j < steps.length; j++) {
+          var step = steps[j];
+          if (!step) {
+            continue;
+          }
+          if (step.type === "pointerMove" && typeof window.__aeSetPointer === "function") {
+            var px = Number(step.x) || 0;
+            var py = Number(step.y) || 0;
+            var origin = step.origin;
+            if (origin && typeof origin === "object" && origin.nodeType === 1 && typeof origin.getBoundingClientRect === "function") {
+              var rect = origin.getBoundingClientRect();
+              px += rect.left + rect.width / 2;
+              py += rect.top + rect.height / 2;
+            }
+            window.__aeSetPointer(px, py);
+          } else if (step.type !== "pause" && step.type !== "pointerMove") {
+            throw unsupported_hook("action_sequence");
+          }
+        }
+      }
       return undefined;
     }
   };
@@ -1376,6 +1439,7 @@
   window.async_test = async_test;
   window.promise_test = promise_test;
   window.setup = setup;
+  window.promise_setup = promise_setup;
   window.done = done;
   window.step_timeout = step_timeout;
   window.format_value = format_value;

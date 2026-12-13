@@ -952,6 +952,11 @@ fn complex_is_supported(selector: &ComplexSelector) -> bool {
                     | PseudoElement::Placeholder
                     | PseudoElement::DetailsContent
                     | PseudoElement::FileSelectorButton
+                    | PseudoElement::Picker(_)
+                    | PseudoElement::PickerIcon
+                    | PseudoElement::ScrollMarkerGroup
+                    | PseudoElement::ScrollMarker
+                    | PseudoElement::ScrollButton(_)
             ),
             _ => true,
         })

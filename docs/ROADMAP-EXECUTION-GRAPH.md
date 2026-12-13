@@ -21,14 +21,14 @@ Deliver **Aux Engine** (`ae-*`), a standalone, clean-room Rust web engine meetin
 
 ### Integration checkpoint (2026-12-12)
 
-The [integration status](STATUS.md) records coverage at `c5fca18b7`.
+The [integration status](STATUS.md) records coverage on `main` through the 2026-12-12 multi-tier JIT, CSSOM, CSS Color 4/5, CSS Nesting, CSS Display, and CSS Shadow DOM milestones (extending `c5fca18b7`).
 The results below cover selected suites. Node acceptance states are unchanged.
 
 | Nodes | Landed | Remaining gate |
 | --- | --- | --- |
 | N01 | Pinned corpora and per-case regression checks | Reproduce verification on all three hosts |
-| N04–N06, N09, N11 | [482/482 rendering pairs](STATUS.md#measured-rendering) pass, including 91/91 CSS Display. 481 are pixel-identical and none are blank on both sides. | Expand discovery and run scripted assertions |
-| N07, N08, N13 | [Nine Test262 directories](STATUS.md#javascript-call-optimization) pass 1,328/1,328 in Tier 0. Native code ran in 619 distinct cases, including 336 on all three compiler tiers. | Broader call coverage, full-corpus parity and compiler proofs |
+| N04–N06, N09, N11 | [482/482 rendering pairs](STATUS.md#measured-rendering) pass (including 91/91 CSS Display; 481 pixel-identical, none blank on both sides), alongside **633/638** (`99.2%`) subtests across all 126 top-level `testharness.js` HTML files (`css-color` 246/246, `css-display` 55/55, `css-nesting` 126/126, `css-shadow` 206/211). | Expand discovery to nested subdirectories, XHTML, and WebIDL `idlharness` suites |
+| N07, N08, N13 | [Nine Test262 directories](STATUS.md#javascript-call-optimization) pass 1,328/1,328 in Tier 0. Native code ran in 745 distinct cases (377 Tier 1, 745 Tier 2, 447 Tier 3), including 377 on all three compiler tiers. | Broader call coverage, full-corpus parity and compiler proofs |
 | N10, N12, N17, N18 | [Eight-step replay](STATUS.md#interactive-shell-and-multi-surface-replay) covers isolation, input, accessibility, history and crash recovery on three surface adapters. | Native window loops, Linux host replay and top-100 site testing |
 | N13, N16 | [Arm64 and x86-64 code generation](STATUS.md#checkout-and-verification) with shared Wasm numeric and loop compilation | Linux execution, Wasm memory, GC, calls, cross-inlining and Wasm WPT |
 | N14 | [WebCrypto tests](STATUS.md#webcrypto-on-cryptosubtle) cover RSA-PSS, ECDSA, ECDH and key wrapping. | Upstream WebCrypto and platform API suites, device pickers |
@@ -50,8 +50,8 @@ different reviewer to reproduce the result before changing a node state.
 | Priority and owner | First deliverable | Evidence required to close this task |
 | --- | --- | --- |
 | 1 · N01 and N00 · verification | Reproduce the clean checkout on macOS arm64, Linux arm64 and Linux x86-64. Exercise a sandboxed renderer, spare assignment and the IPC round trip on each. | Record the revision, target and toolchain for each run. Attach the generated tables, [pinned inputs](../corpus-pins.toml), IPC proof, smoke results and per-case comparisons. A job that could not start is an open result. |
-| 2 · N07, N08 and N13 · runtime | Use variant traces to prioritize the 447 call or non-returning script refusals and 64 guard exits among 709 cases without native execution. | Preserve all 1,328 Tier 0 passes and every per-tier native pass. Compare new native paths with Tier 0 under exceptions, collection and bailout. |
-| 3 · N04, N05, N06, N09 and N11 · rendering | Inventory the 126 top-level testharness files outside the four measured reftest sets. Run scripted assertions and track unsupported cases separately. | Report assertion totals and skips. Preserve all 482 [baseline pairs](../evidence/reftests/), existing pixel tolerances and visible content. |
+| 2 · N07, N08 and N13 · runtime | Use variant traces to prioritize the 398 call or non-returning script refusals and 55 guard exits among 583 cases without native execution. | Preserve all 1,328 Tier 0 passes and every per-tier native pass. Compare new native paths with Tier 0 under exceptions, collection and bailout. |
+| 3 · N04, N05, N06, N09 and N11 · rendering | Inventory the 126 top-level testharness files outside the four measured reftest sets. Run scripted assertions and track unsupported cases separately ([633/638 passing across 126 files](STATUS.md#measured-rendering): `css-color` 246/246, `css-display` 55/55, `css-nesting` 126/126, `css-shadow` 206/211; expand next to nested subdirectories, XHTML, and `idlharness` WebIDL coverage). | Report assertion totals and skips. Preserve all 482 [baseline pairs](../evidence/reftests/), existing pixel tolerances and visible content. |
 | 4 · N13 and N16 · native code | Run the Arm64 and x86-64 backends on Linux hardware, including Wasm numeric functions and loop entry. | Check W^X transitions, returns, guard exits and OSR against the interpreter. Separate native results from emulation and attach proof results. |
 | 5 · N10, N12, N17 and N18 · interactive browser | Connect the existing replay to native AppKit and Wayland event loops. | Reproduce all eight steps on each host. Record focus, hit testing, accessibility bounds, isolation, recovery, startup, frame time and memory. |
 

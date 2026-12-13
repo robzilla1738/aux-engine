@@ -32,7 +32,7 @@ pub enum CanvasColorSpace {
 }
 
 impl CanvasColorSpace {
-    /// Canonical WebIDL `PredefinedColorSpace` string.
+    /// Canonical `WebIDL` `PredefinedColorSpace` string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -41,7 +41,7 @@ impl CanvasColorSpace {
         }
     }
 
-    /// Parses a WebIDL `PredefinedColorSpace` enum value.
+    /// Parses a `WebIDL` `PredefinedColorSpace` enum value.
     #[must_use]
     pub fn from_idl(name: &str) -> Option<Self> {
         match name {
@@ -109,6 +109,7 @@ pub struct CanvasPutPixels<'a> {
     pub rgba: &'a [u8],
 }
 
+#[allow(clippy::similar_names, clippy::too_many_arguments)]
 impl Document {
     /// The canvas bitmap for `slot`, if one has been initialized.
     #[must_use]
@@ -306,7 +307,12 @@ impl Document {
                     continue;
                 };
                 if let Some(pixel) = put.rgba.get(src_idx..src_idx + 4) {
-                    write_pixel(bitmap, px_u32, py_u32, [pixel[0], pixel[1], pixel[2], pixel[3]]);
+                    write_pixel(
+                        bitmap,
+                        px_u32,
+                        py_u32,
+                        [pixel[0], pixel[1], pixel[2], pixel[3]],
+                    );
                 }
             }
         }

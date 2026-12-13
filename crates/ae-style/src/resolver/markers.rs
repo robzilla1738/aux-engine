@@ -1,14 +1,18 @@
 //! Spec: CSS Shadow 1, "Shadow DOM and CSS Names". Resolve names relative
-//! to their declaring sheets, including references made inside keyframes.
+//! to their declaring sheets, including `@counter-style`, `@keyframes`, and
+//! `@font-face` family references across shadow boundaries.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ae_css::CounterStyleRule;
+use ae_css::parser::{ComponentValue, split_top_level_commas, trim_whitespace_slice};
 use ae_css::stylesheet::NamedDefinition;
+use ae_css::tokenizer::Token;
 
 use super::{
     CascadeOrigin, CascadedProperty, ComputedStyle, Element, StyleResolver, conditions_active,
+    expand_shorthands,
 };
 use crate::marker_animation::{self, MarkerAnimation};
 use crate::marker_counter;
@@ -19,18 +23,33 @@ pub(super) struct MarkerScope {
     parent: Option<Arc<Self>>,
     counters: HashMap<String, Arc<CounterStyleRule>>,
     animations: HashMap<String, MarkerAnimation>,
+    font_families: HashMap<String, String>,
 }
 
 impl MarkerScope {
     /// CSS Cascade 5 §6.4. Name collisions use origin, layer, then source order.
     pub(super) fn collect(resolver: &StyleResolver) -> Self {
         let mut active = Vec::new();
+        let mut font_families = HashMap::new();
         for entry in &resolver.indices {
             let origin = match entry.origin {
                 CascadeOrigin::UserAgent => 0,
                 CascadeOrigin::User => 1,
                 CascadeOrigin::Author => 2,
             };
+            if entry.origin == CascadeOrigin::Author
+                && let Some(prefix) = resolver.font_scope.as_deref()
+            {
+                for rule in &entry.sheet.font_faces {
+                    let descriptors = rule.parse_descriptors();
+                    if descriptors.is_valid()
+                        && let Some(family) = descriptors.family
+                    {
+                        font_families
+                            .insert(family.to_ascii_lowercase(), format!("{prefix}{family}"));
+                    }
+                }
+            }
             let layers = resolver.layer_orderings.get(entry.origin);
             let sheet = u32::try_from(entry.sheet_ord).unwrap_or(u32::MAX);
             for definition in &entry.sheet.scoped_definitions {
@@ -43,6 +62,7 @@ impl MarkerScope {
         active.sort_by(|a, b| a.0.cmp(&b.0));
         let mut scope = Self {
             parent: resolver.markers.parent.clone(),
+            font_families,
             ..Self::default()
         };
         for (_, definition) in active {
@@ -71,6 +91,11 @@ impl MarkerScope {
             .find_map(|scope| Some((scope, scope.animations.get(name)?)))
     }
 
+    fn resolve_font_family(&self, lower_name: &str) -> Option<&str> {
+        self.ancestors()
+            .find_map(|scope| scope.font_families.get(lower_name).map(String::as_str))
+    }
+
     pub(super) fn bind(&self, style: &mut ComputedStyle) {
         style.marker_binding.0 = match style.get("list-style-type") {
             Some(PropertyValue::Keyword(name)) => marker_counter::resolve(name, &|depth, key| {
@@ -83,6 +108,74 @@ impl MarkerScope {
             }),
             _ => None,
         };
+    }
+
+    /// Binds tree-scoped `@font-face` family names declared in shadow stylesheets,
+    /// prepending the shadow scope's internal face key while keeping the authored
+    /// family name as fallback for outer/document `@font-face` rules.
+    pub(super) fn bind_font_family(&self, style: &mut ComputedStyle) {
+        if let Some(PropertyValue::Keyword(kw)) = style.properties.get("font-family").cloned() {
+            if let Some(scoped) = self.resolve_font_family(&kw.to_ascii_lowercase()) {
+                style.properties.insert(
+                    "font-family".to_owned(),
+                    PropertyValue::Tokens(vec![
+                        ComponentValue::PreservedToken(Token::String(scoped.to_owned())),
+                        ComponentValue::PreservedToken(Token::Comma),
+                        ComponentValue::PreservedToken(Token::Whitespace),
+                        ComponentValue::PreservedToken(Token::Ident(kw)),
+                    ]),
+                );
+            }
+            return;
+        }
+        let Some(PropertyValue::Tokens(tokens)) = style.properties.get("font-family") else {
+            return;
+        };
+        let parts = split_top_level_commas(tokens);
+        let mut changed = false;
+        let mut out: Vec<ComponentValue> = Vec::new();
+        for part in parts {
+            let trimmed = trim_whitespace_slice(part);
+            let family_name = if let [ComponentValue::PreservedToken(Token::String(s))] = trimmed {
+                Some(s.clone())
+            } else {
+                let mut idents = Vec::new();
+                let mut all_idents = true;
+                for cv in trimmed {
+                    match cv {
+                        ComponentValue::PreservedToken(Token::Whitespace) => {}
+                        ComponentValue::PreservedToken(Token::Ident(id)) => {
+                            idents.push(id.as_str());
+                        }
+                        _ => {
+                            all_idents = false;
+                            break;
+                        }
+                    }
+                }
+                (all_idents && !idents.is_empty()).then(|| idents.join(" "))
+            };
+            if !out.is_empty() {
+                out.push(ComponentValue::PreservedToken(Token::Comma));
+                out.push(ComponentValue::PreservedToken(Token::Whitespace));
+            }
+            if let Some(fam) = family_name
+                && let Some(scoped) = self.resolve_font_family(&fam.to_ascii_lowercase())
+            {
+                changed = true;
+                out.push(ComponentValue::PreservedToken(Token::String(
+                    scoped.to_owned(),
+                )));
+                out.push(ComponentValue::PreservedToken(Token::Comma));
+                out.push(ComponentValue::PreservedToken(Token::Whitespace));
+            }
+            out.extend(trimmed.iter().cloned());
+        }
+        if changed {
+            style
+                .properties
+                .insert("font-family".to_owned(), PropertyValue::Tokens(out));
+        }
     }
 
     /// Spec: CSS Animations 1 §§2–4. Animated values take precedence over
@@ -98,18 +191,22 @@ impl MarkerScope {
         }
         let mut shorthand_depth = 0;
         let mut name_depth = None;
+        let mut important_props = std::collections::HashSet::new();
         for winner in winners {
             let input = &winner.input;
+            if input.declaration.important {
+                important_props.insert(input.declaration.name.as_str());
+            }
             match input.declaration.name.as_str() {
-                "list-style-type" if input.declaration.important => return,
                 "animation" => shorthand_depth = input.context_depth,
                 "animation-name" => name_depth = Some(input.context_depth),
                 _ => {}
             }
         }
         let scope = self.at_depth(inner, name_depth.unwrap_or(shorthand_depth));
-        if let Some((name, value)) =
-            marker_animation::sample(style, |key| scope.animation(key).map(|(_, frame)| frame))
+        if !important_props.contains("list-style-type")
+            && let Some((name, value)) =
+                marker_animation::sample(style, |key| scope.animation(key).map(|(_, frame)| frame))
             && let Some((source, _)) = scope.animation(&name)
         {
             let tokens = ae_css::parser::parse_component_values_str(&value);
@@ -118,6 +215,43 @@ impl MarkerScope {
                 .properties
                 .insert("list-style-type".to_owned(), marker);
             source.bind(style);
+        }
+
+        let (active_names, sampled_decls) = marker_animation::evaluate_active(style, |key| {
+            scope.animation(key).map(|(_, frame)| frame)
+        });
+        let is_display_none = matches!(
+            style.get("display"),
+            Some(PropertyValue::Keyword(kw)) if kw == "none"
+        );
+        if !is_display_none {
+            style.active_animations = active_names;
+        }
+        for raw in sampled_decls {
+            for decl in expand_shorthands(std::slice::from_ref(&raw)) {
+                let name = decl.name.as_str();
+                if name == "list-style-type" || important_props.contains(name) {
+                    continue;
+                }
+                let Ok(resolved_tokens) =
+                    crate::substitute_var(&decl.value, &style.custom_properties)
+                else {
+                    continue;
+                };
+                if !crate::properties::validate_declaration_value(name, &resolved_tokens) {
+                    continue;
+                }
+                let value = compute_value(name, &resolved_tokens);
+                style.properties.insert(name.to_owned(), value);
+                if crate::computed::is_color_property(name) {
+                    style
+                        .cssom_color_tokens
+                        .insert(name.to_owned(), resolved_tokens);
+                }
+                if name == "font-family" {
+                    scope.bind_font_family(style);
+                }
+            }
         }
     }
 
@@ -130,13 +264,24 @@ impl MarkerScope {
 }
 
 impl StyleResolver {
+    /// Sets the tree-scoped `@font-face` prefix for a shadow root's stylesheets
+    /// and rebuilds scoped definitions.
+    pub fn set_font_scope(&mut self, prefix: impl Into<String>) {
+        self.font_scope = Some(prefix.into());
+        self.markers = Arc::new(MarkerScope::collect(self));
+        self.sharing_cache.clear();
+    }
+
     /// Retain the outer name scope for references unresolved in the shadow root.
     /// Spec: CSS Shadow 1, "Shadow DOM and CSS Names".
     pub fn inherit_names_from(&mut self, outer: &Self) {
         self.sharing_cache.clear();
         // A resolver is private to its tree and published only after setup.
         let parent = &outer.markers;
-        let inherited = if parent.counters.is_empty() && parent.animations.is_empty() {
+        let inherited = if parent.counters.is_empty()
+            && parent.animations.is_empty()
+            && parent.font_families.is_empty()
+        {
             parent.parent.clone()
         } else {
             Some(Arc::clone(parent))

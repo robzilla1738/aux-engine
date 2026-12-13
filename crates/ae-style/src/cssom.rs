@@ -227,11 +227,7 @@ fn box_four(values: [String; 4]) -> String {
     let [t, r, b, l] = values;
     if r == l {
         if t == b {
-            if t == r {
-                t
-            } else {
-                format!("{t} {r}")
-            }
+            if t == r { t } else { format!("{t} {r}") }
         } else {
             format!("{t} {r} {b}")
         }
@@ -240,16 +236,28 @@ fn box_four(values: [String; 4]) -> String {
     }
 }
 
+#[allow(clippy::match_same_arms)]
 fn cssom_fallback_initial(name: &str) -> Option<&'static str> {
     Some(match name {
         "align-content" | "align-items" | "align-self" | "justify-content" | "justify-items"
         | "justify-self" | "row-gap" | "column-gap" => "normal",
-        "animation-name" | "background-image" | "border-image-source" | "box-shadow"
-        | "column-rule-style" | "container-name" | "max-block-size" | "max-height"
-        | "max-inline-size" | "max-width" | "outline-style" | "quotes"
-        | "text-decoration-line" | "text-shadow" => "none",
-        "border-top-style" | "border-right-style" | "border-bottom-style"
-        | "border-left-style" => "none",
+        "animation-name"
+        | "background-image"
+        | "border-image-source"
+        | "box-shadow"
+        | "column-rule-style"
+        | "container-name"
+        | "max-block-size"
+        | "max-height"
+        | "max-inline-size"
+        | "max-width"
+        | "outline-style"
+        | "quotes"
+        | "text-decoration-line"
+        | "text-shadow" => "none",
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            "none"
+        }
         "border-top-left-radius"
         | "border-top-right-radius"
         | "border-bottom-right-radius"
@@ -276,12 +284,27 @@ fn cssom_fallback_initial(name: &str) -> Option<&'static str> {
         | "padding-inline-start"
         | "padding-inline-end"
         | "text-indent" => "0px",
-        "color-scheme" | "container-type" | "font-feature-settings" | "overflow-wrap"
+        "color-scheme"
+        | "container-type"
+        | "font-feature-settings"
+        | "overflow-wrap"
         | "word-break" => "normal",
-        "column-count" | "column-width" | "flex-basis" | "font-kerning" | "grid-auto-columns"
-        | "grid-auto-rows" | "grid-column-end" | "grid-column-start" | "grid-row-end"
-        | "grid-row-start" | "inset-block-end" | "inset-block-start" | "inset-inline-end"
-        | "inset-inline-start" | "text-align-last" | "text-decoration-thickness" => "auto",
+        "column-count"
+        | "column-width"
+        | "flex-basis"
+        | "font-kerning"
+        | "grid-auto-columns"
+        | "grid-auto-rows"
+        | "grid-column-end"
+        | "grid-column-start"
+        | "grid-row-end"
+        | "grid-row-start"
+        | "inset-block-end"
+        | "inset-block-start"
+        | "inset-inline-end"
+        | "inset-inline-start"
+        | "text-align-last"
+        | "text-decoration-thickness" => "auto",
         "column-fill" => "balance",
         "fill" => "rgb(0, 0, 0)",
         "flex-grow" | "order" => "0",
@@ -351,6 +374,7 @@ impl ComputedStyle {
     /// Serializes one computed CSS property (longhand, shorthand, or `--*` custom property)
     /// for `Window.getComputedStyle(element)`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn cssom_property_value(
         &self,
         property: &str,
@@ -447,8 +471,7 @@ impl ComputedStyle {
             let line_style = self
                 .properties
                 .get(style_prop)
-                .map(PropertyValue::serialize)
-                .unwrap_or_else(|| "none".to_owned());
+                .map_or_else(|| "none".to_owned(), PropertyValue::serialize);
             if matches!(line_style.as_str(), "none" | "hidden") {
                 return "0px".to_owned();
             }
@@ -575,7 +598,26 @@ impl ComputedStyle {
             PropertyValue::LengthPercentage(lp) => {
                 serialize_length_percentage(lp, font_px, root_font_px, viewport)
             }
-            PropertyValue::Tokens(tokens) => serialize_component_values(tokens).trim().to_owned(),
+            PropertyValue::Tokens(tokens) => {
+                if name == "font-family" {
+                    let filtered: Vec<_> = ae_css::parser::split_top_level_commas(tokens)
+                        .into_iter()
+                        .filter(|part| {
+                            !matches!(
+                                ae_css::parser::trim_whitespace_slice(part),
+                                [ae_css::parser::ComponentValue::PreservedToken(
+                                    ae_css::tokenizer::Token::String(s)
+                                )] if s.starts_with("__ae_ff_")
+                            )
+                        })
+                        .map(|part| {
+                            serialize_component_values(ae_css::parser::trim_whitespace_slice(part))
+                        })
+                        .collect();
+                    return filtered.join(", ");
+                }
+                serialize_component_values(tokens).trim().to_owned()
+            }
         }
     }
 

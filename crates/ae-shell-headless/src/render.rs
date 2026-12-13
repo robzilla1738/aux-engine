@@ -459,7 +459,7 @@ fn collect_canvas_bitmaps(
         }
         let rgba = if bitmap.color_space == ae_dom::CanvasColorSpace::DisplayP3 {
             let mut converted = bitmap.rgba.clone();
-            for px in converted.chunks_exact_mut(4) {
+            for px in converted.as_chunks_mut::<4>().0 {
                 let mapped = ae_css::color::convert_pixel_color_space(
                     [px[0], px[1], px[2], px[3]],
                     ae_css::color::PredefinedColorSpace::DisplayP3,

@@ -202,11 +202,13 @@ impl Element for DomElement<'_> {
             && self.facts.link
             && self.attr("href").is_some_and(|href| href.is_empty());
         let focus = self.document.focused_element() == Some(self.slot);
+        let hover = self.cache.is_hovered(self.document, self.slot);
         ElementState {
             link: self.facts.link,
             placeholder_shown: self.facts.placeholder_shown,
             visited,
             focus,
+            hover,
             ..ElementState::default()
         }
     }
@@ -270,6 +272,26 @@ impl FactCache {
             container_boxes,
             ..Self::default()
         }
+    }
+
+    fn is_hovered(&self, document: &Document, target: NodeSlot) -> bool {
+        let mut cursor = document.hovered_element();
+        let mut steps = 0usize;
+        while let Some(node) = cursor {
+            if node == target {
+                return true;
+            }
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            let parent = self
+                .assignments
+                .assigned_slot(node)
+                .or_else(|| document.parent(node).ok().flatten());
+            cursor = parent.map(|p| document.shadow_host(p).ok().flatten().unwrap_or(p));
+        }
+        false
     }
 
     /// Facts for `slot`, loading them on first use.

@@ -389,10 +389,11 @@ fn link_state_comes_from_href() -> TestResult {
 
     let map = RenderTree::build(&document);
 
-    // WHATWG HTML §15 styles `a:any-link` blue; the projection derives `:any-link` from a
-    // hyperlink `href`, and an anchor without one matches neither `:link` nor `:any-link`.
+    // WHATWG HTML §15.3.2–15.3.4 styles `:root` with `CanvasText` (black in light mode)
+    // and `a:any-link` blue; an anchor without `href` matches neither `:link` nor
+    // `:any-link` and inherits `CanvasText`.
     assert_eq!(color(style(&map, linked)?, "color"), Some([0, 0, 238, 255]));
-    assert_eq!(style(&map, plain)?.get("color"), None);
+    assert_eq!(color(style(&map, plain)?, "color"), Some([0, 0, 0, 255]));
     Ok(())
 }
 

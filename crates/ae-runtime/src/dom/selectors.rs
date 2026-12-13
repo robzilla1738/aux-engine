@@ -42,6 +42,17 @@ fn is_element(document: &Document, node: NodeSlot) -> bool {
     document.node_type(node) == Ok(NODE_TYPE_ELEMENT)
 }
 
+fn tree_root_of(document: &Document, mut node: NodeSlot) -> Result<NodeSlot, DomError> {
+    for _ in 0..65_536 {
+        if let Some(parent) = document.parent(node)? {
+            node = parent;
+        } else {
+            return Ok(node);
+        }
+    }
+    Err(DomError::InvalidNode)
+}
+
 /// Lexical scope of one query.
 ///
 /// WHATWG DOM §4.2.6: `Document` queries cover the whole tree and treat `:scope` as the
@@ -50,18 +61,24 @@ fn is_element(document: &Document, node: NodeSlot) -> bool {
 struct Scope<'a> {
     root: NodeSlot,
     element: Option<StyleElement<'a>>,
+    host: Option<StyleElement<'a>>,
 }
 
 impl<'a> Scope<'a> {
-    fn new(document: &'a Document, node: NodeSlot) -> Result<Self, DomError> {
+    fn new(document: &'a Document, node: NodeSlot, slots: &'a SlotCache) -> Result<Self, DomError> {
         let element = if document.node_type(node)? == NODE_TYPE_ELEMENT {
-            Some(StyleElement::new(document, node))
+            Some(StyleElement::new(document, node).with_slot_cache(slots))
         } else {
             None
         };
+        let tree_root = tree_root_of(document, node)?;
+        let host = document
+            .shadow_host(tree_root)?
+            .map(|h| StyleElement::new(document, h).with_slot_cache(slots));
         Ok(Self {
             root: node,
             element,
+            host,
         })
     }
 
@@ -74,7 +91,7 @@ impl<'a> Scope<'a> {
             pseudo: None,
             namespaces,
             bloom: None,
-            host: None,
+            host: self.host.as_ref(),
             default_namespace: None,
         }
     }
@@ -118,7 +135,7 @@ pub(crate) fn query_selector(
 ) -> Result<Option<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
     let slots = SlotCache::new();
-    let scope = Scope::new(document, scope)?;
+    let scope = Scope::new(document, scope, &slots)?;
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     for node in descendant_elements(document, scope.root)? {
@@ -145,7 +162,7 @@ pub(crate) fn query_selector_all(
 ) -> Result<Vec<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
     let slots = SlotCache::new();
-    let scope = Scope::new(document, scope)?;
+    let scope = Scope::new(document, scope, &slots)?;
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     let mut matches = Vec::new();
@@ -175,13 +192,17 @@ pub(crate) fn matches_selector(
     let list = parse(selector)?;
     let slots = SlotCache::new();
     let namespaces = HashMap::new();
+    let tree_root = tree_root_of(document, element)?;
+    let host = document
+        .shadow_host(tree_root)?
+        .map(|h| StyleElement::new(document, h).with_slot_cache(&slots));
     let element = StyleElement::new(document, element).with_slot_cache(&slots);
     let context = MatchingContext {
         scope: Some(&element),
         pseudo: None,
         namespaces: &namespaces,
         bloom: None,
-        host: None,
+        host: host.as_ref(),
         default_namespace: None,
     };
     Ok(matches_selector_list(&list, &element, &context))
@@ -201,13 +222,17 @@ pub(crate) fn closest(
     let list = parse(selector)?;
     let slots = SlotCache::new();
     let namespaces = HashMap::new();
+    let tree_root = tree_root_of(document, element)?;
+    let host = document
+        .shadow_host(tree_root)?
+        .map(|h| StyleElement::new(document, h).with_slot_cache(&slots));
     let start = StyleElement::new(document, element).with_slot_cache(&slots);
     let context = MatchingContext {
         scope: Some(&start),
         pseudo: None,
         namespaces: &namespaces,
         bloom: None,
-        host: None,
+        host: host.as_ref(),
         default_namespace: None,
     };
     let mut current = Some(start);

@@ -372,6 +372,7 @@ pub enum TextBoxOrigin {
 /// Spec: CSS Cascade Level 4 §5 — computed values are absolute-keyword/length reduced as far
 /// as possible without layout. Custom properties compute to their substituted token stream.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ComputedStyle {
     /// Origin of a tree-abiding pseudo box, if any.
     pub box_pseudo: Option<BoxPseudo>,
@@ -406,6 +407,8 @@ pub struct ComputedStyle {
     pub list_ordinal: Option<i32>,
     /// Whether this ordered list counts down.
     pub reversed_list: bool,
+    /// Resolved tree-scoped `@keyframes` animation names active on this box.
+    pub active_animations: Vec<String>,
 }
 
 impl ComputedStyle {

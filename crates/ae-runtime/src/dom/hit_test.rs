@@ -10,13 +10,15 @@
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+use ae_css::font_face::{FontFaceSource, UnicodeRange};
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError, Namespace, SlotAssignments};
 use ae_js_vm::{ClientRect, DomHostError, ElementOffsets};
 use ae_layout::{ConstraintSpace, ElementNode, Fragment, FragmentKind, Node, PhysicalRect};
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_style::PropertyValue;
-use ae_text::FontSet;
+use ae_style::computed::BoxPseudo;
+use ae_text::{Face, FontSet};
 
 use std::collections::HashMap;
 
@@ -111,6 +113,19 @@ pub trait DocumentView {
     ) -> Result<(StyleMap, Fragment), DomHostError> {
         self.layout(document)
     }
+
+    /// Build the active [`FontSet`] including `@font-face` rules for `document`.
+    ///
+    /// # Errors
+    /// Returns a host error if built-in fonts fail to initialize.
+    fn font_set_with_cssom(
+        &self,
+        _document: &Document,
+        _sheet_overrides: &HashMap<NodeSlot, String>,
+        _adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<FontSet, DomHostError> {
+        FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))
+    }
 }
 
 impl std::fmt::Debug for dyn DocumentView {
@@ -166,7 +181,7 @@ pub(super) fn media_environment((width, height): (f64, f64)) -> MediaEnvironment
     }
 }
 
-pub(super) fn element_from_point(
+pub(super) fn unretargeted_element_from_point(
     view: &dyn DocumentView,
     document: &Document,
     sheet_overrides: &HashMap<NodeSlot, String>,
@@ -180,6 +195,19 @@ pub(super) fn element_from_point(
     let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut hit = None;
     visit(&root, x, y, &styles, &mut hit);
+    Ok(hit)
+}
+
+pub(super) fn element_from_point(
+    view: &dyn DocumentView,
+    document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    x: f64,
+    y: f64,
+) -> Result<Option<NodeSlot>, DomHostError> {
+    let hit =
+        unretargeted_element_from_point(view, document, sheet_overrides, adopted_sheets, x, y)?;
     // CSSOM View §5 and WHATWG DOM §2.9. A document hit must never
     // expose a node inside a shadow root, even if the root is open.
     hit.map(|node| document.retarget(node, document.root()))
@@ -199,9 +227,9 @@ pub(super) fn boxes(
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(Vec::new());
     }
-    let (_, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
+    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut boxes = Vec::new();
-    collect(&root, element, &mut boxes);
+    collect_element_boxes(&root, &styles, element, &mut boxes);
     Ok(boxes)
 }
 
@@ -243,7 +271,7 @@ pub(super) fn offsets(
     }
     let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut boxes = Vec::new();
-    collect(&root, element, &mut boxes);
+    collect_element_boxes(&root, &styles, element, &mut boxes);
     let Some(first) = boxes.first() else {
         return Ok(ElementOffsets::EMPTY);
     };
@@ -325,16 +353,18 @@ fn in_viewport((width, height): (f64, f64), x: f64, y: f64) -> bool {
     x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 && x <= width && y <= height
 }
 
+type ColorProfileFetch<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
 fn styles_with_loader(
     document: &Document,
     loader: &mut dyn StylesheetLoader,
-    color_profile_fetch: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+    color_profile_fetch: Option<ColorProfileFetch<'_>>,
     sheet_overrides: &HashMap<NodeSlot, String>,
     adopted_sheets: &AdoptedSheetMap,
     suppress_visited: bool,
 ) -> Result<StyleMap, DomHostError> {
-    let mut collected =
-        collect_stylesheets_with_overrides(document, loader, sheet_overrides).map_err(dom_host_error)?;
+    let mut collected = collect_stylesheets_with_overrides(document, loader, sheet_overrides)
+        .map_err(dom_host_error)?;
     if let Some(fetch) = color_profile_fetch {
         collected.apply_color_profiles(fetch);
     }
@@ -397,7 +427,9 @@ fn has_container_queries(
         })
     };
     sheets.iter().any(|s| check(s))
-        || shadow_sheets.values().any(|list| list.iter().any(|s| check(s)))
+        || shadow_sheets
+            .values()
+            .any(|list| list.iter().any(|s| check(s)))
 }
 
 fn measure_container_boxes(
@@ -427,7 +459,7 @@ fn resolve_container_slot(root: &ElementNode<'_>, path: &[usize]) -> Option<Node
     for &idx in path {
         match current.children.get(idx)? {
             Node::Element(el) => current = el,
-            _ => return None,
+            Node::Text(_) => return None,
         }
     }
     current.node
@@ -436,15 +468,99 @@ fn resolve_container_slot(root: &ElementNode<'_>, path: &[usize]) -> Option<Node
 fn layout_with_styles(
     styles: StyleMap,
     document: &Document,
+    fonts: FontSet,
 ) -> Result<(StyleMap, Fragment), DomHostError> {
-    let fonts =
-        Arc::new(FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?);
-    let arena = LayoutArena::build(document, &styles, fonts)
+    let arena = LayoutArena::build(document, &styles, Arc::new(fonts))
         .map_err(|error| DomHostError::Host(error.to_string()))?;
     let laid = arena
         .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
         .map_err(|error| DomHostError::Host(error.to_string()))?;
     Ok((styles, laid.fragment_tree.root))
+}
+
+fn build_scoped_font_set(
+    document: &Document,
+    loader: &mut FileLoader,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+) -> Result<FontSet, DomHostError> {
+    let mut fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
+    let collected = collect_stylesheets_with_overrides(document, loader, sheet_overrides)
+        .map_err(dom_host_error)?;
+    let media = media_environment((VIEWPORT_WIDTH, VIEWPORT_HEIGHT));
+    let mut sheets = collected.sheets_matching(&media);
+    if let Some(adopted) = adopted_sheets.get(&None) {
+        sheets.extend(adopted.iter().cloned());
+    }
+    install_scoped_faces(&mut fonts, &sheets, None, loader);
+    let mut shadow_sheets = collected.shadow_sheets_matching(&media);
+    for (scope, extra) in adopted_sheets {
+        if let Some(host) = *scope {
+            shadow_sheets
+                .entry(host)
+                .or_default()
+                .extend(extra.iter().cloned());
+        }
+    }
+    for (host, list) in &shadow_sheets {
+        let prefix = format!("__ae_ff_{}_", host.index());
+        install_scoped_faces(&mut fonts, list, Some(&prefix), loader);
+    }
+    Ok(fonts)
+}
+
+fn install_scoped_faces(
+    fonts: &mut FontSet,
+    sheets: &[Arc<Stylesheet>],
+    prefix: Option<&str>,
+    loader: &FileLoader,
+) {
+    for sheet in sheets {
+        for rule in &sheet.font_faces {
+            let descriptors = rule.parse_descriptors();
+            if !descriptors.is_valid() {
+                continue;
+            }
+            let covers_all = descriptors.unicode_ranges.is_empty()
+                || (descriptors.unicode_ranges.len() == 1
+                    && descriptors.unicode_ranges[0] == UnicodeRange::FULL);
+            if !covers_all {
+                continue;
+            }
+            let Some(raw_family) = descriptors.family else {
+                continue;
+            };
+            let family = match prefix {
+                Some(p) => format!("{p}{raw_family}"),
+                None => raw_family,
+            };
+            let mut font_bytes = None;
+            for src in &descriptors.sources {
+                let FontFaceSource::Url { url, formats, .. } = src else {
+                    continue;
+                };
+                if !formats.is_empty()
+                    && !formats.iter().any(|f| {
+                        matches!(
+                            f.to_ascii_lowercase().as_str(),
+                            "truetype" | "opentype" | "ttf" | "otf" | "woff"
+                        )
+                    })
+                {
+                    continue;
+                }
+                if let Some(bytes) = loader.read_bytes(url) {
+                    font_bytes = Some(bytes);
+                    break;
+                }
+            }
+            if let Some(bytes) = font_bytes
+                && let Ok(face) = Face::from_bytes_named(&bytes, 0, Some(family))
+            {
+                fonts.push(face);
+            }
+        }
+    }
 }
 
 impl DocumentView for OfflineView {
@@ -463,7 +579,14 @@ impl DocumentView for OfflineView {
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<StyleMap, DomHostError> {
         let mut loader = NoLoader;
-        styles_with_loader(document, &mut loader, None, sheet_overrides, adopted_sheets, false)
+        styles_with_loader(
+            document,
+            &mut loader,
+            None,
+            sheet_overrides,
+            adopted_sheets,
+            false,
+        )
     }
 
     fn styles_for_cssom(
@@ -473,12 +596,20 @@ impl DocumentView for OfflineView {
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<StyleMap, DomHostError> {
         let mut loader = NoLoader;
-        styles_with_loader(document, &mut loader, None, sheet_overrides, adopted_sheets, true)
+        styles_with_loader(
+            document,
+            &mut loader,
+            None,
+            sheet_overrides,
+            adopted_sheets,
+            true,
+        )
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles(document)?;
-        layout_with_styles(styles, document)
+        let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
+        layout_with_styles(styles, document, fonts)
     }
 
     fn layout_with_cssom(
@@ -488,7 +619,8 @@ impl DocumentView for OfflineView {
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
-        layout_with_styles(styles, document)
+        let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
+        layout_with_styles(styles, document, fonts)
     }
 }
 
@@ -548,8 +680,7 @@ impl DocumentView for FileDocumentView {
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
-        let styles = self.styles(document)?;
-        layout_with_styles(styles, document)
+        self.layout_with_cssom(document, &HashMap::new(), &HashMap::new())
     }
 
     fn layout_with_cssom(
@@ -559,20 +690,53 @@ impl DocumentView for FileDocumentView {
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
-        layout_with_styles(styles, document)
+        let fonts = self.font_set_with_cssom(document, sheet_overrides, adopted_sheets)?;
+        layout_with_styles(styles, document, fonts)
+    }
+
+    fn font_set_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<FontSet, DomHostError> {
+        let mut loader = self.loader.clone();
+        build_scoped_font_set(document, &mut loader, sheet_overrides, adopted_sheets)
     }
 }
 
 /// Later fragments paint above earlier ones, so the last containing box wins.
+/// `::before` and `::after` boxes hit-test targeting their originating element.
 fn visit(fragment: &Fragment, x: f64, y: f64, styles: &StyleMap, hit: &mut Option<NodeSlot>) {
-    if let Some(node) = border_box(fragment)
+    if let Some(node) = hit_box(fragment)
         && contains(fragment.rect, x, y)
-        && !pointer_events_none(styles, node)
+        && !pointer_events_none_for_fragment(styles, node, fragment.box_pseudo)
     {
         *hit = Some(node);
     }
     for child in &fragment.children {
         visit(child, x, y, styles, hit);
+    }
+}
+
+fn collect_element_boxes(
+    root: &Fragment,
+    styles: &StyleMap,
+    element: NodeSlot,
+    boxes: &mut Vec<PhysicalRect>,
+) {
+    collect(root, element, boxes);
+    if boxes.is_empty() {
+        let boxless = styles.style(element).is_some_and(|s| {
+            matches!(
+                s.get("display"),
+                Some(PropertyValue::Keyword(kw))
+                    if kw.eq_ignore_ascii_case("none") || kw.eq_ignore_ascii_case("contents")
+            )
+        });
+        if !boxless {
+            collect_inline_text(root, element, boxes);
+        }
     }
 }
 
@@ -583,6 +747,59 @@ fn collect(fragment: &Fragment, element: NodeSlot, boxes: &mut Vec<PhysicalRect>
     for child in &fragment.children {
         collect(child, element, boxes);
     }
+}
+
+fn collect_inline_text(fragment: &Fragment, element: NodeSlot, boxes: &mut Vec<PhysicalRect>) {
+    if fragment.kind == FragmentKind::Text
+        && fragment.box_pseudo.is_none()
+        && fragment.node == Some(element)
+    {
+        boxes.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_inline_text(child, element, boxes);
+    }
+}
+
+fn hit_box(fragment: &Fragment) -> Option<NodeSlot> {
+    if matches!(
+        fragment.box_pseudo,
+        None | Some(BoxPseudo::Before | BoxPseudo::After)
+    ) && matches!(
+        fragment.kind,
+        FragmentKind::Block
+            | FragmentKind::Float { .. }
+            | FragmentKind::InlineBlock
+            | FragmentKind::Flex
+            | FragmentKind::Grid
+            | FragmentKind::Table
+            | FragmentKind::TableRow
+            | FragmentKind::TableCell
+            | FragmentKind::Math
+    ) {
+        fragment.node
+    } else {
+        None
+    }
+}
+
+fn pointer_events_none_for_fragment(
+    styles: &StyleMap,
+    node: NodeSlot,
+    pseudo: Option<BoxPseudo>,
+) -> bool {
+    let pseudo_name = match pseudo {
+        Some(BoxPseudo::Before) => Some("::before"),
+        Some(BoxPseudo::After) => Some("::after"),
+        _ => None,
+    };
+    if let Some(p_name) = pseudo_name
+        && let Some(p_style) = styles.cssom_style(node, Some(p_name))
+        && let Some(PropertyValue::Keyword(kw)) = p_style.get("pointer-events")
+    {
+        return kw.eq_ignore_ascii_case("none");
+    }
+    pointer_events_none(styles, node)
 }
 
 /// Element border boxes only. Lines, text, anonymous boxes, and effect

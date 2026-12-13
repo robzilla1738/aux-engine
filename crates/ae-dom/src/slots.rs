@@ -1,5 +1,5 @@
-//! Named slot assignment for one immutable view of a DOM tree.
-//! Spec: WHATWG DOM §4.2.2.3–4, CSS Shadow 1 §3.2.5 and §4.1.
+//! Named and manual slot assignment for one immutable view of a DOM tree.
+//! Spec: WHATWG DOM §4.2.2.3–5, WHATWG HTML §4.12.4, CSS Shadow 1 §3.2.5 and §4.1.
 
 use std::collections::HashMap;
 
@@ -18,41 +18,139 @@ pub struct SlotAssignments {
     owner: HashMap<NodeSlot, NodeSlot>,
 }
 
+impl Document {
+    /// Assigns `nodes` to `slot` (`HTMLSlotElement.prototype.assign(...nodes)`).
+    ///
+    /// Spec: WHATWG HTML §4.12.4. Removes any supplied node from any previous
+    /// slot's manual assignment list and records the deduplicated list on `slot`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `slot` is not an HTML `<slot>`
+    /// or when any entry of `nodes` is neither an `Element` nor a `Text` node.
+    pub fn assign_slot(&mut self, slot: NodeSlot, nodes: &[NodeSlot]) -> Result<(), DomError> {
+        if self.html_local_name(slot)? != Some("slot") {
+            return Err(DomError::TypeMismatch);
+        }
+        let mut dedup = Vec::with_capacity(nodes.len());
+        for &node in nodes {
+            if !matches!(self.node_type(node)?, 1 | 3) {
+                return Err(DomError::TypeMismatch);
+            }
+            if !dedup.contains(&node) {
+                dedup.push(node);
+            }
+        }
+        for list in self.manual_slot_assignments.values_mut() {
+            list.retain(|n| !dedup.contains(n));
+        }
+        self.manual_slot_assignments
+            .retain(|_, list| !list.is_empty());
+        if dedup.is_empty() {
+            self.manual_slot_assignments.remove(&slot);
+        } else {
+            self.manual_slot_assignments.insert(slot, dedup);
+        }
+        Ok(())
+    }
+
+    /// Manually assigned candidate slottables recorded for `slot`.
+    #[must_use]
+    pub fn manual_slot_assignment(&self, slot: NodeSlot) -> &[NodeSlot] {
+        self.manual_slot_assignments
+            .get(&slot)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns `HTMLSlotElement.assignedNodes({ flatten })` for `slot`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `slot` is not an HTML `<slot>`.
+    pub fn slot_assigned_nodes(
+        &self,
+        slot: NodeSlot,
+        flatten: bool,
+    ) -> Result<Vec<NodeSlot>, DomError> {
+        if self.html_local_name(slot)? != Some("slot") {
+            return Err(DomError::TypeMismatch);
+        }
+        let assignments = SlotAssignments::collect(self, slot)?;
+        Ok(assignments.assigned_nodes_list(slot, flatten))
+    }
+
+    /// Returns `HTMLSlotElement.assignedElements({ flatten })` for `slot`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `slot` is not an HTML `<slot>`.
+    pub fn slot_assigned_elements(
+        &self,
+        slot: NodeSlot,
+        flatten: bool,
+    ) -> Result<Vec<NodeSlot>, DomError> {
+        let nodes = self.slot_assigned_nodes(slot, flatten)?;
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if self.node_type(node)? == 1 {
+                out.push(node);
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl SlotAssignments {
     /// Resolve every slot before selector matching. In shadow-including order
     /// a slot can be visited *before* a slot assigned to it. Selectors can
     /// also test a later sibling or a descendant while matching an ancestor.
     ///
-    /// Spec: WHATWG DOM §4.2.2.3 (finding slottables).
+    /// Spec: WHATWG DOM §4.2.2.3–4 (finding slottables for named and manual modes).
     ///
     /// # Errors
     /// Returns a DOM error for stale or inconsistent tree links.
     pub fn collect(document: &Document, scope: NodeSlot) -> Result<Self, DomError> {
         let mut slots = Self::default();
         let mut waiting = HashMap::<NodeSlot, HashMap<&str, Vec<NodeSlot>>>::new();
+        let mut manual_hosts = HashMap::<NodeSlot, bool>::new();
         let root = document.shadow_including_root(scope)?;
         document.visit_shadow_tree(root, |node, owner| {
-            if let Some(shadow) = document.shadow_root_for_rendering(node)?
-                && document.shadow_options(shadow)?.slot_assignment == SlotAssignmentMode::Named
-            {
-                let names = waiting.entry(node).or_default();
-                for child in document.children(node) {
-                    let name = match document.node_type(child)? {
-                        1 => document.attribute(child, "slot")?.unwrap_or_default(),
-                        3 => "",
-                        _ => continue,
-                    };
-                    names.entry(name).or_default().push(child);
+            if let Some(shadow) = document.shadow_root_for_rendering(node)? {
+                match document.shadow_options(shadow)?.slot_assignment {
+                    SlotAssignmentMode::Named => {
+                        let names = waiting.entry(node).or_default();
+                        for child in document.children(node) {
+                            let name = match document.node_type(child)? {
+                                1 => document.attribute(child, "slot")?.unwrap_or_default(),
+                                3 => "",
+                                _ => continue,
+                            };
+                            names.entry(name).or_default().push(child);
+                        }
+                    }
+                    SlotAssignmentMode::Manual => {
+                        manual_hosts.insert(node, true);
+                    }
                 }
             }
             if let Some(host) = owner
                 && document.html_local_name(node)? == Some("slot")
             {
                 slots.owner.insert(node, host);
-                let name = document.attribute(node, "name")?.unwrap_or_default();
-                // Only the first slot with this name in this tree receives nodes.
-                if let Some(assigned) = waiting.get_mut(&host).and_then(|names| names.remove(name))
-                {
+                let assigned_opt = if manual_hosts.get(&host).copied().unwrap_or(false) {
+                    let mut valid = Vec::new();
+                    for &candidate in document.manual_slot_assignment(node) {
+                        if matches!(document.node_type(candidate), Ok(1 | 3))
+                            && document.parent(candidate)? == Some(host)
+                            && !slots.slot_of.contains_key(&candidate)
+                        {
+                            valid.push(candidate);
+                        }
+                    }
+                    (!valid.is_empty()).then_some(valid)
+                } else {
+                    let name = document.attribute(node, "name")?.unwrap_or_default();
+                    // Only the first slot with this name in this tree receives nodes.
+                    waiting.get_mut(&host).and_then(|names| names.remove(name))
+                };
+                if let Some(assigned) = assigned_opt {
                     slots
                         .slot_of
                         .extend(assigned.iter().map(|&child| (child, node)));
@@ -78,6 +176,43 @@ impl SlotAssignments {
     #[must_use]
     pub fn assigned_slot(&self, node: NodeSlot) -> Option<NodeSlot> {
         self.slot_of.get(&node).copied()
+    }
+
+    /// Spec: WHATWG DOM §4.2.2.3 & §4.2.2.5 (`assignedNodes` with optional `{ flatten }`).
+    #[must_use]
+    pub fn assigned_nodes_list(&self, slot: NodeSlot, flatten: bool) -> Vec<NodeSlot> {
+        if !self.owner.contains_key(&slot) {
+            return Vec::new();
+        }
+        if !flatten {
+            return self.assigned.get(&slot).cloned().unwrap_or_default();
+        }
+        let Some(initial) = self
+            .assigned
+            .get(&slot)
+            .or_else(|| self.fallback.get(&slot))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut pending = vec![initial.iter()];
+        while let Some(nodes) = pending.last_mut() {
+            let Some(&node) = nodes.next() else {
+                pending.pop();
+                continue;
+            };
+            if self.owner.contains_key(&node)
+                && let Some(nested) = self
+                    .assigned
+                    .get(&node)
+                    .or_else(|| self.fallback.get(&node))
+            {
+                pending.push(nested.iter());
+            } else {
+                out.push(node);
+            }
+        }
+        out
     }
 
     /// Spec: CSS Shadow 1 §3.2.4. Each (slot, host) exposing this element via

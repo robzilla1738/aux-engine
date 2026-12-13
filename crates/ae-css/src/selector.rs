@@ -350,6 +350,16 @@ pub enum PseudoElement {
     ViewTransitionOld(String),
     /// `::view-transition-new(<name-or-star>)`.
     ViewTransitionNew(String),
+    /// `::picker(<ident>)` (CSS UI Level 4).
+    Picker(String),
+    /// `::picker-icon` (CSS UI Level 4).
+    PickerIcon,
+    /// `::scroll-marker-group` (CSS Overflow Level 5).
+    ScrollMarkerGroup,
+    /// `::scroll-marker` (CSS Overflow Level 5).
+    ScrollMarker,
+    /// `::scroll-button(<direction-or-star>)` (CSS Overflow Level 5).
+    ScrollButton(String),
     /// Unknown non-functional `::-webkit-*` pseudo-element. Required by Selectors Level 4
     /// Appendix B to parse successfully and match nothing unless separately implemented.
     UnknownWebkit(String),
@@ -743,6 +753,9 @@ pub struct SelectorParseOptions {
     pub allow_nesting_selector: bool,
     /// Current `:has()` nesting depth. Values greater than zero reject another `:has()`.
     pub has_depth: u8,
+    /// When `true` (`@supports selector(...)` / `CSS.supports`), parse `:is()` and `:where()`
+    /// unforgivingly per CSS Conditional Rules Level 4 §2.2.
+    pub unforgiving: bool,
 }
 
 impl Default for SelectorParseOptions {
@@ -751,6 +764,7 @@ impl Default for SelectorParseOptions {
             allow_pseudo_elements: true,
             allow_nesting_selector: true,
             has_depth: 0,
+            unforgiving: false,
         }
     }
 }
@@ -762,6 +776,7 @@ impl SelectorParseOptions {
             allow_pseudo_elements: false,
             allow_nesting_selector: self.allow_nesting_selector,
             has_depth: self.has_depth,
+            unforgiving: self.unforgiving,
         }
     }
 
@@ -771,6 +786,7 @@ impl SelectorParseOptions {
             allow_pseudo_elements: false,
             allow_nesting_selector: self.allow_nesting_selector,
             has_depth: self.has_depth.saturating_add(1),
+            unforgiving: self.unforgiving,
         }
     }
 }
@@ -911,7 +927,7 @@ pub fn parse_complex_selector(
             parser.cursor.pos,
         ));
     }
-    validate_pseudo_element_placement(&selector)?;
+    validate_pseudo_element_placement(&selector, options.unforgiving)?;
     Ok(selector)
 }
 
@@ -1653,12 +1669,20 @@ fn parse_pseudo_class(
         }
         "is" | "matches" | "-moz-any" | "-webkit-any" => {
             let nested = options.selector_argument();
-            let (list, _) = parse_forgiving_selector_list(args, nested);
+            let list = if options.unforgiving {
+                parse_selector_list(args, nested)?
+            } else {
+                parse_forgiving_selector_list(args, nested).0
+            };
             Ok(PseudoClass::Is(list))
         }
         "where" => {
             let nested = options.selector_argument();
-            let (list, _) = parse_forgiving_selector_list(args, nested);
+            let list = if options.unforgiving {
+                parse_selector_list(args, nested)?
+            } else {
+                parse_forgiving_selector_list(args, nested).0
+            };
             Ok(PseudoClass::Where(list))
         }
         "not" => {
@@ -1740,6 +1764,7 @@ fn parse_pseudo_class(
                 allow_pseudo_elements: false,
                 allow_nesting_selector: false,
                 has_depth: options.has_depth,
+                unforgiving: options.unforgiving,
             };
             let list = parse_selector_list(args, nested)?;
             // CSS Shadow Parts §3.2.3: the argument is a `<compound-selector>`. The
@@ -1848,6 +1873,9 @@ fn parse_pseudo_element(
             "cue" => Ok(PseudoElement::Cue),
             "cue-region" => Ok(PseudoElement::CueRegion),
             "details-content" => Ok(PseudoElement::DetailsContent),
+            "picker-icon" => Ok(PseudoElement::PickerIcon),
+            "scroll-marker-group" => Ok(PseudoElement::ScrollMarkerGroup),
+            "scroll-marker" => Ok(PseudoElement::ScrollMarker),
             "view-transition" => Ok(PseudoElement::ViewTransition),
             _ if lower.starts_with("-webkit-") => {
                 Ok(PseudoElement::UnknownWebkit(lower.to_ascii_lowercase()))
@@ -1908,6 +1936,19 @@ fn parse_pseudo_element(
         "view-transition-new" => Ok(PseudoElement::ViewTransitionNew(
             parse_view_transition_name(args, position)?,
         )),
+        "picker" => {
+            let name = parse_single_ident_argument(args).ok_or_else(|| {
+                SelectorParseError::new(SelectorParseErrorKind::InvalidPseudoElement, position)
+            })?;
+            if !name.eq_ignore_ascii_case("select") {
+                return err();
+            }
+            Ok(PseudoElement::Picker(name.to_ascii_lowercase()))
+        }
+        "scroll-button" => {
+            let dir = parse_scroll_button_direction(args, position)?;
+            Ok(PseudoElement::ScrollButton(dir))
+        }
         _ => err(),
     }
 }
@@ -1935,7 +1976,46 @@ fn parse_view_transition_name(
     }
 }
 
-fn validate_pseudo_element_placement(selector: &ComplexSelector) -> Result<(), SelectorParseError> {
+fn parse_scroll_button_direction(
+    args: &[ComponentValue],
+    position: usize,
+) -> Result<String, SelectorParseError> {
+    let trimmed = trim_whitespace_slice(args);
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Delim('*'))] => Ok("*".to_owned()),
+        [ComponentValue::PreservedToken(Token::Ident(name))] => {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "up" | "down"
+                    | "left"
+                    | "right"
+                    | "block-start"
+                    | "block-end"
+                    | "inline-start"
+                    | "inline-end"
+                    | "prev"
+                    | "next"
+            ) {
+                Ok(lower)
+            } else {
+                Err(SelectorParseError::new(
+                    SelectorParseErrorKind::InvalidPseudoElement,
+                    position,
+                ))
+            }
+        }
+        _ => Err(SelectorParseError::new(
+            SelectorParseErrorKind::InvalidPseudoElement,
+            position,
+        )),
+    }
+}
+
+fn validate_pseudo_element_placement(
+    selector: &ComplexSelector,
+    unforgiving: bool,
+) -> Result<(), SelectorParseError> {
     // Selectors 4 §3.6.5: a pseudo-element only generates boxes inside the subject of the
     // selector, so no other compound may carry one.
     for compound in selector
@@ -1951,7 +2031,7 @@ fn validate_pseudo_element_placement(selector: &ComplexSelector) -> Result<(), S
         }
     }
     if let Some(subject) = selector.compounds.last() {
-        validate_pseudo_element_chain(&subject.simples)?;
+        validate_pseudo_element_chain(&subject.simples, unforgiving)?;
     }
     Ok(())
 }
@@ -2006,6 +2086,11 @@ fn sub_pseudo_element_of_part(pseudo: &PseudoElement) -> bool {
             | PseudoElement::Cue
             | PseudoElement::CueRegion
             | PseudoElement::DetailsContent
+            | PseudoElement::Picker(_)
+            | PseudoElement::PickerIcon
+            | PseudoElement::ScrollMarkerGroup
+            | PseudoElement::ScrollMarker
+            | PseudoElement::ScrollButton(_)
             | PseudoElement::Highlight(_)
     )
 }
@@ -2031,7 +2116,24 @@ fn pseudo_class_follows_view_transition(pseudo: &PseudoClass) -> bool {
 /// Spec: Selectors 4 §3.6.1 (a pseudo-element is followed only by the pseudo-classes its
 /// definition allows), §3.6.4 (`::before::marker` is the one sub-pseudo-element relationship),
 /// §3.6.5 (no other selectors after a pseudo-element), and CSS Shadow Parts §5.4.
-fn validate_pseudo_element_chain(simples: &[SimpleSelector]) -> Result<(), SelectorParseError> {
+fn unforgiving_list_valid_after_slotted(list: &SelectorList) -> bool {
+    !list.selectors.is_empty()
+        && list.selectors.iter().all(|sel| {
+            sel.compounds.len() == 1
+                && !sel.compounds[0].simples.is_empty()
+                && sel.compounds[0].simples.iter().all(|s| match s {
+                    SimpleSelector::PseudoClass(
+                        PseudoClass::Is(inner) | PseudoClass::Where(inner),
+                    ) => unforgiving_list_valid_after_slotted(inner),
+                    _ => false,
+                })
+        })
+}
+
+fn validate_pseudo_element_chain(
+    simples: &[SimpleSelector],
+    unforgiving: bool,
+) -> Result<(), SelectorParseError> {
     let mut last_pseudo_element: Option<&PseudoElement> = None;
     for simple in simples {
         match simple {
@@ -2049,6 +2151,11 @@ fn validate_pseudo_element_chain(simples: &[SimpleSelector]) -> Result<(), Selec
                             | PseudoElement::DetailsContent
                             | PseudoElement::Placeholder
                             | PseudoElement::FileSelectorButton
+                            | PseudoElement::Picker(_)
+                            | PseudoElement::PickerIcon
+                            | PseudoElement::ScrollMarkerGroup
+                            | PseudoElement::ScrollMarker
+                            | PseudoElement::ScrollButton(_)
                     ),
                     // Selectors 4 §3.6.4 — the marker sub-pseudo-element of `::before`
                     // and `::after` when they are list items.
@@ -2069,8 +2176,15 @@ fn validate_pseudo_element_chain(simples: &[SimpleSelector]) -> Result<(), Selec
                 let allowed = match last_pseudo_element {
                     None => true,
                     Some(PseudoElement::Part(_)) => pseudo_class_follows_part(pseudo),
-                    // CSS Shadow 1 §3.2.4 excludes trailing state pseudo-classes.
-                    Some(PseudoElement::Slotted(_)) => false,
+                    // CSS Shadow 1 §3.2.4 & Selectors 4 §4.2: `:is()` and `:where()` parse
+                    // forgivingly after `::slotted()`, while unforgiving `@supports selector()`
+                    // rejects branches invalid after `::slotted()`.
+                    Some(PseudoElement::Slotted(_)) => match pseudo {
+                        PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                            !unforgiving || unforgiving_list_valid_after_slotted(list)
+                        }
+                        _ => false,
+                    },
                     Some(
                         PseudoElement::ViewTransitionGroup(_)
                         | PseudoElement::ViewTransitionImagePair(_)

@@ -618,6 +618,7 @@ pub fn collect_stylesheets(
 ///
 /// # Errors
 /// Returns [`DomError`] when a tree or attribute read fails.
+#[allow(clippy::implicit_hasher)]
 pub fn collect_stylesheets_with_overrides(
     document: &Document,
     loader: &mut dyn StylesheetLoader,

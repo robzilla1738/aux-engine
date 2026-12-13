@@ -1763,6 +1763,80 @@ pub trait DomHost {
         Err(DomHostError::NotSupported("no style resolver".to_owned()))
     }
 
+    /// `HTMLSlotElement.prototype.assign(...nodes)` (WHATWG HTML §4.12.4).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host does not support manual slot assignment.
+    fn assign_slot(&mut self, _slot: u64, _nodes: &[u64]) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "manual slot assignment not supported".to_owned(),
+        ))
+    }
+
+    /// `HTMLSlotElement.prototype.assignedNodes({ flatten })` (WHATWG HTML §4.12.4).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host does not support slot queries.
+    fn slot_assigned_nodes(
+        &mut self,
+        _slot: u64,
+        _flatten: bool,
+    ) -> Result<Vec<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "slot distribution not supported".to_owned(),
+        ))
+    }
+
+    /// `HTMLSlotElement.prototype.assignedElements({ flatten })` (WHATWG HTML §4.12.4).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host does not support slot queries.
+    fn slot_assigned_elements(
+        &mut self,
+        _slot: u64,
+        _flatten: bool,
+    ) -> Result<Vec<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "slot distribution not supported".to_owned(),
+        ))
+    }
+
+    /// Active tree-scoped CSS `@keyframes` animation names resolved on `element`.
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no style resolver.
+    fn active_css_animations(&mut self, _element: u64) -> Result<Vec<String>, DomHostError> {
+        Ok(Vec::new())
+    }
+
+    /// `SVGTextContentElement.prototype.getNumberOfChars()` (SVG 2 §11.15.2).
+    ///
+    /// # Errors
+    /// Returns `NotSupported` when the host has no SVG text shaper.
+    fn svg_text_char_count(&mut self, _element: u64) -> Result<u32, DomHostError> {
+        Err(DomHostError::NotSupported("no SVG text shaper".to_owned()))
+    }
+
+    /// `SVGTextContentElement.prototype.getStartPositionOfChar(index)` (SVG 2 §11.15.2).
+    ///
+    /// # Errors
+    /// Returns `IndexSize` when `index` is out of bounds or `NotSupported` without a shaper.
+    fn svg_text_char_start_pos(
+        &mut self,
+        _element: u64,
+        _index: u32,
+    ) -> Result<(f64, f64), DomHostError> {
+        Err(DomHostError::NotSupported("no SVG text shaper".to_owned()))
+    }
+
+    /// Updates pointer coordinates for CSS `:hover` hit-testing.
+    ///
+    /// # Errors
+    /// Returns a host error if layout fails.
+    fn set_pointer_position(&mut self, _x: f64, _y: f64) -> Result<(), DomHostError> {
+        Ok(())
+    }
+
     /// `CSS.supports(conditionText)` (CSS Conditional Rules 3 §7.1).
     fn css_supports_condition(&mut self, condition: &str) -> bool {
         let tokens = ae_css::parser::parse_component_values_str(condition);

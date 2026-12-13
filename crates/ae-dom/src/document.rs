@@ -285,6 +285,10 @@ pub struct Document {
     animated_list_images: std::collections::HashMap<NodeSlot, String>,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
+    /// Explicit `HTMLSlotElement.assign(...nodes)` lists keyed by slot element.
+    pub(crate) manual_slot_assignments: std::collections::HashMap<NodeSlot, Vec<NodeSlot>>,
+    /// Deepest element under the pointer for CSS `:hover` matching.
+    hovered_element: Option<NodeSlot>,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
@@ -362,6 +366,8 @@ impl Document {
             disabled_sheets: HashSet::new(),
             animated_list_images: std::collections::HashMap::new(),
             canvas_bitmaps: std::collections::HashMap::new(),
+            manual_slot_assignments: std::collections::HashMap::new(),
+            hovered_element: None,
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };
@@ -374,6 +380,17 @@ impl Document {
     #[must_use]
     pub const fn root(&self) -> NodeSlot {
         self.root_node
+    }
+
+    /// Deepest element currently hovered by the pointer.
+    #[must_use]
+    pub const fn hovered_element(&self) -> Option<NodeSlot> {
+        self.hovered_element
+    }
+
+    /// Sets the deepest hovered element for CSS `:hover` evaluation.
+    pub fn set_hovered_element(&mut self, slot: Option<NodeSlot>) {
+        self.hovered_element = slot;
     }
 
     /// Creates an HTML element. The local name is ASCII-lowercased.

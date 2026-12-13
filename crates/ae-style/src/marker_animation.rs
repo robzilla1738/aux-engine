@@ -51,6 +51,7 @@ impl MarkerValue {
 struct Frame {
     offset: f64,
     marker: Option<Arc<MarkerValue>>,
+    declarations: Vec<ae_css::parser::RawDeclaration>,
     easing: Option<Arc<EasingFunction>>,
 }
 
@@ -80,10 +81,14 @@ impl MarkerAnimation {
                     if let Some(value) = MarkerValue::parse(&decl.value) {
                         frame.marker = Some(Arc::new(value));
                     }
-                } else if decl.name.eq_ignore_ascii_case("animation-timing-function")
-                    && let Ok(values) = parse_animation_timing_function(&decl.value)
+                } else if decl.name.eq_ignore_ascii_case("animation-timing-function") {
+                    if let Ok(values) = parse_animation_timing_function(&decl.value) {
+                        frame.easing = values.into_iter().next().map(Arc::new);
+                    }
+                } else if !decl.name.to_ascii_lowercase().starts_with("animation-")
+                    && !decl.name.eq_ignore_ascii_case("animation")
                 {
-                    frame.easing = values.into_iter().next().map(Arc::new);
+                    frame.declarations.push(decl.clone());
                 }
             }
             for &offset in &block.offsets {
@@ -105,6 +110,9 @@ impl MarkerAnimation {
                 if frame.marker.is_some() {
                     last.marker = frame.marker;
                 }
+                if !frame.declarations.is_empty() {
+                    last.declarations.extend(frame.declarations);
+                }
                 if frame.easing.is_some() {
                     last.easing = frame.easing;
                 }
@@ -112,7 +120,12 @@ impl MarkerAnimation {
                 merged.push(frame);
             }
         }
-        merged.retain(|frame| frame.marker.is_some() || frame.offset <= 0.0 || frame.offset >= 1.0);
+        merged.retain(|frame| {
+            frame.marker.is_some()
+                || !frame.declarations.is_empty()
+                || frame.offset <= 0.0
+                || frame.offset >= 1.0
+        });
         Some((rule.name.clone(), Self { frames: merged }))
     }
 
@@ -134,6 +147,37 @@ impl MarkerAnimation {
             b
         };
         frame.marker.as_ref()?.resolve(style)
+    }
+
+    fn declarations_at(&self, timing: &AnimationTiming) -> Vec<ae_css::parser::RawDeclaration> {
+        let Some((progress, before)) = directed_progress(timing) else {
+            return Vec::new();
+        };
+        let split = self
+            .frames
+            .partition_point(|frame| frame.offset <= progress);
+        let Some(max_idx) = self.frames.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        let end = split.min(max_idx);
+        let Some(prev_idx) = end.checked_sub(1) else {
+            return Vec::new();
+        };
+        let (Some(a), Some(b)) = (self.frames.get(prev_idx), self.frames.get(end)) else {
+            return Vec::new();
+        };
+        let span = b.offset - a.offset;
+        let local = if span.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            (progress - a.offset) / span
+        };
+        let easing = a.easing.as_deref().unwrap_or(&timing.timing_function);
+        let Some(e) = eased(easing, local, before) else {
+            return Vec::new();
+        };
+        let frame = if e < 0.5 { a } else { b };
+        frame.declarations.clone()
     }
 }
 
@@ -337,6 +381,31 @@ pub(crate) fn sample<'a>(
         let value = find(name.as_str())?.at(style, timing)?;
         Some((name.as_str().to_owned(), value))
     })
+}
+
+/// Evaluates all tree-scoped `@keyframes` animations matching `style` at initial
+/// document time `t = 0`, returning `(resolved_animation_names, sampled_declarations)`.
+#[must_use]
+pub(crate) fn evaluate_active<'a>(
+    style: &ComputedStyle,
+    find: impl Fn(&str) -> Option<&'a MarkerAnimation>,
+) -> (Vec<String>, Vec<ae_css::parser::RawDeclaration>) {
+    if style.get("animation").is_none() && style.get("animation-name").is_none() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut names = Vec::new();
+    let mut decls = Vec::new();
+    for timing in timings(style) {
+        let AnimationName::Named(name) = &timing.name else {
+            continue;
+        };
+        let Some(anim) = find(name.as_str()) else {
+            continue;
+        };
+        names.push(name.as_str().to_owned());
+        decls.extend(anim.declarations_at(&timing));
+    }
+    (names, decls)
 }
 
 /// Spec: Web Animations 1 §§4.8–4.10. A paused animation begins at

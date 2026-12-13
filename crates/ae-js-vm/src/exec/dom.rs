@@ -188,10 +188,21 @@ impl<'gc> Interp<'gc> {
             NODE_TYPE_FRAGMENT => DOM_FRAGMENT_PROTO_ROOT,
             _ => DOM_NODE_PROTO_ROOT,
         };
-        let proto = self
+        let mut proto = self
             .scope
             .handle_from_named_root::<JsCell>(proto_root)
             .map_err(fail_gc)?;
+        if node_type == NODE_TYPE_ELEMENT
+            && self
+                .dom_host_call(|host| host.namespace_uri(handle))?
+                .as_deref()
+                == Some(SVG_NAMESPACE_URI)
+            && let Some(svg_proto) = self
+                .get_str(Val::from_cell(cache_cell), super::cssom::PROTO_SVG_ELEMENT)?
+                .cell
+        {
+            proto = svg_proto;
+        }
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_NODE);
             cell.proto = token.field(proto);

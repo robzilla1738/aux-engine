@@ -2,11 +2,11 @@
   "directories": {
     ".": {
       "error": 0,
-      "fail": 27,
+      "fail": 4,
       "files": 56,
-      "pass": 163,
+      "pass": 206,
       "subtests": 211,
-      "unsupported": 21
+      "unsupported": 1
     }
   },
   "files": [
@@ -45,8 +45,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -68,18 +68,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected 160 but got 0",
+          "message": "",
           "name": "@font-face applies in the shadow tree",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -101,18 +100,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected 160 but got 0",
+          "message": "",
           "name": "@font-face from the document applies in the shadow tree",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -134,18 +132,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected 160 but got 0",
+          "message": "",
           "name": "@font-face from document applies to :host",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -167,18 +164,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected 160 but got 0",
+          "message": "",
           "name": "@font-face from document applies to a slotted element",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -200,18 +196,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected 160 but got 0",
+          "message": "",
           "name": "@font-face should not leak out of shadow tree.",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -233,18 +228,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_greater_than: expected a number greater than 160 but got 94",
+          "message": "",
           "name": "@font-face from document applies to to :host::before/::after.",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -266,18 +260,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected 160 but got 0",
+          "message": "",
           "name": "@font-face from shadow applies to :host",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -299,18 +292,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected 160 but got 0",
+          "message": "",
           "name": "@font-face from shadow applies to a slotted element",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -332,10 +324,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_greater_than: expected a number greater than 160 but got 94",
+          "message": "",
           "name": "@font-face from shadow applies to to :host::before/::after.",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -411,8 +402,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 1,
-        "UNSUPPORTED": 2
+        "PASS": 3,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -454,16 +445,14 @@
           "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "manually assigning a text node is green, emptying assignment is blue",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "ReferenceError",
-          "message": "ReferenceError: styles is not defined",
+          "message": "",
           "name": "manually assigning a Element is green, emptying assignment is blue",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -714,8 +703,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 4
+        "PASS": 4,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -736,28 +725,24 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted does not match or querySelector with no manual assigned nodes",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted does not match or querySelector with no manual assigned nodes - 2",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted does match when a child is manually assigned",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted no longer matches when no children become manually assigned",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -765,8 +750,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 8
+        "PASS": 8,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -787,52 +772,44 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted does not match or querySelector when there are no assigned nodes",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted must match/querySelector when an element is assigned",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted does not when child nodes are replaced",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted must match/querySelector when a text node is assigned",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted does not match or querySelector when there are no assigned nodes (flattened)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted must match/querySelector when an element is assigned (flattened)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted does not when child nodes are replaced (flattened)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         },
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": ":has-slotted must match/querySelector when a text node is assigned (flattened)",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -939,8 +916,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -962,10 +939,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_true: :host should match from within the shadow tree: expected true got false",
+          "message": "",
           "name": "<unnamed test>",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -1169,8 +1145,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 1,
       "executed_scripts": 1,
@@ -1207,10 +1183,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: test_driver_internal.action_sequence is not a function",
+          "message": "",
           "name": "Ancestor :hover invalidates a descendant slotted into a shadow tree",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1266,8 +1241,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1288,10 +1263,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "@keyframes applies in the shadow tree",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1299,8 +1273,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1321,10 +1295,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "@keyframes from the document should apply in the shadow tree",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1332,8 +1305,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1354,10 +1327,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "@keyframes applies to the shadow host",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1365,8 +1337,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1387,10 +1359,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "@keyframes in shadow tree applies to the slotted element",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
@@ -1398,8 +1369,8 @@
       "counts": {
         "ERROR": 0,
         "FAIL": 0,
-        "PASS": 0,
-        "UNSUPPORTED": 1
+        "PASS": 1,
+        "UNSUPPORTED": 0
       },
       "executed_externals": 0,
       "executed_scripts": 1,
@@ -1420,18 +1391,17 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "TypeError",
-          "message": "TypeError: Value is not a function",
+          "message": "",
           "name": "@keyframes should not leak out of the shadow tree.",
-          "status": "UNSUPPORTED"
+          "status": "PASS"
         }
       ]
     },
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 1,
-        "PASS": 0,
+        "FAIL": 0,
+        "PASS": 1,
         "UNSUPPORTED": 0
       },
       "executed_externals": 0,
@@ -1453,10 +1423,9 @@
       "skipped_external": [],
       "subtests": [
         {
-          "error_name": "AssertionError",
-          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgb(0, 0, 255)\"",
+          "message": "",
           "name": "@keyframes applies to the shadow host",
-          "status": "FAIL"
+          "status": "PASS"
         }
       ]
     },
@@ -2437,8 +2406,8 @@
     {
       "counts": {
         "ERROR": 0,
-        "FAIL": 12,
-        "PASS": 27,
+        "FAIL": 0,
+        "PASS": 39,
         "UNSUPPORTED": 0
       },
       "executed_externals": 1,
@@ -2551,46 +2520,39 @@
           "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*):is()\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*):is(:hover)\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*):is(#id)\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*):where()\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*):where(:hover)\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*):where(#id)\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*):where(::before)\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -2623,34 +2585,29 @@
           "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(select)::picker(select)\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*)::picker-icon\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*)::scroll-marker-group\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*)::scroll-marker\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
-          "error_name": "SyntaxError",
-          "message": "SyntaxError: the selector is not a valid selector list",
+          "message": "",
           "name": "\"::slotted(*)::scroll-button(up)\" should be a valid selector",
-          "status": "FAIL"
+          "status": "PASS"
         },
         {
           "message": "",
@@ -2781,34 +2738,20 @@
       ],
       "name": "fetch",
       "occurrences": 1
-    },
-    {
-      "files": [
-        "has-slotted-changing-002.html"
-      ],
-      "name": "styles",
-      "occurrences": 1
-    },
-    {
-      "files": [
-        "hover-invalidates-slotted-descendant.html"
-      ],
-      "name": "test_driver_internal.action_sequence",
-      "occurrences": 1
     }
   ],
   "schema": 1,
   "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-shadow",
   "totals": {
     "error": 0,
-    "fail": 27,
+    "fail": 4,
     "files_executed": 56,
     "files_selected": 56,
     "files_with_subtests": 56,
-    "pass": 163,
+    "pass": 206,
     "skipped_by_extension": 2,
     "subtests": 211,
-    "unresolved_unsupported": 18,
-    "unsupported": 21
+    "unresolved_unsupported": 0,
+    "unsupported": 1
   }
 }

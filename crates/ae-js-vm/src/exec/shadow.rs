@@ -305,6 +305,59 @@ impl<'gc> Interp<'gc> {
         self.dom_set_attribute_ns_observed(this, Val::null(), name, value)
     }
 
+    /// `HTMLSlotElement.prototype.assign(...nodes)` (WHATWG HTML §4.12.4).
+    pub(crate) fn dom_slot_assign(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let slot = self.dom_slot_element(this)?;
+        let mut nodes = Vec::with_capacity(args.len());
+        for &arg in args {
+            let handle = self.dom_node_argument(arg)?;
+            let kind = self.dom_host_call(|host| host.node_type(handle))?;
+            if !matches!(kind, 1 | 3) {
+                return Err(
+                    self.type_error("HTMLSlotElement.assign arguments must be Element or Text")
+                );
+            }
+            nodes.push(handle);
+        }
+        self.dom_host_call(|host| host.assign_slot(slot, &nodes))?;
+        Ok(Val::undef())
+    }
+
+    /// `HTMLSlotElement.prototype.assignedNodes(options)` and
+    /// `HTMLSlotElement.prototype.assignedElements(options)` (WHATWG HTML §4.12.4).
+    pub(crate) fn dom_slot_assigned(
+        &mut self,
+        this: Val<'gc>,
+        options: Val<'gc>,
+        elements_only: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let slot = self.dom_slot_element(this)?;
+        let flatten = if self.is_undefined(options) || self.is_null(options) {
+            false
+        } else if self.is_object(options)? {
+            let prop = self.get_str(options, "flatten")?;
+            self.to_boolean(prop)?
+        } else {
+            return Err(self.type_error("AssignedNodesOptions must be an object"));
+        };
+        let handles = if elements_only {
+            self.dom_host_call(|host| host.slot_assigned_elements(slot, flatten))?
+        } else {
+            self.dom_host_call(|host| host.slot_assigned_nodes(slot, flatten))?
+        };
+        let arr = self.new_array()?;
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let wrapped = self.dom_wrap(handle)?;
+            let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+            self.create_data_index(arr, idx_u32, wrapped)?;
+        }
+        Ok(arr)
+    }
+
     /// `Element.slot` getter (WHATWG HTML §4.4): the null-namespace `slot`
     /// content attribute, or the empty string when absent. A namespaced
     /// `slot` never assigns (it is not the content attribute).

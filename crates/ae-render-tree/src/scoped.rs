@@ -97,6 +97,7 @@ impl RenderTree {
                     shadow_sheets.get(&node).map_or(&[], Vec::as_slice),
                     media.clone(),
                 );
+                tree.set_font_scope(format!("__ae_ff_{}_", node.index()));
                 tree.inherit_names_from(&outer);
                 tree
             });

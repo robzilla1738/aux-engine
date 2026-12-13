@@ -265,6 +265,7 @@ pub struct StyleResolver {
     /// Device/media environment. Changed through [`StyleResolver::set_media`].
     media: MediaEnvironment,
     indices: Vec<SheetIndex>,
+    font_scope: Option<String>,
     markers: Arc<markers::MarkerScope>,
     layer_orderings: OriginLayerOrderings,
     rule_tree: RuleTree,
@@ -402,6 +403,7 @@ impl StyleResolver {
         let mut resolver = Self {
             media,
             indices,
+            font_scope: None,
             markers: Arc::default(),
             layer_orderings: OriginLayerOrderings::default(),
             rule_tree: RuleTree::new(),
@@ -669,8 +671,8 @@ impl StyleResolver {
                 shadow,
                 assignments,
             );
-            let box_style = crate::computed::generated_string_content(&computed)
-                .map(|_| Arc::clone(&computed));
+            let box_style =
+                crate::computed::generated_string_content(&computed).map(|_| Arc::clone(&computed));
             (box_style, Some(computed))
         };
         let (before_box, before_cssom) = if before {
@@ -1113,6 +1115,7 @@ impl StyleResolver {
     /// Computes the final style from cascaded winners: custom properties (with substitution
     /// and cyclic handling), cascade-wide keywords, rollback keywords, typed computation,
     /// and inheritance.
+    #[allow(clippy::too_many_arguments)]
     fn compute_style(
         &self,
         inputs: &[CascadeInput],
@@ -1298,18 +1301,22 @@ impl StyleResolver {
                 && let Some(sys) =
                     ae_css::color::lookup_system_color_for_scheme(&ident.to_ascii_lowercase(), dark)
             {
-                style
-                    .properties
-                    .insert("color".to_owned(), crate::computed::PropertyValue::Color(sys));
+                style.properties.insert(
+                    "color".to_owned(),
+                    crate::computed::PropertyValue::Color(sys),
+                );
                 style.cssom_color_tokens.remove("color");
             } else if ae_css::color::parse_color_from_values(tokens)
                 .is_ok_and(|c| c.uses_currentcolor() || c.uses_light_dark())
             {
-                let parent_color_tokens = parent_style
-                    .and_then(|p| p.cssom_color_tokens.get("color").map(Vec::as_slice));
-                if let Some(frozen) =
-                    ae_css::color::serialize_cssom_color(tokens, inherited, parent_color_tokens, dark)
-                {
+                let parent_color_tokens =
+                    parent_style.and_then(|p| p.cssom_color_tokens.get("color").map(Vec::as_slice));
+                if let Some(frozen) = ae_css::color::serialize_cssom_color(
+                    tokens,
+                    inherited,
+                    parent_color_tokens,
+                    dark,
+                ) {
                     style.cssom_color_tokens.insert(
                         "color".to_owned(),
                         ae_css::parser::parse_component_values_str(&frozen),
@@ -1631,6 +1638,11 @@ impl StyleResolver {
                     .0
                     .at_depth(scopes.1, current.context_depth)
                     .bind(style);
+            } else if name == "font-family" {
+                scopes
+                    .0
+                    .at_depth(scopes.1, current.context_depth)
+                    .bind_font_family(style);
             }
             Self::note_specified(style, name, false);
             return;

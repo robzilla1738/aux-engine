@@ -459,6 +459,25 @@ impl Element for StyleElement<'_> {
         self.child_element()
     }
 
+    fn first_shadow_child_element(&self) -> Option<Self> {
+        let shadow = self
+            .document
+            .shadow_root_for_rendering(self.slot)
+            .ok()
+            .flatten()?;
+        let mut node = self.document.first_child(shadow).ok().flatten();
+        while let Some(current) = node {
+            if self.document.node_type(current) == Ok(NODE_TYPE_ELEMENT) {
+                return Some(Self {
+                    slot: current,
+                    ..*self
+                });
+            }
+            node = self.document.next_sibling(current).ok().flatten();
+        }
+        None
+    }
+
     fn any_flattened_assignment(&self, mut test: impl FnMut(Option<Self>) -> bool) -> bool {
         if !self.html_tag("slot") {
             return false;
@@ -534,6 +553,30 @@ impl Element for StyleElement<'_> {
         // Spec: WHATWG HTML §4.12 (details) and §4.11.3 (dialog), Selectors Level 4 §13.2.
         let open = html && OPENABLE.contains(&name) && self.attr("open").is_some();
         let (focus, focus_visible, focus_within) = self.focus_flags();
+        let hover = {
+            let mut hit = false;
+            let mut cursor = self.document.hovered_element();
+            let local = SlotCache::new();
+            let slots = self
+                .slots
+                .unwrap_or(&local)
+                .get_or_init(|| SlotAssignments::collect(self.document, self.slot));
+            let mut steps = 0usize;
+            while let Some(node) = cursor {
+                if node == self.slot {
+                    hit = true;
+                    break;
+                }
+                steps += 1;
+                if steps > 4096 {
+                    break;
+                }
+                let assigned = slots.as_ref().ok().and_then(|a| a.assigned_slot(node));
+                let parent = assigned.or_else(|| self.document.parent(node).ok().flatten());
+                cursor = parent.map(|p| self.document.shadow_host(p).ok().flatten().unwrap_or(p));
+            }
+            hit
+        };
         ElementState {
             placeholder_shown: html
                 && matches!(name, "input" | "textarea")
@@ -547,6 +590,7 @@ impl Element for StyleElement<'_> {
             focus,
             focus_visible,
             focus_within,
+            hover,
             ..ElementState::default()
         }
     }

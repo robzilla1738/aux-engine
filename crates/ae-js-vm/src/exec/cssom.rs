@@ -6,6 +6,8 @@
 //! CSS Nesting Level 1 §3–§5, CSS Cascade Level 5 §6.4, CSS Cascade Level 6 §3.5,
 //! CSSOM View Module §4.2, and WHATWG HTML §3.2.7 & §7.3.3.
 
+use std::fmt::Write as _;
+
 use ae_css::conditional::{parse_container_query, parse_supports_condition};
 use ae_css::parser::{
     BlockKind, ComponentValue, RawAtRule, RawDeclaration, RawQualifiedRule, RawRule,
@@ -89,6 +91,7 @@ const PROTO_MEDIA_LIST: &str = "cssom.mediaListProto";
 const PROTO_MQL: &str = "cssom.mqlProto";
 const PROTO_STYLE_PROP_MAP_RO: &str = "cssom.stylePropMapRoProto";
 const PROTO_CSS_STYLE_VALUE: &str = "cssom.cssStyleValueProto";
+pub(crate) const PROTO_SVG_ELEMENT: &str = "cssom.svgElementProto";
 const ADOPTED_ROOTS_KEY: &str = "cssom.adoptedRoots";
 
 const BRAND_MEDIA_LIST: &str = "MediaList";
@@ -160,7 +163,11 @@ const N_STYLE_MAP_GET: u32 = N_CSSOM_BASE + 59;
 const N_STYLE_MAP_HAS: u32 = N_CSSOM_BASE + 60;
 const N_STYLE_MAP_SIZE: u32 = N_CSSOM_BASE + 61;
 const N_CSS_STYLE_VALUE_TO_STRING: u32 = N_CSSOM_BASE + 62;
-const N_CSSOM_END: u32 = N_CSS_STYLE_VALUE_TO_STRING;
+const N_ELEMENT_GET_ANIMATIONS: u32 = N_CSSOM_BASE + 63;
+const N_SVG_GET_NUMBER_OF_CHARS: u32 = N_CSSOM_BASE + 64;
+const N_SVG_GET_START_POS_OF_CHAR: u32 = N_CSSOM_BASE + 65;
+const N_SET_POINTER_POSITION: u32 = N_CSSOM_BASE + 66;
+const N_CSSOM_END: u32 = N_SET_POINTER_POSITION;
 
 /// Whether `id` belongs to the CSSOM native range.
 pub(crate) fn owns(id: u32) -> bool {
@@ -223,7 +230,15 @@ pub(crate) fn install_globals<'gc>(
         fp,
         Some(env.event_target_ctor),
     )?;
-    def_gc(scope, env.global, "MediaQueryList", mql_ctor, true, false, true)?;
+    def_gc(
+        scope,
+        env.global,
+        "MediaQueryList",
+        mql_ctor,
+        true,
+        false,
+        true,
+    )?;
     def_gc(scope, env.cache, PROTO_MQL, mql_proto, true, false, true)?;
 
     // MediaList (CSSOM §6.1).
@@ -436,8 +451,7 @@ pub(crate) fn install_globals<'gc>(
         false,
         true,
     )?;
-    let rule_list_ctor =
-        make_illegal_interface(scope, "CSSRuleList", rule_list_proto, fp, None)?;
+    let rule_list_ctor = make_illegal_interface(scope, "CSSRuleList", rule_list_proto, fp, None)?;
     def_gc(
         scope,
         env.global,
@@ -1058,9 +1072,21 @@ pub(crate) fn install_globals<'gc>(
     let style_map_ro_proto = new_proto(scope, env.object_proto)?;
     def_method(scope, style_map_ro_proto, "get", 1, N_STYLE_MAP_GET, fp)?;
     def_method(scope, style_map_ro_proto, "has", 1, N_STYLE_MAP_HAS, fp)?;
-    def_rw_accessor(scope, style_map_ro_proto, "size", N_STYLE_MAP_SIZE, None, fp)?;
-    let style_map_ro_ctor =
-        make_illegal_interface(scope, "StylePropertyMapReadOnly", style_map_ro_proto, fp, None)?;
+    def_rw_accessor(
+        scope,
+        style_map_ro_proto,
+        "size",
+        N_STYLE_MAP_SIZE,
+        None,
+        fp,
+    )?;
+    let style_map_ro_ctor = make_illegal_interface(
+        scope,
+        "StylePropertyMapReadOnly",
+        style_map_ro_proto,
+        fp,
+        None,
+    )?;
     def_gc(
         scope,
         env.global,
@@ -1089,8 +1115,7 @@ pub(crate) fn install_globals<'gc>(
         N_CSS_STYLE_VALUE_TO_STRING,
         fp,
     )?;
-    let style_val_ctor =
-        make_illegal_interface(scope, "CSSStyleValue", style_val_proto, fp, None)?;
+    let style_val_ctor = make_illegal_interface(scope, "CSSStyleValue", style_val_proto, fp, None)?;
     def_gc(
         scope,
         env.global,
@@ -1105,6 +1130,79 @@ pub(crate) fn install_globals<'gc>(
         env.cache,
         PROTO_CSS_STYLE_VALUE,
         style_val_proto,
+        true,
+        false,
+        true,
+    )?;
+
+    def_method(
+        scope,
+        env.element_proto,
+        "getAnimations",
+        0,
+        N_ELEMENT_GET_ANIMATIONS,
+        fp,
+    )?;
+
+    let svg_element_proto = new_proto(scope, env.element_proto)?;
+    def_rw_accessor(
+        scope,
+        svg_element_proto,
+        "style",
+        crate::native::N_DOM_STYLE,
+        Some(crate::native::N_DOM_STYLE_SET),
+        fp,
+    )?;
+    def_method(
+        scope,
+        svg_element_proto,
+        "getNumberOfChars",
+        0,
+        N_SVG_GET_NUMBER_OF_CHARS,
+        fp,
+    )?;
+    def_method(
+        scope,
+        svg_element_proto,
+        "getStartPositionOfChar",
+        1,
+        N_SVG_GET_START_POS_OF_CHAR,
+        fp,
+    )?;
+    let svg_element_ctor =
+        make_illegal_interface(scope, "SVGElement", svg_element_proto, fp, None)?;
+    def_gc(
+        scope,
+        env.global,
+        "SVGElement",
+        svg_element_ctor,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        env.cache,
+        PROTO_SVG_ELEMENT,
+        svg_element_proto,
+        true,
+        false,
+        true,
+    )?;
+
+    let set_ptr = make_fn(
+        scope,
+        "__aeSetPointer",
+        2,
+        N_SET_POINTER_POSITION,
+        fp,
+        false,
+    )?;
+    def_gc(
+        scope,
+        env.global,
+        "__aeSetPointer",
+        set_ptr,
         true,
         false,
         true,
@@ -1264,6 +1362,10 @@ pub(crate) fn call<'gc>(
         N_STYLE_MAP_HAS => vm.style_property_map_has(this, args),
         N_STYLE_MAP_SIZE => vm.style_property_map_size(this),
         N_CSS_STYLE_VALUE_TO_STRING => vm.css_style_value_to_string(this),
+        N_ELEMENT_GET_ANIMATIONS => vm.element_get_animations(this),
+        N_SVG_GET_NUMBER_OF_CHARS => vm.svg_get_number_of_chars(this),
+        N_SVG_GET_START_POS_OF_CHAR => vm.svg_get_start_pos_of_char(this, args),
+        N_SET_POINTER_POSITION => vm.dom_set_pointer_position(args),
         _ => Err(host(format!("unknown CSSOM native {id}"))),
     }
 }
@@ -1311,7 +1413,7 @@ fn css_escape_ident(ident: &str) -> String {
             || (index == 1 && ch.is_ascii_digit() && chars[0] == '-')
         {
             out.push('\\');
-            out.push_str(&format!("{code:x} "));
+            let _ = write!(out, "{code:x} ");
         } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || code >= 0x0080 {
             out.push(ch);
         } else {
@@ -1372,9 +1474,7 @@ fn parse_and_normalize_selector_prelude(
 
 fn leading_combinator_offset(values: &[ComponentValue]) -> usize {
     let mut start = match values.first() {
-        Some(ComponentValue::PreservedToken(
-            Token::Delim('>') | Token::Delim('+') | Token::Delim('~'),
-        )) => 1,
+        Some(ComponentValue::PreservedToken(Token::Delim('>' | '+' | '~'))) => 1,
         Some(ComponentValue::PreservedToken(Token::Delim('|')))
             if matches!(
                 values.get(1),
@@ -1544,7 +1644,9 @@ impl<'gc> Interp<'gc> {
             } else if self.dom_host.is_none() {
                 true
             } else {
-                self.dom_host_call_raw(|host| Ok(host.css_supports_declaration(&entry.name, &entry.value)))?
+                self.dom_host_call_raw(|host| {
+                    Ok(host.css_supports_declaration(&entry.name, &entry.value))
+                })?
             };
             if !ok {
                 continue;
@@ -1821,7 +1923,8 @@ impl<'gc> Interp<'gc> {
                     return Ok(None);
                 };
                 let raw_decls = parse_declaration_list_from_values(block);
-                let decl_text = serialize_block(&raw_decls.iter().map(from_raw).collect::<Vec<_>>());
+                let decl_text =
+                    serialize_block(&raw_decls.iter().map(from_raw).collect::<Vec<_>>());
                 Ok(Some(ParsedCssomRule {
                     kind: RULE_FONT_FACE,
                     header: String::new(),
@@ -1890,9 +1993,9 @@ impl<'gc> Interp<'gc> {
                 let Ok(rule) = ae_css::CounterStyleRule::parse(at) else {
                     return Ok(None);
                 };
-                let body = serialize_component_values(
-                    trim_whitespace_slice(at.block.as_deref().unwrap_or_default()),
-                );
+                let body = serialize_component_values(trim_whitespace_slice(
+                    at.block.as_deref().unwrap_or_default(),
+                ));
                 Ok(Some(ParsedCssomRule {
                     kind: RULE_COUNTER_STYLE,
                     header: rule.name.clone(),
@@ -2055,10 +2158,7 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
 
-        if matches!(
-            kind,
-            RULE_STYLE | RULE_NESTED_DECLARATIONS | RULE_FONT_FACE
-        ) {
+        if matches!(kind, RULE_STYLE | RULE_NESTED_DECLARATIONS | RULE_FONT_FACE) {
             let style_cell = self.alloc_rule_style_declaration(rule_cell)?;
             self.scope
                 .mutate_cell(rule_cell, |c, token| {
@@ -2077,7 +2177,11 @@ impl<'gc> Interp<'gc> {
             for (idx, child) in children.into_iter().enumerate() {
                 let child_cell = self.alloc_rule_tree(child, sheet, Some(rule_cell))?;
                 let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-                self.create_data_index(Val::from_cell(arr_cell), idx_u32, Val::from_cell(child_cell))?;
+                self.create_data_index(
+                    Val::from_cell(arr_cell),
+                    idx_u32,
+                    Val::from_cell(child_cell),
+                )?;
             }
         }
 
@@ -2421,10 +2525,7 @@ impl<'gc> Interp<'gc> {
         if self.dom_host.is_none() {
             return Ok(());
         }
-        let Ok(cache) = self
-            .scope
-            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
-        else {
+        let Ok(cache) = self.scope.handle_from_named_root::<JsCell>(DOM_CACHE_ROOT) else {
             return Ok(());
         };
         let roots_arr = self.get_str(Val::from_cell(cache), ADOPTED_ROOTS_KEY)?;
@@ -2786,11 +2887,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `CSSStyleSheet.prototype.addRule(selector = "undefined", style = "undefined", index)` (CSSOM §6.2.2).
-    fn sheet_add_rule(
-        &mut self,
-        this: Val<'gc>,
-        args: &[Val<'gc>],
-    ) -> Result<Val<'gc>, Fail<'gc>> {
+    fn sheet_add_rule(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
         let sheet_cell = self.require_sheet_cell(this)?;
         let sel = match args.first() {
             Some(&v) if !self.is_undefined(v) => self.to_string(v)?,
@@ -2840,11 +2937,7 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    fn sheet_replace(
-        &mut self,
-        this: Val<'gc>,
-        args: &[Val<'gc>],
-    ) -> Result<Val<'gc>, Fail<'gc>> {
+    fn sheet_replace(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
         let sheet_cell = self.require_sheet_cell(this)?;
         if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id != SHEET_CONSTRUCTED {
             let err = match self.dom_exception(
@@ -2954,10 +3047,8 @@ impl<'gc> Interp<'gc> {
                 return Err(self.type_error("adoptedStyleSheets member is not a CSSStyleSheet"));
             }
             if self.scope.get(sheet_cell).map_err(fail_gc)?.primitive_id != SHEET_CONSTRUCTED {
-                return Err(self.dom_exception(
-                    "NotAllowedError",
-                    "Can't adopt non-constructed stylesheets",
-                ));
+                return Err(self
+                    .dom_exception("NotAllowedError", "Can't adopt non-constructed stylesheets"));
             }
             self.create_data_index(stored, i, item)?;
         }
@@ -3064,11 +3155,7 @@ impl<'gc> Interp<'gc> {
         Ok(Val::number(f64::from(len)))
     }
 
-    fn rule_list_item(
-        &mut self,
-        this: Val<'gc>,
-        args: &[Val<'gc>],
-    ) -> Result<Val<'gc>, Fail<'gc>> {
+    fn rule_list_item(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
         let list_cell = self.require_rule_list_cell(this)?;
         let Some(&idx_arg) = args.first() else {
             return Err(self.type_error("1 argument required, but only 0 present"));
@@ -3321,7 +3408,11 @@ impl<'gc> Interp<'gc> {
 
     fn rule_parent_rule_getter(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_cell(this)?;
-        match self.scope.read_field(cell, |c| &c.parent).map_err(fail_gc)? {
+        match self
+            .scope
+            .read_field(cell, |c| &c.parent)
+            .map_err(fail_gc)?
+        {
             Some(parent) => Ok(Val::from_cell(parent)),
             None => Ok(Val::null()),
         }
@@ -3335,7 +3426,10 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn grouping_nesting_mode(&mut self, rule_cell: Gc<'gc, JsCell>) -> Result<NestingMode, Fail<'gc>> {
+    fn grouping_nesting_mode(
+        &mut self,
+        rule_cell: Gc<'gc, JsCell>,
+    ) -> Result<NestingMode, Fail<'gc>> {
         let mut cursor = Some(rule_cell);
         while let Some(curr) = cursor {
             let kind = self.scope.get(curr).map_err(fail_gc)?.primitive_id;
@@ -3345,7 +3439,10 @@ impl<'gc> Interp<'gc> {
             if kind == RULE_SCOPE {
                 return Ok(NestingMode::ScopeBody);
             }
-            cursor = self.scope.read_field(curr, |c| &c.parent).map_err(fail_gc)?;
+            cursor = self
+                .scope
+                .read_field(curr, |c| &c.parent)
+                .map_err(fail_gc)?;
         }
         Ok(NestingMode::TopLevel)
     }
@@ -3485,7 +3582,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_STYLE)?;
         let raw_sel = self.to_string(value)?;
-        let parent_mode = match self.scope.read_field(cell, |c| &c.parent).map_err(fail_gc)? {
+        let parent_mode = match self
+            .scope
+            .read_field(cell, |c| &c.parent)
+            .map_err(fail_gc)?
+        {
             Some(parent_rule) => self.grouping_nesting_mode(parent_rule)?,
             None => NestingMode::TopLevel,
         };
@@ -3561,11 +3662,7 @@ impl<'gc> Interp<'gc> {
         self.new_string(&name)
     }
 
-    fn property_rule_field(
-        &mut self,
-        this: Val<'gc>,
-        idx: usize,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
+    fn property_rule_field(&mut self, this: Val<'gc>, idx: usize) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_PROPERTY)?;
         let val = self
             .scope
@@ -3804,7 +3901,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
             cell.proto = token.field(proto);
-            cell.name = "StylePropertyMapReadOnly".to_owned();
+            "StylePropertyMapReadOnly".clone_into(&mut cell.name);
             cell.text = handle.to_string();
             cell
         })?;
@@ -3835,8 +3932,9 @@ impl<'gc> Interp<'gc> {
         };
         let property = self.to_string(prop_arg)?;
         if !property.starts_with("--")
-            && !self
-                .dom_host_call_raw(|h| Ok::<bool, crate::DomHostError>(h.css_supports_declaration(&property, "initial")))?
+            && !self.dom_host_call_raw(|h| {
+                Ok::<bool, crate::DomHostError>(h.css_supports_declaration(&property, "initial"))
+            })?
         {
             return Err(self.type_error(&format!("Invalid property name: {property}")));
         }
@@ -3855,7 +3953,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
             cell.proto = token.field(proto);
-            cell.name = "CSSStyleValue".to_owned();
+            "CSSStyleValue".clone_into(&mut cell.name);
             cell.text = serialized;
             cell
         })?;
@@ -3888,6 +3986,102 @@ impl<'gc> Interp<'gc> {
         }
         let text = borrowed.text.clone();
         self.new_string(&text)
+    }
+
+    fn element_get_animations(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let names = self.dom_host_call(|h| h.active_css_animations(handle))?;
+        let arr = self.new_array()?;
+        let cache = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let anim_proto = self
+            .get_str(Val::from_cell(cache), "waAnimationProto")?
+            .cell;
+        for (idx, name) in names.into_iter().enumerate() {
+            let anim = self.new_object()?;
+            if let Some(anim_cell) = anim.cell {
+                if let Some(proto_cell) = anim_proto {
+                    self.scope
+                        .write_field(anim_cell, |c| &c.proto, Some(proto_cell))
+                        .map_err(fail_gc)?;
+                }
+                let name_val = self.new_string(&name)?;
+                self.def_val(
+                    anim_cell,
+                    &PKey::Str("animationName".to_owned()),
+                    name_val,
+                    false,
+                    true,
+                    true,
+                )?;
+            }
+            let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+            self.create_data_index(arr, idx_u32, anim)?;
+        }
+        Ok(arr)
+    }
+
+    fn require_svg_text_content_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let ns = self.dom_host_call(|h| h.namespace_uri(handle))?;
+        let local = self.dom_host_call(|h| h.local_name(handle))?;
+        if ns.as_deref() != Some("http://www.w3.org/2000/svg")
+            || !matches!(local.as_str(), "text" | "tspan" | "textPath")
+        {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    fn svg_get_number_of_chars(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.require_svg_text_content_element(this)?;
+        let count = self.dom_host_call(|h| h.svg_text_char_count(handle))?;
+        Ok(Val::number(f64::from(count)))
+    }
+
+    fn svg_get_start_pos_of_char(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.require_svg_text_content_element(this)?;
+        let Some(&idx_arg) = args.first() else {
+            return Err(self.type_error("getStartPositionOfChar requires 1 argument"));
+        };
+        let n = self.to_number(idx_arg)?;
+        let charnum = value::to_uint32(n);
+        let (x, y) = self.dom_host_call(|h| h.svg_text_char_start_pos(handle, charnum))?;
+        let pt = self.new_object()?;
+        if let Some(pt_cell) = pt.cell {
+            self.def_val(
+                pt_cell,
+                &PKey::Str("x".to_owned()),
+                Val::number(x),
+                false,
+                true,
+                true,
+            )?;
+            self.def_val(
+                pt_cell,
+                &PKey::Str("y".to_owned()),
+                Val::number(y),
+                false,
+                true,
+                true,
+            )?;
+        }
+        Ok(pt)
+    }
+
+    fn dom_set_pointer_position(&mut self, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let x = self.to_number(args.first().copied().unwrap_or_else(Val::undef))?;
+        let y = self.to_number(args.get(1).copied().unwrap_or_else(Val::undef))?;
+        if x.is_finite() && y.is_finite() {
+            self.dom_host_call(|h| h.set_pointer_position(x, y))?;
+        }
+        Ok(Val::undef())
     }
 }
 

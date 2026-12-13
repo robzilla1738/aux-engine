@@ -5,7 +5,7 @@
 //! realm, so a resumed frame that lost a local or repeated a side effect fails
 //! the test even when the arithmetic happens to look right.
 
-use ae_jit::{Tier1Path, Tier1Run, UnsupportedReason};
+use ae_jit::{Tier1Path, Tier1Run, UnsupportedReason, eval_tier1_programs_report, tier2_regions};
 use ae_js_vm::jit::{
     Bailout, BailoutReason, Guard, OsrConfig, SnapshotSlot, SnapshotValue, Tier1Options,
     ValueSource,
@@ -611,5 +611,113 @@ fn baseline_templates_leave_effectful_reads_and_coercion_in_the_vm() -> Test {
     ] {
         assert!(ae_jit::tier1_return(source)?.is_none());
     }
+    Ok(())
+}
+
+fn tier2_run(
+    source: &str,
+    options: Tier1Options,
+) -> Result<
+    ae_js_vm::jit::Tier1Execution<Result<EvalOutcome, ae_js_vm::VmError>>,
+    Box<dyn std::error::Error>,
+> {
+    let (programs, _) = tier2_regions(source)?;
+    Ok(eval_tier1_programs_report(
+        programs,
+        &mut Realm::new()?,
+        source,
+        options,
+    ))
+}
+
+#[test]
+fn tier2_load_undef_strict_equality_matches_tier0() -> Test {
+    // Spec: ECMA-262 §7.2.15. Comparing a guarded int32 against `undefined`
+    // folds to `false` in the leaf; `undefined === undefined` folds to
+    // `true`. Both completions must equal Tier 0 with native completions.
+    for (source, expected) in [
+        ("function f(x) { return x === undefined; } f(41)", "false"),
+        ("function f(x) { return x !== undefined; } f(41)", "true"),
+        (
+            "function f(x) { var u = undefined; return u === undefined; } f(41)",
+            "true",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        assert!(run.bailouts.is_empty(), "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    // Loose equality is folded by the linear planner (covered at the
+    // bytecode level in region::tests); at the JS level the return
+    // template may instead guard the operand and bail out -- either way
+    // Tier 0 parity holds.
+    for source in [
+        "function f(x) { return x == undefined; } f(41)",
+        "function f(x) { return (x === undefined) + x; } f(41)",
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert_eq!(run.outcome?, tier0(source)?, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_empty_function_returns_undefined_natively() -> Test {
+    // The empty-function body is `LoadUndef; Return`: Tier 2 publishes it
+    // as a `LeafResult::Undefined` region, so even a filter/map callback
+    // that discards every element completes natively.
+    for (source, expected) in [
+        ("function noop() {} String(noop())", "undefined"),
+        ("function cb() {} [11].filter(cb).length", "0"),
+        ("[11].filter(function() {}).length", "0"),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_bailout_after_load_undef_rebuilds_the_register() -> Test {
+    // `f(1.5)`: the int32 guard on `x` fails after `LoadUndef` wrote `u`.
+    // The bailout safepoint carries `u` as `SnapshotValue::Undefined`, so
+    // Tier 0 resumes with `u === undefined` still true and computes
+    // `(false) + 1.5` exactly once.
+    let source = "function f(x) { var u = undefined; return (x === u) + x; } f(1.5)";
+    let run = tier2_run(source, Tier1Options::default())?;
+    assert!(
+        run.bailouts
+            .iter()
+            .any(|b| b.function == 1 && matches!(b.reason, BailoutReason::RegisterNotInt32 { .. })),
+        "{run:?}"
+    );
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "1.5");
+
+    // Forced deopt at the `LoadArg` guard site takes the same safepoint:
+    // the outcome is unchanged and no native completion is claimed.
+    let (programs, _) = tier2_regions(source)?;
+    let guard_pc = programs
+        .iter()
+        .find(|program| program.plan().function == 1)
+        .and_then(|program| program.plan().guards.first())
+        .map(|site| site.pc)
+        .ok_or("missing Tier 2 guard for f")?;
+    let forced_run = tier2_run(source, forced(guard_pc))?;
+    assert!(
+        forced_run
+            .bailouts
+            .iter()
+            .any(|b| b.reason == BailoutReason::Forced && b.pc == guard_pc),
+        "{forced_run:?}"
+    );
+    assert_eq!(forced_run.outcome?, tier0(source)?);
     Ok(())
 }

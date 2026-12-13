@@ -502,8 +502,20 @@ pub(crate) fn plan_for(
     goal: Goal,
 ) -> Result<RegionPlan, UnsupportedReason> {
     let mut first = None;
+    // A suffix that merely publishes `undefined` (the implicit epilogue of
+    // a function with explicit returns, or an empty body) is the weakest
+    // region this search can return: it must not shadow a computed suffix
+    // or a value region a later start would find. Keep the first such
+    // plan as a fallback and only publish it when nothing better plans.
+    let mut undefined_fallback: Option<RegionPlan> = None;
     for start in 0..func.ops.len() {
         let reason = match suffix(function, func, constants, start, goal) {
+            Ok(plan) if plan.region.result == ae_js_vm::jit::LeafResult::Undefined => {
+                if undefined_fallback.is_none() {
+                    undefined_fallback = Some(plan);
+                }
+                UnsupportedReason::NoRegion
+            }
             Ok(plan) => return Ok(plan),
             Err(reason) => reason,
         };
@@ -533,6 +545,9 @@ pub(crate) fn plan_for(
                 )
             })
     {
+        return Ok(plan);
+    }
+    if let Some(plan) = undefined_fallback {
         return Ok(plan);
     }
     Err(first.unwrap_or(UnsupportedReason::NoRegion))
@@ -642,7 +657,10 @@ fn effect(op: &Op, pc: usize) -> Result<Effect, UnsupportedReason> {
     let mut effect = Effect::new();
     match *op {
         Op::Nop => {}
-        Op::LoadConst { dst, .. } | Op::LoadBool { dst, .. } | Op::LoadArg { dst, .. } => {
+        Op::LoadConst { dst, .. }
+        | Op::LoadBool { dst, .. }
+        | Op::LoadArg { dst, .. }
+        | Op::LoadUndef { dst } => {
             effect.write = Some(dst);
         }
         Op::Move { dst, src } | Op::Un { dst, src, .. } => {
@@ -812,6 +830,69 @@ fn first_return(func: &ByteFunc, start: usize) -> Result<usize, UnsupportedReaso
         .ok_or(UnsupportedReason::NoRegion)
 }
 
+/// Whether `start` can never be entered: no control-flow path from the
+/// entry reaches it.
+///
+/// Every function body ends in a `LoadUndef; Return` epilogue after its
+/// explicit returns, reachable in the opcode list only through dead jumps
+/// planted after those returns. Since `LoadUndef` is plannable, the search
+/// must not publish that unreachable tail as a region: it would read as a
+/// computed return where the function's real returns are discarded or
+/// refused, crediting a leaf that can never be entered and hiding the
+/// value regions the planner would otherwise find. Reachability is a
+/// plain CFG sweep from pc 0 (fallthrough, unconditional and conditional
+/// jumps, and `Try` handler entries), stopping as soon as `start` is hit.
+fn dead_start(func: &ByteFunc, start: usize) -> bool {
+    if start == 0 {
+        return false;
+    }
+    if start >= func.ops.len() {
+        return true;
+    }
+    let mut seen = vec![false; func.ops.len()];
+    let mut stack = vec![0_usize];
+    while let Some(pc) = stack.pop() {
+        if pc == start {
+            return false;
+        }
+        if seen.get(pc).copied() != Some(false) {
+            continue;
+        }
+        if let Some(slot) = seen.get_mut(pc) {
+            *slot = true;
+        }
+        let Some(op) = func.ops.get(pc) else {
+            continue;
+        };
+        let target = |target: u32, stack: &mut Vec<usize>| {
+            if let Ok(target) = usize::try_from(target)
+                && target < func.ops.len()
+            {
+                stack.push(target);
+            }
+        };
+        match op {
+            Op::Jump { pc: dest } => target(*dest, &mut stack),
+            Op::JumpIf { pc: dest, .. } => {
+                target(*dest, &mut stack);
+                stack.push(pc + 1);
+            }
+            Op::Try {
+                catch_pc,
+                finally_pc,
+                ..
+            } => {
+                target(*catch_pc, &mut stack);
+                target(*finally_pc, &mut stack);
+                stack.push(pc + 1);
+            }
+            Op::Return { .. } | Op::Throw { .. } => {}
+            _ => stack.push(pc + 1),
+        }
+    }
+    true
+}
+
 /// Plans the region candidate starting at `start`.
 ///
 /// A straight-line range keeps the original lowering exactly. A range with a
@@ -823,6 +904,9 @@ fn suffix(
     start: usize,
     goal: Goal,
 ) -> Result<RegionPlan, UnsupportedReason> {
+    if dead_start(func, start) {
+        return Err(UnsupportedReason::NoRegion);
+    }
     let end = extent(func, start)?;
     let branching = func.ops.get(start..=end).is_some_and(|ops| {
         ops.iter()
@@ -1055,6 +1139,22 @@ fn suffix_linear(
                 provenance[slot] = Some(SnapshotValue::Boolean(*value));
                 mark_defined(&mut defined, *dst);
             }
+            // Spec: ECMA-262 §7.2.15/§7.2.14. A `LoadUndef` defines its
+            // destination as the language value `undefined`. Provenance is
+            // recorded so a later guard's safepoint rebuilds that register
+            // as `undefined` on bailout (`SnapshotValue::Undefined`);
+            // consumption is restricted in the shared lowering (equality
+            // folds and `Move`/return provenance only).
+            Op::LoadUndef { dst } => {
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                provenance[slot] = Some(SnapshotValue::Undefined);
+                mark_defined(&mut defined, *dst);
+            }
             Op::LoadConst { dst, idx } => {
                 let Some(constant) = constants.get(usize::try_from(*idx).unwrap_or(usize::MAX))
                 else {
@@ -1268,6 +1368,9 @@ fn suffix_linear(
 /// script completion slot. Only the last definition of each register can
 /// contribute. A dead operation before a bare name, argument, or literal
 /// does not authorize a leaf that merely returns that unrelated load.
+/// `LoadUndef` is the exception: the leaf publishes it as
+/// [`ae_js_vm::jit::LeafResult::Undefined`], so a load (possibly through
+/// `Move`s) that reaches `Return` is a computed result.
 fn computed_output(ops: &[Op], register: u32) -> bool {
     let mut needed = Some(register);
     for op in ops.iter().rev() {
@@ -1275,7 +1378,10 @@ fn computed_output(ops: &[Op], register: u32) -> bool {
             Op::Move { dst, src } if needed == Some(dst) => needed = Some(src),
             Op::LoadCompletion { dst } if needed == Some(dst) => needed = None,
             Op::SetCompletion { src } if needed.is_none() => needed = Some(src),
-            Op::Bin { dst, .. } | Op::Un { dst, .. } | Op::GetProp { dst, .. }
+            Op::Bin { dst, .. }
+            | Op::Un { dst, .. }
+            | Op::GetProp { dst, .. }
+            | Op::LoadUndef { dst }
                 if needed == Some(dst) =>
             {
                 return true;
@@ -1307,6 +1413,9 @@ fn prefix(
     constants: &[Constant],
     start: usize,
 ) -> Result<RegionPlan, UnsupportedReason> {
+    if dead_start(func, start) {
+        return Err(UnsupportedReason::NoRegion);
+    }
     let tail = func.ops.get(start..).ok_or(UnsupportedReason::NoRegion)?;
     // The prefix ends where the interpreter must take over: an argument list
     // (`ArgMark`) or a binding write that consumes the computed register. The
@@ -1467,6 +1576,7 @@ fn prefix_write(op: &Op) -> Option<u32> {
         | Op::Bin { dst, .. }
         | Op::Move { dst, .. }
         | Op::LoadBool { dst, .. }
+        | Op::LoadUndef { dst }
         | Op::LoadConst { dst, .. } => Some(*dst),
         _ => None,
     }
@@ -1532,7 +1642,10 @@ fn footprint(op: &Op, constants: &[Constant]) -> Footprint {
             footprint.writes.push(dst);
             footprint.include = matches!(
                 op,
-                Op::LoadArg { .. } | Op::GetName { .. } | Op::LoadBool { .. }
+                Op::LoadArg { .. }
+                    | Op::GetName { .. }
+                    | Op::LoadBool { .. }
+                    | Op::LoadUndef { .. }
             );
         }
         Op::SetCompletion { src }
@@ -1927,6 +2040,9 @@ fn value_region(
     start: usize,
     live: &LiveOut,
 ) -> Result<RegionPlan, UnsupportedReason> {
+    if dead_start(func, start) {
+        return Err(UnsupportedReason::NoRegion);
+    }
     let bound = func.ops.len();
     // Extend the pure run. The first op must be includable, and the run must
     // contain a value the leaf replaces (arithmetic, a guarded read, or a
@@ -2170,7 +2286,7 @@ fn lower_value_region(
         let pc = pc_of(index);
         match op {
             Op::Nop => {}
-            Op::LoadBool { dst, .. } => {
+            Op::LoadBool { dst, .. } | Op::LoadUndef { dst } => {
                 if !in_bounds(*dst, bound) {
                     return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
                 }
@@ -2894,6 +3010,24 @@ impl<'a> BranchPlanner<'a> {
                 }
                 return Ok(());
             }
+            Op::LoadUndef { dst } => {
+                if !in_bounds(*dst, self.ops.len()) {
+                    return Err(UnsupportedReason::RegisterOutOfRange {
+                        pc: pc32,
+                        register: *dst,
+                    });
+                }
+                if !self.shape.record_region(pc, op, self.constants) {
+                    return Err(lowering_refusal(pc32, op));
+                }
+                if self.entry_path {
+                    let index = usize::try_from(*dst).unwrap_or(usize::MAX);
+                    if let Some(slot) = self.provenance.get_mut(index) {
+                        *slot = Some(SnapshotValue::Undefined);
+                    }
+                }
+                return Ok(());
+            }
             Op::LoadConst { dst, idx } => {
                 if !self.shape.record_region(pc, op, self.constants) {
                     return Err(lowering_refusal(pc32, op));
@@ -3207,7 +3341,8 @@ pub(crate) fn compile(plan: &RegionPlan) -> Result<ae_codegen::CompiledCode, Uns
 #[cfg(test)]
 mod tests {
     use super::{
-        Goal, UnsupportedReason, compile, extent, plan, suffix_branch, value_live_in, value_region,
+        Goal, UnsupportedReason, compile, extent, plan, suffix_branch, suffix_linear,
+        value_live_in, value_region,
     };
     use crate::{Tier1Options, Tier1Path};
     use ae_js_bytecode::{
@@ -3791,6 +3926,213 @@ mod tests {
             matches!(reason, Err(UnsupportedReason::IntegerRange { pc: 2 })),
             "{reason:?}"
         );
+    }
+
+    #[test]
+    fn load_undef_strict_equality_folds_against_guard_domain_and_undefined()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // `(x === undefined) + x` and the `!==`/`==`/`!=` forms: equality
+        // against `undefined` is a known constant (ECMA-262 §7.2.15 strict,
+        // §7.2.14 loose — undefined equals only undefined here, as no null
+        // fact exists), so the `undefined` operand never materializes.
+        for (op, tail) in [(BIN_SEQ, 41_u64), (BIN_SNE, 42), (BIN_EQ, 41), (BIN_NE, 42)] {
+            let func = make_func(
+                vec![
+                    Op::LoadArg { dst: 0, index: 0 },
+                    Op::LoadUndef { dst: 1 },
+                    Op::Bin {
+                        dst: 2,
+                        op,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Bin {
+                        dst: 3,
+                        op: BIN_ADD,
+                        left: 2,
+                        right: 0,
+                    },
+                    Op::Return { src: 3 },
+                ],
+                4,
+                1,
+            );
+            let planned = plan(0, &func, &[])?;
+            assert_eq!(run(&planned, &[41])?, tail, "op {op}");
+        }
+        // `undefined === undefined` is true.
+        let func = make_func(
+            vec![
+                Op::LoadUndef { dst: 0 },
+                Op::LoadUndef { dst: 1 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_SEQ,
+                    left: 0,
+                    right: 1,
+                },
+                Op::LoadConst { dst: 3, idx: 0 },
+                Op::Bin {
+                    dst: 4,
+                    op: BIN_ADD,
+                    left: 2,
+                    right: 3,
+                },
+                Op::Return { src: 4 },
+            ],
+            5,
+            0,
+        );
+        let planned = plan(0, &func, &[Constant::Number(5.0)])?;
+        assert_eq!(run(&planned, &[])?, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn load_undef_return_publishes_the_undefined_result() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // A bare `LoadUndef` reaching `Return` (the empty-function body)
+        // publishes `LeafResult::Undefined`; the VM writes `undefined` into
+        // the return register. Through a `Move` it is the same provenance.
+        for ops in [
+            vec![Op::LoadUndef { dst: 0 }, Op::Return { src: 0 }],
+            vec![
+                Op::LoadUndef { dst: 0 },
+                Op::Move { dst: 1, src: 0 },
+                Op::Return { src: 1 },
+            ],
+        ] {
+            let registers = u32::try_from(ops.len())?;
+            let func = make_func(ops, registers, 0);
+            let planned = plan(0, &func, &[])?;
+            assert_eq!(planned.region.result, ae_js_vm::jit::LeafResult::Undefined);
+            assert!(
+                planned.region.guards.is_empty(),
+                "{:?}",
+                planned.region.guards
+            );
+            assert_eq!(run(&planned, &[])?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn load_undef_arithmetic_and_relational_are_typed_refusals() {
+        // v1 does not fold `ToNumber(undefined)` (NaN) or relational
+        // comparisons on `undefined`: the linear planner refuses with a
+        // typed reason and Tier 0 computes the operation.
+        for (op, integer) in [(BIN_ADD, true), (BIN_LT, false)] {
+            let func = make_func(
+                vec![
+                    Op::LoadUndef { dst: 0 },
+                    Op::LoadConst { dst: 1, idx: 0 },
+                    Op::Bin {
+                        dst: 2,
+                        op,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Return { src: 2 },
+                ],
+                3,
+                0,
+            );
+            let reason = suffix_linear(0, &func, &[Constant::Number(1.0)], 0);
+            if integer {
+                assert!(
+                    matches!(reason, Err(UnsupportedReason::IntegerRange { pc: 2 })),
+                    "{reason:?}"
+                );
+            } else {
+                assert!(
+                    matches!(reason, Err(UnsupportedReason::Lowering { pc: 2 })),
+                    "{reason:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn load_undef_destination_out_of_range_is_typed() {
+        let func = make_func(
+            vec![Op::LoadUndef { dst: 99 }, Op::Return { src: 99 }],
+            2,
+            0,
+        );
+        let reason = suffix_linear(0, &func, &[], 0);
+        assert!(
+            matches!(
+                reason,
+                Err(UnsupportedReason::RegisterOutOfRange { register: 99, .. })
+            ),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn dead_load_undef_epilogue_is_not_a_region() {
+        // The compiler appends `LoadUndef; Return` after explicit returns.
+        // That unreachable tail must not plan as an undefined region.
+        let func = make_func(
+            vec![
+                Op::LoadConst { dst: 0, idx: 0 },
+                Op::Return { src: 0 },
+                Op::LoadUndef { dst: 1 },
+                Op::Return { src: 1 },
+            ],
+            2,
+            0,
+        );
+        let reason = plan(0, &func, &[Constant::Number(1.0)]);
+        assert!(
+            matches!(reason, Err(UnsupportedReason::NoRegion)),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn guard_after_load_undef_snapshots_the_undefined_register()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The safepoint under the `LoadArg` guard must carry register 0 as
+        // `SnapshotValue::Undefined`, so a bailout there rebuilds it as the
+        // language value `undefined` instead of a stale frame slot.
+        let func = make_func(
+            vec![
+                Op::LoadUndef { dst: 0 },
+                Op::LoadArg { dst: 1, index: 0 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_SEQ,
+                    left: 1,
+                    right: 0,
+                },
+                Op::Bin {
+                    dst: 3,
+                    op: BIN_ADD,
+                    left: 2,
+                    right: 1,
+                },
+                Op::Return { src: 3 },
+            ],
+            4,
+            1,
+        );
+        let planned = plan(0, &func, &[])?;
+        assert_eq!(
+            planned.region.guards.len(),
+            1,
+            "{:?}",
+            planned.region.guards
+        );
+        assert_eq!(
+            planned.region.guards[0].slots,
+            vec![ae_js_vm::jit::SnapshotSlot {
+                register: 0,
+                value: ae_js_vm::jit::SnapshotValue::Undefined,
+            }]
+        );
+        assert_eq!(run(&planned, &[41])?, 41);
+        Ok(())
     }
 
     #[test]

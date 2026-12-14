@@ -1,31 +1,45 @@
-//! Native macOS window for the headed reference shell (display-only v1).
+//! Native macOS window for the headed reference shell (display and input v2).
 //!
 //! Spec: Aux Engine SPEC §21 (`ae-shell`: minimal headed reference browser)
 //! and SPEC §1 (a headed browser requires a real native window surface).
 //! The window presents CPU RGBA frames uploaded as a `CGImage` into the
 //! content view's `CALayer`. A `CAMetalLayer`/Metal texture path, `IOSurface`
-//! zero-copy, and `CVDisplayLink` pacing are explicitly out of scope for this
-//! first slice: the CPU raster source is the same one `ae-shell-headless`
-//! renders, and a copied `CGImage` upload is the simplest correct present.
+//! zero-copy, and `CVDisplayLink` pacing are explicitly out of scope: the
+//! CPU raster source is the same one `ae-shell-headless` renders, and a
 //!
 //! `AppKit` calls are confined to the Tier 1 FFI in this crate (see
 //! `security/unsafe-ledger.toml`). All public operations validate before any
 //! FFI call and return typed [`AppKitError`] values; nothing panics on bad
 //! dimensions, bad pixel lengths, or unavailable Objective-C classes.
 //!
-//! `AppKit` requires the main thread: [`Window::open`] and
-//! [`Window::run_until_closed`] check `NSThread.isMainThread` and return
-//! [`AppKitError::NotMainThread`] otherwise.
+//! `AppKit` requires the main thread: [`Window::open`],
+//! [`Window::run_until_closed`], and [`Window::run_until_closed_with`] check
+//! `NSThread.isMainThread` and return [`AppKitError::NotMainThread`] otherwise.
 //!
-//! Resize behavior in v1: the same presented image is re-presented (the
-//! layer stretches its contents), with no re-render at the new size. Input
-//! beyond the window close button is not wired in v1.
+//! Input v2: the event pump classifies each dequeued event BEFORE
+//! `sendEvent:`. Mouse-down/up, key-down, and scroll-wheel events inside the
+//! content area are delivered to the caller's handler as [`WindowEvent`]s
+//! and are NOT forwarded; every other event (including mouse events in the
+//! title bar, so window dragging still works) is forwarded untouched.
+//! Resize is polled from the content view size and delivered as
+//! [`WindowEvent::Resized`]; the handler normally re-renders and re-presents,
+//! and when it does not, the pump re-presents the current image (the layer
+//! stretches it) exactly as v1 did. Input limits are the caller's to state
+//! honestly (see `ae-shell window`): this crate only classifies and counts.
+//!
+//! [`Window`] is a cloneable handle to one native window: clones share the
+//! same `NSWindow`, and the native objects are released exactly once when
+//! the last handle drops. Cloning exists so a pump handler can present a
+//! re-rendered frame while the pump loop is running (the pump never holds
+//! the platform borrow across a handler call).
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod ffi;
 mod platform;
 
+use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::rc::Rc;
 use std::time::Duration;
 
 use platform::PlatformWindow;
@@ -48,7 +62,7 @@ impl fmt::Display for CloseReason {
     }
 }
 
-/// Outcome of [`Window::run_until_closed`].
+/// Outcome of [`Window::run_until_closed`] / [`Window::run_until_closed_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     /// Frames presented, including the initial present and any resize
@@ -56,6 +70,187 @@ pub struct Receipt {
     pub frames_presented: u64,
     /// Why the loop ended.
     pub close_reason: CloseReason,
+    /// [`WindowEvent`]s delivered to the handler during this run (mouse
+    /// down/up, key-down, scroll-wheel, and resized events combined).
+    pub events_handled: u64,
+    /// Mouse-down events delivered during this run.
+    pub clicks: u64,
+    /// Key-down events delivered during this run (before any caller-side
+    /// filtering of control characters).
+    pub keys: u64,
+    /// Resize events delivered during this run.
+    pub resizes: u64,
+}
+
+/// Internal per-run event counters filled by the platform pump and folded
+/// into [`Receipt`] when the run ends.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EventCounts {
+    pub(crate) events_handled: u64,
+    pub(crate) clicks: u64,
+    pub(crate) keys: u64,
+    pub(crate) resizes: u64,
+}
+
+impl EventCounts {
+    pub(crate) fn record(&mut self, event: &WindowEvent) {
+        self.events_handled = self.events_handled.saturating_add(1);
+        match event {
+            WindowEvent::MouseDown { .. } => {
+                self.clicks = self.clicks.saturating_add(1);
+            }
+            WindowEvent::KeyDown { .. } => {
+                self.keys = self.keys.saturating_add(1);
+            }
+            WindowEvent::Resized { .. } => {
+                self.resizes = self.resizes.saturating_add(1);
+            }
+            WindowEvent::MouseUp { .. } | WindowEvent::ScrollWheel { .. } => {}
+        }
+    }
+}
+
+/// A point in window content coordinates: points, origin at the bottom-left
+/// of the content rect, y increasing upward (the `AppKit` convention for
+/// `NSEvent locationInWindow`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContentPoint {
+    /// X in points from the content rect's left edge.
+    pub x: f64,
+    /// Y in points from the content rect's bottom edge.
+    pub y: f64,
+}
+
+/// Input/resize events classified by the pump and delivered to the
+/// [`Window::run_until_closed_with`] handler. Events not represented here
+/// are forwarded to `AppKit` untouched.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowEvent {
+    /// A mouse button went down inside the content area (left or right).
+    MouseDown {
+        /// Location in content points (`locationInWindow`).
+        point: ContentPoint,
+    },
+    /// A mouse button went up inside the content area (left or right).
+    MouseUp {
+        /// Location in content points (`locationInWindow`).
+        point: ContentPoint,
+    },
+    /// A key went down; `text` is the event's `characters` string (possibly
+    /// empty for keys with no characters, and possibly containing control
+    /// characters such as backspace — filtering them is the caller's job).
+    KeyDown {
+        /// The event's characters, UTF-16 decoded lossily.
+        text: String,
+    },
+    /// The scroll wheel moved over the content area.
+    ScrollWheel {
+        /// Location in content points (`locationInWindow`).
+        point: ContentPoint,
+        /// Horizontal scrolling delta (points).
+        dx: f64,
+        /// Vertical scrolling delta (points).
+        dy: f64,
+    },
+    /// The content area changed size (points).
+    Resized {
+        /// New `(width, height)` of the content rect in points.
+        content_pts: (f64, f64),
+    },
+}
+
+/// `NSEventTypeLeftMouseDown` (`AppKit` `NSEvent.h`); values are the stable
+/// `NSUInteger` enum cases the pump matches on.
+pub const EVENT_TYPE_LEFT_MOUSE_DOWN: usize = 1;
+/// `NSEventTypeLeftMouseUp`.
+pub const EVENT_TYPE_LEFT_MOUSE_UP: usize = 2;
+/// `NSEventTypeRightMouseDown`.
+pub const EVENT_TYPE_RIGHT_MOUSE_DOWN: usize = 3;
+/// `NSEventTypeRightMouseUp`.
+pub const EVENT_TYPE_RIGHT_MOUSE_UP: usize = 4;
+/// `NSEventTypeKeyDown`.
+pub const EVENT_TYPE_KEY_DOWN: usize = 10;
+/// `NSEventTypeScrollWheel`.
+pub const EVENT_TYPE_SCROLL_WHEEL: usize = 22;
+
+/// The raw, platform-shaped fields of one dequeued event, before
+/// classification. This pure struct is the seam that makes the mapping
+/// unit-testable without a window server: `ae-appkit` extracts these fields
+/// from an `NSEvent`, and [`classify_raw_event`] turns them into a
+/// [`WindowEvent`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawEvent {
+    /// The `NSEvent type` value (`NSUInteger`).
+    pub event_type: usize,
+    /// `locationInWindow` in content points (zero for non-mouse events).
+    pub point: ContentPoint,
+    /// `characters` text (only extracted for key-down events; empty
+    /// otherwise, and empty when the event carries no characters).
+    pub text: String,
+    /// `scrollingDeltaX` (only meaningful for scroll-wheel events).
+    pub delta_x: f64,
+    /// `scrollingDeltaY` (only meaningful for scroll-wheel events).
+    pub delta_y: f64,
+}
+
+impl RawEvent {
+    /// A raw event with zeroed point/text/deltas, for callers filling only
+    /// the fields their event type carries.
+    #[must_use]
+    pub fn new(event_type: usize) -> Self {
+        Self {
+            event_type,
+            point: ContentPoint { x: 0.0, y: 0.0 },
+            text: String::new(),
+            delta_x: 0.0,
+            delta_y: 0.0,
+        }
+    }
+}
+
+/// Classifies one raw event. Returns `None` for every type the pump does
+/// not handle (mouse-moved, key-up, flags-changed, gestures, system
+/// events, ...), meaning the event must be forwarded to `AppKit`.
+#[must_use]
+pub fn classify_raw_event(raw: &RawEvent) -> Option<WindowEvent> {
+    match raw.event_type {
+        EVENT_TYPE_LEFT_MOUSE_DOWN | EVENT_TYPE_RIGHT_MOUSE_DOWN => {
+            Some(WindowEvent::MouseDown { point: raw.point })
+        }
+        EVENT_TYPE_LEFT_MOUSE_UP | EVENT_TYPE_RIGHT_MOUSE_UP => {
+            Some(WindowEvent::MouseUp { point: raw.point })
+        }
+        EVENT_TYPE_KEY_DOWN => Some(WindowEvent::KeyDown {
+            text: raw.text.clone(),
+        }),
+        EVENT_TYPE_SCROLL_WHEEL => Some(WindowEvent::ScrollWheel {
+            point: raw.point,
+            dx: raw.delta_x,
+            dy: raw.delta_y,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `point` lies inside a content rect of `content_pts`
+/// `(width, height)` points, edges inclusive. Non-finite coordinates are
+/// outside. The pump forwards mouse/scroll events outside the content
+/// area (e.g. in the title bar) so window dragging works.
+#[must_use]
+pub fn content_point_inside(point: ContentPoint, content_pts: (f64, f64)) -> bool {
+    point.x >= 0.0 && point.y >= 0.0 && point.x <= content_pts.0 && point.y <= content_pts.1
+}
+
+/// Translates a content point (points, origin bottom-left, y up) to CSS
+/// pixels (origin top-left, y down) for a content height of
+/// `content_height_pts`: `css_x = p.x`, `css_y = content_height_pts - p.y`.
+/// Pure and unclamped: a point at the very bottom edge maps to
+/// `css_y == content_height_pts`, and a point above the content (title
+/// bar) maps to a negative `css_y` — callers decide how to treat
+/// out-of-range results (the pump never delivers those).
+#[must_use]
+pub fn content_point_to_css(point: ContentPoint, content_height_pts: f64) -> (f64, f64) {
+    (point.x, content_height_pts - point.y)
 }
 
 /// Typed failures of the native window. No failure path panics or silently
@@ -86,6 +281,9 @@ pub enum AppKitError {
     SelectorNotFound(&'static str),
     /// A framework call returned null where an object was required.
     NullReturn(&'static str),
+    /// The native window is already borrowed (a present was attempted
+    /// re-entrantly while the platform borrow was held).
+    WindowBusy,
 }
 
 impl fmt::Display for AppKitError {
@@ -109,6 +307,7 @@ impl fmt::Display for AppKitError {
                 write!(f, "Objective-C selector {name} unavailable")
             }
             Self::NullReturn(what) => write!(f, "{what} returned null"),
+            Self::WindowBusy => f.write_str("native window is busy"),
         }
     }
 }
@@ -165,11 +364,16 @@ pub fn validate_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(), AppKi
 /// A native window (macOS `NSWindow` with a layer-backed content view).
 ///
 /// Construct only via [`Window::open`] on the main thread. Dropping the
-/// window releases the native objects exactly once.
-#[derive(Debug)]
+/// last clone handle releases the native objects exactly once.
+///
+/// `Window` is a handle: it wraps the platform window in
+/// `Rc<RefCell<…>>` so clones share one native window. That is what lets a
+/// [`Window::run_until_closed_with`] handler present a re-rendered frame
+/// (through its own clone) while the pump loop is running.
+#[derive(Debug, Clone)]
 pub struct Window {
-    platform: PlatformWindow,
-    frames_presented: u64,
+    platform: Rc<RefCell<PlatformWindow>>,
+    frames_presented: Rc<Cell<u64>>,
 }
 
 impl Window {
@@ -187,21 +391,24 @@ impl Window {
         platform::ensure_main_thread()?;
         let platform = platform::open_platform(width, height, title)?;
         Ok(Self {
-            platform,
-            frames_presented: 0,
+            platform: Rc::new(RefCell::new(platform)),
+            frames_presented: Rc::new(Cell::new(0)),
         })
     }
 
     /// Presents one tightly packed RGBA8 frame of `width`x`height` pixels.
     ///
     /// The bytes are copied (`CFDataCreate`), so `pixels` need only live for
-    /// the duration of this call. On resize the same image is re-presented
-    /// (stretched by the layer); no re-render happens in v1.
+    /// the duration of this call. Presenting is also how a resize is
+    /// acknowledged: the presented size becomes the pump's last-seen
+    /// content size, so a handler that re-renders at the new size and
+    /// presents it suppresses the pump's stretchy re-present fallback.
     ///
     /// # Errors
     /// [`AppKitError::InvalidDimensions`] or [`AppKitError::InvalidPixelLength`]
-    /// for bad input (checked before any FFI call), or a typed framework
-    /// failure from the image upload.
+    /// for bad input (checked before any FFI call),
+    /// [`AppKitError::WindowBusy`] if called re-entrantly while the platform
+    /// borrow is held, or a typed framework failure from the image upload.
     pub fn present_rgba(
         &mut self,
         pixels: &[u8],
@@ -209,9 +416,28 @@ impl Window {
         height: u32,
     ) -> Result<(), AppKitError> {
         validate_rgba(pixels, width, height)?;
-        platform::present_platform(&mut self.platform, pixels, width, height)?;
-        self.frames_presented = self.frames_presented.saturating_add(1);
+        {
+            let mut platform = self
+                .platform
+                .try_borrow_mut()
+                .map_err(|_| AppKitError::WindowBusy)?;
+            platform::present_platform(&mut platform, pixels, width, height)?;
+        }
+        self.frames_presented
+            .set(self.frames_presented.get().saturating_add(1));
         Ok(())
+    }
+
+    /// The window's backing scale factor (device pixels per point), queried
+    /// live from `NSWindow backingScaleFactor`. Callers that rasterize at
+    /// points size (the layer stretches) can surface this honestly instead
+    /// of pretending to present at device resolution.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] if the platform borrow is held, or a
+    /// typed framework failure.
+    pub fn backing_scale_factor(&self) -> Result<f64, AppKitError> {
+        platform::backing_scale_factor(&self.platform)
     }
 
     /// Pumps `AppKit` events until the user closes the window or `timeout`
@@ -219,31 +445,65 @@ impl Window {
     ///
     /// Implemented as a `nextEventMatchingMask:untilDate:inMode:dequeue:` loop with
     /// 50 ms slices (never `[NSApp run]`), so a timeout always bounds the
-    /// call. Must be called from the main thread.
+    /// call. Must be called from the main thread. This entry point ignores
+    /// every classified event (they are still counted in the [`Receipt`]
+    /// and still not forwarded; resize still re-presents the current image
+    /// stretched, exactly as v1 did).
     ///
     /// # Errors
     /// [`AppKitError::NotMainThread`], or a typed framework failure from the
     /// event pump.
     pub fn run_until_closed(&mut self, timeout: Option<Duration>) -> Result<Receipt, AppKitError> {
+        let mut ignore = |_event: WindowEvent| {};
+        self.run_until_closed_with(timeout, &mut ignore)
+    }
+
+    /// Pumps events like [`Window::run_until_closed`], delivering each
+    /// classified [`WindowEvent`] to `handler` synchronously on the main
+    /// thread before the pump continues.
+    ///
+    /// Classified-and-handled events (mouse down/up, key-down, and
+    /// scroll-wheel inside the content area, plus resizes) are NOT
+    /// forwarded to `AppKit`; every other event is forwarded untouched.
+    /// The platform borrow is never held across a handler call, so the
+    /// handler may present a re-rendered frame through a cloned handle.
+    /// The handler cannot fail this call: record any handling error in
+    /// caller state and surface it after the run ends.
+    ///
+    /// # Errors
+    /// [`AppKitError::NotMainThread`], or a typed framework failure from the
+    /// event pump.
+    pub fn run_until_closed_with(
+        &mut self,
+        timeout: Option<Duration>,
+        handler: &mut dyn FnMut(WindowEvent),
+    ) -> Result<Receipt, AppKitError> {
         platform::ensure_main_thread()?;
-        let close_reason =
-            platform::run_platform(&mut self.platform, timeout, &mut self.frames_presented)?;
+        let (close_reason, counts) =
+            platform::run_platform_with(&self.platform, timeout, &self.frames_presented, handler)?;
         Ok(Receipt {
-            frames_presented: self.frames_presented,
+            frames_presented: self.frames_presented.get(),
             close_reason,
+            events_handled: counts.events_handled,
+            clicks: counts.clicks,
+            keys: counts.keys,
+            resizes: counts.resizes,
         })
     }
 
     /// Frames presented so far, including resize re-presents.
     #[must_use]
-    pub const fn frames_presented(&self) -> u64 {
-        self.frames_presented
+    pub fn frames_presented(&self) -> u64 {
+        self.frames_presented.get()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AppKitError, CloseReason, validate_dimensions, validate_rgba};
+    use super::{
+        AppKitError, CloseReason, ContentPoint, RawEvent, WindowEvent, classify_raw_event,
+        content_point_inside, content_point_to_css, validate_dimensions, validate_rgba,
+    };
 
     #[test]
     fn error_display_is_typed_and_honest() {
@@ -320,6 +580,116 @@ mod tests {
         assert!(matches!(
             validate_rgba(&[0_u8; 4], 0, 1),
             Err(AppKitError::InvalidDimensions { .. })
+        ));
+    }
+
+    #[test]
+    fn classify_raw_event_maps_handled_types() {
+        let point = ContentPoint { x: 12.0, y: 34.0 };
+        for event_type in [
+            super::EVENT_TYPE_LEFT_MOUSE_DOWN,
+            super::EVENT_TYPE_RIGHT_MOUSE_DOWN,
+        ] {
+            let mut raw = RawEvent::new(event_type);
+            raw.point = point;
+            assert_eq!(
+                classify_raw_event(&raw),
+                Some(WindowEvent::MouseDown { point })
+            );
+        }
+        for event_type in [
+            super::EVENT_TYPE_LEFT_MOUSE_UP,
+            super::EVENT_TYPE_RIGHT_MOUSE_UP,
+        ] {
+            let mut raw = RawEvent::new(event_type);
+            raw.point = point;
+            assert_eq!(
+                classify_raw_event(&raw),
+                Some(WindowEvent::MouseUp { point })
+            );
+        }
+        let mut key = RawEvent::new(super::EVENT_TYPE_KEY_DOWN);
+        key.text = "a".to_owned();
+        assert_eq!(
+            classify_raw_event(&key),
+            Some(WindowEvent::KeyDown {
+                text: "a".to_owned()
+            })
+        );
+        // Zero/empty key text classifies cleanly (never a panic path).
+        let empty = RawEvent::new(super::EVENT_TYPE_KEY_DOWN);
+        assert_eq!(
+            classify_raw_event(&empty),
+            Some(WindowEvent::KeyDown {
+                text: String::new()
+            })
+        );
+        let mut scroll = RawEvent::new(super::EVENT_TYPE_SCROLL_WHEEL);
+        scroll.point = point;
+        scroll.delta_x = 1.5;
+        scroll.delta_y = -2.5;
+        assert_eq!(
+            classify_raw_event(&scroll),
+            Some(WindowEvent::ScrollWheel {
+                point,
+                dx: 1.5,
+                dy: -2.5
+            })
+        );
+    }
+
+    #[test]
+    fn classify_raw_event_forwards_everything_else() {
+        // Mouse-moved (5), key-up (11), flags-changed (12), app-defined (15),
+        // and unknown types are not handled events.
+        for event_type in [5_usize, 11, 12, 15, 999] {
+            assert_eq!(classify_raw_event(&RawEvent::new(event_type)), None);
+        }
+    }
+
+    #[test]
+    fn content_point_to_css_flips_y_at_the_edges() {
+        let height = 100.0;
+        assert_eq!(
+            content_point_to_css(ContentPoint { x: 10.0, y: 0.0 }, height),
+            (10.0, 100.0)
+        );
+        assert_eq!(
+            content_point_to_css(ContentPoint { x: 10.0, y: 100.0 }, height),
+            (10.0, 0.0)
+        );
+        assert_eq!(
+            content_point_to_css(ContentPoint { x: 0.0, y: 50.0 }, height),
+            (0.0, 50.0)
+        );
+        assert_eq!(
+            content_point_to_css(ContentPoint { x: 10.0, y: 25.0 }, height),
+            (10.0, 75.0)
+        );
+    }
+
+    #[test]
+    fn content_point_inside_accepts_edges_and_rejects_outside() {
+        let size = (200.0, 100.0);
+        assert!(content_point_inside(ContentPoint { x: 0.0, y: 0.0 }, size));
+        assert!(content_point_inside(
+            ContentPoint { x: 200.0, y: 100.0 },
+            size
+        ));
+        assert!(!content_point_inside(
+            ContentPoint { x: -1.0, y: 50.0 },
+            size
+        ));
+        assert!(!content_point_inside(
+            ContentPoint { x: 50.0, y: 101.0 },
+            size
+        ));
+        assert!(!content_point_inside(
+            ContentPoint {
+                x: f64::NAN,
+                y: 50.0
+            },
+            size
         ));
     }
 

@@ -78,6 +78,6 @@ evidence = ["Rust ABI tests for version, integer eval, null, UTF-8, truncation, 
 [[crate]]
 name = "ae-appkit"
 tier = 1
-max_unsafe_blocks = 25
-justification = "Display-only native macOS window (SPEC S21 headed ae-shell, S1 window requirement): exact non-variadic arm64 Objective-C sends for NSApplication/NSWindow/NSThread/NSDate, the NSApp and NSDefaultRunLoopMode anchor globals, and CoreGraphics CGImage upload from copied CFData. Five extern blocks and twenty single-operation wrappers; every result null-checked into typed AppKitError before use."
-evidence = ["ae-appkit unit tests (validation, typed errors, off-main-thread rejection)", "manual macOS GUI smoke via ae-shell window --timeout-ms (ignored cli test)", "SAFETY review"]
+max_unsafe_blocks = 29
+justification = "Native macOS window (SPEC S21 headed ae-shell, S1 window requirement): exact non-variadic arm64 Objective-C sends for NSApplication/NSWindow/NSThread/NSDate, the NSApp and NSDefaultRunLoopMode anchor globals, and CoreGraphics CGImage upload from copied CFData; plus, under the owner-delegated scoped exception for the window-input v2 slice (coordinator ledger decision, swarm board #126), four input wrappers — send_usize0 (NSEvent type / NSString length), send_point0 (locationInWindow), send_f64_0 (backingScaleFactor / scrolling deltas), send_u16_1_usize (characterAtIndex:). Five extern blocks and twenty-four single-operation wrappers; every result null-checked into typed AppKitError before use."
+evidence = ["ae-appkit unit tests (validation, typed errors, classification/coordinate mapping, off-main-thread rejection)", "manual macOS GUI smoke via ae-shell window --timeout-ms (ignored cli test)", "SAFETY review"]

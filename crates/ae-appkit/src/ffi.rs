@@ -1,5 +1,5 @@
 //! Exact arm64 Objective-C runtime, `AppKit`, CoreFoundation, and CoreGraphics
-//! FFI declarations for the display-only native window.
+//! FFI declarations for the native window (display and input v2).
 //!
 //! Every `objc_msgSend` prototype below is monomorphic and non-variadic. The
 //! signatures match the arm64 Darwin ABI for the specific selectors used by
@@ -29,6 +29,14 @@ pub(crate) struct NsRect {
     pub(crate) y: f64,
     pub(crate) width: f64,
     pub(crate) height: f64,
+}
+
+/// `NSPoint`: two `f64` coordinates by value, exactly as `AppKit` passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NsPoint {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
 }
 
 // SAFETY: These symbols are stable exports of the Apple Objective-C runtime on
@@ -82,6 +90,14 @@ unsafe extern "C" {
     fn msg_bool0(receiver: Id, selector: Sel) -> u8;
     #[link_name = "objc_msgSend"]
     fn msg_rect0(receiver: Id, selector: Sel) -> NsRect;
+    #[link_name = "objc_msgSend"]
+    fn msg_usize0(receiver: Id, selector: Sel) -> usize;
+    #[link_name = "objc_msgSend"]
+    fn msg_point0(receiver: Id, selector: Sel) -> NsPoint;
+    #[link_name = "objc_msgSend"]
+    fn msg_f64_0(receiver: Id, selector: Sel) -> f64;
+    #[link_name = "objc_msgSend"]
+    fn msg_u16_1_usize(receiver: Id, selector: Sel, arg0: usize) -> u16;
 }
 
 // SAFETY: `NSApp` is a stable exported AppKit global holding the shared
@@ -323,6 +339,46 @@ pub(crate) fn send_rect0(receiver: Id, selector: Sel) -> NsRect {
     #[allow(unsafe_code)]
     unsafe {
         msg_rect0(receiver, selector)
+    }
+}
+
+pub(crate) fn send_usize0(receiver: Id, selector: Sel) -> usize {
+    // SAFETY: Call sites pass a live object and a zero-argument selector
+    // returning `NSUInteger` (`usize` on arm64 Darwin): `NSEvent type` and
+    // `NSString length`. The return is a plain integer, never a pointer.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_usize0(receiver, selector)
+    }
+}
+
+pub(crate) fn send_point0(receiver: Id, selector: Sel) -> NsPoint {
+    // SAFETY: The only use is `NSEvent locationInWindow` on a live,
+    // dequeued event. `NsPoint` is `#[repr(C)]` and returned by value
+    // exactly as the arm64 Darwin ABI requires for this selector.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_point0(receiver, selector)
+    }
+}
+
+pub(crate) fn send_f64_0(receiver: Id, selector: Sel) -> f64 {
+    // SAFETY: Call sites pass a live object and a zero-argument selector
+    // returning `CGFloat` (`f64` on arm64 Darwin): `NSWindow
+    // backingScaleFactor` and `NSEvent scrollingDeltaX`/`scrollingDeltaY`.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_f64_0(receiver, selector)
+    }
+}
+
+pub(crate) fn send_u16_1_usize(receiver: Id, selector: Sel, index: usize) -> u16 {
+    // SAFETY: The only use is `NSString characterAtIndex:` on a live string
+    // whose `length` the caller read first; `index` is always below that
+    // length, and the return is one UTF-16 code unit (`unichar`).
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_u16_1_usize(receiver, selector, index)
     }
 }
 

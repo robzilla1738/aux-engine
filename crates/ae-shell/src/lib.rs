@@ -18,5 +18,5 @@ pub use interactive::{
     HitTargetSummary, InteractionDigest, InteractionError, InteractionStep, InteractionTelemetry,
     InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
     PartitionIsolationReceipt, ProcessLauncher, SelectionOutcome, StitchedA11yNode,
-    locate_renderer_binary, replay_canonical_journey,
+    locate_renderer_binary, printable_key_text, replay_canonical_journey,
 };

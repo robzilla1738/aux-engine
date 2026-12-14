@@ -647,6 +647,64 @@ impl InteractiveBrowser {
         Ok(hit.frame_id)
     }
 
+    /// Resizes the root frame's viewport to `(width, height)` CSS pixels
+    /// and re-composites the root frame at the new size.
+    ///
+    /// Only the root frame's `FrameRuntime` viewport changes (plus the
+    /// browser-level viewport cache new frames are sized from); child
+    /// frames keep their own viewports. Hit-testing and layout already
+    /// read the viewport from the frame, so they pick the new size up
+    /// with no further changes.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if either dimension is zero, the root
+    /// frame is unknown, or re-compositing fails.
+    pub fn resize_root_frame(&mut self, width: u32, height: u32) -> Result<(), InteractionError> {
+        if width == 0 || height == 0 {
+            return Err(InteractionError::InvalidState(format!(
+                "root viewport dimensions must be non-zero, got {width}x{height}"
+            )));
+        }
+        let root = self.root_frame();
+        {
+            let frame = self.frame_mut(root)?;
+            frame.viewport_width = width;
+            frame.viewport_height = height;
+        }
+        self.viewport = (width, height);
+        let _ = self.composite_frame(root)?;
+        Ok(())
+    }
+
+    /// The root frame's current viewport size in CSS pixels.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the root frame is unknown.
+    pub fn root_viewport(&self) -> Result<(u32, u32), InteractionError> {
+        let frame = self.frame_ref(self.root_frame())?;
+        Ok((frame.viewport_width, frame.viewport_height))
+    }
+
+    /// Runs `f` against the root frame's live document, e.g. to rasterize
+    /// it through a headless render seam after input. No script runs while
+    /// the borrow is held, and the document is borrowed immutably for the
+    /// duration of the call only.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the root frame is unknown or has no
+    /// live document.
+    pub fn with_root_document<R>(
+        &self,
+        f: impl FnOnce(&Document) -> R,
+    ) -> Result<R, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        Ok(f(&document))
+    }
+
     /// Computes the OOPIF-stitched accessibility tree across the root document
     /// and all live child frames, with every node's bounds mapped to root-viewport
     /// CSS pixels.
@@ -1335,6 +1393,20 @@ impl InteractiveBrowser {
     }
 }
 
+/// Filters raw key-down text down to the printable characters that may be
+/// appended through [`InteractiveBrowser::type_into_focused`].
+///
+/// Every control character is refused — C0 controls (`< ' '`, including
+/// backspace and tab/enter), DEL (`\u{7f}`), and C1 controls — because the
+/// interactive path has no caret, no backspace/delete, and no IME: refused
+/// characters are never inserted (callers count them). All other
+/// characters, including non-ASCII printable text, pass through unchanged.
+/// Empty input yields empty output.
+#[must_use]
+pub fn printable_key_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
 fn surface_dimensions(surface: &HostSurface) -> (u32, u32) {
     match *surface {
         HostSurface::Headless { width, height } | HostSurface::OffscreenGpu { width, height } => {
@@ -1500,4 +1572,27 @@ fn collect_element_text(document: &Document, root: NodeSlot) -> Result<String, D
 
 fn elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable_key_text;
+
+    #[test]
+    fn printable_key_text_passes_printable_text_through() {
+        assert_eq!(printable_key_text("hello"), "hello");
+        assert_eq!(printable_key_text("Code_x42!"), "Code_x42!");
+        assert_eq!(printable_key_text("café →"), "café →");
+        assert_eq!(printable_key_text(""), "");
+    }
+
+    #[test]
+    fn printable_key_text_refuses_control_characters() {
+        // Backspace and DEL are typed refusals, never inserted text.
+        assert_eq!(printable_key_text("a\u{8}b"), "ab");
+        assert_eq!(printable_key_text("a\u{7f}b"), "ab");
+        assert_eq!(printable_key_text("\u{0}\u{1f}"), "");
+        assert_eq!(printable_key_text("x\ty\nz\r"), "xyz");
+        assert_eq!(printable_key_text("\u{85}"), "");
+    }
 }

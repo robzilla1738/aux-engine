@@ -92,6 +92,10 @@ pub struct WindowProxy {
     dom: Option<dom::DocumentRef>,
     /// Shared multi-document and nested browsing context table.
     shared_dom: Option<dom::SharedDocumentsRef>,
+    /// The installed document's style/layout view, retained so update the
+    /// rendering can force a style computation without going through script
+    /// (the transition flush). `None` until a DOM is installed.
+    dom_view: Option<Rc<dyn dom::DocumentView>>,
     /// Capture buffer behind this window's `console` output.
     console: ConsoleBuffer,
     /// Classic script elements already prepared or executed for the installed
@@ -232,6 +236,7 @@ impl WindowProxy {
             realm,
             dom: None,
             shared_dom: None,
+            dom_view: None,
             console,
             classic_scripts_prepared: HashSet::new(),
             animation_clock_ms: 0.0,
@@ -290,9 +295,58 @@ impl WindowProxy {
 
     fn update_rendering(&mut self) -> Result<(usize, bool), RuntimeError> {
         self.animation_clock_ms += ANIMATION_FRAME_INTERVAL_MS;
-        self.realm
+        // CSS Transitions 2 §2.3: transitions run on the document timeline.
+        // Drive it from the frame clock before callbacks, so a transition
+        // started by a callback (e.g. followed by an elementFromPoint flush)
+        // samples the same instant the callback observed.
+        if let Some(document) = &self.dom {
+            let document = document
+                .try_borrow()
+                .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+            document.set_transition_time_ms(self.animation_clock_ms);
+        }
+        let (frames, fonts_ready) = self
+            .realm
             .run_rendering_update(self.animation_clock_ms)
-            .map_err(RuntimeError::Realm)
+            .map_err(RuntimeError::Realm)?;
+        // CSS Transitions 2 §4: completions are detected on the animation
+        // timeline update and queued as tasks — never synchronously inside
+        // style computation. Force one style computation now (the flush a
+        // script's elementFromPoint would perform) so running transitions
+        // sample and finish, drain the queued completions, then dispatch
+        // them after dropping the document borrow, since listeners mutate
+        // the document through the host.
+        let mut more_work = fonts_ready;
+        if let (Some(view), Some(document_ref)) = (&self.dom_view, &self.dom) {
+            let (pending, still_active) = {
+                let document = document_ref
+                    .try_borrow()
+                    .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+                view.styles(&document).map_err(|error| {
+                    RuntimeError::Realm(VmError::Host(format!(
+                        "transition style flush failed: {error}"
+                    )))
+                })?;
+                let mut pending = document.drain_pending_transition_events();
+                pending.retain(|(slot, _)| document.is_connected(*slot).unwrap_or(false));
+                (pending, document.has_active_transitions())
+            };
+            if !pending.is_empty() {
+                more_work = true;
+            }
+            for (slot, event) in pending {
+                self.realm
+                    .fire_transition_end(
+                        dom::pack_primary(slot),
+                        &event.property,
+                        event.elapsed_seconds,
+                        &event.pseudo_element,
+                    )
+                    .map_err(RuntimeError::Realm)?;
+            }
+            more_work |= still_active;
+        }
+        Ok((frames, more_work))
     }
 
     /// Evaluates `source` in this realm.
@@ -403,6 +457,7 @@ impl WindowProxy {
         document: dom::DocumentRef,
         view: Rc<dyn dom::DocumentView>,
     ) -> Result<(), RuntimeError> {
+        self.dom_view = Some(Rc::clone(&view));
         host.view = view;
         let shared = host.shared_documents();
         self.realm

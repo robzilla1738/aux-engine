@@ -40,7 +40,10 @@ mod types;
 
 pub use canvas::{CanvasBitmap, CanvasColorSpace, CanvasFill, CanvasPutPixels};
 pub use dialog::dialog_command_valid;
-pub use document::{ActiveDisplayTransition, AttributeValue, Document, ElementTransitions};
+pub use document::{
+    ActiveDisplayTransition, ActiveOpacityTransition, AttributeValue, Document, ElementTransitions,
+    PendingTransitionEnd,
+};
 pub use editing::{
     BoundaryPoint, CollapseTo, CompareHow, ContentEditableState, DragOperation, EffectAllowed,
     LiveRangeId, Range, Selection, StaticRange,

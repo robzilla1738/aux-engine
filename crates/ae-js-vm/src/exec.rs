@@ -652,6 +652,10 @@ impl Realm {
                 &installed.touch_event_proto,
             ),
             (
+                native::DOM_TRANSITION_EVENT_PROTO_ROOT,
+                &installed.transition_event_proto,
+            ),
+            (
                 native::DOM_BEFORE_UNLOAD_PROTO_ROOT,
                 &installed.before_unload_proto,
             ),

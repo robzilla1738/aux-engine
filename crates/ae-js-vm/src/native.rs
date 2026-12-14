@@ -1295,6 +1295,8 @@ pub(crate) const N_INPUT_EVENT: u32 = 3106;
 pub(crate) const N_ERROR_EVENT: u32 = 3107;
 /// `TouchEvent` constructor (Touch Events §5.1, minimal `touches` surface).
 pub(crate) const N_TOUCH_EVENT: u32 = 3108;
+/// `TransitionEvent` constructor (CSS Transitions Level 2 §4).
+pub(crate) const N_TRANSITION_EVENT: u32 = 3109;
 /// `UIEvent.view` getter.
 pub(crate) const N_UI_VIEW: u32 = 3110;
 /// `UIEvent.detail` getter.
@@ -1377,6 +1379,12 @@ pub(crate) const N_INIT_KEYBOARD: u32 = 3148;
 pub(crate) const N_INIT_FOCUS: u32 = 3149;
 /// `CompositionEvent.initCompositionEvent` (legacy).
 pub(crate) const N_INIT_COMPOSITION: u32 = 3150;
+/// `TransitionEvent.propertyName` getter (CSS Transitions Level 2 §4).
+pub(crate) const N_TRANS_EVENT_PROPERTY_NAME: u32 = 3151;
+/// `TransitionEvent.elapsedTime` getter (CSS Transitions Level 2 §4).
+pub(crate) const N_TRANS_EVENT_ELAPSED_TIME: u32 = 3152;
+/// `TransitionEvent.pseudoElement` getter (CSS Transitions Level 2 §4).
+pub(crate) const N_TRANS_EVENT_PSEUDO_ELEMENT: u32 = 3153;
 /// `AbortController` constructor (WHATWG DOM §3.2.1).
 pub(crate) const N_ABORT_CONTROLLER_CTOR: u32 = 850;
 /// `AbortController.prototype.signal` getter.
@@ -1609,6 +1617,9 @@ pub(crate) const DOM_INPUT_EVENT_PROTO_ROOT: &str = "web.dom.inputEvent.proto";
 pub(crate) const DOM_ERROR_EVENT_PROTO_ROOT: &str = "web.dom.errorEvent.proto";
 /// Hidden root of the `TouchEvent.prototype` object (Touch Events §5.1).
 pub(crate) const DOM_TOUCH_EVENT_PROTO_ROOT: &str = "web.dom.touchEvent.proto";
+/// Hidden root of the `TransitionEvent.prototype` object (CSS Transitions
+/// Level 2 §4).
+pub(crate) const DOM_TRANSITION_EVENT_PROTO_ROOT: &str = "web.dom.transitionEvent.proto";
 /// Hidden root of the `BeforeUnloadEvent.prototype` object (HTML §7.5.1, legacy
 /// `createEvent` alias).
 pub(crate) const DOM_BEFORE_UNLOAD_PROTO_ROOT: &str = "web.dom.beforeUnload.proto";
@@ -6374,6 +6385,9 @@ pub(crate) fn call<'gc>(
         N_TOUCH_EVENT => {
             vm.dom_touch_event_constructor(arg(0), arg(1), new_target, construct, args.len())
         }
+        N_TRANSITION_EVENT => {
+            vm.dom_transition_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
         N_UI_VIEW => vm.dom_ui_view_value(this),
         N_UI_DETAIL => vm.dom_ui_detail_value(this),
         N_FOCUS_RELATED => vm.dom_focus_related_value(this),
@@ -6410,6 +6424,9 @@ pub(crate) fn call<'gc>(
         N_ERR_LINENO => vm.dom_err_lineno(this),
         N_ERR_COLNO => vm.dom_err_colno(this),
         N_ERR_ERROR => vm.dom_err_error(this),
+        N_TRANS_EVENT_PROPERTY_NAME => vm.dom_trans_property_name(this),
+        N_TRANS_EVENT_ELAPSED_TIME => vm.dom_trans_elapsed_time(this),
+        N_TRANS_EVENT_PSEUDO_ELEMENT => vm.dom_trans_pseudo_element(this),
         N_INIT_UI => vm.dom_ui_init_event(this, arg(0), arg(1), arg(2), arg(3), arg(4), args.len()),
         N_INIT_MOUSE => vm.dom_mouse_init_event(
             this,
@@ -14127,6 +14144,7 @@ pub(crate) struct InstalledDom {
     pub input_event_proto: Root<JsCell>,
     pub error_event_proto: Root<JsCell>,
     pub touch_event_proto: Root<JsCell>,
+    pub transition_event_proto: Root<JsCell>,
     pub before_unload_proto: Root<JsCell>,
     pub drag_event_proto: Root<JsCell>,
     pub hash_change_proto: Root<JsCell>,
@@ -17563,6 +17581,35 @@ pub(crate) fn install_dom(
         Some(ui_event_ctor),
     )?;
 
+    // `TransitionEvent` (CSS Transitions Level 2 §4). The wrapper brands as
+    // `KIND_DOM_EVENT`; `propertyName`/`elapsedTime`/`pseudoElement` live in
+    // hidden ` `-prefixed own properties so prototype accessors stay
+    // authoritative.
+    let transition_event_proto = ordinary(scope)?;
+    set_proto(scope, transition_event_proto, ui_event_proto)?;
+    for (key, id) in [
+        ("propertyName", N_TRANS_EVENT_PROPERTY_NAME),
+        ("elapsedTime", N_TRANS_EVENT_ELAPSED_TIME),
+        ("pseudoElement", N_TRANS_EVENT_PSEUDO_ELEMENT),
+    ] {
+        def_accessor(scope, transition_event_proto, key, id, function_proto)?;
+    }
+    def_brand(
+        scope,
+        transition_event_proto,
+        string_proto,
+        "TransitionEvent",
+    )?;
+    let transition_event_ctor = def_constructible_interface(
+        scope,
+        "TransitionEvent",
+        1,
+        N_TRANSITION_EVENT,
+        transition_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+
     // Legacy `document.createEvent` aliases that name real event interfaces.
     // Each reuses the plain `Event` cell with the aliased prototype; only the
     // interfaces installed above carry extra members. `WheelEvent` is
@@ -17688,6 +17735,7 @@ pub(crate) fn install_dom(
         ("InputEvent", input_event_ctor),
         ("ErrorEvent", error_event_ctor),
         ("TouchEvent", touch_event_ctor),
+        ("TransitionEvent", transition_event_ctor),
         ("BeforeUnloadEvent", before_unload_ctor),
         ("DragEvent", drag_event_ctor),
         ("HashChangeEvent", hash_change_ctor),
@@ -18306,6 +18354,7 @@ pub(crate) fn install_dom(
         input_event_proto: scope.root(input_event_proto)?,
         error_event_proto: scope.root(error_event_proto)?,
         touch_event_proto: scope.root(touch_event_proto)?,
+        transition_event_proto: scope.root(transition_event_proto)?,
         before_unload_proto: scope.root(before_unload_proto)?,
         drag_event_proto: scope.root(drag_event_proto)?,
         hash_change_proto: scope.root(hash_change_proto)?,

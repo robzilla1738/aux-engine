@@ -108,6 +108,8 @@ pub enum DeferredShorthand {
     TextDecoration,
     /// `list-style`, expanded into type, position, and image.
     ListStyle,
+    /// `transition`, expanded into property, duration, timing-function, and delay.
+    Transition,
 }
 
 /// Longhands written by a supported `background` expansion, in reset order.
@@ -200,6 +202,7 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "font" => Some(DeferredShorthand::Font),
         "text-decoration" => Some(DeferredShorthand::TextDecoration),
         "list-style" => Some(DeferredShorthand::ListStyle),
+        "transition" => Some(DeferredShorthand::Transition),
         _ => None,
     }
 }
@@ -216,6 +219,7 @@ impl DeferredShorthand {
             Self::Font => FONT_LONGHANDS.to_vec(),
             Self::TextDecoration => TEXT_DECORATION_LONGHANDS.to_vec(),
             Self::ListStyle => LIST_STYLE_LONGHANDS.to_vec(),
+            Self::Transition => TRANSITION_LONGHANDS.to_vec(),
         }
     }
 }
@@ -509,6 +513,7 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Font => expand_font(declaration, out),
         DeferredShorthand::TextDecoration => expand_text_decoration(declaration, out),
         DeferredShorthand::ListStyle => expand_list_style(declaration, out),
+        DeferredShorthand::Transition => expand_transition(declaration, out),
     }
 }
 
@@ -533,6 +538,95 @@ const LIST_STYLE_LONGHANDS: [&str; 3] =
     ["list-style-type", "list-style-position", "list-style-image"];
 
 const LIST_STYLE_INITIAL: [&str; 3] = ["disc", "outside", "none"];
+
+/// Longhands written by `transition`, in declaration order.
+///
+/// Spec: CSS Transitions Level 2 §2.1 — the shorthand sets `transition-property`,
+/// `transition-duration`, `transition-timing-function`, and `transition-delay`.
+/// `transition-behavior` (§3.2) is a separate longhand the shorthand does not reset.
+const TRANSITION_LONGHANDS: [&str; 4] = [
+    "transition-property",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-delay",
+];
+
+/// Expands `transition` atomically from its comma-separated single transitions.
+///
+/// Spec: CSS Transitions Level 2 §2.1. Each `<single-transition>` contributes one
+/// entry to every longhand list (by index); omitted components take their initial
+/// values. A CSS-wide keyword fills every longhand. Any malformed component
+/// invalidates the whole shorthand.
+fn expand_transition(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in TRANSITION_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let Ok(items) = ae_css::transition::parse_transition_shorthand(&declaration.value) else {
+        return;
+    };
+    let joined = |parts: Vec<String>| ae_css::parser::parse_component_values_str(&parts.join(", "));
+    let expanded = vec![
+        RawDeclaration {
+            name: "transition-property".to_owned(),
+            value: joined(
+                items
+                    .iter()
+                    .map(|item| ae_css::transition::serialize_transition_property(&item.property))
+                    .collect(),
+            ),
+            important: declaration.important,
+        },
+        RawDeclaration {
+            name: "transition-duration".to_owned(),
+            value: joined(
+                items
+                    .iter()
+                    .map(|item| ae_css::transition::serialize_time(item.duration))
+                    .collect(),
+            ),
+            important: declaration.important,
+        },
+        RawDeclaration {
+            name: "transition-timing-function".to_owned(),
+            value: joined(
+                items
+                    .iter()
+                    .map(|item| {
+                        ae_css::transition::serialize_easing_function(&item.timing_function)
+                    })
+                    .collect(),
+            ),
+            important: declaration.important,
+        },
+        RawDeclaration {
+            name: "transition-delay".to_owned(),
+            value: joined(
+                items
+                    .iter()
+                    .map(|item| ae_css::transition::serialize_time(item.delay))
+                    .collect(),
+            ),
+            important: declaration.important,
+        },
+    ];
+    if expanded
+        .iter()
+        .all(|decl| crate::properties::validate_declaration_value(&decl.name, &decl.value))
+    {
+        out.extend(expanded);
+    }
+}
 
 /// Whether `values` is one grammatically valid `list-style-type` component.
 ///
@@ -1347,6 +1441,95 @@ mod tests {
             css_wide_only: false,
             deferred_shorthand: None,
         }
+    }
+
+    #[test]
+    fn transition_expands_into_longhands() {
+        let expanded = expand_shorthands(&[decl("transition", "opacity 50ms step-start", true)]);
+        assert_eq!(expanded.len(), 4);
+        assert!(expanded.iter().all(|part| part.important));
+        let names: Vec<&str> = expanded.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "transition-property",
+                "transition-duration",
+                "transition-timing-function",
+                "transition-delay"
+            ]
+        );
+        assert_eq!(expanded[0].value, parse_component_values_str("opacity"));
+        assert_eq!(expanded[1].value, parse_component_values_str("0.05s"));
+        assert_eq!(expanded[2].value, parse_component_values_str("step-start"));
+        assert_eq!(expanded[3].value, parse_component_values_str("0s"));
+    }
+
+    #[test]
+    fn transition_lists_align_by_single_transition_index() {
+        let expanded = expand_shorthands(&[decl(
+            "transition",
+            "opacity 1s, color 2s ease-out 0.5s",
+            false,
+        )]);
+        assert_eq!(expanded.len(), 4);
+        assert_eq!(
+            expanded[0].value,
+            parse_component_values_str("opacity, color")
+        );
+        assert_eq!(expanded[1].value, parse_component_values_str("1s, 2s"));
+        assert_eq!(
+            expanded[2].value,
+            parse_component_values_str("ease, ease-out")
+        );
+        assert_eq!(expanded[3].value, parse_component_values_str("0s, 0.5s"));
+    }
+
+    #[test]
+    fn transition_none_css_wide_and_invalid_forms() {
+        let none = expand_shorthands(&[decl("transition", "none", false)]);
+        assert_eq!(none.len(), 4);
+        assert_eq!(none[0].value, parse_component_values_str("none"));
+        let wide = expand_shorthands(&[decl("transition", "inherit", false)]);
+        assert_eq!(wide.len(), 4);
+        assert!(
+            wide.iter()
+                .all(|part| part.value == parse_component_values_str("inherit"))
+        );
+        for invalid in ["opacity 1s 2s 3s", "opacity -1s", "opacity"] {
+            // `opacity` alone is valid (initial duration); the first two are not.
+            if invalid == "opacity" {
+                assert_eq!(
+                    expand_shorthands(&[decl("transition", invalid, false)]).len(),
+                    4
+                );
+            } else {
+                assert_eq!(
+                    expand_shorthands(&[decl("transition", invalid, false)]).len(),
+                    0,
+                    "transition: {invalid} must drop atomically"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transition_with_var_stays_deferred() {
+        let kept = expand_shorthands(&[decl("transition", "var(--t)", false)]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "transition");
+        assert_eq!(
+            deferred_shorthand("transition"),
+            Some(DeferredShorthand::Transition)
+        );
+        assert_eq!(
+            DeferredShorthand::Transition.longhands(),
+            vec![
+                "transition-property",
+                "transition-duration",
+                "transition-timing-function",
+                "transition-delay"
+            ]
+        );
     }
 
     #[test]

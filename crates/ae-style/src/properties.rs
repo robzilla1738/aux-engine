@@ -893,6 +893,10 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
         "animation-play-state" => ae_css::parse_animation_play_state(trimmed).is_ok(),
         "animation-iteration-count" => ae_css::parse_animation_iteration_count(trimmed).is_ok(),
         "animation-timing-function" => ae_css::parse_animation_timing_function(trimmed).is_ok(),
+        // CSS Transitions 2 §2.1: duration/delay longhands are `<time>#` lists
+        // (negative durations invalid, negative delays valid).
+        "transition-duration" => ae_css::transition::parse_transition_duration(trimmed).is_ok(),
+        "transition-delay" => ae_css::transition::parse_transition_delay(trimmed).is_ok(),
         _ => return None,
     })
 }

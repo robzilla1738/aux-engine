@@ -5,16 +5,19 @@
 //! surface requirement). The macOS path pairs `NSApplication`/`NSWindow` with
 //! a layer-backed content view whose `CALayer.contents` is a `CGImage`
 //! uploaded from CPU RGBA bytes (copied via `CFData`), which is the simplest
-//! correct display-only present for v1.
+//! correct present. The event pump (v2) classifies dequeued events before
+//! forwarding them, as documented in the crate root.
 
 use std::time::Duration;
 
-use crate::{AppKitError, CloseReason};
+use crate::{AppKitError, CloseReason, EventCounts, WindowEvent};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform_impl {
-    use super::{AppKitError, CloseReason, Duration};
+    use super::{AppKitError, CloseReason, Duration, EventCounts, WindowEvent};
     use crate::ffi::{self, Id, NsRect, Sel};
+    use crate::{ContentPoint, RawEvent, classify_raw_event, content_point_inside};
+    use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, c_void};
     use std::ptr;
     use std::time::Instant;
@@ -97,11 +100,36 @@ mod platform_impl {
         ffi::class(name).ok_or(AppKitError::ClassNotFound(name.to_str().unwrap_or("class")))
     }
 
-    /// Current window frame size in points, for resize detection. The frame
-    /// includes window chrome, so it is only ever compared with itself.
-    fn frame_size(window: Id) -> Result<(f64, f64), AppKitError> {
-        let frame = ffi::send_rect0(window, required_selector(c"frame", "frame")?);
+    /// Current content-view size in points, for resize detection and for
+    /// translating `locationInWindow` points to CSS pixels. The content
+    /// rect excludes window chrome, which is exactly the CSS viewport the
+    /// caller renders into.
+    fn content_size(window: Id) -> Result<(f64, f64), AppKitError> {
+        let content_view = ffi::send_id0(window, required_selector(c"contentView", "contentView")?);
+        if content_view.is_null() {
+            return Err(AppKitError::NullReturn("NSWindow contentView"));
+        }
+        let frame = ffi::send_rect0(content_view, required_selector(c"frame", "frame")?);
         Ok((frame.width, frame.height))
+    }
+
+    /// Copies of the owned/borrowed native ids the pump needs. Ids are raw
+    /// pointers kept valid by the owning `Window` handle for the whole run,
+    /// so the pump can copy them out and drop the platform borrow before
+    /// calling the event handler (which may re-present through a clone).
+    struct WindowIds {
+        app: Id,
+        window: Id,
+        layer: Id,
+    }
+
+    fn window_ids(platform: &RefCell<PlatformWindow>) -> Result<WindowIds, AppKitError> {
+        let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
+        Ok(WindowIds {
+            app: borrowed.app,
+            window: borrowed.window,
+            layer: borrowed.layer,
+        })
     }
 
     pub(crate) fn ensure_main_thread() -> Result<(), AppKitError> {
@@ -246,7 +274,7 @@ mod platform_impl {
             window,
             layer,
             current_image: ptr::null_mut(),
-            last_seen_size: frame_size(window)?,
+            last_seen_size: content_size(window)?,
         })
     }
 
@@ -309,33 +337,152 @@ mod platform_impl {
             ffi::cf_release(previous);
         }
         platform.current_image = image;
-        platform.last_seen_size = frame_size(platform.window)?;
+        platform.last_seen_size = content_size(platform.window)?;
         Ok(())
     }
 
-    pub(crate) fn run_platform(
-        platform: &mut PlatformWindow,
+    pub(crate) fn backing_scale_factor(
+        platform: &RefCell<PlatformWindow>,
+    ) -> Result<f64, AppKitError> {
+        let ids = window_ids(platform)?;
+        Ok(ffi::send_f64_0(
+            ids.window,
+            required_selector(c"backingScaleFactor", "backingScaleFactor")?,
+        ))
+    }
+
+    /// Extracts the `characters` text of a key-down event as a lossy UTF-16
+    /// decode. A null `characters` (keys that carry no characters) yields
+    /// an empty string. The extraction loop runs exactly `length` times —
+    /// bounded by the live string's own length — so no event shape can
+    /// make it read out of range or loop without bound.
+    fn characters_text(event: Id) -> Result<String, AppKitError> {
+        let characters = ffi::send_id0(event, required_selector(c"characters", "characters")?);
+        if characters.is_null() {
+            return Ok(String::new());
+        }
+        let length = ffi::send_usize0(characters, required_selector(c"length", "length")?);
+        let at_index = required_selector(c"characterAtIndex:", "characterAtIndex:")?;
+        let mut units: Vec<u16> = Vec::new();
+        for index in 0..length {
+            units.push(ffi::send_u16_1_usize(characters, at_index, index));
+        }
+        Ok(String::from_utf16_lossy(&units))
+    }
+
+    /// Pulls the classification-relevant fields out of one dequeued event:
+    /// `locationInWindow` for mouse/scroll events, `characters` for
+    /// key-down, and the scrolling deltas for scroll-wheel.
+    fn extract_raw_event(event: Id, event_type: usize) -> Result<RawEvent, AppKitError> {
+        use crate::{
+            EVENT_TYPE_KEY_DOWN, EVENT_TYPE_LEFT_MOUSE_DOWN, EVENT_TYPE_LEFT_MOUSE_UP,
+            EVENT_TYPE_RIGHT_MOUSE_DOWN, EVENT_TYPE_RIGHT_MOUSE_UP, EVENT_TYPE_SCROLL_WHEEL,
+        };
+        let mut raw = RawEvent::new(event_type);
+        match event_type {
+            EVENT_TYPE_LEFT_MOUSE_DOWN
+            | EVENT_TYPE_LEFT_MOUSE_UP
+            | EVENT_TYPE_RIGHT_MOUSE_DOWN
+            | EVENT_TYPE_RIGHT_MOUSE_UP
+            | EVENT_TYPE_SCROLL_WHEEL => {
+                let point = ffi::send_point0(
+                    event,
+                    required_selector(c"locationInWindow", "locationInWindow")?,
+                );
+                raw.point = ContentPoint {
+                    x: point.x,
+                    y: point.y,
+                };
+            }
+            EVENT_TYPE_KEY_DOWN => {
+                raw.text = characters_text(event)?;
+            }
+            _ => {}
+        }
+        if event_type == EVENT_TYPE_SCROLL_WHEEL {
+            raw.delta_x = ffi::send_f64_0(
+                event,
+                required_selector(c"scrollingDeltaX", "scrollingDeltaX")?,
+            );
+            raw.delta_y = ffi::send_f64_0(
+                event,
+                required_selector(c"scrollingDeltaY", "scrollingDeltaY")?,
+            );
+        }
+        Ok(raw)
+    }
+
+    /// Polls the content size after event dispatch. A handler that
+    /// re-renders and presents at the new size updates `last_seen_size`
+    /// inside `present_platform`, suppressing the stretchy fallback. When
+    /// the handler did not (ignore-handler path, or a render the handler
+    /// chose not to present), re-present the same texture stretched,
+    /// exactly as v1 did. No platform borrow is held across the handler
+    /// call.
+    fn poll_resize(
+        platform: &RefCell<PlatformWindow>,
+        ids: &WindowIds,
+        counts: &mut EventCounts,
+        frames_presented: &Cell<u64>,
+        handler: &mut dyn FnMut(WindowEvent),
+    ) -> Result<(), AppKitError> {
+        let resized_to = content_size(ids.window)?;
+        let last_seen = {
+            let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
+            borrowed.last_seen_size
+        };
+        if resized_to == last_seen {
+            return Ok(());
+        }
+        let resized = WindowEvent::Resized {
+            content_pts: resized_to,
+        };
+        counts.record(&resized);
+        handler(resized);
+        let (current_image, still_seen) = {
+            let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
+            (borrowed.current_image, borrowed.last_seen_size)
+        };
+        if still_seen != resized_to && !current_image.is_null() {
+            ffi::send_void1_id(
+                ids.layer,
+                required_selector(c"setContents:", "setContents:")?,
+                current_image,
+            );
+            {
+                let mut borrowed = platform
+                    .try_borrow_mut()
+                    .map_err(|_| AppKitError::WindowBusy)?;
+                borrowed.last_seen_size = resized_to;
+            }
+            frames_presented.set(frames_presented.get().saturating_add(1));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_platform_with(
+        platform: &RefCell<PlatformWindow>,
         timeout: Option<Duration>,
-        frames_presented: &mut u64,
-    ) -> Result<CloseReason, AppKitError> {
+        frames_presented: &Cell<u64>,
+        handler: &mut dyn FnMut(WindowEvent),
+    ) -> Result<(CloseReason, EventCounts), AppKitError> {
         let deadline = timeout.map(|span| Instant::now() + span);
+        let mut counts = EventCounts::default();
         loop {
             // One pool per pump iteration, mirroring NSApplication's own
-            // run-loop discipline. Everything this module retains across
-            // iterations (window, current image) is +1 owned, never pooled.
+            // run-loop discipline. Everything retained across iterations
+            // (window, current image) is +1 owned, never pooled.
             let _pool = AutoreleasePool::new()?;
 
-            if !ffi::send_bool0(
-                platform.window,
-                required_selector(c"isVisible", "isVisible")?,
-            ) {
-                return Ok(CloseReason::UserClosed);
+            let ids = window_ids(platform)?;
+            if !ffi::send_bool0(ids.window, required_selector(c"isVisible", "isVisible")?) {
+                return Ok((CloseReason::UserClosed, counts));
             }
             let slice = match deadline {
                 Some(end) => {
                     let now = Instant::now();
                     if now >= end {
-                        return Ok(CloseReason::Timeout);
+                        return Ok((CloseReason::Timeout, counts));
                     }
                     end.saturating_duration_since(now).min(PUMP_SLICE)
                 }
@@ -357,7 +504,7 @@ mod platform_impl {
                 ));
             }
             let event = ffi::send_id_next_event(
-                platform.app,
+                ids.app,
                 required_selector(
                     c"nextEventMatchingMask:untilDate:inMode:dequeue:",
                     "nextEventMatchingMask:untilDate:inMode:dequeue:",
@@ -367,39 +514,55 @@ mod platform_impl {
                 ffi::ns_default_run_loop_mode(),
                 true,
             );
+
+            // Classify BEFORE sendEvent: handled types inside the content
+            // area go to the handler and are not forwarded; everything
+            // else (including title-bar mouse events, so window dragging
+            // still works) is forwarded untouched. No platform borrow is
+            // held across the handler call: `ids` are copies, and the
+            // window handle stays alive for the whole run.
+            let content = content_size(ids.window)?;
+            let mut delivered = false;
             if !event.is_null() {
-                ffi::send_void1_id(
-                    platform.app,
-                    required_selector(c"sendEvent:", "sendEvent:")?,
-                    event,
-                );
+                let event_type = ffi::send_usize0(event, required_selector(c"type", "type")?);
+                let raw = extract_raw_event(event, event_type)?;
+                if let Some(classified) = classify_raw_event(&raw) {
+                    let inside = match &classified {
+                        WindowEvent::MouseDown { point }
+                        | WindowEvent::MouseUp { point }
+                        | WindowEvent::ScrollWheel { point, .. } => {
+                            content_point_inside(*point, content)
+                        }
+                        WindowEvent::KeyDown { .. } | WindowEvent::Resized { .. } => true,
+                    };
+                    if inside {
+                        counts.record(&classified);
+                        handler(classified);
+                        delivered = true;
+                    }
+                }
+                if !delivered {
+                    ffi::send_void1_id(
+                        ids.app,
+                        required_selector(c"sendEvent:", "sendEvent:")?,
+                        event,
+                    );
+                }
             }
             ffi::send_void0(
-                platform.window,
+                ids.window,
                 required_selector(c"displayIfNeeded", "displayIfNeeded")?,
             );
 
-            // Resize v1: re-present the same texture (the layer stretches
-            // it); no re-render at the new size.
-            let frame = ffi::send_rect0(platform.window, required_selector(c"frame", "frame")?);
-            if !platform.current_image.is_null()
-                && (frame.width, frame.height) != platform.last_seen_size
-            {
-                ffi::send_void1_id(
-                    platform.layer,
-                    required_selector(c"setContents:", "setContents:")?,
-                    platform.current_image,
-                );
-                platform.last_seen_size = (frame.width, frame.height);
-                *frames_presented = frames_presented.saturating_add(1);
-            }
+            poll_resize(platform, &ids, &mut counts, frames_presented, handler)?;
         }
     }
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod platform_impl {
-    use super::{AppKitError, CloseReason, Duration};
+    use super::{AppKitError, CloseReason, Duration, EventCounts, WindowEvent};
+    use std::cell::{Cell, RefCell};
 
     /// Stub state: never constructed, because `open_platform` always fails
     /// with [`AppKitError::UnsupportedPlatform`] on this platform.
@@ -434,15 +597,23 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
-    pub(crate) fn run_platform(
-        _platform: &mut PlatformWindow,
+    pub(crate) fn backing_scale_factor(
+        _platform: &RefCell<PlatformWindow>,
+    ) -> Result<f64, AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn run_platform_with(
+        _platform: &RefCell<PlatformWindow>,
         _timeout: Option<Duration>,
-        _frames_presented: &mut u64,
-    ) -> Result<CloseReason, AppKitError> {
+        _frames_presented: &Cell<u64>,
+        _handler: &mut dyn FnMut(WindowEvent),
+    ) -> Result<(CloseReason, EventCounts), AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }
 }
 
 pub(crate) use platform_impl::{
-    PlatformWindow, ensure_main_thread, open_platform, present_platform, run_platform,
+    PlatformWindow, backing_scale_factor, ensure_main_thread, open_platform, present_platform,
+    run_platform_with,
 };

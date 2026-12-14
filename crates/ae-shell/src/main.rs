@@ -15,9 +15,10 @@
 //!   (site assignment, rendering, input, selection, stitched OOPIF accessibility
 //!   bounds, session history + `BFCache`, and child renderer crash/restart) with
 //!   startup, frame-time, and memory telemetry, and
-//! - `window` (macOS arm64 only) opens a real native window presenting the
-//!   headless CPU raster as pixels; display-only v1 (input beyond the close
-//!   button is not wired). Other platforms refuse with a typed error.
+//! - `window` (macOS arm64 only) opens a real native window presenting a
+//!   live document: click focuses only (no DOM click events yet); scroll is
+//!   state-only (no visual scroll yet); typing appends printable text (no
+//!   caret, no backspace, no IME). Other platforms refuse with a typed error.
 //!
 //! Headed painting means selecting the session's [`HostSurface`](ae_embed::sdk::HostSurface)
 //! through `WAYLAND_DISPLAY` on Linux (Wayland) or the native layer path on
@@ -453,10 +454,13 @@ fn parse_timeout_ms(value: &str) -> Result<u64, String> {
         .map_err(|_| format!("--timeout-ms needs a non-negative integer, got {value:?}\n{USAGE}"))
 }
 
-/// `window <file.html> [--timeout-ms N]`: render the file with the headless
-/// CPU pipeline and present it in a real native window (display-only v1:
-/// input beyond the close button is not wired, and resize re-presents the
-/// same texture without re-rendering).
+/// `window <file.html> [--timeout-ms N]`: open the file in a live
+/// interactive browser session and present it in a real native window,
+/// re-rendering after handled input. Input limits, stated plainly: click
+/// focuses only (no DOM click events yet); scroll is state-only (no visual
+/// scroll yet); typing appends printable text (no caret, no backspace, no
+/// IME). Resize re-renders at the new content size, presented at points
+/// size (the layer stretches; no device-scale raster path exists yet).
 ///
 /// Spec: Aux Engine SPEC §21 (`ae-shell` headed reference browser).
 ///
@@ -478,43 +482,230 @@ fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
     }
 }
 
-/// Renders `path` and presents it in a native window, returning receipt
-/// lines (`window=created ...`, `frames_presented=...`, `close_reason=...`).
+/// CSS-pixel coordinate for the interactive APIs, which take `f32`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::cast_possible_truncation)]
+fn window_css_px(value: f64) -> f32 {
+    value as f32
+}
+
+/// A window content size in points as a non-zero `u32` pixel count for the
+/// interactive viewport (rounded, clamped to a sane range; non-finite
+/// values become 1 rather than panicking).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn window_pts_to_u32(value: f64) -> u32 {
+    if !value.is_finite() {
+        return 1;
+    }
+    (value.round().clamp(1.0, 16_384.0) as u32).max(1)
+}
+
+/// Records the first handler error for reporting once the pump ends (the
+/// pump handler itself cannot return an error).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn record_window_error(slot: &std::cell::RefCell<Option<String>>, message: String) {
+    if let Ok(mut guard) = slot.try_borrow_mut()
+        && guard.is_none()
+    {
+        *guard = Some(message);
+    }
+}
+
+/// Rasterizes the browser's live root document at `options`' viewport.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn render_live_image(
+    browser: &ae_shell::InteractiveBrowser,
+    options: &ae_shell_headless::render::RenderOptions,
+) -> Result<ae_raster::Image, String> {
+    browser
+        .with_root_document(|document| {
+            ae_shell_headless::render::render_live_document(document, options)
+        })
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+/// Re-renders the live document and presents it in `window`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn render_and_present(
+    browser: &ae_shell::InteractiveBrowser,
+    options: &ae_shell_headless::render::RenderOptions,
+    window: &mut ae_appkit::Window,
+) -> Result<(), String> {
+    let image = render_live_image(browser, options)?;
+    window
+        .present_rgba(&image.pixels, image.width, image.height)
+        .map_err(|error| error.to_string())
+}
+
+/// Handles one classified window event against the live browser session:
+/// mouse-down focuses only (no DOM click events yet), key-down appends
+/// printable text only (control characters are counted refusals, never
+/// inserted), scroll-wheel is state-only (no visual scroll yet), and
+/// resize re-renders at the new content size. The first error is recorded
+/// in `first_error` for reporting after the pump ends.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn handle_window_event(
+    event: ae_appkit::WindowEvent,
+    browser: &mut ae_shell::InteractiveBrowser,
+    options: &mut ae_shell_headless::render::RenderOptions,
+    viewport: &mut (u32, u32),
+    handle: &mut ae_appkit::Window,
+    first_error: &std::cell::RefCell<Option<String>>,
+    refused_chars: &std::cell::Cell<u64>,
+) {
+    use ae_appkit::{WindowEvent, content_point_to_css};
+
+    match event {
+        WindowEvent::MouseDown { point } => {
+            let (css_x, css_y) = content_point_to_css(point, f64::from(viewport.1));
+            if let Err(error) = browser.click_at(window_css_px(css_x), window_css_px(css_y)) {
+                record_window_error(first_error, error.to_string());
+            } else if let Err(error) = render_and_present(browser, options, handle) {
+                record_window_error(first_error, error);
+            }
+        }
+        WindowEvent::MouseUp { .. } => {
+            // Focus is decided on mouse-down; mouse-up changes nothing.
+        }
+        WindowEvent::KeyDown { text } => {
+            let printable = ae_shell::printable_key_text(&text);
+            let refused = text
+                .chars()
+                .count()
+                .saturating_sub(printable.chars().count());
+            refused_chars.set(
+                refused_chars
+                    .get()
+                    .saturating_add(u64::try_from(refused).unwrap_or(u64::MAX)),
+            );
+            if !printable.is_empty()
+                && let Err(error) = browser.type_into_focused(&printable)
+            {
+                record_window_error(first_error, error.to_string());
+            } else if !printable.is_empty()
+                && let Err(error) = render_and_present(browser, options, handle)
+            {
+                record_window_error(first_error, error);
+            }
+        }
+        WindowEvent::ScrollWheel { point, dx, dy } => {
+            let (css_x, css_y) = content_point_to_css(point, f64::from(viewport.1));
+            if let Err(error) = browser.scroll_at(
+                window_css_px(css_x),
+                window_css_px(css_y),
+                window_css_px(dx),
+                window_css_px(dy),
+            ) {
+                record_window_error(first_error, error.to_string());
+            } else if let Err(error) = render_and_present(browser, options, handle) {
+                record_window_error(first_error, error);
+            }
+        }
+        WindowEvent::Resized { content_pts } => {
+            let new_w = window_pts_to_u32(content_pts.0);
+            let new_h = window_pts_to_u32(content_pts.1);
+            *viewport = (new_w, new_h);
+            options.viewport_width = f64::from(new_w);
+            options.viewport_height = f64::from(new_h);
+            if let Err(error) = browser.resize_root_frame(new_w, new_h) {
+                record_window_error(first_error, error.to_string());
+            } else if let Err(error) = render_and_present(browser, options, handle) {
+                record_window_error(first_error, error);
+            }
+        }
+    }
+}
+
+/// Opens `path` in a live interactive browser, presents it in a native
+/// window, and pumps input until close/timeout, returning receipt lines
+/// (`window=created ...`, `frames_presented=...`, `close_reason=...`,
+/// `events_handled=...`, `clicks=...`, `keys=...`, `resizes=...`,
+/// `typed_refused=...`, `backing_scale=...`).
+///
+/// Honest input limits: click focuses only (no DOM click events yet);
+/// scroll is state-only (no visual scroll yet); typing appends printable
+/// text (no caret, no backspace, no IME).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<String, String> {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::time::Duration;
+
+    use ae_shell::InteractiveBrowser;
 
     let html = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read {display}: {error}", display = path.display()))?;
-    let mut options = ae_shell_headless::render::RenderOptions::new(1024.0);
-    options.viewport_height = 768.0;
+    // Same launcher pattern as `replay`: a sandboxed `ae-renderer` binary
+    // located next to/above this executable. Missing binary is a typed
+    // error, never a silent launcher fallback.
+    let renderer = locate_renderer_binary().map_err(|error| error.to_string())?;
+    let url = format!("file://{}", path.display());
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::MacOS { layer_id: 0 },
+        ProcessLauncher::SandboxedRenderer(renderer),
+        &url,
+        &html,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let (viewport_w, viewport_h) = browser.root_viewport().map_err(|error| error.to_string())?;
+    let mut options = ae_shell_headless::render::RenderOptions::new(f64::from(viewport_w));
+    options.viewport_height = f64::from(viewport_h);
     options.canvas_covers_viewport = true;
     options.document_dir = path.parent().map(std::path::PathBuf::from);
-    let page = ae_shell_headless::render::render_html(&html, &options)
-        .map_err(|error| error.to_string())?;
-    // The headless pipeline's seam is a PNG; decode it back to the exact CPU
-    // RGBA raster it just produced so the window presents identical pixels.
-    let image = ae_codec::decode_png(&page.png).map_err(|error| error.to_string())?;
+
+    let image = render_live_image(&browser, &options)?;
+    let (image_w, image_h) = (image.width, image.height);
     let title = path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let mut window = ae_appkit::Window::open(image.width(), image.height(), &title)
-        .map_err(|error| error.to_string())?;
+    let mut window =
+        ae_appkit::Window::open(image_w, image_h, &title).map_err(|error| error.to_string())?;
     window
-        .present_rgba(image.rgba(), image.width(), image.height())
+        .present_rgba(&image.pixels, image_w, image_h)
         .map_err(|error| error.to_string())?;
+    let backing_scale = window
+        .backing_scale_factor()
+        .map_err(|error| error.to_string())?;
+
+    // The handler presents re-renders through a cloned window handle; the
+    // pump never holds the platform borrow across the handler call.
+    let mut handle = window.clone();
+    let first_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let refused_chars: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+    let mut viewport = (viewport_w, viewport_h);
+    let mut handler = |event: ae_appkit::WindowEvent| {
+        handle_window_event(
+            event,
+            &mut browser,
+            &mut options,
+            &mut viewport,
+            &mut handle,
+            &first_error,
+            &refused_chars,
+        );
+    };
     let receipt = window
-        .run_until_closed(timeout_ms.map(Duration::from_millis))
+        .run_until_closed_with(timeout_ms.map(Duration::from_millis), &mut handler)
         .map_err(|error| error.to_string())?;
+    if let Ok(mut slot) = first_error.try_borrow_mut()
+        && let Some(message) = slot.take()
+    {
+        return Err(format!("window input failed: {message}"));
+    }
     Ok([
-        format!(
-            "window=created {}x{} title={title}",
-            image.width(),
-            image.height()
-        ),
+        format!("window=created {image_w}x{image_h} title={title}"),
         format!("frames_presented={}", receipt.frames_presented),
         format!("close_reason={}", receipt.close_reason),
+        format!("events_handled={}", receipt.events_handled),
+        format!("clicks={}", receipt.clicks),
+        format!("keys={}", receipt.keys),
+        format!("resizes={}", receipt.resizes),
+        format!("typed_refused={}", refused_chars.get()),
+        format!("backing_scale={backing_scale}"),
     ]
     .join("\n"))
 }

@@ -123,7 +123,10 @@ fn binary_replays_canonical_journey_across_surfaces() -> Result<(), String> {
 
 /// Native-window smoke gate (manual): needs a macOS `WindowServer` session, so
 /// it is ignored in CI. Run with:
-/// `cargo test -p ae-shell --test cli binary_opens_native_window -- --ignored`
+/// `cargo build -p ae-renderer && cargo test -p ae-shell --test cli binary_opens_native_window -- --ignored`
+/// (the `ae-renderer` binary must exist because the window loop opens its
+/// live `InteractiveBrowser` session through the sandboxed renderer,
+/// exactly like `replay`).
 #[test]
 #[ignore = "needs a macOS WindowServer session"]
 fn binary_opens_native_window() -> Result<(), String> {
@@ -155,6 +158,32 @@ fn binary_opens_native_window() -> Result<(), String> {
         }
         if !text.contains("close_reason=timeout") {
             return Err(text);
+        }
+        // Timeout-only run: the classified pump must not crash and must
+        // report zero handled input events (receipt lines must parse).
+        for counter in [
+            "events_handled",
+            "clicks",
+            "keys",
+            "resizes",
+            "typed_refused",
+        ] {
+            let prefix = format!("{counter}=");
+            let value = text
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .ok_or_else(|| format!("missing {counter} receipt line: {text}"))?;
+            let value: u64 = value
+                .parse()
+                .map_err(|_| format!("bad {counter} receipt value {value:?}: {text}"))?;
+            if counter != "typed_refused" && value != 0 {
+                return Err(format!(
+                    "timeout-only run reported {counter}={value}, expected 0: {text}"
+                ));
+            }
+        }
+        if !text.lines().any(|line| line.starts_with("backing_scale=")) {
+            return Err(format!("missing backing_scale receipt line: {text}"));
         }
         Ok(())
     }

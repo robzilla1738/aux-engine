@@ -566,6 +566,32 @@ pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, Ren
     render_html_with(html, base, &view)
 }
 
+/// Rasterizes an already-live [`Document`] (as held by an interactive
+/// embedder session) at `base`'s viewport, returning the CPU RGBA image.
+///
+/// This is the seam that lets a headed host re-render after input without
+/// re-parsing: the document — form values, focus, scroll state, and all —
+/// is laid out and painted exactly as [`render_html`] would paint a freshly
+/// parsed one, minus script execution (scripts already ran in the live
+/// session; this fn never executes any). External references resolve
+/// through a loader opened from `base`, exactly as in [`render_html`];
+/// nested frames are not rasterized (the frames map is empty), matching a
+/// root-document-only headed present.
+///
+/// # Errors
+/// Returns [`RenderError`] if resource loading, layout, paint lowering, or
+/// rasterization rejects the document.
+pub fn render_live_document(
+    document: &Document,
+    base: &RenderOptions,
+) -> Result<ae_raster::Image, RenderError> {
+    let mut loader = open_loader(base)?;
+    let frames = HashMap::new();
+    let (image, _layout_root, _diagnostics) =
+        rasterize_document_image(document, base, loader.as_page(), &frames)?;
+    Ok(image)
+}
+
 /// Fetches `url` and renders it.
 ///
 /// The client follows redirects. The base URL for subresources is the final
@@ -2655,7 +2681,9 @@ mod tests {
 
     use ae_raster::LinearColor;
 
-    use super::{PNG_SIGNATURE, RenderError, RenderOptions, render_html, render_xhtml};
+    use super::{
+        PNG_SIGNATURE, RenderError, RenderOptions, render_html, render_live_document, render_xhtml,
+    };
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -2664,6 +2692,33 @@ mod tests {
             viewport_width: width,
             ..RenderOptions::default()
         }
+    }
+
+    #[test]
+    fn render_live_document_rasterizes_a_live_document() -> TestResult {
+        let mut document = ae_dom::Document::new()?;
+        document.set_document_html(
+            "<!doctype html><html><body>\
+             <div style=\"background:#ff0000;width:50px;height:40px\"></div>\
+             </body></html>",
+        )?;
+        let image = render_live_document(&document, &options(200.0))?;
+        assert!(image.width > 0 && image.height > 0);
+        let expected = usize::try_from(image.width)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(image.height).unwrap_or(0))
+            .saturating_mul(4);
+        assert_eq!(image.pixels.len(), expected);
+        assert!(
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px == &[255, 0, 0, 255]),
+            "live-document raster has no red pixel from the styled div"
+        );
+        Ok(())
     }
 
     fn temp_png(name: &str) -> PathBuf {

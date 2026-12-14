@@ -1689,7 +1689,7 @@ pub(crate) fn compiled_private_key(text: &str) -> bool {
     !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PKey {
     Index(u32),
     Str(String),

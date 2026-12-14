@@ -5,7 +5,7 @@
 //! §13.11–§13.15 (operators), §14.7 (iteration), §14.15 (`try`), §22.2 (RegExp),
 //! §25.5 (JSON).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 mod array_from;
 mod array_map;
@@ -710,7 +710,7 @@ impl<'gc> Interp<'gc> {
 
     /// Spec: ECMA-262 §6.1.7, §7.3.6. Only indices below 2^32-1
     /// use array-index storage. A user constructor may return any object.
-    fn create_data_index64(
+    pub(crate) fn create_data_index64(
         &mut self,
         obj: Val<'gc>,
         index: u64,
@@ -874,178 +874,48 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    /// Own numeric keys in the half-open scan range `[lo, hi)`, sorted
-    /// ascending. Prototype-chain numeric properties are excluded by the
-    /// caller-visible eligibility contract: position-shift scans may only
-    /// compress positions whose absence is unobservable.
-    pub(crate) fn numeric_keys_in_range(
+    /// Spec: ECMA-262 §23.1.3, shift, unshift and splice. A move can skip
+    /// a position only if both the source and destination are absent and no
+    /// user code can observe the hole or change the remaining keys.
+    pub(crate) fn move_indices(
         &mut self,
         this: Val<'gc>,
-        lo: u64,
-        hi: u64,
-    ) -> Result<Vec<u64>, Fail<'gc>> {
-        let mut keys: Vec<u64> = Vec::new();
-        if let Some(cell) = this.cell {
+        positions: std::ops::Range<u64>,
+        source: u64,
+        destination: u64,
+    ) -> Result<impl DoubleEndedIterator<Item = u64> + use<>, Fail<'gc>> {
+        let mut events = Vec::new();
+        if self.sparse_scan_eligible(this)?
+            && let Some(cell) = this.cell
+        {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
-            for key in guard.elements.keys() {
-                let wide = u64::from(*key);
-                if wide >= lo && wide < hi {
-                    keys.push(wide);
-                }
-            }
-            for prop in &guard.props {
-                if let Key::Str(text) = &prop.key {
-                    if let Some(value) = canonical_scan_key(text) {
-                        if value >= lo && value < hi {
-                            keys.push(value);
-                        }
+            let mut record = |key: u64| {
+                for offset in [source, destination] {
+                    if let Some(index) = key.checked_sub(offset)
+                        && positions.contains(&index)
+                    {
+                        events.push(index);
                     }
                 }
-            }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        Ok(keys)
-    }
-
-    /// Scan-variable events for a position-shifting loop of the form
-    /// `source = k + src_off, dest = k + dst_off` over `k in [lo, hi)`: the
-    /// scan positions where the source key exists (a move happens) or the
-    /// destination key exists (the hole-delete removes something). All other
-    /// positions are provable no-ops on ordinary objects. `descending` picks
-    /// the emission order; the caller's direction must match the spec loop.
-    pub(crate) fn scan_events_range(
-        &mut self,
-        this: Val<'gc>,
-        lo: u64,
-        hi: u64,
-        src_off: u64,
-        dst_off: u64,
-        descending: bool,
-    ) -> Result<Vec<u64>, Fail<'gc>> {
-        let mut keys: Vec<u64> = Vec::new();
-        if let Some(cell) = this.cell {
-            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            };
             for key in guard.elements.keys() {
-                keys.push(u64::from(*key));
+                record(u64::from(*key));
             }
             for prop in &guard.props {
-                if let Key::Str(text) = &prop.key {
-                    if let Some(value) = canonical_scan_key(text) {
-                        keys.push(value);
+                if let Key::Str(text) = &prop.key
+                    && let Some(key) = canonical_scan_key(text)
+                {
+                    if prop.accessor {
+                        return Ok(positions.chain(Vec::new()));
                     }
+                    record(key);
                 }
             }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        let mut events: Vec<u64> = Vec::new();
-        for key in &keys {
-            if let Some(k) = key.checked_sub(src_off) {
-                if k >= lo && k < hi {
-                    events.push(k);
-                }
-            }
-            if let Some(k) = key.checked_sub(dst_off) {
-                if k >= lo && k < hi {
-                    events.push(k);
-                }
-            }
-        }
-        if descending {
-            events.sort_unstable_by(|a, b| b.cmp(a));
-        } else {
             events.sort_unstable();
+            events.dedup();
+            return Ok((0..0).chain(events));
         }
-        events.dedup();
-        Ok(events)
-    }
-
-    /// Ascending counterpart of [`Interp::scan_events_rev`] for shift-style
-    /// scans: positions in `add..len` where the source key exists or where
-    /// the destination `index - add` holds an own numeric key, in ascending
-    /// order (ECMA-262 §23.1.3.30).
-    pub(crate) fn scan_events_fwd(
-        &mut self,
-        this: Val<'gc>,
-        len: u64,
-        add: u64,
-    ) -> Result<Vec<u64>, Fail<'gc>> {
-        let mut keys: Vec<u64> = Vec::new();
-        if let Some(cell) = this.cell {
-            let guard = self.scope.get(cell).map_err(fail_gc)?;
-            for key in guard.elements.keys() {
-                keys.push(u64::from(*key));
-            }
-            for prop in &guard.props {
-                if let Key::Str(text) = &prop.key {
-                    if let Some(value) = canonical_scan_key(text) {
-                        keys.push(value);
-                    }
-                }
-            }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        let mut events: Vec<u64> = Vec::new();
-        for key in &keys {
-            if *key >= add && *key < len {
-                events.push(*key);
-            }
-            let dest_event = key.saturating_add(add);
-            if dest_event >= add && dest_event < len {
-                events.push(dest_event);
-            }
-        }
-        events.sort_unstable();
-        events.dedup();
-        Ok(events)
-    }
-
-    /// Event positions for a descending position-shifting scan (unshift and
-    /// friends): the union, in descending order, of (a) own numeric keys in
-    /// `0..len` and (b) positions `p` in `0..len` whose shift destination
-    /// `p + add` holds an own numeric key. Positions outside both families
-    /// are provable no-ops for ordinary objects: the source is absent and
-    /// the destination delete removes nothing. Prototype-chain numeric
-    /// properties make this inapplicable, so the eligibility guard gates it.
-    pub(crate) fn scan_events_rev(
-        &mut self,
-        this: Val<'gc>,
-        len: u64,
-        add: u64,
-    ) -> Result<Vec<u64>, Fail<'gc>> {
-        let mut keys: Vec<u64> = Vec::new();
-        if let Some(cell) = this.cell {
-            let guard = self.scope.get(cell).map_err(fail_gc)?;
-            for key in guard.elements.keys() {
-                keys.push(u64::from(*key));
-            }
-            for prop in &guard.props {
-                if let Key::Str(text) = &prop.key {
-                    if let Some(value) = canonical_scan_key(text) {
-                        keys.push(value);
-                    }
-                }
-            }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        let mut events: Vec<u64> = Vec::new();
-        for key in &keys {
-            if *key < len {
-                events.push(*key);
-            }
-            if *key >= add {
-                let pos = *key - add;
-                if pos < len {
-                    events.push(pos);
-                }
-            }
-        }
-        events.sort_unstable_by(|a, b| b.cmp(a));
-        events.dedup();
-        Ok(events)
+        Ok(positions.chain(events))
     }
 
     /// Reverse sparse-scan jump in the extended u64 scan domain. Returns the
@@ -1889,40 +1759,48 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(obj)? {
             return Err(self.type_error("Property description must be an object"));
         }
-        let mut desc = PropertyDesc::empty();
-        if self.has(obj, &PKey::Str("enumerable".to_owned()))? {
-            let value = self.get_str(obj, "enumerable")?;
-            desc.enumerable = Some(self.to_boolean(value)?);
-        }
-        if self.has(obj, &PKey::Str("configurable".to_owned()))? {
-            let value = self.get_str(obj, "configurable")?;
-            desc.configurable = Some(self.to_boolean(value)?);
-        }
-        if self.has(obj, &PKey::Str("value".to_owned()))? {
-            desc.value = Some(self.get_str(obj, "value")?);
-        }
-        if self.has(obj, &PKey::Str("writable".to_owned()))? {
-            let value = self.get_str(obj, "writable")?;
-            desc.writable = Some(self.to_boolean(value)?);
-        }
-        if self.has(obj, &PKey::Str("get".to_owned()))? {
-            let getter = self.get_str(obj, "get")?;
-            if !self.is_undefined(getter) && !self.is_callable(getter)? {
-                return Err(self.type_error("Getter must be a function"));
+        self.with_native_roots(|vm| {
+            let obj = vm.root_native(obj);
+            let mut desc = PropertyDesc::empty();
+            let mut data = None;
+            let mut get = None;
+            if vm.has(obj.get(vm), &PKey::Str("enumerable".to_owned()))? {
+                let value = vm.get_str(obj.get(vm), "enumerable")?;
+                desc.enumerable = Some(vm.to_boolean(value)?);
             }
-            desc.getter = Some(getter);
-        }
-        if self.has(obj, &PKey::Str("set".to_owned()))? {
-            let setter = self.get_str(obj, "set")?;
-            if !self.is_undefined(setter) && !self.is_callable(setter)? {
-                return Err(self.type_error("Setter must be a function"));
+            if vm.has(obj.get(vm), &PKey::Str("configurable".to_owned()))? {
+                let value = vm.get_str(obj.get(vm), "configurable")?;
+                desc.configurable = Some(vm.to_boolean(value)?);
             }
-            desc.setter = Some(setter);
-        }
-        if desc.is_accessor() && desc.is_data() {
-            return Err(self.type_error("Invalid property descriptor"));
-        }
-        Ok(desc)
+            if vm.has(obj.get(vm), &PKey::Str("value".to_owned()))? {
+                let value = vm.get_str(obj.get(vm), "value")?;
+                data = Some(vm.root_native(value));
+            }
+            if vm.has(obj.get(vm), &PKey::Str("writable".to_owned()))? {
+                let value = vm.get_str(obj.get(vm), "writable")?;
+                desc.writable = Some(vm.to_boolean(value)?);
+            }
+            if vm.has(obj.get(vm), &PKey::Str("get".to_owned()))? {
+                let getter = vm.get_str(obj.get(vm), "get")?;
+                if !vm.is_undefined(getter) && !vm.is_callable(getter)? {
+                    return Err(vm.type_error("Getter must be a function"));
+                }
+                get = Some(vm.root_native(getter));
+            }
+            if vm.has(obj.get(vm), &PKey::Str("set".to_owned()))? {
+                let setter = vm.get_str(obj.get(vm), "set")?;
+                if !vm.is_undefined(setter) && !vm.is_callable(setter)? {
+                    return Err(vm.type_error("Setter must be a function"));
+                }
+                desc.setter = Some(setter);
+            }
+            desc.value = data.map(|value| value.get(vm));
+            desc.getter = get.map(|getter| getter.get(vm));
+            if desc.is_accessor() && desc.is_data() {
+                return Err(vm.type_error("Invalid property descriptor"));
+            }
+            Ok(desc)
+        })
     }
 
     /// Object-model `[[DefineOwnProperty]]` returning the spec Boolean rather
@@ -2905,26 +2783,29 @@ impl<'gc> Interp<'gc> {
             return self.delete(target, key.clone(), false);
         };
         let key_val = self.key_value(key)?;
-        let result = self.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
-        if !self.to_boolean(result)? {
-            return Ok(false);
-        }
-        if let Some(own) = self.own_property(target, key)? {
-            if !own.configurable {
-                return Err(self.type_error(
-                    "Proxy deleteProperty trap cannot delete a non-configurable property",
-                ));
+        self.with_native_roots(|vm| {
+            let rooted_target = vm.root_native(target);
+            let result = vm.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
+            if !vm.to_boolean(result)? {
+                return Ok(false);
             }
-            // ECMA-262 §10.5.10 step 15: a property that still exists on the
-            // target cannot be reported as deleted once the target is
-            // non-extensible — the trap may itself have sealed it mid-call.
-            if !self.extensible(target)? {
-                return Err(self.type_error(
-                    "Proxy deleteProperty trap cannot delete a property of a non-extensible target",
-                ));
+            if let Some(own) = vm.own_property(rooted_target.get(vm), key)? {
+                if !own.configurable {
+                    return Err(vm.type_error(
+                        "Proxy deleteProperty trap cannot delete a non-configurable property",
+                    ));
+                }
+                // ECMA-262 §10.5.10 step 15: a property that still exists on the
+                // target cannot be reported as deleted once the target is
+                // non-extensible — the trap may itself have sealed it mid-call.
+                if !vm.extensible(rooted_target.get(vm))? {
+                    return Err(vm.type_error(
+                        "Proxy deleteProperty cannot hide a key of a non-extensible target",
+                    ));
+                }
             }
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
 
     /// `[[GetOwnProperty]]` on a proxy (ECMA-262 §10.5.5): the trap returns a
@@ -2940,43 +2821,63 @@ impl<'gc> Interp<'gc> {
             return self.own_property(target, key);
         };
         let key_val = self.key_value(key)?;
-        let result = self.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
-        if !self.is_undefined(result) && !self.is_object(result)? {
-            return Err(self.type_error(
-                "Proxy getOwnPropertyDescriptor trap must return an object or undefined",
-            ));
-        }
-        let target_desc = self.own_property(target, key)?;
-        if self.is_undefined(result) {
-            // Reporting absence is only legal for a configurable target
-            // property of an extensible target (ECMA-262 §10.5.5 steps 10-14).
-            if let Some(own) = &target_desc {
-                if !own.configurable {
-                    return Err(self.type_error(
-                        "Proxy getOwnPropertyDescriptor trap cannot hide a non-configurable property",
-                    ));
-                }
-                if !self.extensible(target)? {
-                    return Err(self.type_error(
-                        "Proxy getOwnPropertyDescriptor trap cannot hide a property of a non-extensible target",
-                    ));
-                }
+        self.with_native_roots(|vm| {
+            let rooted_target = vm.root_native(target);
+            let result = vm.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
+            if !vm.is_undefined(result) && !vm.is_object(result)? {
+                return Err(
+                    vm.type_error("Proxy descriptor trap must return an object or undefined")
+                );
             }
-            return Ok(None);
-        }
-        let extensible_target = self.extensible(target)?;
-        let sparse = self.property_descriptor(result)?;
-        // `CompletePropertyDescriptor` (ECMA-262 §6.2.6.6): absent fields fill
-        // from the target descriptor when it exists, else spec defaults.
-        let complete = self.complete_property_descriptor(&sparse, target_desc.as_ref())?;
-        // ECMA-262 §10.5.5 steps 15-18: the completed report must be
-        // compatible with the target's real descriptor, a non-configurable
-        // report requires a matching non-configurable target property, and a
-        // non-writable report on one requires the target to already be
-        // non-writable.
+            let result = vm.root_native(result);
+            let mut target_desc = vm.own_property(rooted_target.get(vm), key)?;
+            if vm.is_undefined(result.get(vm)) {
+                // Reporting absence is only legal for a configurable target
+                // property of an extensible target (ECMA-262 §10.5.5 steps 10-14).
+                if let Some(own) = &target_desc {
+                    if !own.configurable {
+                        return Err(
+                            vm.type_error("Proxy descriptor cannot hide a non-configurable key")
+                        );
+                    }
+                    if !vm.extensible(rooted_target.get(vm))? {
+                        return Err(vm.type_error(
+                            "Proxy descriptor cannot hide a key of a non-extensible target",
+                        ));
+                    }
+                }
+                return Ok(None);
+            }
+            let fields = target_desc.as_ref().map(|desc| {
+                (
+                    vm.root_native(desc.value),
+                    desc.getter.map(|v| vm.root_native(v)),
+                    desc.setter.map(|v| vm.root_native(v)),
+                )
+            });
+            let extensible_target = vm.extensible(rooted_target.get(vm))?;
+            let sparse = vm.property_descriptor(result.get(vm))?;
+            if let (Some(desc), Some((value, getter, setter))) = (&mut target_desc, fields) {
+                desc.value = value.get(vm);
+                desc.getter = getter.map(|v| v.get(vm));
+                desc.setter = setter.map(|v| v.get(vm));
+            }
+            vm.validate_proxy_descriptor(extensible_target, target_desc, sparse)
+        })
+    }
+
+    /// Spec: ECMA-262 §10.5.5. Compare the completed report with the
+    /// target descriptor captured before converting the trap result.
+    fn validate_proxy_descriptor(
+        &mut self,
+        extensible_target: bool,
+        target_desc: Option<OwnProperty<'gc>>,
+        sparse: PropertyDesc<'gc>,
+    ) -> Result<Option<OwnProperty<'gc>>, Fail<'gc>> {
+        let complete = Self::complete_property_descriptor(&sparse);
         let complete_sparse = PropertyDesc {
-            value: Some(complete.value),
-            writable: Some(complete.writable),
+            value: (!complete.accessor).then_some(complete.value),
+            writable: (!complete.accessor).then_some(complete.writable),
             enumerable: Some(complete.enumerable),
             configurable: Some(complete.configurable),
             getter: complete.getter,
@@ -3013,67 +2914,19 @@ impl<'gc> Interp<'gc> {
         Ok(Some(complete))
     }
 
-    /// `CompletePropertyDescriptor` (ECMA-262 §6.2.6.6): every field of the
-    /// sparse descriptor defaults from the like-typed target descriptor, or
-    /// to the spec defaults when the target has no such property.
-    fn complete_property_descriptor(
-        &mut self,
-        sparse: &PropertyDesc<'gc>,
-        target_desc: Option<&OwnProperty<'gc>>,
-    ) -> Result<OwnProperty<'gc>, Fail<'gc>> {
+    /// Spec: ECMA-262 §6.2.6.6, CompletePropertyDescriptor. Missing fields
+    /// use the specification defaults independently of the target property.
+    fn complete_property_descriptor(sparse: &PropertyDesc<'gc>) -> OwnProperty<'gc> {
         let accessor = sparse.is_accessor();
-        let target_accessor = target_desc.is_some_and(|desc| desc.accessor);
-        // A sparse data descriptor completing against an accessor target is a
-        // spec-level contradiction the caller's invariant checks reject; the
-        // completion itself follows the sparse shape.
-        let _ = target_accessor;
-        let value = sparse.value.or_else(|| {
-            if accessor {
-                None
-            } else {
-                target_desc.and_then(|desc| {
-                    if desc.accessor {
-                        None
-                    } else {
-                        Some(desc.value)
-                    }
-                })
-            }
-        });
-        let writable = sparse.writable.unwrap_or_else(|| {
-            if accessor {
-                false
-            } else {
-                target_desc.is_some_and(|desc| !desc.accessor && desc.writable)
-            }
-        });
-        let getter = sparse.getter.or_else(|| {
-            target_desc.and_then(|desc| if desc.accessor { desc.getter } else { None })
-        });
-        let setter = sparse.setter.or_else(|| {
-            target_desc.and_then(|desc| if desc.accessor { desc.setter } else { None })
-        });
-        Ok(OwnProperty {
-            value: value.unwrap_or_else(Val::undef),
-            getter: if accessor {
-                getter.or(Some(Val::undef()))
-            } else {
-                getter
-            },
-            setter: if accessor {
-                setter.or(Some(Val::undef()))
-            } else {
-                setter
-            },
-            writable,
-            enumerable: sparse
-                .enumerable
-                .unwrap_or_else(|| target_desc.is_some_and(|desc| desc.enumerable)),
-            configurable: sparse
-                .configurable
-                .unwrap_or_else(|| target_desc.is_some_and(|desc| desc.configurable)),
+        OwnProperty {
+            value: sparse.value.unwrap_or_else(Val::undef),
+            writable: sparse.writable.unwrap_or(false),
+            getter: accessor.then(|| sparse.getter.unwrap_or_else(Val::undef)),
+            setter: accessor.then(|| sparse.setter.unwrap_or_else(Val::undef)),
+            enumerable: sparse.enumerable.unwrap_or(false),
+            configurable: sparse.configurable.unwrap_or(false),
             accessor,
-        })
+        }
     }
 
     /// `[[DefineOwnProperty]]` on a proxy (ECMA-262 §10.5.6).
@@ -3273,80 +3126,59 @@ impl<'gc> Interp<'gc> {
         let Some(trap) = trap else {
             return self.own_property_keys(target);
         };
-        let result = self.call_value(trap, handler, &[target], CallMode::Call)?;
-        if !self.is_object(result)? {
-            return Err(self.type_error("Proxy ownKeys trap must return an object"));
-        }
-        let len_raw = self.get_str(result, "length")?;
-        let len_num = self.to_number(len_raw)?;
-        let len = if len_num.is_nan() || len_num <= 0.0 {
-            0u32
-        } else {
-            len_num.floor() as u32
-        };
-        let mut keys = Vec::new();
-        for index in 0..len {
-            let element = self.get_str(result, &index.to_string())?;
-            // `CreateListFromArrayLike` with a string/symbol element type
-            // (ECMA-262 §10.5.11 step 8): only genuine strings and symbols are
-            // legal keys — numbers, objects, and everything else throw rather
-            // than converting through ToPropertyKey.
-            let is_string = self.primitive_string(element)?.is_some();
-            let is_symbol = self.symbol_id(element).is_some();
-            if !is_string && !is_symbol {
-                return Err(
-                    self.type_error("Proxy ownKeys trap must return only strings and symbols")
-                );
+        self.with_native_roots(|vm| {
+            let rooted_target = vm.root_native(target);
+            let result = vm.call_value(trap, handler, &[target], CallMode::Call)?;
+            if !vm.is_object(result)? {
+                return Err(vm.type_error("Proxy ownKeys trap must return an object"));
             }
-            let key = self.to_property_key(element)?;
-            if keys.iter().any(|found| Self::same_pkey(found, &key)) {
-                return Err(self.type_error("Proxy ownKeys trap must not report duplicate keys"));
+            let result = vm.root_native(result);
+            let len_raw = vm.get_str(result.get(vm), "length")?;
+            let len = vm.to_length(len_raw)? as u64;
+            let mut keys = Vec::new();
+            // Spec: ECMA-262 §10.5.11. CreateListFromArrayLike performs every
+            // indexed Get and type check before duplicate validation.
+            for index in 0..len {
+                vm.charge_step()?;
+                let element = vm.get_index64(result.get(vm), index)?;
+                if vm.primitive_string(element)?.is_none() && vm.symbol_id(element).is_none() {
+                    return Err(
+                        vm.type_error("Proxy ownKeys trap must return only strings and symbols")
+                    );
+                }
+                keys.push(vm.to_property_key(element)?);
             }
-            keys.push(key);
-        }
-        let target_keys = self.own_property_keys(target)?;
-        let mut nonconfigurable = Vec::new();
-        for key in &target_keys {
-            if let Some(own) = self.own_property(target, key)? {
-                if !own.configurable {
-                    nonconfigurable.push(key.clone());
+            let mut unchecked: HashSet<&PKey> = keys.iter().collect();
+            if unchecked.len() != keys.len() {
+                return Err(vm.type_error("Proxy ownKeys trap must not report duplicate keys"));
+            }
+            let extensible = vm.extensible(rooted_target.get(vm))?;
+            let mut missing_required = false;
+            let mut missing_other = false;
+            // A proxy target observes all descriptor reads in target key order,
+            // even when a missing entry will subsequently cause a TypeError.
+            for key in vm.own_property_keys(rooted_target.get(vm))? {
+                let desc = vm.own_property(rooted_target.get(vm), &key)?;
+                if !unchecked.remove(&key) {
+                    if desc.is_some_and(|own| !own.configurable) {
+                        missing_required = true;
+                    } else {
+                        missing_other = true;
+                    }
                 }
             }
-        }
-        for key in &nonconfigurable {
-            if !keys.iter().any(|found| Self::same_pkey(found, key)) {
-                return Err(self.type_error(
+            if missing_required {
+                return Err(vm.type_error(
                     "Proxy ownKeys trap must report every non-configurable target key",
                 ));
             }
-        }
-        if !self.extensible(target)? {
-            for key in &target_keys {
-                if !keys.iter().any(|found| Self::same_pkey(found, key)) {
-                    return Err(self.type_error(
-                        "Proxy ownKeys trap must report every key of a non-extensible target",
-                    ));
-                }
+            if !extensible && (missing_other || !unchecked.is_empty()) {
+                return Err(vm.type_error(
+                    "Proxy ownKeys trap must report exactly the keys of a non-extensible target",
+                ));
             }
-            for key in &keys {
-                if !target_keys.iter().any(|found| Self::same_pkey(found, key)) {
-                    return Err(self.type_error(
-                        "Proxy ownKeys trap cannot report extra keys for a non-extensible target",
-                    ));
-                }
-            }
-        }
-        Ok(keys)
-    }
-
-    /// Structural equality for canonical property keys.
-    pub(crate) fn same_pkey(left: &PKey, right: &PKey) -> bool {
-        match (left, right) {
-            (PKey::Index(a), PKey::Index(b)) => a == b,
-            (PKey::Str(a), PKey::Str(b)) => a == b,
-            (PKey::Sym(a), PKey::Sym(b)) => a == b,
-            _ => false,
-        }
+            Ok(keys)
+        })
     }
 
     /// Data-property portion of an own-property descriptor: the value and
@@ -12753,17 +12585,25 @@ impl<'gc> Interp<'gc> {
         }
         self.ctor_realm_proto_named(new_target, &name)
     }
-    /// `GetFunctionRealm` (ECMA-262 §7.3.22) with its revoked-proxy throw:
-    /// a Proxy whose target link has been severed is a TypeError, not an
-    /// unreachable realm.
+    /// Spec: ECMA-262 §7.3.22, GetFunctionRealm. Follow bound and proxy
+    /// targets before using the realm. Any proxy on the path can be revoked.
     fn get_function_realm(
         &mut self,
-        cell: Gc<'gc, JsCell>,
+        mut cell: Gc<'gc, JsCell>,
     ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
-        if self.kind(cell)? == KIND_PROXY {
-            self.proxy_parts(cell)?;
+        loop {
+            self.charge_step()?;
+            let target = match self.kind(cell)? {
+                KIND_PROXY => self.proxy_parts(cell)?.0.cell,
+                KIND_FUNCTION if self.scope.get(cell).map_err(fail_gc)?.native_id == N_BOUND => {
+                    self.scope
+                        .read_field(cell, |object| &object.target)
+                        .map_err(fail_gc)?
+                }
+                _ => return self.realm_global_of(cell),
+            };
+            cell = target.ok_or_else(|| host("missing function target"))?;
         }
-        self.realm_global_of(cell)
     }
 
     /// The name-resolved core of [`Interp::ctor_realm_proto`]: the intrinsic
@@ -14324,6 +14164,150 @@ mod tests {
 
     fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
         Ok(realm.eval(source)?.value)
+    }
+
+    #[test]
+    fn proxy_observable_dense_moves_consume_fuel() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_instruction_fuel(500);
+        let outcome = eval(
+            &mut realm,
+            "Array.prototype.shift.call(new Proxy({length: 10000}, {}))",
+        );
+        assert!(
+            matches!(outcome, Err(error) if error.to_string().contains("instruction fuel exhausted"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_observable_bound_constructor_realm() -> Result<(), VmError> {
+        let result = eval(
+            &mut realm()?,
+            r"
+            const rev = Proxy.revocable(function(){}, {});
+            const bound = rev.proxy.bind(null);
+            rev.revoke();
+            try { Reflect.construct(function(){}, [], bound); }
+            catch (e) { e.name; }
+        ",
+        )?;
+        assert_eq!(result, "TypeError");
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_swaps_sparse_writable_properties_without_deleting_them() -> Result<(), VmError> {
+        let result = eval(
+            &mut realm()?,
+            r#"
+            const obj = {length: 65537, 65536: 2};
+            Object.defineProperty(obj, 0, {value: 1, writable: true});
+            Array.prototype.reverse.call(obj);
+            [obj[0], obj[65536]].join(",");
+        "#,
+        )?;
+        assert_eq!(result, "2,1");
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_observable_descriptor_defaults() -> Result<(), VmError> {
+        let result = eval(
+            &mut realm()?,
+            r#"
+            const proxy = new Proxy({x: 42}, {
+                getOwnPropertyDescriptor() { return {configurable: true}; }
+            });
+            const d = Object.getOwnPropertyDescriptor(proxy, "x");
+            [String(d.value), d.writable, d.enumerable, d.configurable].join(",");
+        "#,
+        )?;
+        assert_eq!(result, "undefined,false,false,true");
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_observable_own_keys_order() -> Result<(), VmError> {
+        let result = eval(
+            &mut realm()?,
+            r#"
+            const log = [];
+            const inner = new Proxy({}, {
+                isExtensible() { log.push("extensible"); return true; },
+                ownKeys() { log.push("keys"); return []; }
+            });
+            Reflect.ownKeys(new Proxy(inner, {ownKeys() { return []; }}));
+            const keys = {0: "x", 1: "x", get 2() { log.push("read"); return "z"; }, length: 3};
+            try { Reflect.ownKeys(new Proxy({}, {ownKeys() { return keys; }})); }
+            catch (e) { log.push(e.name); }
+            log.join(",");
+        "#,
+        )?;
+        assert_eq!(result, "extensible,keys,read,TypeError");
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_observable_array_operations() -> Result<(), VmError> {
+        let result = eval(
+            &mut realm()?,
+            r#"
+            const log = [];
+            const proxy = new Proxy([1,,3,4], {
+                has(t, k) { log.push("has" + k); return k in t; },
+                deleteProperty(t, k) { log.push("del" + k); return delete t[k]; }
+            });
+            log.push(proxy.join("-"));
+            proxy.shift();
+            proxy.splice(0, 2);
+            log.push(proxy.join("-"));
+            log.join(",");
+        "#,
+        )?;
+        assert_eq!(
+            result,
+            "1--3-4,has1,del0,has2,has3,del3,has0,has1,has2,del2,del1,4"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_observable_splice_length_and_coercion() -> Result<(), VmError> {
+        let result = eval(
+            &mut realm()?,
+            r#"
+            let calls = 0;
+            const count = {valueOf() { calls++; return 1; }};
+            [1, 2].splice(0, count);
+            const obj = new Proxy({length: 4294967297, 4294967296: 7}, {});
+            const out = Array.prototype.splice.call(obj, 4294967296, 1);
+            [calls, out[0], obj.length].join(",");
+        "#,
+        )?;
+        assert_eq!(result, "1,7,4294967296");
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_observable_array_copy_and_search() -> Result<(), VmError> {
+        let result = eval(
+            &mut realm()?,
+            r#"
+            let reads = 0;
+            const obj = new Proxy({
+                __proto__: {4294967296: 7},
+                get length() { reads++; return 4294967297; }
+            }, {});
+            const slice = Array.prototype.slice.call(obj, -1);
+            const copy = Array.prototype.toSpliced.call(obj, 0, 4294967295);
+            const found = Array.prototype.includes.call(obj, 7, -1);
+            const hole = Array.prototype.includes.call({length: 4294967297, 4294967296: 7}, undefined, -1);
+            [reads, slice[0], 0 in copy, copy[1], found, hole].join(",");
+        "#,
+        )?;
+        assert_eq!(result, "3,7,true,7,true,false");
+        Ok(())
     }
 
     /// Longest-mode padding is an iterator drained once per input. An infinite

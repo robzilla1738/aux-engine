@@ -808,6 +808,15 @@ impl<'gc> Interp<'gc> {
         result
     }
 
+    /// Native array and proxy walks share the interpreter's instruction budget.
+    pub(crate) fn charge_step(&mut self) -> Result<(), Fail<'gc>> {
+        self.fuel = self
+            .fuel
+            .checked_sub(1)
+            .ok_or_else(|| host("instruction fuel exhausted"))?;
+        Ok(())
+    }
+
     fn drive(&mut self, depth: usize) -> Result<(), Fail<'gc>> {
         loop {
             if self.frames.len() <= depth {
@@ -823,10 +832,7 @@ impl<'gc> Interp<'gc> {
                 self.frames.pop();
                 return Ok(());
             }
-            if self.fuel == 0 {
-                return Err(host("instruction fuel exhausted"));
-            }
-            self.fuel -= 1;
+            self.charge_step()?;
             if self.jit_try_enter()? {
                 continue;
             }

@@ -57,7 +57,7 @@ impl CpuRasterizer {
                     ]);
                 }
                 DisplayCommand::EndLayer { opacity, filter } => {
-                    composite_top_layer(&mut stack, *opacity, *filter)?;
+                    composite_top_layer(&mut stack, *opacity, *filter, scene.width, scene.height)?;
                 }
                 drawn => {
                     let frame = current_frame(&mut stack)?;
@@ -95,6 +95,8 @@ fn composite_top_layer(
     stack: &mut Vec<Vec<PremulLinearColor>>,
     opacity: f32,
     filter: crate::scene::LayerFilter,
+    width: u32,
+    height: u32,
 ) -> Result<(), RasterError> {
     if stack.len() < 2 {
         return Err(RasterError::Validation(
@@ -116,8 +118,18 @@ fn composite_top_layer(
             "opacity layer size does not match its parent".into(),
         ));
     }
+    // A blur reads the whole composited layer, so it runs once over the layer
+    // buffer before the per-pixel composite (Filter Effects 1 §8.3).
+    let mut layer = layer;
+    let per_pixel_filter = match filter {
+        crate::scene::LayerFilter::Blur { radius } => {
+            blur_layer(&mut layer, width, height, radius)?;
+            crate::scene::LayerFilter::None
+        }
+        other => other,
+    };
     for (dst, src) in parent.iter_mut().zip(layer) {
-        let filtered = apply_layer_filter(src, filter);
+        let filtered = apply_layer_filter(src, per_pixel_filter);
         if filtered.a <= 0.0 || opacity <= 0.0 {
             continue;
         }
@@ -132,6 +144,128 @@ fn composite_top_layer(
         );
     }
     Ok(())
+}
+
+/// A transparent premultiplied linear color.
+fn transparent() -> PremulLinearColor {
+    PremulLinearColor {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    }
+}
+
+/// Applies a separable Gaussian blur to one premultiplied linear-light layer.
+///
+/// Spec: Filter Effects 1 §8.3 — the `blur()` radius is the Gaussian standard
+/// deviation, the filter region outside the layer is transparent, and the
+/// result is clipped to the layer's bounds. Three box passes approximate the
+/// Gaussian (the standard `boxes-for-gauss` construction); premultiplied linear
+/// color makes the convolution commute with alpha, so all four channels blur
+/// together.
+fn blur_layer(
+    layer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    radius: f32,
+) -> Result<(), RasterError> {
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(RasterError::Validation(format!(
+            "blur radius must be finite and non-negative, got {radius}"
+        )));
+    }
+    if radius < 0.5 {
+        return Ok(());
+    }
+    let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return Err(RasterError::Validation("layer is too large".into()));
+    };
+    if w == 0 || h == 0 || layer.len() != w.saturating_mul(h) {
+        return Err(RasterError::Validation(
+            "blur layer size does not match its bounds".into(),
+        ));
+    }
+    // Standard deviation to an odd box width for a three-pass approximation.
+    let ideal = (12.0 * radius * radius / 3.0 + 1.0).sqrt();
+    #[allow(clippy::cast_possible_truncation)] // ideal is finite and bounded by layer size
+    let mut box_width = (ideal.round() as i64) | 1;
+    if box_width < 1 {
+        box_width = 1;
+    }
+    let box_radius = usize::try_from((box_width - 1) / 2).unwrap_or(0);
+    if box_radius == 0 {
+        return Ok(());
+    }
+    let mut scratch = vec![transparent(); layer.len()];
+    for _ in 0..3 {
+        box_pass_horizontal(layer, &mut scratch, w, h, box_radius);
+        box_pass_vertical(&scratch, layer, w, h, box_radius);
+    }
+    Ok(())
+}
+
+/// One horizontal box pass with a transparent border.
+fn box_pass_horizontal(
+    source: &[PremulLinearColor],
+    destination: &mut [PremulLinearColor],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
+    for y in 0..height {
+        let row = y.saturating_mul(width);
+        for x in 0..width {
+            let mut sum = transparent();
+            let start = x.saturating_sub(radius);
+            let end = (x.saturating_add(radius)).min(width.saturating_sub(1));
+            for sample in start..=end {
+                let pixel = source[row.saturating_add(sample)];
+                sum.r += pixel.r;
+                sum.g += pixel.g;
+                sum.b += pixel.b;
+                sum.a += pixel.a;
+            }
+            destination[row.saturating_add(x)] = PremulLinearColor {
+                r: sum.r / window,
+                g: sum.g / window,
+                b: sum.b / window,
+                a: sum.a / window,
+            };
+        }
+    }
+}
+
+/// One vertical box pass with a transparent border.
+fn box_pass_vertical(
+    source: &[PremulLinearColor],
+    destination: &mut [PremulLinearColor],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
+    for y in 0..height {
+        let start = y.saturating_sub(radius);
+        let end = (y.saturating_add(radius)).min(height.saturating_sub(1));
+        for x in 0..width {
+            let mut sum = transparent();
+            for sample in start..=end {
+                let pixel = source[sample.saturating_mul(width).saturating_add(x)];
+                sum.r += pixel.r;
+                sum.g += pixel.g;
+                sum.b += pixel.b;
+                sum.a += pixel.a;
+            }
+            destination[y.saturating_mul(width).saturating_add(x)] = PremulLinearColor {
+                r: sum.r / window,
+                g: sum.g / window,
+                b: sum.b / window,
+                a: sum.a / window,
+            };
+        }
+    }
 }
 
 /// `invert()` is a component transfer on straight gamma-encoded sRGB. Alpha is
@@ -919,6 +1053,55 @@ mod tests {
     use super::*;
     use crate::path::Path;
     use crate::scene::{DisplayCommand, LayerFilter};
+
+    #[test]
+    fn blur_layer_spreads_ink_past_the_shape_edge() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            16,
+            16,
+            LinearColor::TRANSPARENT,
+            vec![
+                DisplayCommand::BeginLayer,
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(6.0, 6.0, 10.0, 10.0)?,
+                    color: LinearColor::BLACK,
+                    clip: None,
+                },
+                DisplayCommand::EndLayer {
+                    opacity: 1.0,
+                    filter: LayerFilter::Blur { radius: 2.0 },
+                },
+            ],
+        )?;
+        let output = CpuRasterizer::new().rasterize(&scene)?;
+        let alpha = |x: u32, y: u32| -> u8 { output.pixel(x, y).map_or(0, |pixel| pixel[3]) };
+        // The shape's interior stays dark, and the blur spreads alpha into the
+        // pixels just outside the unblurred edge.
+        // A 4x4 square under sigma 2 has a soft, partly transparent core.
+        assert!(alpha(8, 8) > 50, "interior {}", alpha(8, 8));
+        assert!(alpha(4, 8) > 10, "left spread {}", alpha(4, 8));
+        assert!(alpha(12, 8) > 10, "right spread {}", alpha(12, 8));
+        assert!(alpha(0, 0) < 10, "far corner stays clear {}", alpha(0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn blur_layer_rejects_a_negative_radius() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            4,
+            4,
+            LinearColor::TRANSPARENT,
+            vec![
+                DisplayCommand::BeginLayer,
+                DisplayCommand::EndLayer {
+                    opacity: 1.0,
+                    filter: LayerFilter::Blur { radius: -1.0 },
+                },
+            ],
+        )?;
+        assert!(CpuRasterizer::new().rasterize(&scene).is_err());
+        Ok(())
+    }
 
     #[test]
     fn repeated_image_keeps_partial_tiles_on_all_four_edges() -> Result<(), RasterError> {

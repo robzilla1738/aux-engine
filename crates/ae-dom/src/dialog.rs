@@ -285,6 +285,21 @@ impl Document {
         self.focused_element
     }
 
+    /// Whether the current focus should match `:focus-visible`.
+    ///
+    /// Spec: Selectors 4 §8.2. The input modality decides: keyboard focus is
+    /// visible, a pointer or script focus is not, unless the embedder records
+    /// otherwise.
+    #[must_use]
+    pub const fn focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
+    /// Records the modality of the current focus.
+    pub fn set_focus_visible(&mut self, visible: bool) {
+        self.focus_visible = visible;
+    }
+
     /// Runs the focusing steps for `element`.
     ///
     /// A disconnected element, or an element that is not focusable, does not
@@ -300,12 +315,16 @@ impl Document {
             return Ok(());
         }
         self.focused_element = Some(element);
+        // A focusing step does not itself establish a keyboard modality; the
+        // embedder raises the flag when the focus came from a keyboard event.
+        self.focus_visible = false;
         Ok(())
     }
 
     /// Directly sets or clears the focused element (used by the DOM host).
     pub fn set_focused_element(&mut self, element: Option<NodeSlot>) {
         self.focused_element = element;
+        self.focus_visible = false;
     }
 
     /// Runs queued dialog `toggle` and `close` tasks, in queue order.

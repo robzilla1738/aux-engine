@@ -287,6 +287,10 @@ impl Element for DomElement<'_> {
             placeholder_shown: self.facts.placeholder_shown,
             visited,
             focus,
+            // Spec: Selectors 4 §8.2. The document records the modality of the
+            // focus that produced this state; a script or pointer focus is not
+            // focus-visible, a keyboard focus is.
+            focus_visible: focus && self.document.focus_visible(),
             hover,
             checked,
             disabled,

@@ -144,7 +144,7 @@ pub(crate) struct LineLayout {
     pub floats: Vec<Fragment>,
     pub end_y: f64,
     pub break_token: Option<BreakToken>,
-    /// Padding edges of relative inlines that generated one box.
+    /// Padding boxes of relative inlines, unioned when the inline split.
     pub inline_bounds: Vec<(Vec<usize>, PhysicalRect)>,
     /// Inline-start positions of inline-level out-of-flow boxes in this IFC.
     pub static_marks: Vec<(Vec<usize>, f64)>,
@@ -407,7 +407,7 @@ pub(crate) fn layout_lines(
                 floats,
                 end_y: local_y,
                 break_token: Some(token_at(&runs, cursor)),
-                inline_bounds: single_line_bounds(spans),
+                inline_bounds: relative_inline_blocks(spans),
                 static_marks,
             });
         }
@@ -442,22 +442,42 @@ pub(crate) fn layout_lines(
         floats,
         end_y: local_y,
         break_token: None,
-        inline_bounds: single_line_bounds(spans),
+        inline_bounds: relative_inline_blocks(spans),
         static_marks,
     })
 }
 
-fn single_line_bounds(spans: Vec<(Vec<usize>, PhysicalRect)>) -> Vec<(Vec<usize>, PhysicalRect)> {
-    let mut counts = std::collections::BTreeMap::<Vec<usize>, (usize, PhysicalRect)>::new();
+/// Containing blocks of relative inlines, one per box path.
+///
+/// Spec: CSS Position 3 §2.1 — for an inline box the containing block is the
+/// bounding box around the padding boxes of the first and last inline boxes the
+/// element generated, so an inline split across lines keeps a containing block
+/// rather than losing one. A single-fragment inline reports that fragment.
+fn relative_inline_blocks(
+    spans: Vec<(Vec<usize>, PhysicalRect)>,
+) -> Vec<(Vec<usize>, PhysicalRect)> {
+    let mut first = std::collections::BTreeMap::<Vec<usize>, PhysicalRect>::new();
+    let mut last = std::collections::BTreeMap::<Vec<usize>, PhysicalRect>::new();
     for (path, rect) in spans {
-        let entry = counts.entry(path).or_insert((0, rect));
-        entry.0 += 1;
-        entry.1 = rect;
+        first.entry(path.clone()).or_insert(rect);
+        last.insert(path, rect);
     }
-    counts
+    first
         .into_iter()
-        .filter_map(|(path, (count, rect))| (count == 1).then_some((path, rect)))
+        .filter_map(|(path, first)| {
+            let last = last.get(&path)?;
+            Some((path, bounding_box(first, *last)))
+        })
         .collect()
+}
+
+/// Smallest rectangle covering both inline padding boxes.
+fn bounding_box(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    PhysicalRect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 struct Band {

@@ -1435,8 +1435,11 @@ fn place_line(
             )
         };
         let mut laid = layout_item(item, ctx, forced_width, forced_height)?;
+        // The item's inline boxes and out-of-flow records are relative to its
+        // own border box, so they join the container's flow state under the
+        // item's path index before the box is shifted into place.
         out.state
-            .adopt_laid_static_anchors(item.index, &mut laid, x, y);
+            .adopt_laid_flow_records(&[item.index], &mut laid, x, y);
         shift_fragment(&mut laid.fragment, x, y);
         for container in &mut laid.containers {
             container.path.insert(0, item.index);

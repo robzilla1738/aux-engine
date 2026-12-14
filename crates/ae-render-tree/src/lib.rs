@@ -117,6 +117,16 @@ pub struct StyleMap {
     traversal_errors: usize,
     shadow_roots_skipped: usize,
     assignments: HashMap<NodeSlot, Vec<NodeSlot>>,
+    /// `true` when this cascade patched at least one running CSS transition
+    /// sample into the map (CSS Transitions 2 §2.4).
+    ///
+    /// A host that only repaints lazily can use this as its work signal: a
+    /// running transition has per-element state (start value, active phase) and
+    /// queues `transitionend`, so it must be sampled at each rendering
+    /// opportunity, while a CSS animation is a pure function of the document
+    /// timeline clock and is re-sampled whenever a consumer rebuilds the
+    /// cascade.
+    transitions_active: bool,
 }
 
 impl StyleMap {
@@ -313,6 +323,41 @@ impl StyleMap {
     pub fn shadow_roots_skipped(&self) -> usize {
         self.shadow_roots_skipped
     }
+
+    /// Whether this cascade sampled a still-running CSS transition.
+    ///
+    /// Spec: CSS Transitions 2 §2.4. Transitions, unlike CSS animations, carry
+    /// per-element state across timeline samples and queue `transitionend`
+    /// completions, so a rendering host that repaints lazily still has to run a
+    /// style pass every animation frame while this is `true`.
+    #[must_use]
+    pub fn transitions_active(&self) -> bool {
+        self.transitions_active
+    }
+
+    /// Whether any resolved style carries a running CSS animation.
+    ///
+    /// Spec: CSS Animations 1 §4.9. A sampled animation value is a pure
+    /// function of the document timeline time, which the host advances on every
+    /// animation frame, so a lazy host does not need to rebuild the cascade just
+    /// to keep an animation current: the next style consumer samples the same
+    /// clock. The flag exists so a host that presents every frame can decide to
+    /// sample, and so diagnostics can report it.
+    #[must_use]
+    pub fn has_active_animations(&self) -> bool {
+        let animated = |style: &Arc<ComputedStyle>| !style.active_animations.is_empty();
+        self.styles.values().any(animated)
+            || self.first_lines.values().any(animated)
+            || self.first_letters.values().any(animated)
+            || self.befores.values().any(animated)
+            || self.afters.values().any(animated)
+            || self.content_boxes.values().any(animated)
+            || self
+                .other_pseudos
+                .values()
+                .flat_map(HashMap::values)
+                .any(animated)
+    }
 }
 
 /// Entry point for building a [`StyleMap`].
@@ -416,8 +461,55 @@ impl StyleBuilder {
             }
         }
         self.apply_computed_display_blockification(document);
+        self.apply_image_dimension_hints(document);
         self.resolve_first_letter_inheritance(document);
         self.map
+    }
+
+    /// Applies an `img` element's `width`/`height` content attributes as
+    /// presentational hints.
+    ///
+    /// Spec: WHATWG HTML §15.5.1.1 (`img` dimension attributes map to the
+    /// `width`/`height` properties, percentages allowed) and CSS Cascade 5
+    /// §6.4.4 (presentational hints sit at the start of the author origin, so
+    /// any author declaration wins). A hint fills only an author-unspecified
+    /// axis whose computed value is `auto`; an invalid attribute contributes
+    /// nothing and the intrinsic size remains.
+    fn apply_image_dimension_hints(&mut self, document: &Document) {
+        let nodes: Vec<NodeSlot> = self.map.styles.keys().copied().collect();
+        for node in nodes {
+            if document.element_local_name(node).ok() != Some("img") {
+                continue;
+            }
+            for (attribute, property) in [("width", "width"), ("height", "height")] {
+                if self
+                    .map
+                    .styles
+                    .get(&node)
+                    .is_some_and(|style| style.specified.contains(property))
+                {
+                    continue;
+                }
+                let Ok(Some(raw)) = document.attribute(node, attribute) else {
+                    continue;
+                };
+                let Some(size) = parse_image_dimension(raw) else {
+                    continue;
+                };
+                let Some(style) = self.map.styles.get_mut(&node) else {
+                    continue;
+                };
+                let computed = Arc::make_mut(style);
+                let auto = match computed.properties.get(property) {
+                    None => true,
+                    Some(ae_style::computed::PropertyValue::Keyword(keyword)) => keyword == "auto",
+                    Some(_) => false,
+                };
+                if auto {
+                    computed.properties.insert(property.to_owned(), size);
+                }
+            }
+        }
     }
 
     /// Spec: CSS Display 3 §2.7, CSS 2.2 §9.7, CSS Flexbox 1 §4, CSS Grid 2 §6 —
@@ -1181,4 +1273,24 @@ fn parse_html_non_negative_px(raw: &str) -> Option<f64> {
         return None;
     }
     trimmed[..digits_end].parse::<u32>().ok().map(f64::from)
+}
+
+/// Parses an `img` dimension attribute into a length or percentage.
+///
+/// Spec: WHATWG HTML §2.3.5.4 (dimension attribute value) — a non-negative
+/// integer, optionally followed by `%` for `img`.
+fn parse_image_dimension(value: &str) -> Option<ae_style::computed::PropertyValue> {
+    let trimmed = value.trim();
+    let percentage = trimmed.ends_with('%');
+    let number = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: f64 = number.parse().ok()?;
+    let length = if percentage {
+        ae_css::values::LengthPercentage::Percentage(parsed)
+    } else {
+        ae_css::values::LengthPercentage::Length(parsed, ae_css::values::LengthUnit::Px)
+    };
+    Some(ae_style::computed::PropertyValue::LengthPercentage(length))
 }

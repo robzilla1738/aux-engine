@@ -179,13 +179,16 @@ impl MarkerScope {
     }
 
     /// Spec: CSS Animations 1 §§2–4. Animated values take precedence over
-    /// normal declarations but stay below important declarations.
+    /// normal declarations but stay below important declarations. `time_ms` is
+    /// the document timeline time; `0.0` samples every running animation at the
+    /// time origin.
     pub(super) fn animate(
         &self,
         style: &mut ComputedStyle,
         winners: &[CascadedProperty],
         inner: &[&Self],
         outer: &[Option<&Self>],
+        animation_time_ms: f64,
     ) {
         if style.get("animation").is_none() && style.get("animation-name").is_none() {
             return;
@@ -218,9 +221,10 @@ impl MarkerScope {
             source.bind(style);
         }
 
-        let (active_names, sampled_decls) = marker_animation::evaluate_active(style, |key| {
-            scope.animation(key).map(|(_, frame)| frame)
-        });
+        let (active_names, sampled_decls) =
+            marker_animation::evaluate_active(style, animation_time_ms, |key| {
+                scope.animation(key).map(|(_, frame)| frame)
+            });
         let is_display_none = matches!(
             style.get("display"),
             Some(PropertyValue::Keyword(kw)) if kw == "none"

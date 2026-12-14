@@ -595,6 +595,8 @@ impl InteractiveBrowser {
             } else {
                 self.apply_dom_focus(frame_id, Some(element))?;
             }
+            // A pointer click focuses without matching `:focus-visible`.
+            self.set_focus_visible(false)?;
         }
         self.fire_mouse_event(frame_id, element, HostMouseEvent::Up, client_x, client_y)?;
         let activated =
@@ -761,12 +763,30 @@ impl InteractiveBrowser {
 
     /// Advances `Tab` focus to the next stop across root and cross-site child frames.
     ///
+    /// Tab is a keyboard interaction, so the new focus matches
+    /// `:focus-visible` (Selectors 4 §8.2).
+    ///
     /// # Errors
     /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
     pub fn tab_next(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
         let target = self.kernel.focus_next()?;
         let focused_id = self.sync_dom_focus_to_target(target)?;
+        self.set_focus_visible(true)?;
         Ok((target, focused_id))
+    }
+
+    /// Records whether the current focus should match `:focus-visible`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the root frame has no live document.
+    pub fn set_focus_visible(&mut self, visible: bool) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_mut(root)?;
+        frame.view.embed_mut().with_document_mut(|document| {
+            document.set_focus_visible(visible);
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Moves `Shift+Tab` focus to the previous stop across root and child frames.
@@ -776,6 +796,7 @@ impl InteractiveBrowser {
     pub fn tab_prev(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
         let target = self.kernel.focus_prev()?;
         let focused_id = self.sync_dom_focus_to_target(target)?;
+        self.set_focus_visible(true)?;
         Ok((target, focused_id))
     }
 

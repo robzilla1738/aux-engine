@@ -93,6 +93,9 @@ colgroup { display: table-column-group; }
 col { display: table-column; }
 
 /* links and forms */
+/* CSS UI 4 §3.3: the default focus indicator is UA-defined. A 2px ring is the
+   desktop-browser shape; author outline rules still win over this. */
+:focus-visible { outline: 2px solid #1a73e8; outline-offset: 0px; }
 a:any-link { color: LinkText; text-decoration-line: underline; cursor: pointer; }
 a:any-link:visited { color: VisitedText; }
 a:active { color: ActiveText; }

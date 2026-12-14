@@ -403,20 +403,21 @@ fn font_free_lowering_reports_the_typed_gap() -> TestResult {
 }
 
 #[test]
-fn a_glyph_the_face_cannot_draw_is_reported_not_dropped() -> TestResult {
-    let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?)?;
+fn a_glyph_without_an_outline_draws_nothing() -> TestResult {
+    // The provider returns `None` for a mapped glyph with no outline, as the
+    // real outline source does for a space or an inkless face entry. Painting
+    // blanks it instead of failing the text run.
+    let list = display_list(run(vec![glyph(187, 0.0, BASELINE)], Vec::new())?)?;
     let mut provider = Provider::new();
     provider.opaque = false;
-    match lower_with(&list, &mut provider) {
-        Err(message) => {
-            assert!(
-                message.contains("no glyph outline"),
-                "expected the missing-outline gap, got {message}"
-            );
-            Ok(())
-        }
-        Ok(_) => Err("an unresolvable glyph must be a typed error".to_owned()),
-    }
+    let scene = lower_with(&list, &mut provider)?;
+    let glyph_commands = scene
+        .commands
+        .iter()
+        .filter(|command| matches!(command, ae_raster::DisplayCommand::GlyphRun { .. }))
+        .count();
+    assert_eq!(glyph_commands, 0, "an outline-less glyph emits no ink");
+    Ok(())
 }
 
 #[test]
@@ -438,7 +439,7 @@ fn provider_errors_propagate_instead_of_becoming_missing_glyphs() -> TestResult 
 }
 
 #[test]
-fn non_solid_decorations_are_reported_not_approximated() -> TestResult {
+fn non_solid_decorations_lower_to_patterns_not_a_solid_rect() -> TestResult {
     let decorations = vec![decoration(
         TextDecorationLine::Underline,
         TextDecorationStyle::Dashed,
@@ -446,16 +447,27 @@ fn non_solid_decorations_are_reported_not_approximated() -> TestResult {
         DecorationMetric::Auto,
     )?];
     let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], decorations)?)?;
-    match lower_with(&list, &mut Provider::new()) {
-        Err(message) => {
-            assert!(
-                message.contains("Dashed"),
-                "expected the dashed-decoration gap, got {message}"
-            );
-            Ok(())
-        }
-        Ok(_) => Err("dashed decorations must not lower to a solid rect".to_owned()),
-    }
+    let scene = lower_with(&list, &mut Provider::new())?;
+    let dash_widths: Vec<f32> = scene
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            ae_raster::DisplayCommand::SolidRect { rect, .. } => Some(rect.x1 - rect.x0),
+            _ => None,
+        })
+        .collect();
+    // A dashed underline is several short strokes, not one bar across the run.
+    let strokes = dash_widths.iter().filter(|width| **width <= 3.0).count();
+    assert!(
+        strokes >= 3,
+        "the dashed underline lowers to {strokes} strokes: {dash_widths:?}"
+    );
+    assert!(
+        dash_widths.len() >= 3,
+        "dash strokes: {}",
+        dash_widths.len()
+    );
+    Ok(())
 }
 
 #[test]

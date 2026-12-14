@@ -14628,3 +14628,191 @@ mod dom_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod gc_native_root_tests {
+    use super::{Realm, VmError};
+
+    /// A production-shaped nursery, so an allocating callback scavenges the
+    /// young generation while a native builtin still holds values from before
+    /// the call. The narrow shared test cage tenures too early to collect
+    /// inside one callback.
+    fn realm() -> Result<Realm, VmError> {
+        Realm::with_config(ae_gc::GcConfig {
+            reserved_bytes: 256 * 1024 * 1024,
+            nursery_semi_space_bytes: 8 * 1024 * 1024,
+            tenure_age: 2,
+        })
+    }
+
+    fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
+        Ok(realm.eval(source)?.value)
+    }
+
+    /// Dead-on-the-next-iteration allocation inside a callback: enough cells
+    /// to cross the minor trigger, so the scavenge copies live objects to the
+    /// survivor space while the builtin still holds the old addresses.
+    const ALLOCATE: &str = "for (var i = 0; i < 24000; i += 1) { ({ i: i }); }";
+
+    /// `%TypedArray%.prototype.map` creates the result view, then calls the
+    /// callback once per element and writes through the destination handle.
+    /// The destination, the receiver, the callback and `thisArg` are native
+    /// locals in the builtin — a collecting callback moves the nursery under
+    /// them, so they must be native roots reread through their pins.
+    #[test]
+    fn typed_array_map_keeps_its_result_across_a_collecting_callback() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var sample = new Uint8Array(3);
+                 var out = sample.map(function (value, index) {{
+                   {ALLOCATE}
+                   return index + 1;
+                 }});
+                 out.length + ':' + out[0] + ':' + out[1] + ':' + out[2]"
+            ),
+        )?;
+        assert_eq!(value, "3:1:2:3");
+        Ok(())
+    }
+
+    /// `%TypedArray%.prototype.filter` rereads the receiver for every element
+    /// read after a callback, and allocates its result only after the last
+    /// callback. Both the receiver handle and the retained element list are
+    /// native locals across the callback.
+    #[test]
+    fn typed_array_filter_keeps_its_receiver_across_a_collecting_callback() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var sample = new Uint8Array([1, 2, 3, 4]);
+                 var out = sample.filter(function (value) {{
+                   {ALLOCATE}
+                   return value % 2 === 0;
+                 }});
+                 out.length + ':' + out[0] + ':' + out[1]"
+            ),
+        )?;
+        assert_eq!(value, "2:2:4");
+        Ok(())
+    }
+
+    /// The reduce accumulator starts as the `initial` argument and is passed
+    /// back into every callback, so it is a mutable native local rather than a
+    /// plain value.
+    #[test]
+    fn typed_array_reduce_keeps_its_accumulator_across_a_collecting_callback() -> Result<(), VmError>
+    {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var sample = new Uint8Array([1, 2, 3]);
+                 var seed = {{ total: 0 }};
+                 var out = sample.reduce(function (accumulator, value) {{
+                   {ALLOCATE}
+                   accumulator.total += value;
+                   return accumulator;
+                 }}, seed);
+                 (out === seed) + ':' + out.total"
+            ),
+        )?;
+        assert_eq!(value, "true:6");
+        Ok(())
+    }
+
+    /// `ArrayBuffer.prototype.sliceToImmutable` converts `start` and then
+    /// `end`; the second argument is the dispatcher's copy and the `start`
+    /// conversion runs page script, so `end` is a native root.
+    #[test]
+    fn slice_to_immutable_keeps_its_end_bound_across_a_collecting_start() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var buffer = new ArrayBuffer(8);
+                 var start = {{ valueOf: function () {{
+                   {ALLOCATE}
+                   return 2;
+                 }} }};
+                 var end = {{ valueOf: function () {{ return 6; }} }};
+                 var slice = buffer.sliceToImmutable(start, end);
+                 slice.byteLength + ':' + slice.immutable"
+            ),
+        )?;
+        assert_eq!(value, "4:true");
+        Ok(())
+    }
+
+    /// `ApplyStringOrNumericBinaryOperator` converts the left operand and then
+    /// the right one. A `valueOf` on the right operand scavenges the nursery
+    /// while the freshly created left string is still held by the operator.
+    #[test]
+    fn add_keeps_its_left_primitive_across_a_collecting_right_operand() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var n = 1;
+                 var left = 'a' + n;
+                 var right = {{ valueOf: function () {{
+                   {ALLOCATE}
+                   return 'b';
+                 }} }};
+                 left + right"
+            ),
+        )?;
+        assert_eq!(value, "a1b");
+        Ok(())
+    }
+
+    /// `Temporal.Duration.compare` converts `one`, then `two`, then the
+    /// options bag. Each conversion runs getters, so the dispatcher's later
+    /// arguments are stale copies unless they are native roots.
+    #[test]
+    fn duration_compare_keeps_its_arguments_across_a_collecting_field() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "var one = {{ days: {{ valueOf: function () {{
+                   {ALLOCATE}
+                   return 1;
+                 }} }} }};
+                 var two = {{ days: 2 }};
+                 var options = {{ relativeTo: {{ year: 2000, month: 1, day: 1 }} }};
+                 String(Temporal.Duration.compare(one, two, options))"
+            ),
+        )?;
+        assert_eq!(value, "-1");
+        Ok(())
+    }
+
+    /// `FinishDynamicImport` holds the import promise across module evaluation,
+    /// which runs the imported module's body (including top-level await) and
+    /// can scavenge the nursery. The job's promise is a native root.
+    #[test]
+    fn dynamic_import_keeps_its_promise_across_collecting_module_evaluation() -> Result<(), VmError>
+    {
+        let mut realm = realm()?;
+        realm.set_script_referrer("/a.js");
+        realm.set_module_loader(|id| match id {
+            "/big.js" => Ok(format!(
+                "{ALLOCATE}
+                 export const total = 42;"
+            )),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/a.js".to_owned(),
+                "const ns = await import('./big.js'); ns.total".to_owned(),
+            )],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "42");
+        Ok(())
+    }
+}

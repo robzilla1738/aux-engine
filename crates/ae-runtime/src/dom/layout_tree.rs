@@ -51,10 +51,14 @@
 //! - `wbr` returns `Unsupported`: `ae_layout` has no soft wrap opportunity, so keeping
 //!   it as an empty inline would silently drop the opportunity. `br` is a forced line
 //!   break and is projected.
-//! - CSS Content 3 §1 replacement supports a single decoded image on HTML elements.
-//!   Other non-`normal`/`none` values on an element return `Unsupported`.
-//!   `::before` and `::after` with a string `content` (including `""`) are projected
-//!   as child boxes. `open-quote` and other non-string values are not.
+//! - CSS Generated Content 3 §2 replacement supports strings, `counter()` /
+//!   `counters()`, the four quote keywords, and a single decoded image on HTML
+//!   elements. `content: ""` lays out the element's empty box; `content: "2"`
+//!   lays out a text run with the element's computed style. A non-textual form
+//!   (`attr()`, `image-set()`, or a `url()` that did not decode) projects no
+//!   generated contents and keeps the element's own children rather than
+//!   refusing the document. `::before` and `::after` with the same textual
+//!   values are projected as child boxes; other non-string values make no box.
 //! - Open and closed shadow roots project their own children. Named slots
 //!   receive their assigned nodes or use their own fallback children.
 //! - `<template>` contents live in a separate document fragment and are never traversed,
@@ -449,14 +453,15 @@ impl Builder<'_> {
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
         self.apply_counter_actions(slot, &style)?;
-        if let Some(value) = generated_content(&style) {
-            if html
-                && style.replacement_url().is_some()
-                && let Some(replaced) = self.replaced_image(slot, &style)
-            {
-                return Ok(replaced);
-            }
-            return Err(unsupported("content", &value));
+        // CSS Generated Content 3 §1: a `url()` replacement image replaces a
+        // non-replaced element's contents. The replaced-element branches below
+        // keep their own contents, which `content` does not generate.
+        if replaces_contents(&style)
+            && html
+            && style.replacement_url().is_some()
+            && let Some(replaced) = self.replaced_image(slot, &style)
+        {
+            return Ok(replaced);
         }
         if html && name == "img" {
             if let Some(replaced) = self.replaced_image(slot, &style) {
@@ -493,8 +498,32 @@ impl Builder<'_> {
             let height = canvas_bitmap_px(self.document, slot, "height", f64::from(height))?;
             return Ok(atomic_replaced(&name, slot, &style, width, height));
         }
+        if html && matches!(name.as_str(), "iframe" | "embed") {
+            // A nested browsing context that has no bitmap yet still occupies
+            // its UA-default replaced box (CSS 2.2 §10.3.2: 300x150), sized by
+            // its `width`/`height` attributes when present (WHATWG HTML
+            // §4.8.5). Refusing the page is never acceptable for a placeholder.
+            return self.unloaded_frame(slot, &name, &style);
+        }
+        if html
+            && name == "object"
+            && self.document.first_child(slot)?.is_none()
+            && self.images.get(&slot).is_none()
+        {
+            return self.unloaded_frame(slot, &name, &style);
+        }
         if html {
             reject_unsupported_element(&name)?;
+        }
+        // CSS Generated Content 3 §2: on a non-replaced element a textual
+        // `content` value replaces the element's contents with the generated
+        // text. A non-textual form (`url()` that did not decode, `attr()`,
+        // `image-set()`) keeps the element's own contents instead of refusing
+        // the document.
+        if replaces_contents(&style)
+            && let Some(text) = self.generated_text(&style)
+        {
+            return Ok(self.generated_element(slot, name, style, text));
         }
         let children = self.children(slot)?;
         self.close_counter_scopes_owned_by(slot);
@@ -523,6 +552,36 @@ impl Builder<'_> {
         table_boxes::normalize(&mut element);
         wrap_flex_grid_text(&mut element);
         Ok(element)
+    }
+
+    /// Builds a non-replaced element whose `content` replaces its contents.
+    ///
+    /// Spec: CSS Generated Content 3 §2. The generated text is the element's
+    /// only child; `content: ""` leaves it with none, which is the empty box it
+    /// lays out. Table and flex/grid fixups still run because the element's own
+    /// display applies to the replacement boxes.
+    fn generated_element(
+        &mut self,
+        slot: NodeSlot,
+        name: String,
+        style: Arc<ComputedStyle>,
+        text: String,
+    ) -> OwnedElement {
+        let mut children = Vec::new();
+        push_generated_run(slot, text, &mut children);
+        self.close_counter_scopes_owned_by(slot);
+        let mut element = OwnedElement {
+            name,
+            style,
+            node: slot,
+            first_line: self.styles.first_line(slot).cloned(),
+            marker: self.styles.other_pseudo(slot, "::marker").cloned(),
+            ran_in: false,
+            children,
+        };
+        table_boxes::normalize(&mut element);
+        wrap_flex_grid_text(&mut element);
+        element
     }
 
     /// WHATWG HTML §15.3.12. Select the first eligible legend *box*
@@ -737,6 +796,32 @@ impl Builder<'_> {
             ran_in: false,
             children,
         })
+    }
+
+    /// Projects an `iframe`, `embed`, or childless `object` with no bitmap.
+    ///
+    /// Spec: CSS 2.2 §10.3.2 (a replaced element without an intrinsic size
+    /// uses 300x150), WHATWG HTML §4.8.5/§4.8.7 (the `width`/`height` content
+    /// attributes are dimension attributes), and §15.5.1.1 (the UA draws the
+    /// frame's box). The frame's own browsing context paints once its bitmap
+    /// is available through `images`.
+    fn unloaded_frame(
+        &self,
+        slot: NodeSlot,
+        name: &str,
+        style: &Arc<ComputedStyle>,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        let width = self
+            .document
+            .attribute(slot, "width")?
+            .and_then(super::replaced::parse_dimension_attribute)
+            .unwrap_or(300.0);
+        let height = self
+            .document
+            .attribute(slot, "height")?
+            .and_then(super::replaced::parse_dimension_attribute)
+            .unwrap_or(150.0);
+        Ok(atomic_replaced(name, slot, style, width, height))
     }
 
     /// Projects an HTML `canvas` as an atomic replaced box at its bitmap size.
@@ -1214,6 +1299,15 @@ impl Builder<'_> {
                         && self.document.element_local_name(slot)? == "svg"
                     {
                         self.hidden += 1;
+                        return Ok(());
+                    }
+                    // CSS Generated Content 3 §2. The contents element has no
+                    // box of its own, so its replacement text is a boxless run
+                    // styled by the element it replaced.
+                    if replaces_contents(&style)
+                        && let Some(text) = self.generated_text(&style)
+                    {
+                        push_boxless_run(slot, &style, text, children);
                         return Ok(());
                     }
                     return self.append_children(slot, Some(&style), children);
@@ -2329,15 +2423,57 @@ fn quote_pairs(style: &ComputedStyle) -> Option<Vec<(String, String)>> {
     }
 }
 
-/// The serialized `content` value that replaces an element's contents, if any.
+/// Whether an element's `content` value replaces its contents.
 ///
-/// Spec: CSS Content 3 §1 — on an element `normal` and `none` both behave as `contents`;
-/// every other value replaces the element's contents with generated boxes.
-fn generated_content(style: &ComputedStyle) -> Option<String> {
-    match style.get("content")? {
-        PropertyValue::Keyword(keyword) if keyword == "normal" || keyword == "none" => None,
-        value => Some(value.serialize()),
+/// Spec: CSS Generated Content 3 §1–§2. On an element `normal` and `none` leave
+/// the element's own contents in place; every other value replaces them with
+/// the generated boxes.
+fn replaces_contents(style: &ComputedStyle) -> bool {
+    match style.get("content") {
+        None => false,
+        Some(PropertyValue::Keyword(keyword)) => keyword != "normal" && keyword != "none",
+        Some(_) => true,
     }
+}
+
+/// Appends generated text inside a box-generating element.
+///
+/// Spec: CSS Generated Content 3 §2. An empty string generates the element's
+/// empty box and no text run, which is what `content: ""` lays out.
+fn push_generated_run(slot: NodeSlot, text: String, children: &mut Vec<OwnedNode>) {
+    if text.is_empty() {
+        return;
+    }
+    children.push(OwnedNode::Text(OwnedText {
+        node: slot,
+        data: text,
+        inline: None,
+    }));
+}
+
+/// Appends generated text contributed by a `display: contents` element.
+///
+/// Spec: CSS Display 3 §2.5 and CSS Generated Content 3 §2. The element has no
+/// principal box, so the run is boxless and carries the element's inherited
+/// style for paint and shaping.
+fn push_boxless_run(
+    slot: NodeSlot,
+    style: &Arc<ComputedStyle>,
+    text: String,
+    children: &mut Vec<OwnedNode>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut inline = anonymous_style(style, "inline");
+    let inline_mut = Arc::make_mut(&mut inline);
+    inline_mut.box_pseudo = style.box_pseudo;
+    inline_mut.text_box = ae_style::computed::TextBoxOrigin::BoxlessContents;
+    children.push(OwnedNode::Text(OwnedText {
+        node: slot,
+        data: text,
+        inline: Some((slot, inline)),
+    }));
 }
 
 /// A typed gap: `property` is the longhand or feature, `value` the offending value.

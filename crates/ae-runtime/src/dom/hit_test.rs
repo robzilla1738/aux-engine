@@ -436,6 +436,9 @@ fn styles_with_loader(
         ScopedBuildOptions {
             suppress_visited,
             container_boxes: HashMap::new(),
+            // A CSSOM or embedder style read samples CSS animations at the
+            // timeline origin; only a host-driven paint advances the clock.
+            animation_time_ms: 0.0,
         },
     )
     .map_err(dom_host_error)?;
@@ -456,6 +459,7 @@ fn styles_with_loader(
         ScopedBuildOptions {
             suppress_visited,
             container_boxes,
+            animation_time_ms: 0.0,
         },
     )
     .map_err(dom_host_error)

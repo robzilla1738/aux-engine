@@ -51,6 +51,17 @@ pub(crate) fn partial_duration<'gc>(
     if !vm.is_object(item)? {
         return Err(vm.type_error("duration-like value must be an object"));
     }
+    // Each field read is a getter and the conversions between them run page
+    // script, so the bag is a native root that every iteration rereads
+    // (SPEC.md §9).
+    vm.with_native_roots(|vm| partial_duration_rooted(vm, item))
+}
+
+fn partial_duration_rooted<'gc>(
+    vm: &mut Interp<'gc>,
+    item: Val<'gc>,
+) -> Result<PartialDuration, Fail<'gc>> {
+    let item = vm.root_native(item);
     let mut partial = PartialDuration::empty();
     for name in [
         "days",
@@ -64,7 +75,7 @@ pub(crate) fn partial_duration<'gc>(
         "weeks",
         "years",
     ] {
-        let value = vm.get_str(item, name)?;
+        let value = vm.get_str(item.get(vm), name)?;
         if vm.is_undefined(value) {
             continue;
         }
@@ -420,34 +431,42 @@ pub(crate) fn relative_to<'gc>(
         return Ok(None);
     }
     if vm.is_object(value)? {
-        match slot_of(vm, value)? {
-            Some(TemporalSlot::ZonedDateTime(zoned)) => {
-                return Ok(Some(RelativeTo::ZonedDateTime(*zoned)));
+        // The slot lookup, the calendar read and every field getter can run
+        // page script, so the bag is a native root across the whole branch
+        // (SPEC.md §9).
+        return vm.with_native_roots(|vm| {
+            let value = vm.root_native(value);
+            match slot_of(vm, value.get(vm))? {
+                Some(TemporalSlot::ZonedDateTime(zoned)) => {
+                    return Ok(Some(RelativeTo::ZonedDateTime(*zoned)));
+                }
+                Some(TemporalSlot::PlainDate(date)) => {
+                    return Ok(Some(RelativeTo::PlainDate(date)));
+                }
+                Some(TemporalSlot::PlainDateTime(date_time)) => {
+                    return Ok(Some(RelativeTo::PlainDate(date_time.to_plain_date())));
+                }
+                _ => {}
             }
-            Some(TemporalSlot::PlainDate(date)) => return Ok(Some(RelativeTo::PlainDate(date))),
-            Some(TemporalSlot::PlainDateTime(date_time)) => {
-                return Ok(Some(RelativeTo::PlainDate(date_time.to_plain_date())));
+            let calendar = calendar_of_bag(vm, value.get(vm))?;
+            let bag = read_bag(vm, value.get(vm), &calendar, Want::RELATIVE, true, false)?;
+            if bag.time_zone.is_none() {
+                let partial = PartialDate {
+                    calendar_fields: bag.calendar,
+                    calendar,
+                };
+                let date = PlainDate::from_partial(partial, Some(Overflow::Constrain));
+                return ok(vm, date).map(|date| Some(RelativeTo::PlainDate(date)));
             }
-            _ => {}
-        }
-        let calendar = calendar_of_bag(vm, value)?;
-        let bag = read_bag(vm, value, &calendar, Want::RELATIVE, true, false)?;
-        if bag.time_zone.is_none() {
-            let partial = PartialDate {
-                calendar_fields: bag.calendar,
-                calendar,
-            };
-            let date = PlainDate::from_partial(partial, Some(Overflow::Constrain));
-            return ok(vm, date).map(|date| Some(RelativeTo::PlainDate(date)));
-        }
-        let zoned = ZonedDateTime::from_partial_with_provider(
-            partial_zoned(&bag, calendar),
-            Some(Overflow::Constrain),
-            Some(Disambiguation::Compatible),
-            Some(OffsetDisambiguation::Reject),
-            &*COMPILED_TZ_PROVIDER,
-        );
-        return ok(vm, zoned).map(|zoned| Some(RelativeTo::ZonedDateTime(zoned)));
+            let zoned = ZonedDateTime::from_partial_with_provider(
+                partial_zoned(&bag, calendar),
+                Some(Overflow::Constrain),
+                Some(Disambiguation::Compatible),
+                Some(OffsetDisambiguation::Reject),
+                &*COMPILED_TZ_PROVIDER,
+            );
+            ok(vm, zoned).map(|zoned| Some(RelativeTo::ZonedDateTime(zoned)))
+        });
     }
     let text = require_string(vm, value, "relativeTo")?;
     check_calendar_annotation(vm, &text)?;

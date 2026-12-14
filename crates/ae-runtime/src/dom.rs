@@ -47,7 +47,7 @@
 //! into intrinsic sizes, and `<img>` resolves its used content-box size from the
 //! resource state, the dimension attributes, and the cascaded sizes.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
@@ -148,6 +148,92 @@ pub(crate) struct SharedDocuments {
 
 pub(crate) type SharedDocumentsRef = Rc<RefCell<SharedDocuments>>;
 
+/// Shared "this document's computed style may be stale" signal.
+///
+/// # Model
+///
+/// Spec: WHATWG HTML, "update the rendering" (the style/recalc step) and
+/// CSSOM §5.2 (the style-recalculation boundary). The document has no retained
+/// computed-style table in this tier: every style consumer (CSSOM reads,
+/// `getBoundingClientRect`/`elementFromPoint`, layout for paint) rebuilds the
+/// cascade from the live tree. The flag is therefore an *eager-restyle hint*,
+/// not a cache validity bit:
+///
+/// - [`crate::WindowProxy::pump_animation_frames`] consumes it to run one
+///   cascade at a rendering opportunity, which is what detects/starts CSS
+///   transitions and lets the host dispatch `transitionend` at the right frame.
+/// - [`crate::WindowProxy::flush_styles`] is the explicit boundary for an
+///   embedder that presents a frame without going through the update step.
+/// - A successful build clears it; every host mutation that can change selector
+///   matching or a declaration sets it.
+///
+/// Because no consumer reads a stale style table, a missed invalidation can only
+/// defer the *eager* pass (and with it transition discovery), never return a
+/// stale computed value. That is why the flag is deliberately conservative
+/// rather than a precise invalidation set: the style engine's
+/// [`ae_style::invalidation`] analysis answers "which elements may need
+/// restyling", and this tier has no incremental cascade to feed that answer
+/// into.
+///
+/// # Limits
+///
+/// - Granularity is the whole document. A mutation costs a full cascade (the
+///   next style consumer rebuilds anyway); there is no subtree restyle.
+/// - Character-data changes are layout-only unless the element's `:empty` state
+///   can flip, because that is the only selector that reads text. A host that
+///   adds a selector on text (none exists in CSS) would have to widen this.
+/// - Changes the DOM cannot see — a viewport or container size change, a media
+///   feature change, a stylesheet that finished loading outside the document —
+///   need [`crate::WindowProxy::mark_style_dirty`] from the embedder.
+/// - CSS animations are not sampled by the rendering update. Their sampled value
+///   is a pure function of [`ae_dom::Document::transition_time_ms`], which the
+///   update still advances every frame, and every consumer that needs the value
+///   rebuilds it from that clock. Only transitions carry cross-frame state
+///   (active phase, `transitionend`), so only transitions force the eager pass.
+/// - Transitions are display and opacity in this tier; other properties switch
+///   without an interpolation.
+#[derive(Debug, Clone, Default)]
+pub struct StyleInvalidation {
+    /// Set by a host mutation or embedder signal, cleared by a successful build.
+    dirty: Rc<Cell<bool>>,
+    /// Full style passes this host's rendering-update seam has performed.
+    builds: Rc<Cell<u64>>,
+}
+
+impl StyleInvalidation {
+    /// Marks the document's computed style stale.
+    pub fn mark_dirty(&self) {
+        self.dirty.set(true);
+    }
+
+    /// Whether a mutation or embedder signal arrived since the last build.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.get()
+    }
+
+    /// Records a successful full style build and clears the stale flag.
+    pub fn note_build(&self) {
+        self.builds.set(self.builds.get().saturating_add(1));
+        self.dirty.set(false);
+    }
+
+    /// Clears the stale flag after a full build performed outside this seam.
+    ///
+    /// CSSOM and geometry reads rebuild the whole cascade through the document
+    /// view; the eager rendering-update pass has nothing left to do, so it can
+    /// skip the frame (CSSOM §5.2 style-recalculation boundary).
+    pub fn clear_dirty(&self) {
+        self.dirty.set(false);
+    }
+
+    /// Number of full style passes performed through this seam.
+    #[must_use]
+    pub fn builds(&self) -> u64 {
+        self.builds.get()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeDomHost {
     pub(crate) view: Rc<dyn DocumentView>,
@@ -167,6 +253,8 @@ pub struct RuntimeDomHost {
     /// the opaque observer handle; the identifier itself is not representation-
     /// stable across documents, so the host owns the mapping.
     observers: Vec<ObserverId>,
+    /// Shared eager-restyle hint with the window that owns this host.
+    style: StyleInvalidation,
 }
 
 /// The embedder-visible half of one installed document.
@@ -209,6 +297,9 @@ impl RuntimeDomHost {
                 focused: None,
                 selection_backwards: false,
                 observers: Vec::new(),
+                // No style pass has run for this tree yet: the first rendering
+                // opportunity must build so transitions can be discovered.
+                style: StyleInvalidation::default(),
             },
             document,
         ))
@@ -243,6 +334,7 @@ impl RuntimeDomHost {
                 focused: None,
                 selection_backwards: false,
                 observers: Vec::new(),
+                style: StyleInvalidation::default(),
             },
             document,
         ))
@@ -250,6 +342,82 @@ impl RuntimeDomHost {
 
     pub(crate) fn shared_documents(&self) -> SharedDocumentsRef {
         Rc::clone(&self.shared)
+    }
+
+    /// The shared eager-restyle hint, cloned for the owning window.
+    pub(crate) fn style_invalidation(&self) -> StyleInvalidation {
+        self.style.clone()
+    }
+}
+
+/// `Node.ELEMENT_NODE` (WHATWG DOM §4.4).
+const ELEMENT_NODE: u16 = 1;
+/// `Node.TEXT_NODE` (WHATWG DOM §4.4).
+const TEXT_NODE: u16 = 3;
+/// `Node.CDATA_SECTION_NODE` (WHATWG DOM §4.4).
+const CDATA_NODE: u16 = 4;
+/// `Node.DOCUMENT_FRAGMENT_NODE` (WHATWG DOM §4.4).
+const DOCUMENT_FRAGMENT_NODE: u16 = 11;
+
+/// Whether replacing `node`'s children (or data) with `text` can change any
+/// element's *computed style*, as opposed to only layout.
+///
+/// Spec: Selectors Level 4 §13.1 — `:empty` is the only selector that depends
+/// on character data, and it ignores zero-length text nodes and comments.
+/// Element children are matched by structural selectors (`:nth-child`,
+/// `:first-child`, sibling combinators, `:has()`), so removing them is a style
+/// change. Replacing one non-empty text run with another keeps `:empty` false
+/// and cannot affect selector matching, so it only dirties layout.
+///
+/// This classification is a pure optimization for the eager rendering-update
+/// pass: every style consumer rebuilds the cascade from the live tree, so a
+/// conservative `false` here can only defer an eager pass, never expose a stale
+/// computed value. A `true` result costs one cascade.
+fn text_replacement_invalidates_style(
+    document: &Document,
+    node: NodeSlot,
+    text: &str,
+) -> Result<bool, DomError> {
+    match document.node_type(node)? {
+        ELEMENT_NODE => {
+            let mut had_text = false;
+            let mut child = document.first_child(node)?;
+            while let Some(slot) = child {
+                match document.node_type(slot)? {
+                    ELEMENT_NODE => return Ok(true),
+                    TEXT_NODE | CDATA_NODE => {
+                        had_text |= !document.character_data(slot)?.is_empty();
+                    }
+                    _ => {}
+                }
+                child = document.next_sibling(slot)?;
+            }
+            Ok(had_text == text.is_empty())
+        }
+        TEXT_NODE | CDATA_NODE => {
+            let had_text = !document.character_data(node)?.is_empty();
+            Ok(had_text == text.is_empty())
+        }
+        // A comment or doctype is not matched by selectors and does not affect
+        // `:empty` (Selectors Level 4 §13.1).
+        _ => Ok(false),
+    }
+}
+
+/// Whether inserting `child` into a tree can change computed style.
+///
+/// Spec: Selectors Level 4 §13.1. An element participates in structural
+/// matching; a non-empty text or CDATA node can flip an ancestor's `:empty`,
+/// while a comment, doctype, or zero-length text node cannot. A document
+/// fragment inserts all of its children, so it is always conservative.
+fn node_insertion_invalidates_style(
+    document: &Document,
+    child: NodeSlot,
+) -> Result<bool, DomError> {
+    match document.node_type(child)? {
+        ELEMENT_NODE | DOCUMENT_FRAGMENT_NODE => Ok(true),
+        TEXT_NODE | CDATA_NODE => Ok(!document.character_data(child)?.is_empty()),
+        _ => Ok(false),
     }
 }
 
@@ -1039,9 +1207,17 @@ impl DomHost for RuntimeDomHost {
         // Collected before the insertion: a fragment detaches its children as
         // it moves them, so the subtree is only readable now.
         let scripts = self.read_at(index, |document| script_candidates(document, child_slot))?;
+        let style_changed = self
+            .read_at(index, |document| {
+                node_insertion_invalidates_style(document, child_slot)
+            })
+            .unwrap_or(true);
         self.with_at(index, |document| {
             document.append_child(parent_slot, child_slot).map(|_| ())
         })?;
+        if style_changed {
+            self.style.mark_dirty();
+        }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
         Ok(())
@@ -1069,10 +1245,18 @@ impl DomHost for RuntimeDomHost {
             None => None,
         };
         let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
+        let style_changed = self
+            .read_at(index, |document| {
+                node_insertion_invalidates_style(document, node_slot)
+            })
+            .unwrap_or(true);
         let inserted = self.with_at(index, |document| match child_slot {
             Some(child) => document.insert_before(parent_slot, node_slot, child),
             None => document.append_child(parent_slot, node_slot),
         })?;
+        if style_changed {
+            self.style.mark_dirty();
+        }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
         Ok(pack_in(index, inserted))
@@ -1086,9 +1270,20 @@ impl DomHost for RuntimeDomHost {
             return Err(cross_document());
         }
         let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
+        // A replacement removes the old child and inserts the new one, so either
+        // side can change structural matching (`:nth-child`, `:empty`, `:has`).
+        let style_changed = self
+            .read_at(index, |document| {
+                Ok(node_insertion_invalidates_style(document, node_slot)?
+                    || node_insertion_invalidates_style(document, child_slot)?)
+            })
+            .unwrap_or(true);
         let replaced = self.with_at(index, |document| {
             document.replace_child(parent_slot, node_slot, child_slot)
         })?;
+        if style_changed {
+            self.style.mark_dirty();
+        }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
         Ok(pack_in(index, replaced))
@@ -1262,7 +1457,9 @@ impl DomHost for RuntimeDomHost {
 
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.set_attribute(slot, name, value))
+        self.with_at(index, |document| document.set_attribute(slot, name, value))?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn set_attribute_ns(
@@ -1275,7 +1472,9 @@ impl DomHost for RuntimeDomHost {
         let (index, slot) = unpack(handle);
         self.with_at(index, |document| {
             document.set_attribute_ns(slot, namespace, qualified_name, value)
-        })
+        })?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn create_attribute_ns(
@@ -1411,12 +1610,16 @@ impl DomHost for RuntimeDomHost {
         let (index, slot) = unpack(handle);
         self.with_at(index, |document| {
             document.remove_attribute_ns(slot, namespace, local_name)
-        })
+        })?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.remove_attribute(slot, name))
+        self.with_at(index, |document| document.remove_attribute(slot, name))?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError> {
@@ -1480,6 +1683,9 @@ impl DomHost for RuntimeDomHost {
     fn set_inner_html(&mut self, handle: u64, html: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
         self.with_at(index, |document| document.set_inner_html(slot, html))?;
+        // The fragment parser can insert elements and non-empty text, so this
+        // always participates in structural matching.
+        self.style.mark_dirty();
         self.clear_sheet_override(index, slot);
         Ok(())
     }
@@ -1497,7 +1703,19 @@ impl DomHost for RuntimeDomHost {
     fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
         let parent = self.read_at(index, |document| document.parent(slot))?;
+        // Classify before the mutation: replacing one non-empty text run with
+        // another only dirties layout (Selectors 4 §13.1 `:empty`), so an
+        // animation loop that rewrites one label does not restyle the document
+        // on every frame.
+        let style_changed = self
+            .read_at(index, |document| {
+                text_replacement_invalidates_style(document, slot, text)
+            })
+            .unwrap_or(true);
         self.with_at(index, |document| document.set_text_content(slot, text))?;
+        if style_changed {
+            self.style.mark_dirty();
+        }
         self.clear_sheet_override(index, slot);
         if let Some(parent_slot) = parent {
             self.clear_sheet_override(index, parent_slot);
@@ -1522,9 +1740,17 @@ impl DomHost for RuntimeDomHost {
         if child_document != index {
             return Err(cross_document());
         }
+        let style_changed = self
+            .read_at(index, |document| {
+                node_insertion_invalidates_style(document, child_slot)
+            })
+            .unwrap_or(true);
         self.with_at(index, |document| {
             document.remove_child(parent_slot, child_slot).map(|_| ())
         })?;
+        if style_changed {
+            self.style.mark_dirty();
+        }
         self.clear_sheet_override(index, parent_slot);
         self.clear_sheet_override(index, child_slot);
         Ok(())
@@ -1541,7 +1767,9 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn update_font_layout(&mut self) -> Result<(), DomHostError> {
-        self.read_host_at(0, |document| self.view.layout(document).map(|_| ()))
+        self.read_host_at(0, |document| self.view.layout(document).map(|_| ()))?;
+        self.style.clear_dirty();
+        Ok(())
     }
 
     fn handle_of_document(&mut self) -> u64 {
@@ -1599,6 +1827,9 @@ impl DomHost for RuntimeDomHost {
             document.set_focused_element(slot);
             Ok(())
         })?;
+        // `:focus`, `:focus-visible`, and `:focus-within` are host state
+        // (Selectors 4 §9.3), so a focus move is a style change.
+        self.style.mark_dirty();
         Ok(())
     }
 
@@ -1683,7 +1914,10 @@ impl DomHost for RuntimeDomHost {
         let index = unpack(handle).0;
         self.with_at(index, |document| {
             document.set_control_value(slot_of(handle), value)
-        })
+        })?;
+        // `:placeholder-shown` and the widget presentation read control state.
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn control_checked(&mut self, handle: u64) -> Result<bool, DomHostError> {
@@ -1706,7 +1940,9 @@ impl DomHost for RuntimeDomHost {
                 Ok(()) | Err(DomError::TypeMismatch) => Ok(()),
                 Err(error) => Err(error),
             }
-        })
+        })?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn control_disabled(&mut self, handle: u64) -> Result<bool, DomHostError> {
@@ -1737,7 +1973,11 @@ impl DomHost for RuntimeDomHost {
                 document.set_disabled(node, disabled)?;
             }
             Ok(())
-        })
+        })?;
+        // The `disabled` attribute (and the stored disabled flag) drive
+        // `:disabled`/`:enabled` and the UA widget presentation.
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn submit_form(
@@ -1759,7 +1999,10 @@ impl DomHost for RuntimeDomHost {
 
     fn reset_form(&mut self, form: u64) -> Result<(), DomHostError> {
         let index = unpack(form).0;
-        self.with_at(index, |document| document.reset_form(slot_of(form)))
+        self.with_at(index, |document| document.reset_form(slot_of(form)))?;
+        // Reset restores control values and checkedness.
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn check_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
@@ -1909,20 +2152,27 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn range_delete_contents(&mut self, range: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_delete_contents(range_id(range)))
+        self.with(|tree| tree.range_delete_contents(range_id(range)))?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn range_extract_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
-        self.with(|tree| tree.range_extract_contents(range_id(range)))
-            .map(pack)
+        let extracted = self.with(|tree| tree.range_extract_contents(range_id(range)))?;
+        self.style.mark_dirty();
+        Ok(pack(extracted))
     }
 
     fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_insert_node(range_id(range), slot_of(node)))
+        self.with(|tree| tree.range_insert_node(range_id(range), slot_of(node)))?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_surround_contents(range_id(range), slot_of(new_parent)))
+        self.with(|tree| tree.range_surround_contents(range_id(range), slot_of(new_parent)))?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError> {
@@ -1989,6 +2239,8 @@ impl DomHost for RuntimeDomHost {
         let root = self.with_at(index, |document| {
             document.attach_shadow(slot_of(host), options)
         })?;
+        // A new tree scope changes inheritance and `:host`/`::slotted` matching.
+        self.style.mark_dirty();
         Ok(pack_in(index, root))
     }
 
@@ -2038,7 +2290,9 @@ impl DomHost for RuntimeDomHost {
         let (index, node) = unpack(owner);
         self.with_at(index, |document| {
             document.set_style_sheet_disabled(node, disabled)
-        })
+        })?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn shadow_inner_html(&mut self, root: u64) -> Result<String, DomHostError> {
@@ -2071,7 +2325,9 @@ impl DomHost for RuntimeDomHost {
                 document.append_child(root, child)?;
             }
             Ok(())
-        })
+        })?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn selection_anchor(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
@@ -2197,7 +2453,9 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn delete_selection_contents(&mut self) -> Result<(), DomHostError> {
-        self.with(Document::delete_selection_contents)
+        self.with(Document::delete_selection_contents)?;
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn selection_string(&mut self) -> Result<String, DomHostError> {
@@ -2397,6 +2655,7 @@ impl DomHost for RuntimeDomHost {
                 x,
                 y,
             )?;
+            self.style.clear_dirty();
             Ok(slot.map(|slot| pack_in(index, slot)))
         })
     }
@@ -2421,6 +2680,7 @@ impl DomHost for RuntimeDomHost {
                 x,
                 y,
             )?;
+            self.style.clear_dirty();
             Ok(slots.into_iter().map(|slot| pack_in(index, slot)).collect())
         })
     }
@@ -2440,6 +2700,7 @@ impl DomHost for RuntimeDomHost {
                 return Ok(String::new());
             }
             let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            self.style.clear_dirty();
             Ok(styles
                 .style(slot)
                 .map_or_else(String::new, |style| style.list_image_css_text()))
@@ -2452,7 +2713,11 @@ impl DomHost for RuntimeDomHost {
         value: Option<String>,
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(element);
-        self.with_at(index, |doc| doc.set_animated_list_image(slot, value))
+        self.with_at(index, |doc| doc.set_animated_list_image(slot, value))?;
+        // The marker animation writes a sampled `list-style-image`, which is a
+        // cascade input (`Element::animated_list_image`).
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn set_animated_display(
@@ -2461,7 +2726,11 @@ impl DomHost for RuntimeDomHost {
         value: Option<String>,
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(element);
-        self.with_at(index, |doc| doc.set_animated_display(slot, value))
+        self.with_at(index, |doc| doc.set_animated_display(slot, value))?;
+        // A Web Animations `display` sample is a cascade input
+        // (`Element::animated_display`).
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn computed_display(&mut self, element: u64) -> Result<String, DomHostError> {
@@ -2471,7 +2740,9 @@ impl DomHost for RuntimeDomHost {
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            hit_test::display(self.view.as_ref(), doc, &overrides, &adopted, slot)
+            let display = hit_test::display(self.view.as_ref(), doc, &overrides, &adopted, slot)?;
+            self.style.clear_dirty();
+            Ok(display)
         })
     }
 
@@ -2482,7 +2753,9 @@ impl DomHost for RuntimeDomHost {
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            hit_test::offsets(self.view.as_ref(), doc, &overrides, &adopted, slot)
+            let offsets = hit_test::offsets(self.view.as_ref(), doc, &overrides, &adopted, slot)?;
+            self.style.clear_dirty();
+            Ok(offsets)
         })
     }
 
@@ -2493,12 +2766,9 @@ impl DomHost for RuntimeDomHost {
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            Ok(
-                hit_test::boxes(self.view.as_ref(), doc, &overrides, &adopted, slot)?
-                    .into_iter()
-                    .map(hit_test::client_rect)
-                    .collect(),
-            )
+            let boxes = hit_test::boxes(self.view.as_ref(), doc, &overrides, &adopted, slot)?;
+            self.style.clear_dirty();
+            Ok(boxes.into_iter().map(hit_test::client_rect).collect())
         })
     }
 
@@ -2509,13 +2779,9 @@ impl DomHost for RuntimeDomHost {
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |document| {
-            Ok(hit_test::union_border_boxes(&hit_test::boxes(
-                self.view.as_ref(),
-                document,
-                &overrides,
-                &adopted,
-                slot,
-            )?))
+            let boxes = hit_test::boxes(self.view.as_ref(), document, &overrides, &adopted, slot)?;
+            self.style.clear_dirty();
+            Ok(hit_test::union_border_boxes(&boxes))
         })
     }
 
@@ -2535,6 +2801,7 @@ impl DomHost for RuntimeDomHost {
                 return Ok(String::new());
             }
             let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
+            self.style.clear_dirty();
             let Some(style) = styles.cssom_style(slot, pseudo) else {
                 return Ok(String::new());
             };
@@ -2563,6 +2830,7 @@ impl DomHost for RuntimeDomHost {
                 return Ok(Vec::new());
             }
             let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
+            self.style.clear_dirty();
             let Some(style) = styles.cssom_style(slot, pseudo) else {
                 return Ok(Vec::new());
             };
@@ -2585,6 +2853,7 @@ impl DomHost for RuntimeDomHost {
                 return Ok(None);
             }
             let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
+            self.style.clear_dirty();
             let Some(style) = styles.cssom_style(slot, None) else {
                 return Ok(None);
             };
@@ -2607,7 +2876,11 @@ impl DomHost for RuntimeDomHost {
                 unpacked.push(node_slot);
             }
         }
-        self.with_at(index, |doc| doc.assign_slot(slot, &unpacked))
+        self.with_at(index, |doc| doc.assign_slot(slot, &unpacked))?;
+        // Slot assignment changes the flattened tree that `::slotted` and
+        // shadow-scoped selectors match.
+        self.style.mark_dirty();
+        Ok(())
     }
 
     fn slot_assigned_nodes(
@@ -2641,6 +2914,7 @@ impl DomHost for RuntimeDomHost {
                 return Ok(Vec::new());
             }
             let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
+            self.style.clear_dirty();
             Ok(styles
                 .style(slot)
                 .map(|s| s.active_animations.clone())
@@ -2659,6 +2933,7 @@ impl DomHost for RuntimeDomHost {
                 return Ok(0);
             }
             let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            self.style.clear_dirty();
             let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
             let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
                 .map_err(|e| DomHostError::Host(e.to_string()))?;
@@ -2685,6 +2960,7 @@ impl DomHost for RuntimeDomHost {
                 ));
             }
             let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
+            self.style.clear_dirty();
             let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
             let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
                 .map_err(|e| DomHostError::Host(e.to_string()))?;
@@ -2712,12 +2988,18 @@ impl DomHost for RuntimeDomHost {
                 y,
             )
         })?;
-        self.with_at(0, |doc| {
+        let moved = self.with_at(0, |doc| {
             let previous = doc.hovered_element().map(|slot| pack_in(0, slot));
             let current = hit.map(|slot| pack_in(0, slot));
             doc.set_hovered_element(hit);
             Ok((previous, current))
-        })
+        })?;
+        // `:hover` is document state read by the cascade (Selectors 4 §9.2). A
+        // pointer move inside the same element does not change it.
+        if moved.0 != moved.1 {
+            self.style.mark_dirty();
+        }
+        Ok(moved)
     }
 
     fn css_supports_condition(&mut self, condition: &str) -> bool {
@@ -2768,6 +3050,8 @@ impl DomHost for RuntimeDomHost {
         shared
             .cssom_sheet_overrides
             .insert((index, slot), css_text.to_owned());
+        // A CSSOM rule edit changes the cascade inputs.
+        self.style.mark_dirty();
         Ok(())
     }
 
@@ -2799,6 +3083,9 @@ impl DomHost for RuntimeDomHost {
         } else {
             shared.adopted_sheets.insert((index, scope), parsed);
         }
+        drop(shared);
+        // `adoptedStyleSheets` participates in the cascade for that tree scope.
+        self.style.mark_dirty();
         Ok(())
     }
 }

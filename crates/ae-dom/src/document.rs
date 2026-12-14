@@ -275,6 +275,9 @@ pub struct Document {
     pub(crate) details_host: crate::details::DetailsHost,
     pub(crate) html_hooks: crate::html_steps::HtmlHooks,
     pub(crate) focused_element: Option<NodeSlot>,
+    /// Whether the current focus was established by a keyboard-style
+    /// interaction, so `:focus-visible` may match (Selectors 4 §8.2).
+    pub(crate) focus_visible: bool,
     pub(crate) user_activation: bool,
     pub(crate) page_clipboard: String,
     pub(crate) drag: Option<crate::editing::DragState>,
@@ -454,6 +457,7 @@ impl Document {
             details_host: crate::details::DetailsHost::default(),
             html_hooks: crate::html_steps::HtmlHooks::default(),
             focused_element: None,
+            focus_visible: false,
             user_activation: false,
             page_clipboard: String::new(),
             drag: None,

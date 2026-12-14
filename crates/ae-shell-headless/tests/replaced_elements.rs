@@ -39,8 +39,15 @@ fn single_image_replaces_the_box_before_table_fixup() -> TestResult {
     ] {
         assert_eq!(pixels(body)?.as_slice(), original.rgba(), "{body}");
     }
-    assert!(pixels("<img src='block.png' style='content:url(missing.png)'>").is_err());
-    assert!(pixels("<div style='content:url(network-page.png) \"extra\"'></div>").is_err());
+    // CSS Generated Content 3 §2: a replacement that cannot decode, and a
+    // `content` list mixing an image with another component, do not refuse the
+    // document. The element keeps the presentation its own box gives it.
+    pixels("<img src='block.png' style='content:url(missing.png)'>")?;
+    let mixed = pixels("<div style='content:url(network-page.png) \"extra\"'></div>")?;
+    assert!(
+        mixed.as_chunks::<4>().0.iter().all(|&p| p == [255; 4]),
+        "an unsupported content list generates no boxes"
+    );
     Ok(())
 }
 

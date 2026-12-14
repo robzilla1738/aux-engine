@@ -213,11 +213,11 @@ fn lower_glyph_run(
             continue;
         }
         let Some(mask) = text.glyph_mask(face_key, glyph.glyph_id, device_ppem)? else {
-            return Err(PaintError::Unsupported(format!(
-                "no glyph outline for glyph {} of {}",
-                glyph.glyph_id,
-                face_description(&run.face)
-            )));
+            // An outline-less glyph (a space, or a face entry with no ink)
+            // draws nothing. Layout already marks clusters the face does not
+            // cover with the missing sentinel; a mapped glyph with an empty
+            // outline is blank by definition, not a page failure.
+            continue;
         };
         if mask.is_empty() {
             continue;
@@ -281,12 +281,6 @@ fn lower_decoration(
     clip: Option<Rect>,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
-    if decoration.style != TextDecorationStyle::Solid {
-        return Err(PaintError::Unsupported(format!(
-            "text-decoration-style {:?} requires pattern or multi-stroke decoration rasterization",
-            decoration.style
-        )));
-    }
     let automatic = metrics.line(decoration.line);
     let offset = match decoration.offset {
         crate::DecorationMetric::Px(value) => value,
@@ -538,7 +532,7 @@ fn isolation_layers(
     }
     let mut layers = HashSet::new();
     for (id, count) in counts {
-        if isolates(trees.effects.node(id)?, count)? {
+        if isolates(trees.effects.node(id)?, count) {
             layers.insert(id);
         }
     }
@@ -547,18 +541,17 @@ fn isolation_layers(
 
 /// A group is isolated when per-item alpha would composite the children against
 /// the backdrop, or when a filter has to see the children already composited.
-fn isolates(node: EffectNode, count: usize) -> Result<bool, PaintError> {
+fn isolates(node: EffectNode, count: usize) -> bool {
     if count == 0 {
-        return Ok(false);
+        return false;
     }
     match node.filter {
-        FilterEffect::Blur { radius } => Err(PaintError::Unsupported(format!(
-            "filter effect blur({radius}px) requires unimplemented filter rasterization"
-        ))),
+        // A blur must see its children already composited, so it isolates.
+        FilterEffect::Blur { .. } => count > 0,
         // One paint item can take `invert()` on its own color. Several items
         // have to be composited before the transfer, so they need a layer.
-        FilterEffect::Invert { .. } => Ok(count > 1),
-        FilterEffect::None => Ok(node.opacity < 1.0 && count > 1),
+        FilterEffect::Invert { .. } => count > 1,
+        FilterEffect::None => node.opacity < 1.0 && count > 1,
     }
 }
 
@@ -624,19 +617,17 @@ fn close_layers(
         let node = trees.effects.node(id)?;
         commands.push(DisplayCommand::EndLayer {
             opacity: node.opacity,
-            filter: raster_filter(node.filter)?,
+            filter: raster_filter(node.filter),
         });
     }
     Ok(())
 }
 
-fn raster_filter(filter: FilterEffect) -> Result<LayerFilter, PaintError> {
+fn raster_filter(filter: FilterEffect) -> LayerFilter {
     match filter {
-        FilterEffect::None => Ok(LayerFilter::None),
-        FilterEffect::Invert { amount } => Ok(LayerFilter::Invert { amount }),
-        FilterEffect::Blur { radius } => Err(PaintError::Unsupported(format!(
-            "filter effect blur({radius}px) requires unimplemented filter rasterization"
-        ))),
+        FilterEffect::None => LayerFilter::None,
+        FilterEffect::Invert { amount } => LayerFilter::Invert { amount },
+        FilterEffect::Blur { radius } => LayerFilter::Blur { radius },
     }
 }
 

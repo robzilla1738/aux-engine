@@ -10308,16 +10308,24 @@ impl<'gc> Interp<'gc> {
             BIN_LT => Ok(Val::bool(self.compare(left, right)?.unwrap_or(false))),
             // `>` and `<=` compare the swapped pair, but ToPrimitive still
             // runs left to right (ECMA-262 §7.2.13, LeftFirst = false).
-            BIN_GT => {
-                let left = self.to_primitive(left, Hint::Number)?;
-                let right = self.to_primitive(right, Hint::Number)?;
-                Ok(Val::bool(self.compare(right, left)?.unwrap_or(false)))
-            }
-            BIN_LTE => {
-                let left = self.to_primitive(left, Hint::Number)?;
-                let right = self.to_primitive(right, Hint::Number)?;
-                Ok(Val::bool(!self.compare(right, left)?.unwrap_or(true)))
-            }
+            BIN_GT => self.with_native_roots(|vm| {
+                let left = vm.to_primitive(left, Hint::Number)?;
+                let left = vm.root_native(left);
+                let right = vm.to_primitive(right, Hint::Number)?;
+                let right = vm.root_native(right);
+                Ok(Val::bool(
+                    vm.compare(right.get(vm), left.get(vm))?.unwrap_or(false),
+                ))
+            }),
+            BIN_LTE => self.with_native_roots(|vm| {
+                let left = vm.to_primitive(left, Hint::Number)?;
+                let left = vm.root_native(left);
+                let right = vm.to_primitive(right, Hint::Number)?;
+                let right = vm.root_native(right);
+                Ok(Val::bool(
+                    !vm.compare(right.get(vm), left.get(vm))?.unwrap_or(true),
+                ))
+            }),
             BIN_GTE => Ok(Val::bool(!self.compare(left, right)?.unwrap_or(true))),
             BIN_IN => {
                 if !self.is_object(right)? {
@@ -13665,71 +13673,97 @@ impl<'gc> Interp<'gc> {
         // Spec: ECMA-262 §13.15.3. A String on either side concatenates
         // (a `BigInt` stringifies); otherwise both sides are `ToNumeric` and
         // a `BigInt`/Number mix is a `TypeError`.
-        let left = self.to_primitive(left, Hint::Default)?;
-        let right = self.to_primitive(right, Hint::Default)?;
-        if self.primitive_string(left)?.is_some() || self.primitive_string(right)?.is_some() {
-            // String concatenation is defined over UTF-16 code units; going
-            // through the lossy display text would replace lone surrogates.
-            let mut units = self.string_units(left)?;
-            units.extend(self.string_units(right)?);
-            return self.new_string_units(&units);
-        }
-        if let (Some(a), Some(b)) = (self.as_bigint(left), self.as_bigint(right)) {
-            return Ok(self.new_bigint(a.add(&b)));
-        }
-        if self.bigint_id(left).is_some() || self.bigint_id(right).is_some() {
-            return Err(
-                self.type_error("Cannot mix BigInt and other types, use explicit conversions")
-            );
-        }
-        Ok(Val::number(self.to_number(left)? + self.to_number(right)?))
+        //
+        // `ToPrimitive` runs page script, so the first converted operand is a
+        // native root across the second conversion and both are reread
+        // through the pin afterwards (SPEC.md §9). Without it a `valueOf`
+        // that scavenges the nursery leaves the concatenation holding a
+        // moved string cell.
+        self.with_native_roots(|vm| {
+            let left = vm.root_native(left);
+            let right = vm.root_native(right);
+            let left = vm.to_primitive(left.get(vm), Hint::Default)?;
+            let left = vm.root_native(left);
+            let right = vm.to_primitive(right.get(vm), Hint::Default)?;
+            let right = vm.root_native(right);
+            if vm.primitive_string(left.get(vm))?.is_some()
+                || vm.primitive_string(right.get(vm))?.is_some()
+            {
+                // String concatenation is defined over UTF-16 code units; going
+                // through the lossy display text would replace lone surrogates.
+                let mut units = vm.string_units(left.get(vm))?;
+                units.extend(vm.string_units(right.get(vm))?);
+                return vm.new_string_units(&units);
+            }
+            let left_value = left.get(vm);
+            let right_value = right.get(vm);
+            if let (Some(a), Some(b)) = (vm.as_bigint(left_value), vm.as_bigint(right_value)) {
+                return Ok(vm.new_bigint(a.add(&b)));
+            }
+            if vm.bigint_id(left_value).is_some() || vm.bigint_id(right_value).is_some() {
+                return Err(
+                    vm.type_error("Cannot mix BigInt and other types, use explicit conversions")
+                );
+            }
+            Ok(Val::number(
+                vm.to_number(left_value)? + vm.to_number(right_value)?,
+            ))
+        })
     }
 
     fn compare(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Option<bool>, Fail<'gc>> {
         // Spec: ECMA-262 §7.2.13 (`Abstract Relational Comparison`). `None`
         // is the spec's *undefined* (NaN, or an unparseable String against a
         // `BigInt`).
-        let left = self.to_primitive(left, Hint::Number)?;
-        let right = self.to_primitive(right, Hint::Number)?;
-        // Abstract Relational Comparison compares Strings by UTF-16 code
-        // units, not by Unicode scalar values, so an astral character sorts
-        // below every BMP code point at or above U+D800 (ECMA-262 §7.2.13).
-        let left_is_string = self.primitive_string(left)?.is_some();
-        let right_is_string = self.primitive_string(right)?.is_some();
-        if left_is_string && right_is_string {
-            let l = self.string_units(left)?;
-            let r = self.string_units(right)?;
-            return Ok(Some(l < r));
-        }
-        if let Some(bigint) = self.as_bigint(left) {
-            if let Some(text) = self.primitive_string(right)? {
-                return Ok(BigInt::parse_string(&text)
-                    .map(|parsed| bigint.cmp(&parsed) == core::cmp::Ordering::Less));
+        // `ToPrimitive` runs page script; the first converted operand is a
+        // native root across the second conversion (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let left = vm.root_native(left);
+            let right = vm.root_native(right);
+            let left = vm.to_primitive(left.get(vm), Hint::Number)?;
+            let left = vm.root_native(left);
+            let right = vm.to_primitive(right.get(vm), Hint::Number)?;
+            let right = vm.root_native(right);
+            // Abstract Relational Comparison compares Strings by UTF-16 code
+            // units, not by Unicode scalar values, so an astral character sorts
+            // below every BMP code point at or above U+D800 (ECMA-262 §7.2.13).
+            let left_is_string = vm.primitive_string(left.get(vm))?.is_some();
+            let right_is_string = vm.primitive_string(right.get(vm))?.is_some();
+            if left_is_string && right_is_string {
+                let l = vm.string_units(left.get(vm))?;
+                let r = vm.string_units(right.get(vm))?;
+                return Ok(Some(l < r));
             }
-            if let Some(other) = self.as_bigint(right) {
-                return Ok(Some(bigint.cmp(&other) == core::cmp::Ordering::Less));
+            if let Some(bigint) = vm.as_bigint(left.get(vm)) {
+                if let Some(text) = vm.primitive_string(right.get(vm))? {
+                    return Ok(BigInt::parse_string(&text)
+                        .map(|parsed| bigint.cmp(&parsed) == core::cmp::Ordering::Less));
+                }
+                if let Some(other) = vm.as_bigint(right.get(vm)) {
+                    return Ok(Some(bigint.cmp(&other) == core::cmp::Ordering::Less));
+                }
+                let number = vm.to_number(right.get(vm))?;
+                return Ok(bigint
+                    .cmp_f64(number)
+                    .map(|order| order == core::cmp::Ordering::Less));
             }
-            let number = self.to_number(right)?;
-            return Ok(bigint
-                .cmp_f64(number)
-                .map(|order| order == core::cmp::Ordering::Less));
-        }
-        if let Some(bigint) = self.as_bigint(right) {
-            if let Some(text) = self.primitive_string(left)? {
-                return Ok(BigInt::parse_string(&text)
-                    .map(|parsed| parsed.cmp(&bigint) == core::cmp::Ordering::Less));
+            if let Some(bigint) = vm.as_bigint(right.get(vm)) {
+                if let Some(text) = vm.primitive_string(left.get(vm))? {
+                    return Ok(BigInt::parse_string(&text)
+                        .map(|parsed| parsed.cmp(&bigint) == core::cmp::Ordering::Less));
+                }
+                let number = vm.to_number(left.get(vm))?;
+                return Ok(bigint
+                    .cmp_f64(number)
+                    .map(|order| order == core::cmp::Ordering::Greater));
             }
-            let number = self.to_number(left)?;
-            return Ok(bigint
-                .cmp_f64(number)
-                .map(|order| order == core::cmp::Ordering::Greater));
-        }
-        let left = self.to_number(left)?;
-        let right = self.to_number(right)?;
-        if left.is_nan() || right.is_nan() {
-            return Ok(None);
-        }
-        Ok(Some(left < right))
+            let left = vm.to_number(left.get(vm))?;
+            let right = vm.to_number(right.get(vm))?;
+            if left.is_nan() || right.is_nan() {
+                return Ok(None);
+            }
+            Ok(Some(left < right))
+        })
     }
 
     fn instance_of(&mut self, value: Val<'gc>, ctor: Val<'gc>) -> Result<bool, Fail<'gc>> {
@@ -13741,19 +13775,26 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(ctor)? {
             return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
         }
-        let sym_key = PKey::Sym(crate::native::SYM_HAS_INSTANCE);
-        let method = self.get(ctor, sym_key, ctor)?;
-        if !self.is_undefined(method) {
-            if !self.is_callable(method)? {
-                return Err(self.type_error("Symbol.hasInstance is not a function"));
+        // The `@@hasInstance` getter and the method itself run page script, so
+        // both operands are native roots reread after each call (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let value = vm.root_native(value);
+            let ctor = vm.root_native(ctor);
+            let sym_key = PKey::Sym(crate::native::SYM_HAS_INSTANCE);
+            let method = vm.get(ctor.get(vm), sym_key, ctor.get(vm))?;
+            if !vm.is_undefined(method) {
+                if !vm.is_callable(method)? {
+                    return Err(vm.type_error("Symbol.hasInstance is not a function"));
+                }
+                let result =
+                    vm.call_value(method, ctor.get(vm), &[value.get(vm)], CallMode::Call)?;
+                return vm.to_boolean(result);
             }
-            let result = self.call_value(method, ctor, &[value], CallMode::Call)?;
-            return self.to_boolean(result);
-        }
-        if !self.is_callable(ctor)? {
-            return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
-        }
-        self.ordinary_has_instance(ctor, value)
+            if !vm.is_callable(ctor.get(vm))? {
+                return Err(vm.type_error("Right-hand side of 'instanceof' is not callable"));
+            }
+            vm.ordinary_has_instance(ctor.get(vm), value.get(vm))
+        })
     }
     /// `OrdinaryHasInstance` (ECMA-262 §20.3.3.2): bound constructors recurse
     /// through InstanceofOperator on their target — so the target's own

@@ -54,6 +54,7 @@ pub(crate) fn layout(
     zero_collapsed(&mut rows, &row_collapsed);
     let mut fragments = Vec::new();
     let mut containers = Vec::new();
+    let origin_y = state.cursor;
     put_items(
         &ctx,
         &placed,
@@ -63,7 +64,8 @@ pub(crate) fn layout(
             col_collapsed: &col_collapsed,
             row_collapsed: &row_collapsed,
         },
-        state.cursor,
+        origin_y,
+        state,
         &mut fragments,
         &mut containers,
     )?;
@@ -1751,14 +1753,24 @@ fn place_specs<'a>(
         }
     }
     autos.sort_by_key(|spec| (spec.order, spec.index));
+    let mut row = 0_usize;
     for spec in autos {
         // Spec: CSS Grid 1 §8.5. A subgrid child occupies one row of the
-        // subgrid, so an automatic column takes the first free span.
+        // subgrid, so an automatic column takes the first free span. When the
+        // current row is full the auto-placement cursor advances to the next
+        // row; CSS Grid 2 §9.2 keeps the item inside the subgrid's span
+        // instead of refusing the page.
         let (span, _) = axis_query(&spec.col);
-        let col = first_col(&occupied, 0, 1, span, columns)?;
-        mark(&mut occupied, col, col + span, 0, 1, columns);
-        *row_count = (*row_count).max(1);
-        placed.push(spec.placed(col, col + span, 0, 1));
+        let span = span.clamp(1, columns);
+        let col = loop {
+            if let Some(col) = first_col(&occupied, row, 1, span, columns) {
+                break col;
+            }
+            row = row.saturating_add(1);
+        };
+        mark(&mut occupied, col, col + span, row, row + 1, columns);
+        *row_count = (*row_count).max(row + 1);
+        placed.push(spec.placed(col, col + span, row, row + 1));
     }
     Ok(placed)
 }
@@ -1769,13 +1781,9 @@ fn first_col(
     row_span: usize,
     col_span: usize,
     columns: usize,
-) -> Result<usize, LayoutError> {
-    for col in 0..=columns.saturating_sub(col_span) {
-        if fits(occupied, col, col + col_span, row, row + row_span) {
-            return Ok(col);
-        }
-    }
-    Err(LayoutError::unsupported("grid-column", "occupied"))
+) -> Option<usize> {
+    (0..=columns.saturating_sub(col_span))
+        .find(|&col| fits(occupied, col, col + col_span, row, row + row_span))
 }
 
 fn slice_lines(lines: &[Vec<String>], start: usize, end: usize) -> Vec<Vec<String>> {
@@ -2671,11 +2679,13 @@ struct PendingItem {
     baseline: Option<RowBaseline>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn put_items(
     ctx: &GridCtx<'_>,
     items: &[Placed<'_>],
     tracks: &Tracks<'_>,
     origin_y: f64,
+    state: &mut FlowState,
     fragments: &mut Vec<Fragment>,
     containers: &mut Vec<LaidQueryContainer>,
 ) -> Result<(), LayoutError> {
@@ -2733,6 +2743,10 @@ fn put_items(
             );
         let y = item.area_y + block_offset(&item, &first, &last);
         let mut laid = item.laid;
+        // The item's inline boxes and out-of-flow records are relative to its
+        // own border box, so they join the container's flow state under the
+        // item's path index before the box is shifted into place.
+        state.adopt_laid_flow_records(&[item.index], &mut laid, x, y);
         shift_fragment(&mut laid.fragment, x, y);
         for container in &mut laid.containers {
             container.path.insert(0, item.index);

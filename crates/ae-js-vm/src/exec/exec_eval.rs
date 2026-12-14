@@ -912,102 +912,116 @@ impl<'gc> Interp<'gc> {
         self.strict_eq(left, right)
     }
 
+    /// The `[[IsHTMLDDA]]` brand check (ECMA-262 §B.5.4): such an object is
+    /// loosely equal to `null` and `undefined`, and calling it returns `null`.
+    fn is_html_dda(&self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        match value.cell {
+            Some(cell) => Ok(self.kind(cell)? == crate::cell::KIND_HTMLDDA),
+            None => Ok(false),
+        }
+    }
+
     fn loose_eq(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<bool, Fail<'gc>> {
-        if self.strict_eq(left, right)? {
-            return Ok(true);
-        }
-        if self.is_nullish(left) && self.is_nullish(right) {
-            return Ok(true);
-        }
-        // Spec: ECMA-262 §B.5.4 — an [[IsHTMLDDA]] object compares equal to
-        // null and undefined under loose equality.
-        let dda = |v: Val<'gc>| -> Result<bool, Fail<'gc>> {
-            Ok(match v.cell {
-                Some(cell) => self.kind(cell)? == crate::cell::KIND_HTMLDDA,
-                None => false,
-            })
-        };
-        if (dda(left)? && self.is_nullish(right)) || (dda(right)? && self.is_nullish(left)) {
-            return Ok(true);
-        }
-        // Spec: ECMA-262 §7.2.14 `BigInt` steps (vs String via `StringToBigInt`,
-        // vs Number mathematically, vs Object via `ToPrimitive`). A Boolean other
-        // side falls through to the generic Boolean-to-Number step below.
-        if let Some(bigint) = self.as_bigint(left) {
-            if let Some(text) = self.primitive_string(right)? {
-                return Ok(BigInt::parse_string(&text).is_some_and(|parsed| parsed == bigint));
+        // Every `ToPrimitive` below runs page script, and each branch reads the
+        // other operand afterwards. Both operands are native roots that the
+        // body rereads through their pins, so a `valueOf` that scavenges the
+        // nursery cannot leave a moved value in the comparison (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let left = vm.root_native(left);
+            let right = vm.root_native(right);
+            if vm.strict_eq(left.get(vm), right.get(vm))? {
+                return Ok(true);
             }
-            if let Some(number) = self.as_number(right) {
-                return Ok(bigint.cmp_f64(number) == Some(core::cmp::Ordering::Equal));
+            if vm.is_nullish(left.get(vm)) && vm.is_nullish(right.get(vm)) {
+                return Ok(true);
             }
-            if self.is_object(right)? {
-                let prim = self.to_primitive(right, Hint::Default)?;
-                return self.loose_eq(left, prim);
+            // Spec: ECMA-262 §B.5.4 — an [[IsHTMLDDA]] object compares equal to
+            // null and undefined under loose equality.
+            if (vm.is_html_dda(left.get(vm))? && vm.is_nullish(right.get(vm)))
+                || (vm.is_html_dda(right.get(vm))? && vm.is_nullish(left.get(vm)))
+            {
+                return Ok(true);
             }
-        }
-        if let Some(bigint) = self.as_bigint(right) {
-            if let Some(text) = self.primitive_string(left)? {
-                return Ok(BigInt::parse_string(&text).is_some_and(|parsed| parsed == bigint));
+            // Spec: ECMA-262 §7.2.14 `BigInt` steps (vs String via
+            // `StringToBigInt`, vs Number mathematically, vs Object via
+            // `ToPrimitive`). A Boolean other side falls through to the generic
+            // Boolean-to-Number step below.
+            if let Some(bigint) = vm.as_bigint(left.get(vm)) {
+                if let Some(text) = vm.primitive_string(right.get(vm))? {
+                    return Ok(BigInt::parse_string(&text).is_some_and(|parsed| parsed == bigint));
+                }
+                if let Some(number) = vm.as_number(right.get(vm)) {
+                    return Ok(bigint.cmp_f64(number) == Some(core::cmp::Ordering::Equal));
+                }
+                if vm.is_object(right.get(vm))? {
+                    let prim = vm.to_primitive(right.get(vm), Hint::Default)?;
+                    return vm.loose_eq(left.get(vm), prim);
+                }
             }
-            if let Some(number) = self.as_number(left) {
-                return Ok(bigint.cmp_f64(number) == Some(core::cmp::Ordering::Equal));
+            if let Some(bigint) = vm.as_bigint(right.get(vm)) {
+                if let Some(text) = vm.primitive_string(left.get(vm))? {
+                    return Ok(BigInt::parse_string(&text).is_some_and(|parsed| parsed == bigint));
+                }
+                if let Some(number) = vm.as_number(left.get(vm)) {
+                    return Ok(bigint.cmp_f64(number) == Some(core::cmp::Ordering::Equal));
+                }
+                if vm.is_object(left.get(vm))? {
+                    let prim = vm.to_primitive(left.get(vm), Hint::Default)?;
+                    return vm.loose_eq(prim, right.get(vm));
+                }
             }
-            if self.is_object(left)? {
-                let prim = self.to_primitive(left, Hint::Default)?;
-                return self.loose_eq(prim, right);
+            if let Some(number) = vm.as_number(left.get(vm)) {
+                if vm.primitive_string(right.get(vm))?.is_some() {
+                    let other = vm.to_number(right.get(vm))?;
+                    return Ok(value::number_strict_eq(number, other));
+                }
+                if vm.as_bool(right.get(vm)).is_some() {
+                    let other = vm.to_number(right.get(vm))?;
+                    return vm.loose_eq(left.get(vm), Val::number(other));
+                }
+                if vm.is_object(right.get(vm))? {
+                    let prim = vm.to_primitive(right.get(vm), Hint::Default)?;
+                    return vm.loose_eq(left.get(vm), prim);
+                }
             }
-        }
-        if let Some(number) = self.as_number(left) {
-            if self.primitive_string(right)?.is_some() {
-                let other = self.to_number(right)?;
-                return Ok(value::number_strict_eq(number, other));
+            if let Some(number) = vm.as_number(right.get(vm)) {
+                if vm.primitive_string(left.get(vm))?.is_some() {
+                    let other = vm.to_number(left.get(vm))?;
+                    return Ok(value::number_strict_eq(other, number));
+                }
+                if vm.as_bool(left.get(vm)).is_some() {
+                    let other = vm.to_number(left.get(vm))?;
+                    return vm.loose_eq(Val::number(other), right.get(vm));
+                }
+                if vm.is_object(left.get(vm))? {
+                    let prim = vm.to_primitive(left.get(vm), Hint::Default)?;
+                    return vm.loose_eq(prim, right.get(vm));
+                }
             }
-            if self.as_bool(right).is_some() {
-                let other = self.to_number(right)?;
-                return self.loose_eq(left, Val::number(other));
+            if vm.as_bool(left.get(vm)).is_some() {
+                let other = vm.to_number(left.get(vm))?;
+                return vm.loose_eq(Val::number(other), right.get(vm));
             }
-            if self.is_object(right)? {
-                let prim = self.to_primitive(right, Hint::Default)?;
-                return self.loose_eq(left, prim);
+            if vm.as_bool(right.get(vm)).is_some() {
+                let other = vm.to_number(right.get(vm))?;
+                return vm.loose_eq(left.get(vm), Val::number(other));
             }
-        }
-        if let Some(number) = self.as_number(right) {
-            if self.primitive_string(left)?.is_some() {
-                let other = self.to_number(left)?;
-                return Ok(value::number_strict_eq(other, number));
+            let left_object = vm.is_object(left.get(vm))?;
+            let right_string = vm.primitive_string(right.get(vm))?.is_some();
+            let right_symbol = vm.symbol_id(right.get(vm)).is_some();
+            if left_object && (right_string || right_symbol) {
+                let prim = vm.to_primitive(left.get(vm), Hint::Default)?;
+                return vm.loose_eq(prim, right.get(vm));
             }
-            if self.as_bool(left).is_some() {
-                let other = self.to_number(left)?;
-                return self.loose_eq(Val::number(other), right);
+            let right_object = vm.is_object(right.get(vm))?;
+            let left_string = vm.primitive_string(left.get(vm))?.is_some();
+            let left_symbol = vm.symbol_id(left.get(vm)).is_some();
+            if right_object && (left_string || left_symbol) {
+                let prim = vm.to_primitive(right.get(vm), Hint::Default)?;
+                return vm.loose_eq(left.get(vm), prim);
             }
-            if self.is_object(left)? {
-                let prim = self.to_primitive(left, Hint::Default)?;
-                return self.loose_eq(prim, right);
-            }
-        }
-        if self.as_bool(left).is_some() {
-            let other = self.to_number(left)?;
-            return self.loose_eq(Val::number(other), right);
-        }
-        if self.as_bool(right).is_some() {
-            let other = self.to_number(right)?;
-            return self.loose_eq(left, Val::number(other));
-        }
-        let left_object = self.is_object(left)?;
-        let right_string = self.primitive_string(right)?.is_some();
-        let right_symbol = self.symbol_id(right).is_some();
-        if left_object && (right_string || right_symbol) {
-            let prim = self.to_primitive(left, Hint::Default)?;
-            return self.loose_eq(prim, right);
-        }
-        let right_object = self.is_object(right)?;
-        let left_string = self.primitive_string(left)?.is_some();
-        let left_symbol = self.symbol_id(left).is_some();
-        if right_object && (left_string || left_symbol) {
-            let prim = self.to_primitive(right, Hint::Default)?;
-            return self.loose_eq(left, prim);
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     pub(crate) fn new_object(&mut self) -> Result<Val<'gc>, Fail<'gc>> {

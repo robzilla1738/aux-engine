@@ -404,6 +404,23 @@ pub(crate) fn read_bag<'gc>(
     with_time_zone_field: bool,
     partial: bool,
 ) -> Result<Bag, Fail<'gc>> {
+    // Every field read is a getter, and every conversion after it can run
+    // page script, so the bag is a native root that each iteration rereads
+    // through the pin (SPEC.md §9).
+    vm.with_native_roots(|vm| {
+        read_bag_rooted(vm, item, calendar, want, with_time_zone_field, partial)
+    })
+}
+
+fn read_bag_rooted<'gc>(
+    vm: &mut Interp<'gc>,
+    item: Val<'gc>,
+    calendar: &Calendar,
+    want: Want,
+    with_time_zone_field: bool,
+    partial: bool,
+) -> Result<Bag, Fail<'gc>> {
+    let item = vm.root_native(item);
     // `CalendarExtraFields` (Temporal §12.2.2): era-bearing calendars add
     // `era` and `eraYear` to every field list that contains `year`.
     let eras = want.year && !matches!(calendar.identifier(), "iso8601" | "chinese" | "dangi");
@@ -428,7 +445,7 @@ pub(crate) fn read_bag<'gc>(
         if !wanted {
             continue;
         }
-        let value = vm.get_str(item, name)?;
+        let value = vm.get_str(item.get(vm), name)?;
         if vm.is_undefined(value) {
             if name == "timeZone" && want.zone_required && !partial {
                 return Err(vm.type_error("required property 'timeZone' is missing"));

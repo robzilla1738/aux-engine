@@ -267,6 +267,13 @@ pub enum LayerFilter {
         /// Amount in the CSS filter function (`1` means `100%`).
         amount: f32,
     },
+    /// `blur(radius)`: a Gaussian with the given standard deviation in CSS
+    /// pixels (Filter Effects 1 §8.3), applied to the layer before it
+    /// composites.
+    Blur {
+        /// Standard deviation in CSS pixels; `0` is the identity.
+        radius: f32,
+    },
 }
 
 impl DisplayCommand {

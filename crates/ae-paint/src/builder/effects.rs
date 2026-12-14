@@ -1643,7 +1643,10 @@ mod tests {
             }
         );
         let error = lower_display_list(200, 100, LinearColor::BLACK, &list, builder.properties());
-        assert!(matches!(error, Err(PaintError::Unsupported(_))));
+        assert!(
+            matches!(error, Err(PaintError::Unsupported(_))),
+            "a rounded clip is a typed lowering gap"
+        );
         Ok(())
     }
 
@@ -1755,8 +1758,18 @@ mod tests {
         assert_eq!(node.opacity, 0.5);
         assert_eq!(node.filter, FilterEffect::Blur { radius: 2.0 });
         assert_eq!(builder.property_diagnostics().effect_nodes, 1);
-        let error = lower_display_list(200, 100, LinearColor::BLACK, &list, builder.properties());
-        assert!(matches!(error, Err(PaintError::Unsupported(_))));
+        let scene = lower_display_list(200, 100, LinearColor::BLACK, &list, builder.properties())
+            .map_err(|error| format!("blur must lower: {error:?}"))?;
+        assert!(
+            scene.commands.iter().any(|command| matches!(
+                command,
+                ae_raster::DisplayCommand::EndLayer {
+                    filter: ae_raster::LayerFilter::Blur { radius },
+                    ..
+                } if (*radius - 2.0).abs() < f32::EPSILON
+            )),
+            "the blur becomes a layer filter"
+        );
         Ok(())
     }
 

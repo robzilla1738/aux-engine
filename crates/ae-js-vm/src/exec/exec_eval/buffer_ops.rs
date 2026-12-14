@@ -22,7 +22,7 @@ use crate::cell::{
 use crate::native::{self, SYM_ITERATOR};
 
 use super::super::exec_run::{canonical_numeric_index, fail_gc};
-use super::super::{CallMode, Fail, Interp, PKey, Val};
+use super::super::{CallMode, Fail, Interp, NativeCell, NativeRoot, PKey, Val};
 
 const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
 
@@ -379,37 +379,44 @@ impl<'gc> Interp<'gc> {
         if !construct {
             return Err(self.type_error("ArrayBuffer must be called with new"));
         }
-        let byte_len = if self.is_undefined(length) {
-            0
-        } else {
-            self.to_index(length)?
-        };
-        let mut max = None;
-        // Non-object options carry no maxByteLength at all — the spec treats
-        // them as empty rather than rejecting them
-        // (GetArrayBufferMaxByteLengthOption step 1).
-        if has_options && !self.is_undefined(options) && self.is_object(options)? {
-            let raw = self.get_str(options, "maxByteLength")?;
-            if !self.is_undefined(raw) {
-                let limit = self.to_index(raw)?;
-                if limit < byte_len {
-                    return Err(self.range_error("maxByteLength is less than byteLength"));
+        // `ToIndex(length)`, the options getter and the NewTarget `prototype`
+        // getter all run page script, so the arguments are native roots that
+        // each later step resolves through its pin (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let options = vm.root_native(options);
+            let new_target = vm.root_native(new_target);
+            let byte_len = if vm.is_undefined(length) {
+                0
+            } else {
+                vm.to_index(length)?
+            };
+            let mut max = None;
+            // Non-object options carry no maxByteLength at all — the spec
+            // treats them as empty rather than rejecting them
+            // (GetArrayBufferMaxByteLengthOption step 1).
+            if has_options && !vm.is_undefined(options.get(vm)) && vm.is_object(options.get(vm))? {
+                let raw = vm.get_str(options.get(vm), "maxByteLength")?;
+                if !vm.is_undefined(raw) {
+                    let limit = vm.to_index(raw)?;
+                    if limit < byte_len {
+                        return Err(vm.range_error("maxByteLength is less than byteLength"));
+                    }
+                    vm.validate_reservation(limit)?;
+                    max = Some(limit);
                 }
-                self.validate_reservation(limit)?;
-                max = Some(limit);
             }
-        }
-        // AllocateArrayBuffer resolves the constructor prototype before the
-        // byte-data block exists — the prototype getter is user code that
-        // must observe its throw ahead of any allocation-limit RangeError
-        // (ECMA-262 §25.1.1.1 steps 2-5).
-        if self.is_object(new_target)? {
-            // Forcing the getter now is the observable half of the
-            // resolution; the result applies after allocation below.
-            let _ = self.get_str(new_target, "prototype")?;
-        }
-        let cell = self.alloc_buffer(byte_len, max, None)?;
-        native::apply_new_target(self, Val::from_cell(cell), new_target)
+            // AllocateArrayBuffer resolves the constructor prototype before the
+            // byte-data block exists — the prototype getter is user code that
+            // must observe its throw ahead of any allocation-limit RangeError
+            // (ECMA-262 §25.1.1.1 steps 2-5).
+            if vm.is_object(new_target.get(vm))? {
+                // Forcing the getter now is the observable half of the
+                // resolution; the result applies after allocation below.
+                let _ = vm.get_str(new_target.get(vm), "prototype")?;
+            }
+            let cell = vm.alloc_buffer(byte_len, max, None)?;
+            native::apply_new_target(vm, Val::from_cell(cell), new_target.get(vm))
+        })
     }
 
     fn typed_ctor(
@@ -670,18 +677,26 @@ impl<'gc> Interp<'gc> {
         source: Val<'gc>,
         new_target: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let length = self.get_str(source, "length")?;
-        let integer = self.to_integer(length)?;
-        let len = self.list_len(integer)?;
-        let dest = self.alloc_typed_len(kind, len, new_target)?;
-        let Some(cell) = dest.cell else {
-            return Ok(dest);
-        };
-        for index in 0..len {
-            let value = self.value_at(source, index)?;
-            self.typed_array_set(cell, index as f64, value)?;
-        }
-        Ok(dest)
+        // The length read and every element read are getters, and the
+        // destination allocation runs the species constructor: the source and
+        // destination are native locals across them (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let source = vm.root_native(source);
+            let length = vm.get_str(source.get(vm), "length")?;
+            let integer = vm.to_integer(length)?;
+            let len = vm.list_len(integer)?;
+            let dest = vm.alloc_typed_len(kind, len, new_target)?;
+            let Some(cell) = dest.cell else {
+                return Ok(dest);
+            };
+            let dest = vm.root_native(dest);
+            let cell = vm.root_cell(cell);
+            for index in 0..len {
+                let value = vm.value_at(source.get(vm), index)?;
+                vm.typed_array_set(cell.get(vm), index as f64, value)?;
+            }
+            Ok(dest.get(vm))
+        })
     }
 
     fn collect_iter(&mut self, source: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
@@ -690,47 +705,58 @@ impl<'gc> Interp<'gc> {
     }
 
     fn drain_iterator(&mut self, iter: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
-        // The `next` method is captured once for the whole traversal
-        // (`GetIterator` step 5): a getter on the iterator object is read a
-        // single time no matter how many steps the loop runs.
-        let next = match self.get_str(iter, "next") {
-            Ok(next) => next,
-            Err(fail) => {
-                let _ = self.iter_close(iter);
-                return Err(fail);
-            }
-        };
-        let mut values = Vec::new();
-        loop {
-            let result = match self.call_value(next, iter, &[], CallMode::Call) {
-                Ok(result) => result,
+        // Every `next()` call runs page script, so the iterator, the captured
+        // `next` method, the current result object and the values collected
+        // so far are native locals that must be reread through their pins.
+        // The collected values are resolved once more on the exit paths,
+        // after the last collection, so the caller receives live handles
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let iter = vm.root_native(iter);
+            // The `next` method is captured once for the whole traversal
+            // (`GetIterator` step 5): a getter on the iterator object is read a
+            // single time no matter how many steps the loop runs.
+            let next = match vm.get_str(iter.get(vm), "next") {
+                Ok(next) => next,
                 Err(fail) => {
-                    let _ = self.iter_close(iter);
+                    let _ = vm.iter_close(iter.get(vm));
                     return Err(fail);
                 }
             };
-            if !self.is_object(result)? {
-                let _ = self.iter_close(iter);
-                return Err(self.type_error("Iterator result is not an object"));
-            }
-            let done = match self.get_str(result, "done") {
-                Ok(done) => done,
-                Err(fail) => {
-                    let _ = self.iter_close(iter);
-                    return Err(fail);
+            let next = vm.root_native(next);
+            let mut values: Vec<NativeRoot<'gc>> = Vec::new();
+            loop {
+                let result = match vm.call_value(next.get(vm), iter.get(vm), &[], CallMode::Call) {
+                    Ok(result) => result,
+                    Err(fail) => {
+                        let _ = vm.iter_close(iter.get(vm));
+                        return Err(fail);
+                    }
+                };
+                if !vm.is_object(result)? {
+                    let _ = vm.iter_close(iter.get(vm));
+                    return Err(vm.type_error("Iterator result is not an object"));
                 }
-            };
-            if self.to_boolean(done)? {
-                return Ok(values);
-            }
-            match self.get_str(result, "value") {
-                Ok(value) => values.push(value),
-                Err(fail) => {
-                    let _ = self.iter_close(iter);
-                    return Err(fail);
+                let result = vm.root_native(result);
+                let done = match vm.get_str(result.get(vm), "done") {
+                    Ok(done) => done,
+                    Err(fail) => {
+                        let _ = vm.iter_close(iter.get(vm));
+                        return Err(fail);
+                    }
+                };
+                if vm.to_boolean(done)? {
+                    return Ok(values.iter().map(|value| value.get(vm)).collect());
+                }
+                match vm.get_str(result.get(vm), "value") {
+                    Ok(value) => values.push(vm.root_native(value)),
+                    Err(fail) => {
+                        let _ = vm.iter_close(iter.get(vm));
+                        return Err(fail);
+                    }
                 }
             }
-        }
+        })
     }
 
     pub(crate) fn make_typed(
@@ -765,41 +791,47 @@ impl<'gc> Interp<'gc> {
         options: Val<'gc>,
         base64: bool,
     ) -> Result<(bool, String), Fail<'gc>> {
-        let mut url = false;
-        let mut chunk = "loose".to_owned();
-        if !self.is_undefined(options) {
-            if !self.is_object(options)? {
-                return Err(self.type_error("options must be an object"));
-            }
+        if self.is_undefined(options) {
+            return Ok((false, "loose".to_owned()));
+        }
+        if !self.is_object(options)? {
+            return Err(self.type_error("options must be an object"));
+        }
+        // Both option reads are getters, so the bag is a native root that the
+        // second read resolves through its pin (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let options = vm.root_native(options);
+            let mut url = false;
+            let mut chunk = "loose".to_owned();
             if base64 {
-                let alpha = self.get_str(options, "alphabet")?;
-                if !self.is_undefined(alpha) {
+                let alpha = vm.get_str(options.get(vm), "alphabet")?;
+                if !vm.is_undefined(alpha) {
                     // Option values are string primitives only — objects are
                     // never coerced (proposal-uint8array-base64 §GetOptionsObject
                     // validation reads the primitive without ToString).
-                    let Some(text) = self.primitive_string(alpha)? else {
-                        return Err(self.type_error("alphabet must be a string"));
+                    let Some(text) = vm.primitive_string(alpha)? else {
+                        return Err(vm.type_error("alphabet must be a string"));
                     };
                     if text == "base64url" {
                         url = true;
                     } else if text != "base64" {
-                        return Err(self.type_error("alphabet must be base64 or base64url"));
+                        return Err(vm.type_error("alphabet must be base64 or base64url"));
                     }
                 }
             }
-            let handling = self.get_str(options, "lastChunkHandling")?;
-            if !self.is_undefined(handling) {
-                let Some(text) = self.primitive_string(handling)? else {
-                    return Err(self.type_error("lastChunkHandling must be a string"));
+            let handling = vm.get_str(options.get(vm), "lastChunkHandling")?;
+            if !vm.is_undefined(handling) {
+                let Some(text) = vm.primitive_string(handling)? else {
+                    return Err(vm.type_error("lastChunkHandling must be a string"));
                 };
                 if text == "strict" || text == "stop-before-partial" {
                     chunk = text;
                 } else if text != "loose" {
-                    return Err(self.type_error("invalid lastChunkHandling"));
+                    return Err(vm.type_error("invalid lastChunkHandling"));
                 }
             }
-        }
-        Ok((url, chunk))
+            Ok((url, chunk))
+        })
     }
 
     /// Base64 decode per the uint8array-base64 proposal: ASCII whitespace
@@ -1101,49 +1133,55 @@ impl<'gc> Interp<'gc> {
         // ValidateUint8Array precedes everything (spec step 2): incompatible
         // receivers throw before any option property is touched. The byte
         // snapshot itself happens after option processing so getter side
-        // effects on the receiver are reflected in the output.
+        // effects on the receiver are reflected in the output — which means
+        // both the receiver and the options bag are native roots across the
+        // getters (SPEC.md §9).
         self.u8_validate_receiver(this)?;
-        let out = if base64 {
-            let mut url = false;
-            let mut omit_padding = false;
-            if !self.is_undefined(options) {
-                if !self.is_object(options)? {
-                    return Err(self.type_error("options must be an object"));
-                }
-                let alpha = self.get_str(options, "alphabet")?;
-                if !self.is_undefined(alpha) {
-                    // The alphabet comparison is string equality — objects
-                    // fail both comparisons without any coercion.
-                    let Some(text) = self.primitive_string(alpha)? else {
-                        return Err(self.type_error("alphabet must be base64 or base64url"));
-                    };
-                    if text == "base64url" {
-                        url = true;
-                    } else if text != "base64" {
-                        return Err(self.type_error("alphabet must be base64 or base64url"));
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let options = vm.root_native(options);
+            let out = if base64 {
+                let mut url = false;
+                let mut omit_padding = false;
+                if !vm.is_undefined(options.get(vm)) {
+                    if !vm.is_object(options.get(vm))? {
+                        return Err(vm.type_error("options must be an object"));
                     }
+                    let alpha = vm.get_str(options.get(vm), "alphabet")?;
+                    if !vm.is_undefined(alpha) {
+                        // The alphabet comparison is string equality — objects
+                        // fail both comparisons without any coercion.
+                        let Some(text) = vm.primitive_string(alpha)? else {
+                            return Err(vm.type_error("alphabet must be base64 or base64url"));
+                        };
+                        if text == "base64url" {
+                            url = true;
+                        } else if text != "base64" {
+                            return Err(vm.type_error("alphabet must be base64 or base64url"));
+                        }
+                    }
+                    let omit = vm.get_str(options.get(vm), "omitPadding")?;
+                    omit_padding = vm.to_boolean(omit)?;
                 }
-                let omit = self.get_str(options, "omitPadding")?;
-                omit_padding = self.to_boolean(omit)?;
-            }
-            let (bytes, _) = self.u8_bytes_of(this, Access::Read)?;
-            let encoded = self.base64_encode(&bytes, url);
-            if omit_padding {
-                encoded.trim_end_matches('=').to_owned()
+                let (bytes, _) = vm.u8_bytes_of(this.get(vm), Access::Read)?;
+                let encoded = vm.base64_encode(&bytes, url);
+                if omit_padding {
+                    encoded.trim_end_matches('=').to_owned()
+                } else {
+                    encoded
+                }
             } else {
-                encoded
-            }
-        } else {
-            let (bytes, _) = self.u8_bytes_of(this, Access::Read)?;
-            {
-                use std::fmt::Write as _;
-                bytes.iter().fold(String::new(), |mut acc, b| {
-                    let _ = write!(acc, "{b:02x}");
-                    acc
-                })
-            }
-        };
-        self.new_string(&out)
+                let (bytes, _) = vm.u8_bytes_of(this.get(vm), Access::Read)?;
+                {
+                    use std::fmt::Write as _;
+                    bytes.iter().fold(String::new(), |mut acc, b| {
+                        let _ = write!(acc, "{b:02x}");
+                        acc
+                    })
+                }
+            };
+            vm.new_string(&out)
+        })
     }
 
     /// `setFromBase64` / `setFromHex`: decode into the existing view,
@@ -1352,65 +1390,75 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let info = self.buffer_receiver(this)?;
-        let from = clamp_byte(info.len, self.to_integer(start)?);
-        // An explicit undefined end is the same as no end at all — the
-        // argument-presence distinction does not reach the default
-        // (ECMA-262 §25.1.5.4 ResolveBounds).
-        let to = if has_end && !self.is_undefined(end) {
-            clamp_byte(info.len, self.to_integer(end)?)
-        } else {
-            info.len
-        };
-        let to = to.max(from);
-        let len = to - from;
-        // SpeciesConstructor: the receiver's constructor @@species decides
-        // the result allocation, defaulting to %ArrayBuffer% when either
-        // read is missing, and a non-constructor species is a TypeError
-        // (ECMA-262 §25.1.5.4 step 18, §7.3.23).
-        let ctor_val = self.get_str(this, "constructor")?;
-        let species = if self.is_undefined(ctor_val) {
-            Val::undef()
-        } else {
-            if !self.is_object(ctor_val)? {
-                return Err(self.type_error("ArrayBuffer constructor is not an object"));
-            }
-            self.get(ctor_val, PKey::Sym(crate::native::SYM_SPECIES), ctor_val)?
-        };
-        let produced = if self.is_nullish(species) {
-            self.alloc_buffer(len, None, None)?
-        } else {
-            if !self.is_callable(species)? {
-                return Err(self.type_error("ArrayBuffer species is not a constructor"));
-            }
-            let out = self.construct(species, vec![Val::number(len as f64)])?;
-            let Some(out_cell) = self.kind_cell(out, KIND_ARRAY_BUFFER)? else {
-                return Err(self.type_error("slice species result is not an ArrayBuffer"));
+        // Every step here can run page script: the bound coercions, the
+        // `constructor`/`@@species` reads, and the species construction. The
+        // receiver, the unconverted end bound and the source handle are
+        // native locals, so they are published as roots before the first
+        // conversion and reread through the pin (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let end = vm.root_native(end);
+            let info = vm.buffer_receiver(this.get(vm))?;
+            let source = vm.root_cell(info.cell);
+            let from = clamp_byte(info.len, vm.to_integer(start)?);
+            // An explicit undefined end is the same as no end at all — the
+            // argument-presence distinction does not reach the default
+            // (ECMA-262 §25.1.5.4 ResolveBounds).
+            let to = if has_end && !vm.is_undefined(end.get(vm)) {
+                clamp_byte(info.len, vm.to_integer(end.get(vm))?)
+            } else {
+                info.len
             };
-            // The species result cannot be the receiver itself, cannot be
-            // smaller than the slice, and cannot be immutable or shared —
-            // each ordering matters because the validations observe user
-            // state (ECMA-262 §25.1.5.4 steps 20-24).
-            if out_cell == info.cell {
-                return Err(self.type_error("slice species result is the same ArrayBuffer"));
-            }
-            let out_info = self.buf_of(out_cell)?;
-            if self.scope.get(out_cell).map_err(fail_gc)?.immutable {
-                return Err(self.type_error("slice species result is immutable"));
-            }
-            if out_info.len < len {
-                return Err(self.type_error("slice species result is smaller than the slice"));
-            }
-            out_cell
-        };
-        // The species construction ran user code — the source may have been
-        // detached underneath the operation, and the copy re-validates
-        // before any bytes move.
-        self.require_attached(info.cell)?;
-        let bytes = self.read_span(info.handle, from, len)?;
-        let dest = self.buf_of(produced)?;
-        self.write_span(dest.handle, 0, &bytes)?;
-        Ok(Val::from_cell(produced))
+            let to = to.max(from);
+            let len = to - from;
+            // SpeciesConstructor: the receiver's constructor @@species decides
+            // the result allocation, defaulting to %ArrayBuffer% when either
+            // read is missing, and a non-constructor species is a TypeError
+            // (ECMA-262 §25.1.5.4 step 18, §7.3.23).
+            let ctor_val = vm.get_str(this.get(vm), "constructor")?;
+            let species = if vm.is_undefined(ctor_val) {
+                Val::undef()
+            } else {
+                if !vm.is_object(ctor_val)? {
+                    return Err(vm.type_error("ArrayBuffer constructor is not an object"));
+                }
+                vm.get(ctor_val, PKey::Sym(crate::native::SYM_SPECIES), ctor_val)?
+            };
+            let produced = if vm.is_nullish(species) {
+                vm.alloc_buffer(len, None, None)?
+            } else {
+                if !vm.is_callable(species)? {
+                    return Err(vm.type_error("ArrayBuffer species is not a constructor"));
+                }
+                let out = vm.construct(species, vec![Val::number(len as f64)])?;
+                let Some(out_cell) = vm.kind_cell(out, KIND_ARRAY_BUFFER)? else {
+                    return Err(vm.type_error("slice species result is not an ArrayBuffer"));
+                };
+                // The species result cannot be the receiver itself, cannot be
+                // smaller than the slice, and cannot be immutable or shared —
+                // each ordering matters because the validations observe user
+                // state (ECMA-262 §25.1.5.4 steps 20-24).
+                if out_cell == source.get(vm) {
+                    return Err(vm.type_error("slice species result is the same ArrayBuffer"));
+                }
+                let out_info = vm.buf_of(out_cell)?;
+                if vm.scope.get(out_cell).map_err(fail_gc)?.immutable {
+                    return Err(vm.type_error("slice species result is immutable"));
+                }
+                if out_info.len < len {
+                    return Err(vm.type_error("slice species result is smaller than the slice"));
+                }
+                out_cell
+            };
+            // The species construction ran user code — the source may have
+            // been detached underneath the operation, and the copy
+            // re-validates before any bytes move.
+            vm.require_attached(source.get(vm))?;
+            let bytes = vm.read_span(info.handle, from, len)?;
+            let dest = vm.buf_of(produced)?;
+            vm.write_span(dest.handle, 0, &bytes)?;
+            Ok(Val::from_cell(produced))
+        })
     }
 
     /// `ArrayBuffer.prototype.sliceToImmutable` — the slice bounds machinery
@@ -1425,28 +1473,37 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let info = self.buffer_receiver(this)?;
-        let from = clamp_byte(info.len, self.to_integer(start)?);
-        let to = if has_end && !self.is_undefined(end) {
-            clamp_byte(info.len, self.to_integer(end)?)
-        } else {
-            info.len
-        };
-        let to = to.max(from);
-        let len = to - from;
-        // The coercions ran user code — the backing may have shrunk under
-        // the computed end, and unlike slice there is no species
-        // construction to recheck detachment against.
-        let current = self.buf_of(info.cell)?.len;
-        if current < to {
-            return Err(self.range_error("ArrayBuffer shrunk below the slice end"));
-        }
-        let bytes = self.read_span(info.handle, from, len)?;
-        let cell = self.alloc_buffer(len, None, Some(bytes))?;
-        self.scope
-            .mutate_cell(cell, |c, _| c.immutable = true)
-            .map_err(fail_gc)?;
-        Ok(Val::from_cell(cell))
+        // Both bound coercions run page script and the second runs after the
+        // first, so the receiver, the unconverted end and the source handle
+        // are published as native roots before the first conversion
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let end = vm.root_native(end);
+            let info = vm.buffer_receiver(this.get(vm))?;
+            let source = vm.root_cell(info.cell);
+            let from = clamp_byte(info.len, vm.to_integer(start)?);
+            let to = if has_end && !vm.is_undefined(end.get(vm)) {
+                clamp_byte(info.len, vm.to_integer(end.get(vm))?)
+            } else {
+                info.len
+            };
+            let to = to.max(from);
+            let len = to - from;
+            // The coercions ran user code — the backing may have shrunk under
+            // the computed end, and unlike slice there is no species
+            // construction to recheck detachment against.
+            let current = vm.buf_of(source.get(vm))?.len;
+            if current < to {
+                return Err(vm.range_error("ArrayBuffer shrunk below the slice end"));
+            }
+            let bytes = vm.read_span(info.handle, from, len)?;
+            let cell = vm.alloc_buffer(len, None, Some(bytes))?;
+            vm.scope
+                .mutate_cell(cell, |c, _| c.immutable = true)
+                .map_err(fail_gc)?;
+            Ok(Val::from_cell(cell))
+        })
     }
     /// test262 host hook `$262.detachArrayBuffer` (test262 INTERPRETING.md):
     /// detach the buffer and return null. Not part of ECMA-262 — it exists so
@@ -1497,67 +1554,71 @@ impl<'gc> Interp<'gc> {
         // user code BEFORE the detached and immutable validations, so a
         // detached or immutable receiver still observes its valueOf —
         // and that conversion may itself detach the buffer
-        // (ECMA-262 §25.1.2.10 steps 4-6).
-        let cell = self.buffer_cell(this)?;
-        let new_len = if has_length && !self.is_undefined(length) {
-            Some(self.to_index(length)?)
-        } else {
-            None
-        };
-        if self.is_detached(cell)? {
-            return Err(self.type_error("ArrayBuffer is detached"));
-        }
-        if self.scope.get(cell).map_err(fail_gc)?.immutable {
-            return Err(self.type_error("ArrayBuffer is immutable"));
-        }
-        let info = self.buf_of(cell)?;
-        let new_len = new_len.unwrap_or(info.len);
-        let keep_resizable = info.resizable && !fixed;
-        if keep_resizable && new_len > info.max {
-            return Err(self.range_error("ArrayBuffer transfer exceeds maxByteLength"));
-        }
-        self.resize_store(info.handle, new_len)?;
-        let token = u64::from(info.handle.raw());
-        self.scope
-            .finalization_unregister(self.buffer_registry, token);
-        self.scope
-            .mutate_cell(info.cell, |cell, _| cell.primitive_id = 0)
-            .map_err(fail_gc)?;
-        let proto = self.array_buffer_proto;
-        let max_n = if keep_resizable { info.max as f64 } else { 0.0 };
-        let cell = match self.alloc_with(|token| {
-            let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
-            cell.proto = token.field(proto);
-            cell.primitive_id = info.handle.raw();
-            cell.strict = keep_resizable;
-            cell.number = max_n;
-            cell.length = new_len as f64;
-            cell
-        }) {
-            Ok(cell) => cell,
-            Err(fail) => {
-                let _ = self.scope.mutate_cell(info.cell, |cell, _| {
-                    cell.primitive_id = info.handle.raw();
-                    cell.length = new_len as f64;
-                });
-                self.scope.finalization_register(
-                    self.buffer_registry,
-                    info.cell.erase(),
-                    token,
-                    None,
-                    Some(token),
-                );
-                return Err(fail);
+        // (ECMA-262 §25.1.2.10 steps 4-6). The receiver is a native root
+        // across the conversion and is reread through the pin (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.buffer_cell(this)?;
+            let receiver = vm.root_cell(cell);
+            let new_len = if has_length && !vm.is_undefined(length) {
+                Some(vm.to_index(length)?)
+            } else {
+                None
+            };
+            let cell = receiver.get(vm);
+            if vm.is_detached(cell)? {
+                return Err(vm.type_error("ArrayBuffer is detached"));
             }
-        };
-        self.scope.finalization_register(
-            self.buffer_registry,
-            cell.erase(),
-            token,
-            None,
-            Some(token),
-        );
-        Ok(Val::from_cell(cell))
+            if vm.scope.get(cell).map_err(fail_gc)?.immutable {
+                return Err(vm.type_error("ArrayBuffer is immutable"));
+            }
+            let info = vm.buf_of(cell)?;
+            let new_len = new_len.unwrap_or(info.len);
+            let keep_resizable = info.resizable && !fixed;
+            if keep_resizable && new_len > info.max {
+                return Err(vm.range_error("ArrayBuffer transfer exceeds maxByteLength"));
+            }
+            vm.resize_store(info.handle, new_len)?;
+            let token = u64::from(info.handle.raw());
+            vm.scope.finalization_unregister(vm.buffer_registry, token);
+            vm.scope
+                .mutate_cell(info.cell, |cell, _| cell.primitive_id = 0)
+                .map_err(fail_gc)?;
+            let proto = vm.array_buffer_proto;
+            let max_n = if keep_resizable { info.max as f64 } else { 0.0 };
+            let cell = match vm.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
+                cell.proto = token.field(proto);
+                cell.primitive_id = info.handle.raw();
+                cell.strict = keep_resizable;
+                cell.number = max_n;
+                cell.length = new_len as f64;
+                cell
+            }) {
+                Ok(cell) => cell,
+                Err(fail) => {
+                    let _ = vm.scope.mutate_cell(info.cell, |cell, _| {
+                        cell.primitive_id = info.handle.raw();
+                        cell.length = new_len as f64;
+                    });
+                    vm.scope.finalization_register(
+                        vm.buffer_registry,
+                        info.cell.erase(),
+                        token,
+                        None,
+                        Some(token),
+                    );
+                    return Err(fail);
+                }
+            };
+            vm.scope.finalization_register(
+                vm.buffer_registry,
+                cell.erase(),
+                token,
+                None,
+                Some(token),
+            );
+            Ok(Val::from_cell(cell))
+        })
     }
 
     /// `get %TypedArray%.prototype[@@toStringTag]` — the receiver's element
@@ -1637,22 +1698,27 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ta_at(&mut self, this: Val<'gc>, index: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.strict_typed_length(cell)?;
-        let mut k = self.to_integer(index)?;
-        if k.is_finite() && k < 0.0 {
-            k += len;
-        }
-        // Negative zero survives the comparison fold because IEEE equality
-        // treats it as zero — canonicalize before the index conversion,
-        // which reads the sign bit and would otherwise miss element zero.
-        if k == 0.0 {
-            k = 0.0;
-        }
-        if !(0.0..len).contains(&k) {
-            return Ok(Val::undef());
-        }
-        self.typed_array_get(cell, k)
+        // `ToIntegerOrInfinity(index)` runs page script; the receiver handle
+        // is a native root across it (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.strict_typed_length(cell.get(vm))?;
+            let mut k = vm.to_integer(index)?;
+            if k.is_finite() && k < 0.0 {
+                k += len;
+            }
+            // Negative zero survives the comparison fold because IEEE equality
+            // treats it as zero — canonicalize before the index conversion,
+            // which reads the sign bit and would otherwise miss element zero.
+            if k == 0.0 {
+                k = 0.0;
+            }
+            if !(0.0..len).contains(&k) {
+                return Ok(Val::undef());
+            }
+            vm.typed_array_get(cell.get(vm), k)
+        })
     }
 
     fn ta_set(
@@ -1661,74 +1727,86 @@ impl<'gc> Interp<'gc> {
         source: Val<'gc>,
         offset: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let view = self.typed_view(cell)?;
-        // The validation order is observable: immutability is checked before
-        // the offset conversion runs any user code, detachment is re-checked
-        // after it, and an out-of-bounds target is a TypeError rather than
-        // the RangeError a plain fit failure produces
-        // (ECMA-262 §23.2.3.23 steps 5-12).
-        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
-            return Err(self.type_error("TypedArray backing is immutable"));
-        }
-        let start = self.element_offset(offset)?;
-        if self.is_detached(view.buffer)? {
-            return Err(self.type_error("TypedArray backing is detached"));
-        }
-        if self.view_oob(&view)? {
-            return Err(self.type_error("TypedArray is out of bounds"));
-        }
-        let target_len = self.exposed_count(&view)?;
-        if self.cell_kind(source)? == Some(KIND_TYPED_ARRAY) {
-            let src = source
-                .cell
-                .ok_or_else(|| self.type_error("TypedArray source is invalid"))?;
-            let src_kind = self.cell_u32(src)?;
-            if element_is_bigint(view.kind) != element_is_bigint(src_kind) {
-                return Err(self
-                    .type_error("Source and target typed arrays must have the same content type"));
+        // The offset conversion and every source read run page script, so the
+        // receiver, the source and the entry view are native roots and are
+        // reread after each call (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let source = vm.root_native(source);
+            let view = vm.typed_view(cell.get(vm))?;
+            // The validation order is observable: immutability is checked before
+            // the offset conversion runs any user code, detachment is re-checked
+            // after it, and an out-of-bounds target is a TypeError rather than
+            // the RangeError a plain fit failure produces
+            // (ECMA-262 §23.2.3.23 steps 5-12).
+            if vm.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+                return Err(vm.type_error("TypedArray backing is immutable"));
             }
-            let src_view = self.typed_view(src)?;
-            self.require_attached(src_view.buffer)?;
-            // An out-of-bounds source is a TypeError for the same reason the
-            // target is — its backing no longer covers the view extent, so
-            // the element reads cannot honor the copy
-            // (ECMA-262 §23.2.3.23.2 step 11).
-            if self.view_oob(&src_view)? {
-                return Err(self.type_error("source TypedArray is out of bounds"));
+            let start = vm.element_offset(offset)?;
+            let view = vm.typed_view(cell.get(vm))?;
+            if vm.is_detached(view.buffer)? {
+                return Err(vm.type_error("TypedArray backing is detached"));
             }
-            let src_len = self.exposed_count(&src_view)?;
-            self.fit(start, src_len, target_len)?;
-            if view.kind == src_kind {
-                self.copy_bytes_at(&src_view, &view, src_len, start)?;
-            } else {
-                let mut values = Vec::new();
-                for index in 0..src_len {
-                    values.push(self.load_value(&src_view, index)?);
+            if vm.view_oob(&view)? {
+                return Err(vm.type_error("TypedArray is out of bounds"));
+            }
+            let target_len = vm.exposed_count(&view)?;
+            if vm.cell_kind(source.get(vm))? == Some(KIND_TYPED_ARRAY) {
+                let src = source
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| vm.type_error("TypedArray source is invalid"))?;
+                let src = vm.root_cell(src);
+                let src_kind = vm.cell_u32(src.get(vm))?;
+                if element_is_bigint(view.kind) != element_is_bigint(src_kind) {
+                    return Err(vm.type_error(
+                        "Source and target typed arrays must have the same content type",
+                    ));
                 }
-                for (index, value) in values.into_iter().enumerate() {
-                    self.typed_array_set(cell, (start + index as u64) as f64, value)?;
+                let src_view = vm.typed_view(src.get(vm))?;
+                vm.require_attached(src_view.buffer)?;
+                // An out-of-bounds source is a TypeError for the same reason the
+                // target is — its backing no longer covers the view extent, so
+                // the element reads cannot honor the copy
+                // (ECMA-262 §23.2.3.23.2 step 11).
+                if vm.view_oob(&src_view)? {
+                    return Err(vm.type_error("source TypedArray is out of bounds"));
                 }
+                let src_len = vm.exposed_count(&src_view)?;
+                vm.fit(start, src_len, target_len)?;
+                if view.kind == src_kind {
+                    vm.copy_bytes_at(&src_view, &view, src_len, start)?;
+                } else {
+                    let mut values = Vec::new();
+                    for index in 0..src_len {
+                        values.push(vm.load_value(&src_view, index)?);
+                    }
+                    for (index, value) in values.into_iter().enumerate() {
+                        vm.typed_array_set(cell.get(vm), (start + index as u64) as f64, value)?;
+                    }
+                }
+                return Ok(Val::undef());
             }
-            return Ok(Val::undef());
-        }
-        let list = self.to_object(source)?;
-        let length = self.get_str(list, "length")?;
-        let integer = self.to_integer(length)?;
-        let src_len = self.list_len(integer)?;
-        self.fit(start, src_len, target_len)?;
-        // SetTypedArrayFromArrayLike interleaves reads and writes one element
-        // at a time — a source getter observes every earlier write already in
-        // the target, and an abrupt getter leaves the partial copy visible
-        // (ECMA-262 §23.2.3.23.1).
-        for index in 0..src_len {
-            let value = self.value_at(list, index)?;
-            // Mid-iteration detachment is not an error — the current spec
-            // drops the detached write silently through the integer-indexed
-            // setter rather than throwing, so the loop simply continues.
-            self.typed_array_set(cell, (start + index) as f64, value)?;
-        }
-        Ok(Val::undef())
+            let list = vm.to_object(source.get(vm))?;
+            let list = vm.root_native(list);
+            let length = vm.get_str(list.get(vm), "length")?;
+            let integer = vm.to_integer(length)?;
+            let src_len = vm.list_len(integer)?;
+            vm.fit(start, src_len, target_len)?;
+            // SetTypedArrayFromArrayLike interleaves reads and writes one element
+            // at a time — a source getter observes every earlier write already in
+            // the target, and an abrupt getter leaves the partial copy visible
+            // (ECMA-262 §23.2.3.23.1).
+            for index in 0..src_len {
+                let value = vm.value_at(list.get(vm), index)?;
+                // Mid-iteration detachment is not an error — the current spec
+                // drops the detached write silently through the integer-indexed
+                // setter rather than throwing, so the loop simply continues.
+                vm.typed_array_set(cell.get(vm), (start + index) as f64, value)?;
+            }
+            Ok(Val::undef())
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.30. The view uses the receiver's constructor.
@@ -1739,41 +1817,49 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let view = self.typed_view(cell)?;
-        // The length snapshot is lenient — even a detached receiver reports
-        // zero here rather than throwing, because both index coercions must
-        // run their user code before the detached check rejects the call
-        // (ECMA-262 §23.2.3.27 steps 5-11).
-        let len = if self.is_detached(view.buffer)? {
-            0
-        } else {
-            self.exposed_count(&view)?
-        };
-        let (from, to) = self.element_range(len, start, end, has_end)?;
-        let size = element_size(view.kind) as u64;
-        // No revalidation happens after the coercions — every computed value
-        // derives from the slots captured at entry, so detachment or resizing
-        // mid-coercion still forwards consistent geometry to the species
-        // constructor. When the default constructor then builds the view over
-        // a detached or shrunk backing it rejects naturally from inside the
-        // construction, while a custom species constructor simply receives
-        // the computed arguments (ECMA-262 §23.2.3.27 steps 13-17).
-        let offset = self.exact_len(view.offset + from * size)?;
-        let count = self.exact_len(to.saturating_sub(from))?;
-        let buffer = Val::from_cell(view.buffer);
-        // Length-tracking receivers with no end argument forward just the
-        // buffer and byte offset — the constructor then tracks the backing
-        // the same way the receiver did — while every other shape passes
-        // the explicit element count (ECMA-262 §23.2.3.27 steps 15-17).
-        let args = if is_auto_length(view.stored) && !has_end {
-            vec![buffer, Val::number(offset)]
-        } else {
-            vec![buffer, Val::number(offset), Val::number(count)]
-        };
-        // `subarray` shares the receiver's backing rather than writing into
-        // it, so an immutable receiver is a valid exemplar (§23.2.3.27).
-        self.species_create(this, view.kind, args, Access::Read)
+        // Both index coercions and the species construction run page script;
+        // the receiver and its handle are native roots across them
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let this = vm.root_native(this);
+            let view = vm.typed_view(cell.get(vm))?;
+            // The length snapshot is lenient — even a detached receiver reports
+            // zero here rather than throwing, because both index coercions must
+            // run their user code before the detached check rejects the call
+            // (ECMA-262 §23.2.3.27 steps 5-11).
+            let len = if vm.is_detached(view.buffer)? {
+                0
+            } else {
+                vm.exposed_count(&view)?
+            };
+            let (from, to) = vm.element_range(len, start, end, has_end)?;
+            let view = vm.typed_view(cell.get(vm))?;
+            let size = element_size(view.kind) as u64;
+            // No revalidation happens after the coercions — every computed value
+            // derives from the slots captured at entry, so detachment or resizing
+            // mid-coercion still forwards consistent geometry to the species
+            // constructor. When the default constructor then builds the view over
+            // a detached or shrunk backing it rejects naturally from inside the
+            // construction, while a custom species constructor simply receives
+            // the computed arguments (ECMA-262 §23.2.3.27 steps 13-17).
+            let offset = vm.exact_len(view.offset + from * size)?;
+            let count = vm.exact_len(to.saturating_sub(from))?;
+            let buffer = Val::from_cell(view.buffer);
+            // Length-tracking receivers with no end argument forward just the
+            // buffer and byte offset — the constructor then tracks the backing
+            // the same way the receiver did — while every other shape passes
+            // the explicit element count (ECMA-262 §23.2.3.27 steps 15-17).
+            let args = if is_auto_length(view.stored) && !has_end {
+                vec![buffer, Val::number(offset)]
+            } else {
+                vec![buffer, Val::number(offset), Val::number(count)]
+            };
+            // `subarray` shares the receiver's backing rather than writing into
+            // it, so an immutable receiver is a valid exemplar (§23.2.3.27).
+            vm.species_create(this.get(vm), view.kind, args, Access::Read)
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.27. The result uses the receiver's constructor.
@@ -1784,49 +1870,61 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        let kind = self.cell_u32(cell)?;
-        let (from, to) = self.element_range(len, start, end, has_end)?;
-        let count = to.saturating_sub(from);
-        let count_value = self.exact_len(count)?;
-        // The copy destination is validated for write access before any
-        // element moves, so a species result over an immutable buffer rejects
-        // here even when the copied range is empty (§23.2.3.30, accessMode
-        // ~write~).
-        let dest =
-            self.species_create(this, kind, vec![Val::number(count_value)], Access::Write)?;
-        if count == 0 {
-            return Ok(dest);
-        }
-        let len_now = self.element_count(cell)?;
-        let from = from.min(len_now);
-        let to = to.min(len_now);
-        let count = to.saturating_sub(from);
-        if count == 0 {
-            return Ok(dest);
-        }
-        let Some(dest_cell) = dest.cell else {
-            return Ok(dest);
-        };
-        let src = self.typed_view(cell)?;
-        let dest_view = self.typed_view(dest_cell)?;
-        if dest_view.kind == src.kind {
-            let shifted = View {
-                offset: src.offset + from * element_size(src.kind) as u64,
-                ..src
+        // The index coercions and the species construction run page script,
+        // so the receiver handle and the result are native roots
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            let kind = vm.cell_u32(cell.get(vm))?;
+            let (from, to) = vm.element_range(len, start, end, has_end)?;
+            let count = to.saturating_sub(from);
+            let count_value = vm.exact_len(count)?;
+            // The copy destination is validated for write access before any
+            // element moves, so a species result over an immutable buffer rejects
+            // here even when the copied range is empty (§23.2.3.30, accessMode
+            // ~write~).
+            let dest = vm.species_create(
+                Val::from_cell(cell.get(vm)),
+                kind,
+                vec![Val::number(count_value)],
+                Access::Write,
+            )?;
+            let dest = vm.root_native(dest);
+            if count == 0 {
+                return Ok(dest.get(vm));
+            }
+            let len_now = vm.element_count(cell.get(vm))?;
+            let from = from.min(len_now);
+            let to = to.min(len_now);
+            let count = to.saturating_sub(from);
+            if count == 0 {
+                return Ok(dest.get(vm));
+            }
+            let Some(dest_cell) = dest.get(vm).cell else {
+                return Ok(dest.get(vm));
             };
-            self.copy_bytes_destructive(&shifted, &dest_view, count)?;
-        } else {
-            let mut values = Vec::new();
-            for index in from..to {
-                values.push(self.load_value(&src, index)?);
+            let dest_cell = vm.root_cell(dest_cell);
+            let src = vm.typed_view(cell.get(vm))?;
+            let dest_view = vm.typed_view(dest_cell.get(vm))?;
+            if dest_view.kind == src.kind {
+                let shifted = View {
+                    offset: src.offset + from * element_size(src.kind) as u64,
+                    ..src
+                };
+                vm.copy_bytes_destructive(&shifted, &dest_view, count)?;
+            } else {
+                let mut values = Vec::new();
+                for index in from..to {
+                    values.push(vm.load_value(&src, index)?);
+                }
+                for (index, value) in values.into_iter().enumerate() {
+                    vm.typed_array_set(dest_cell.get(vm), index as f64, value)?;
+                }
             }
-            for (index, value) in values.into_iter().enumerate() {
-                self.typed_array_set(dest_cell, index as f64, value)?;
-            }
-        }
-        Ok(dest)
+            Ok(dest.get(vm))
+        })
     }
 
     fn ta_fill(
@@ -1837,47 +1935,56 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let view = self.typed_view(cell)?;
-        // Fill's validation order is observable: the out-of-bounds and
-        // immutable rejections happen before any conversion runs user code,
-        // and the fill indices are computed against the length captured at
-        // entry even when a coercion resizes the backing underneath
-        // (ECMA-262 §23.2.3.12).
-        if self.is_detached(view.buffer)? || self.view_oob(&view)? {
-            return Err(self.type_error("TypedArray is out of bounds"));
-        }
-        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
-            return Err(self.type_error("TypedArray backing is immutable"));
-        }
-        let len = self.exposed_count(&view)?;
-        let raw = self.convert_raw(view.kind, value)?;
-        let (from, to) = self.element_range(len, start, end, has_end)?;
-        // Detachment is only checked once the coercions finish — their user
-        // code runs first by design, but a backing that died underneath the
-        // conversion rejects the fill outright
-        // (ECMA-262 §23.2.3.12 step 10).
-        if self.is_detached(view.buffer)? {
-            return Err(self.type_error("TypedArray backing is detached"));
-        }
-        // A fixed-length view shrunk entirely out of bounds rejects the same
-        // way — only length-tracking views still clamp writes against their
-        // live extent (ECMA-262 §23.2.3.12 step 11, align-detached semantics).
-        let view_now = self.typed_view(cell)?;
-        if self.view_oob(&view_now)? {
-            return Err(self.type_error("TypedArray is out of bounds"));
-        }
-        // Writes past the live extent drop silently — a mid-coercion shrink
-        // truncates the fill rather than throwing.
-        let live = if self.is_detached(view.buffer)? {
-            0
-        } else {
-            self.exposed_count(&view)?
-        };
-        for index in from..to.min(live) {
-            self.store_raw(&view, index, &raw)?;
-        }
-        Ok(this)
+        // The value conversion and both index conversions run page script,
+        // so the receiver, the entry view and the return value are native
+        // roots, reread after every conversion (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let this = vm.root_native(this);
+            let view = vm.typed_view(cell.get(vm))?;
+            // Fill's validation order is observable: the out-of-bounds and
+            // immutable rejections happen before any conversion runs user code,
+            // and the fill indices are computed against the length captured at
+            // entry even when a coercion resizes the backing underneath
+            // (ECMA-262 §23.2.3.12).
+            if vm.is_detached(view.buffer)? || vm.view_oob(&view)? {
+                return Err(vm.type_error("TypedArray is out of bounds"));
+            }
+            if vm.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+                return Err(vm.type_error("TypedArray backing is immutable"));
+            }
+            let len = vm.exposed_count(&view)?;
+            let kind = view.kind;
+            let raw = vm.convert_raw(kind, value)?;
+            let (from, to) = vm.element_range(len, start, end, has_end)?;
+            // Detachment is only checked once the coercions finish — their user
+            // code runs first by design, but a backing that died underneath the
+            // conversion rejects the fill outright
+            // (ECMA-262 §23.2.3.12 step 10).
+            let view = vm.typed_view(cell.get(vm))?;
+            if vm.is_detached(view.buffer)? {
+                return Err(vm.type_error("TypedArray backing is detached"));
+            }
+            // A fixed-length view shrunk entirely out of bounds rejects the same
+            // way — only length-tracking views still clamp writes against their
+            // live extent (ECMA-262 §23.2.3.12 step 11, align-detached semantics).
+            let view_now = vm.typed_view(cell.get(vm))?;
+            if vm.view_oob(&view_now)? {
+                return Err(vm.type_error("TypedArray is out of bounds"));
+            }
+            // Writes past the live extent drop silently — a mid-coercion shrink
+            // truncates the fill rather than throwing.
+            let live = if vm.is_detached(view.buffer)? {
+                0
+            } else {
+                vm.exposed_count(&view)?
+            };
+            for index in from..to.min(live) {
+                vm.store_raw(&view_now, index, &raw)?;
+            }
+            Ok(this.get(vm))
+        })
     }
 
     fn ta_reverse(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1913,28 +2020,33 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ta_join(&mut self, this: Val<'gc>, separator: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.strict_typed_length(cell)?;
-        let sep = if self.is_undefined(separator) {
-            ",".to_owned()
-        } else {
-            self.to_string(separator)?
-        };
-        let mut out = String::new();
-        let count = len as u64;
-        for index in 0..count {
-            if index > 0 {
-                out.push_str(&sep);
+        // `ToString(separator)` runs page script for an object separator, so
+        // the receiver handle is rooted before it (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.strict_typed_length(cell.get(vm))?;
+            let sep = if vm.is_undefined(separator) {
+                ",".to_owned()
+            } else {
+                vm.to_string(separator)?
+            };
+            let mut out = String::new();
+            let count = len as u64;
+            for index in 0..count {
+                if index > 0 {
+                    out.push_str(&sep);
+                }
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                // Detached or shrunk reads surface as undefined and join as the
+                // empty string rather than the text "undefined"
+                // (ECMA-262 §23.2.3.15 step 10.c).
+                if !vm.is_nullish(value) {
+                    out.push_str(&vm.to_string(value)?);
+                }
             }
-            let value = self.typed_array_get(cell, index as f64)?;
-            // Detached or shrunk reads surface as undefined and join as the
-            // empty string rather than the text "undefined"
-            // (ECMA-262 §23.2.3.15 step 10.c).
-            if !self.is_nullish(value) {
-                out.push_str(&self.to_string(value)?);
-            }
-        }
-        self.new_string(&out)
+            vm.new_string(&out)
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.31. Each element converts through its own
@@ -1946,37 +2058,50 @@ impl<'gc> Interp<'gc> {
         locales: Val<'gc>,
         options: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.strict_typed_length(cell)?;
-        let mut out = String::new();
-        let count = len as u64;
-        for index in 0..count {
-            if index > 0 {
-                out.push(',');
+        // Each element method call runs page script and the locales/options
+        // arguments are the dispatcher's copies, so the receiver and both
+        // arguments are native roots for the whole loop (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.strict_typed_length(cell.get(vm))?;
+            let locales = vm.root_native(locales);
+            let options = vm.root_native(options);
+            let mut out = String::new();
+            let count = len as u64;
+            for index in 0..count {
+                if index > 0 {
+                    out.push(',');
+                }
+                // Reads past the live backing yield undefined and stringify as
+                // the empty string rather than rejecting — the iteration bound
+                // was captured at entry, so a backing that shrinks mid-callback
+                // still contributes its trailing commas (ECMA-262 §23.2.3.30).
+                let view_now = vm.typed_view(cell.get(vm))?;
+                let value =
+                    if vm.is_detached(view_now.buffer)? || index >= vm.exposed_count(&view_now)? {
+                        Val::undef()
+                    } else {
+                        vm.typed_array_get(cell.get(vm), index as f64)?
+                    };
+                if vm.is_undefined(value) {
+                    continue;
+                }
+                let method = vm.get_str(value, "toLocaleString")?;
+                if !vm.is_callable(method)? {
+                    return Err(vm.type_error("element toLocaleString is not callable"));
+                }
+                // Spec: ECMA-402 §20.1.1 — elements receive locales and options.
+                let piece = vm.call_value(
+                    method,
+                    value,
+                    &[locales.get(vm), options.get(vm)],
+                    CallMode::Call,
+                )?;
+                out.push_str(&vm.to_string(piece)?);
             }
-            // Reads past the live backing yield undefined and stringify as
-            // the empty string rather than rejecting — the iteration bound
-            // was captured at entry, so a backing that shrinks mid-callback
-            // still contributes its trailing commas (ECMA-262 §23.2.3.30).
-            let view_now = self.typed_view(cell)?;
-            let value =
-                if self.is_detached(view_now.buffer)? || index >= self.exposed_count(&view_now)? {
-                    Val::undef()
-                } else {
-                    self.typed_array_get(cell, index as f64)?
-                };
-            if self.is_undefined(value) {
-                continue;
-            }
-            let method = self.get_str(value, "toLocaleString")?;
-            if !self.is_callable(method)? {
-                return Err(self.type_error("element toLocaleString is not callable"));
-            }
-            // Spec: ECMA-402 §20.1.1 — elements receive locales and options.
-            let piece = self.call_value(method, value, &[locales, options], CallMode::Call)?;
-            out.push_str(&self.to_string(piece)?);
-        }
-        self.new_string(&out)
+            vm.new_string(&out)
+        })
     }
 
     fn ta_search(
@@ -1986,58 +2111,64 @@ impl<'gc> Interp<'gc> {
         from: Val<'gc>,
         includes: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.strict_typed_length(cell)? as u64;
-        if len == 0 {
-            return Ok(if includes {
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            // The search value is compared after the index coercion, which runs
+            // page script, so both are native roots across it (SPEC.md §9).
+            let search = vm.root_native(search);
+            let len = vm.strict_typed_length(cell.get(vm))? as u64;
+            if len == 0 {
+                return Ok(if includes {
+                    Val::bool(false)
+                } else {
+                    Val::number(-1.0)
+                });
+            }
+            let start = if vm.is_undefined(from) {
+                0
+            } else {
+                clamp_byte(len, vm.to_integer(from)?)
+            };
+            // The index coercion ran user code that may have detached or shrunk
+            // the backing out from under the view — the search methods answer
+            // that leniently with a not-found result rather than the entry-time
+            // TypeError (ECMA-262 §23.2.3.15 step 9).
+            // The iteration bound is the length captured at entry — positions a
+            // mid-coercion shrink pushed out of bounds read back undefined. The
+            // methods diverge on invalid views: includes still scans those
+            // positions and can match undefined, while indexOf answers an
+            // out-of-bounds or detached view with not-found
+            // (ECMA-262 §23.2.3.15/16, align-detached semantics).
+            if !includes {
+                let view = vm.typed_view(cell.get(vm))?;
+                if vm.is_detached(view.buffer)? || vm.view_oob(&view)? {
+                    return Ok(Val::number(-1.0));
+                }
+            }
+            if start >= len && !includes {
+                return Ok(Val::number(-1.0));
+            }
+            for index in start..len {
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                let found = if includes {
+                    vm.same_value_zero(value, search.get(vm))?
+                } else {
+                    vm.strict_eq(value, search.get(vm))?
+                };
+                if found {
+                    return Ok(if includes {
+                        Val::bool(true)
+                    } else {
+                        Val::number(index as f64)
+                    });
+                }
+            }
+            Ok(if includes {
                 Val::bool(false)
             } else {
                 Val::number(-1.0)
-            });
-        }
-        let start = if self.is_undefined(from) {
-            0
-        } else {
-            clamp_byte(len, self.to_integer(from)?)
-        };
-        // The index coercion ran user code that may have detached or shrunk
-        // the backing out from under the view — the search methods answer
-        // that leniently with a not-found result rather than the entry-time
-        // TypeError (ECMA-262 §23.2.3.15 step 9).
-        // The iteration bound is the length captured at entry — positions a
-        // mid-coercion shrink pushed out of bounds read back undefined. The
-        // methods diverge on invalid views: includes still scans those
-        // positions and can match undefined, while indexOf answers an
-        // out-of-bounds or detached view with not-found
-        // (ECMA-262 §23.2.3.15/16, align-detached semantics).
-        if !includes {
-            let view = self.typed_view(cell)?;
-            if self.is_detached(view.buffer)? || self.view_oob(&view)? {
-                return Ok(Val::number(-1.0));
-            }
-        }
-        if start >= len && !includes {
-            return Ok(Val::number(-1.0));
-        }
-        for index in start..len {
-            let value = self.typed_array_get(cell, index as f64)?;
-            let found = if includes {
-                self.same_value_zero(value, search)?
-            } else {
-                self.strict_eq(value, search)?
-            };
-            if found {
-                return Ok(if includes {
-                    Val::bool(true)
-                } else {
-                    Val::number(index as f64)
-                });
-            }
-        }
-        Ok(if includes {
-            Val::bool(false)
-        } else {
-            Val::number(-1.0)
+            })
         })
     }
 
@@ -2048,31 +2179,48 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        self.require_callback(callback, "TypedArray map callback")?;
-        let kind = self.cell_u32(cell)?;
-        let len_value = self.exact_len(len)?;
-        // TypedArraySpeciesCreate validates the result for write access before
-        // the first callback runs, so a species result over an immutable
-        // buffer rejects rather than mid-iteration and user code never
-        // observes partial writes (§23.2.3.22 step 5).
-        let created =
-            self.species_create(this, kind, vec![Val::number(len_value)], Access::Write)?;
-        let Some(dest) = created.cell else {
-            return Ok(created);
-        };
-        for index in 0..len {
-            let value = self.typed_array_get(cell, index as f64)?;
-            let mapped = self.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(index as f64), this],
-                CallMode::Call,
+        // The callback runs page script, and a safepoint inside it relocates
+        // the nursery. The dispatcher's argument slice and this receiver are
+        // copies, so the receiver, the callback, `thisArg` and the destination
+        // view are published as native roots before the first call and reread
+        // through the pin (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            vm.require_callback(callback, "TypedArray map callback")?;
+            let kind = vm.cell_u32(cell.get(vm))?;
+            let len_value = vm.exact_len(len)?;
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let this_arg = vm.root_native(this_arg);
+            // TypedArraySpeciesCreate validates the result for write access
+            // before the first callback runs, so a species result over an
+            // immutable buffer rejects rather than mid-iteration and user code
+            // never observes partial writes (§23.2.3.22 step 5).
+            let created = vm.species_create(
+                this.get(vm),
+                kind,
+                vec![Val::number(len_value)],
+                Access::Write,
             )?;
-            self.typed_array_set(dest, index as f64, mapped)?;
-        }
-        Ok(created)
+            let Some(dest) = created.cell else {
+                return Ok(created);
+            };
+            let created = vm.root_native(created);
+            let dest = vm.root_cell(dest);
+            for index in 0..len {
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                let mapped = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, Val::number(index as f64), this.get(vm)],
+                    CallMode::Call,
+                )?;
+                vm.typed_array_set(dest.get(vm), index as f64, mapped)?;
+            }
+            Ok(created.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.10. Kept values are collected before the result is allocated.
@@ -2082,36 +2230,50 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        self.require_callback(callback, "TypedArray filter callback")?;
-        let mut kept = Vec::new();
-        for index in 0..len {
-            let value = self.typed_array_get(cell, index as f64)?;
-            let selected = self.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(index as f64), this],
-                CallMode::Call,
-            )?;
-            if self.to_boolean(selected)? {
-                kept.push(value);
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            vm.require_callback(callback, "TypedArray filter callback")?;
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let this_arg = vm.root_native(this_arg);
+            // Element values are immediates for both number and BigInt arrays,
+            // so the kept list needs no roots of its own.
+            let mut kept = Vec::new();
+            for index in 0..len {
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                let selected = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, Val::number(index as f64), this.get(vm)],
+                    CallMode::Call,
+                )?;
+                if vm.to_boolean(selected)? {
+                    kept.push(value);
+                }
             }
-        }
-        let kind = self.cell_u32(cell)?;
-        let Ok(kept_len) = u64::try_from(kept.len()) else {
-            return Err(self.range_error("Invalid typed array length"));
-        };
-        let kept_value = self.exact_len(kept_len)?;
-        let created =
-            self.species_create(this, kind, vec![Val::number(kept_value)], Access::Write)?;
-        let Some(dest) = created.cell else {
-            return Ok(created);
-        };
-        for (index, value) in kept.into_iter().enumerate() {
-            self.typed_array_set(dest, index as f64, value)?;
-        }
-        Ok(created)
+            let kind = vm.cell_u32(cell.get(vm))?;
+            let Ok(kept_len) = u64::try_from(kept.len()) else {
+                return Err(vm.range_error("Invalid typed array length"));
+            };
+            let kept_value = vm.exact_len(kept_len)?;
+            let created = vm.species_create(
+                this.get(vm),
+                kind,
+                vec![Val::number(kept_value)],
+                Access::Write,
+            )?;
+            let Some(dest) = created.cell else {
+                return Ok(created);
+            };
+            let created = vm.root_native(created);
+            let dest = vm.root_cell(dest);
+            for (index, value) in kept.into_iter().enumerate() {
+                vm.typed_array_set(dest.get(vm), index as f64, value)?;
+            }
+            Ok(created.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.23 and §23.2.3.24.
@@ -2123,47 +2285,69 @@ impl<'gc> Interp<'gc> {
         has_initial: bool,
         from_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        self.require_callback(callback, "TypedArray reduce callback")?;
-        if len == 0 && !has_initial {
-            return Err(self.type_error("Reduce of empty array with no initial value"));
-        }
-        let mut index = if from_end { len } else { 0 };
-        let mut accumulator = if has_initial {
-            initial
-        } else if from_end {
-            index -= 1;
-            self.typed_array_get(cell, index as f64)?
-        } else {
-            let value = self.typed_array_get(cell, 0.0)?;
-            index = 1;
-            value
-        };
-        if from_end {
-            while index > 0 {
+        // The accumulator is a native local: it starts as the `initial`
+        // argument, which may be an object, and every callback can reach a
+        // safepoint. It is one mutable pin, and the receiver and callback are
+        // roots reread after every call (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            vm.require_callback(callback, "TypedArray reduce callback")?;
+            if len == 0 && !has_initial {
+                return Err(vm.type_error("Reduce of empty array with no initial value"));
+            }
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let mut index = if from_end { len } else { 0 };
+            let accumulator = if has_initial {
+                initial
+            } else if from_end {
                 index -= 1;
-                let value = self.typed_array_get(cell, index as f64)?;
-                accumulator = self.call_value(
-                    callback,
-                    Val::undef(),
-                    &[accumulator, value, Val::number(index as f64), this],
-                    CallMode::Call,
-                )?;
+                vm.typed_array_get(cell.get(vm), index as f64)?
+            } else {
+                let value = vm.typed_array_get(cell.get(vm), 0.0)?;
+                index = 1;
+                value
+            };
+            let mut accumulator = vm.native_slot(accumulator);
+            if from_end {
+                while index > 0 {
+                    index -= 1;
+                    let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                    let next = vm.call_value(
+                        callback.get(vm),
+                        Val::undef(),
+                        &[
+                            accumulator.get(vm),
+                            value,
+                            Val::number(index as f64),
+                            this.get(vm),
+                        ],
+                        CallMode::Call,
+                    )?;
+                    accumulator.set(vm, next);
+                }
+            } else {
+                while index < len {
+                    let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                    let next = vm.call_value(
+                        callback.get(vm),
+                        Val::undef(),
+                        &[
+                            accumulator.get(vm),
+                            value,
+                            Val::number(index as f64),
+                            this.get(vm),
+                        ],
+                        CallMode::Call,
+                    )?;
+                    accumulator.set(vm, next);
+                    index += 1;
+                }
             }
-        } else {
-            while index < len {
-                let value = self.typed_array_get(cell, index as f64)?;
-                accumulator = self.call_value(
-                    callback,
-                    Val::undef(),
-                    &[accumulator, value, Val::number(index as f64), this],
-                    CallMode::Call,
-                )?;
-                index += 1;
-            }
-        }
-        Ok(accumulator)
+            Ok(accumulator.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.29. A throwing comparator leaves the array unchanged.
@@ -2173,19 +2357,27 @@ impl<'gc> Interp<'gc> {
         comparefn: Val<'gc>,
         has_compare: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let compare = self.sort_compare(comparefn, has_compare)?;
-        let cell = self.typed_cell(this)?;
-        // Sorting rewrites the backing in place, so immutability rejects the
-        // operation during validation — ahead of every comparison, and even
-        // for a zero-length receiver (immutable-arraybuffer proposal,
-        // ValidateTypedArray write mode).
-        let probe = self.typed_view(cell)?;
-        if self.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
-            return Err(self.type_error("TypedArray backing is immutable"));
-        }
-        let items = self.sorted_copy(cell, compare)?;
-        self.write_indexed(cell, &items)?;
-        Ok(this)
+        // The comparator is page script and runs between element reads, so
+        // the receiver, the comparator and the return value are native roots
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let compare = vm.sort_compare(comparefn, has_compare)?;
+            let compare = vm.root_native(compare.unwrap_or_else(Val::undef));
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let this = vm.root_native(this);
+            // Sorting rewrites the backing in place, so immutability rejects
+            // the operation during validation — ahead of every comparison, and
+            // even for a zero-length receiver (immutable-arraybuffer proposal,
+            // ValidateTypedArray write mode).
+            let probe = vm.typed_view(cell.get(vm))?;
+            if vm.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
+                return Err(vm.type_error("TypedArray backing is immutable"));
+            }
+            let items = vm.sorted_copy(cell.get(vm), compare)?;
+            vm.write_indexed(cell.get(vm), &items)?;
+            Ok(this.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.33. The result has the same element type.
@@ -2195,35 +2387,48 @@ impl<'gc> Interp<'gc> {
         comparefn: Val<'gc>,
         has_compare: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let compare = self.sort_compare(comparefn, has_compare)?;
-        let cell = self.typed_cell(this)?;
-        let kind = self.cell_u32(cell)?;
-        let items = self.sorted_copy(cell, compare)?;
-        let created = self.same_type_create(kind, items.len() as u64)?;
-        let Some(dest) = created.cell else {
-            return Ok(created);
-        };
-        self.write_indexed(dest, &items)?;
-        Ok(created)
+        self.with_native_roots(|vm| {
+            let compare = vm.sort_compare(comparefn, has_compare)?;
+            let compare = vm.root_native(compare.unwrap_or_else(Val::undef));
+            let cell = vm.typed_cell(this)?;
+            let kind = vm.cell_u32(cell)?;
+            let items = vm.sorted_copy(cell, compare)?;
+            let created = vm.same_type_create(kind, items.len() as u64)?;
+            let Some(dest) = created.cell else {
+                return Ok(created);
+            };
+            let created = vm.root_native(created);
+            let dest = vm.root_cell(dest);
+            vm.write_indexed(dest.get(vm), &items)?;
+            Ok(created.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.32. The result has the same element type.
     fn ta_to_reversed(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        let kind = self.cell_u32(cell)?;
-        let mut items = Vec::new();
-        let mut index = len;
-        while index > 0 {
-            index -= 1;
-            items.push(self.typed_array_get(cell, index as f64)?);
-        }
-        let created = self.same_type_create(kind, len)?;
-        let Some(dest) = created.cell else {
-            return Ok(created);
-        };
-        self.write_indexed(dest, &items)?;
-        Ok(created)
+        // Element values are immediates, so the snapshot needs no roots; the
+        // species construction runs page script and the result is returned
+        // afterwards, so both are native locals (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            let kind = vm.cell_u32(cell.get(vm))?;
+            let mut items = Vec::new();
+            let mut index = len;
+            while index > 0 {
+                index -= 1;
+                items.push(vm.typed_array_get(cell.get(vm), index as f64)?);
+            }
+            let created = vm.same_type_create(kind, len)?;
+            let Some(dest) = created.cell else {
+                return Ok(created);
+            };
+            let created = vm.root_native(created);
+            let dest = vm.root_cell(dest);
+            vm.write_indexed(dest.get(vm), &items)?;
+            Ok(created.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.36. The result has the same element type.
@@ -2233,59 +2438,68 @@ impl<'gc> Interp<'gc> {
         index: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        let kind = self.cell_u32(cell)?;
-        let integer = self.to_integer(index)?;
-        let numeric = if element_is_bigint(kind) {
-            let bigint = self.to_bigint(value)?;
-            self.new_bigint(bigint)
-        } else {
-            Val::number(self.to_number(value)?)
-        };
-        // Index resolution is range-free here — negatives fold against the
-        // captured length, and validity judges only after the value
-        // conversion runs: its user code can resize the backing, and the
-        // check then applies to the post-conversion extent rather than the
-        // length captured at entry (ECMA-262 §23.2.3.38 steps 5-9).
-        let len_f = len as f64;
-        let resolved = if integer < 0.0 {
-            len_f + integer
-        } else {
-            integer
-        };
-        let actual = if resolved.is_finite()
-            && resolved >= 0.0
-            && resolved.fract() == 0.0
-            && resolved <= u64::MAX as f64
-        {
-            resolved as u64
-        } else {
-            u64::MAX
-        };
-        let view_now = self.typed_view(cell)?;
-        let live = if self.is_detached(view_now.buffer)? {
-            0
-        } else {
-            self.exposed_count(&view_now)?
-        };
-        if actual >= live {
-            return Err(self.range_error("Invalid typed array index"));
-        }
-        let mut items = Vec::new();
-        for slot in 0..len {
-            if slot == actual {
-                items.push(numeric);
+        // Both conversions run page script, and the receiver handle is
+        // reread afterwards for the extent check and the element loop
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            let kind = vm.cell_u32(cell.get(vm))?;
+            let value = vm.root_native(value);
+            let integer = vm.to_integer(index)?;
+            let numeric = if element_is_bigint(kind) {
+                let bigint = vm.to_bigint(value.get(vm))?;
+                vm.new_bigint(bigint)
             } else {
-                items.push(self.typed_array_get(cell, slot as f64)?);
+                Val::number(vm.to_number(value.get(vm))?)
+            };
+            // Index resolution is range-free here — negatives fold against the
+            // captured length, and validity judges only after the value
+            // conversion runs: its user code can resize the backing, and the
+            // check then applies to the post-conversion extent rather than the
+            // length captured at entry (ECMA-262 §23.2.3.38 steps 5-9).
+            let len_f = len as f64;
+            let resolved = if integer < 0.0 {
+                len_f + integer
+            } else {
+                integer
+            };
+            let actual = if resolved.is_finite()
+                && resolved >= 0.0
+                && resolved.fract() == 0.0
+                && resolved <= u64::MAX as f64
+            {
+                resolved as u64
+            } else {
+                u64::MAX
+            };
+            let view_now = vm.typed_view(cell.get(vm))?;
+            let live = if vm.is_detached(view_now.buffer)? {
+                0
+            } else {
+                vm.exposed_count(&view_now)?
+            };
+            if actual >= live {
+                return Err(vm.range_error("Invalid typed array index"));
             }
-        }
-        let created = self.same_type_create(kind, len)?;
-        let Some(dest) = created.cell else {
-            return Ok(created);
-        };
-        self.write_indexed(dest, &items)?;
-        Ok(created)
+            let mut items = Vec::new();
+            for slot in 0..len {
+                if slot == actual {
+                    items.push(numeric);
+                } else {
+                    items.push(vm.typed_array_get(cell.get(vm), slot as f64)?);
+                }
+            }
+            let created = vm.same_type_create(kind, len)?;
+            let Some(dest) = created.cell else {
+                return Ok(created);
+            };
+            let created = vm.root_native(created);
+            let dest = vm.root_cell(dest);
+            vm.write_indexed(dest.get(vm), &items)?;
+            Ok(created.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.6. Overlapping copies keep the original bytes.
@@ -2297,44 +2511,53 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        // Writes restructure the backing in place, so immutability rejects
-        // the operation during validation — before any index conversion runs
-        // user code (ECMA-262 §23.2.3.6, ValidateTypedArray write mode).
-        let probe = self.typed_view(cell)?;
-        if self.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
-            return Err(self.type_error("TypedArray backing is immutable"));
-        }
-        let target_index = clamp_byte(len, self.to_integer(target)?);
-        let start_index = clamp_byte(len, self.to_integer(start)?);
-        let end_index = if has_end && !self.is_undefined(end) {
-            clamp_byte(len, self.to_integer(end)?)
-        } else {
-            len
-        };
-        let count = end_index
-            .saturating_sub(start_index)
-            .min(len.saturating_sub(target_index));
-        if count == 0 {
-            return Ok(this);
-        }
-        let len_now = self.element_count(cell)?;
-        let count = count
-            .min(len_now.saturating_sub(start_index))
-            .min(len_now.saturating_sub(target_index));
-        if count == 0 {
-            return Ok(this);
-        }
-        let view = self.typed_view(cell)?;
-        let shifted = View {
-            buffer: view.buffer,
-            kind: view.kind,
-            offset: view.offset + start_index * element_size(view.kind) as u64,
-            stored: view.stored,
-        };
-        self.copy_bytes_at(&shifted, &view, count, target_index)?;
-        Ok(this)
+        // Three index conversions run page script in order, so the receiver
+        // and the return value are native roots across them (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let this = vm.root_native(this);
+            let len = vm.element_count(cell.get(vm))?;
+            // Writes restructure the backing in place, so immutability rejects
+            // the operation during validation — before any index conversion runs
+            // user code (ECMA-262 §23.2.3.6, ValidateTypedArray write mode).
+            let probe = vm.typed_view(cell.get(vm))?;
+            if vm.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
+                return Err(vm.type_error("TypedArray backing is immutable"));
+            }
+            let target = vm.root_native(target);
+            let start = vm.root_native(start);
+            let end = vm.root_native(end);
+            let target_index = clamp_byte(len, vm.to_integer(target.get(vm))?);
+            let start_index = clamp_byte(len, vm.to_integer(start.get(vm))?);
+            let end_index = if has_end && !vm.is_undefined(end.get(vm)) {
+                clamp_byte(len, vm.to_integer(end.get(vm))?)
+            } else {
+                len
+            };
+            let count = end_index
+                .saturating_sub(start_index)
+                .min(len.saturating_sub(target_index));
+            if count == 0 {
+                return Ok(this.get(vm));
+            }
+            let len_now = vm.element_count(cell.get(vm))?;
+            let count = count
+                .min(len_now.saturating_sub(start_index))
+                .min(len_now.saturating_sub(target_index));
+            if count == 0 {
+                return Ok(this.get(vm));
+            }
+            let view = vm.typed_view(cell.get(vm))?;
+            let shifted = View {
+                buffer: view.buffer,
+                kind: view.kind,
+                offset: view.offset + start_index * element_size(view.kind) as u64,
+                stored: view.stored,
+            };
+            vm.copy_bytes_at(&shifted, &view, count, target_index)?;
+            Ok(this.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.20. `NaN` is not found, and `-0` matches `+0`.
@@ -2345,49 +2568,53 @@ impl<'gc> Interp<'gc> {
         from: Val<'gc>,
         has_from: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.strict_typed_length(cell)? as u64;
-        if len == 0 {
-            return Ok(Val::number(-1.0));
-        }
-        let n = if has_from {
-            self.to_integer(from)?
-        } else {
-            (len - 1) as f64
-        };
-        // Same post-coercion leniency as the forward search — a backing
-        // shrunk or detached inside valueOf answers not-found here
-        // (ECMA-262 §23.2.3.19 step 10).
-        let view = self.typed_view(cell)?;
-        if self.is_detached(view.buffer)? || self.view_oob(&view)? {
-            return Ok(Val::number(-1.0));
-        }
-        // Position arithmetic uses the length captured at entry — positions
-        // a mid-coercion shrink exposed read back undefined during the scan
-        // (ECMA-262 §23.2.3.19, align-detached semantics).
-        if n == f64::NEG_INFINITY {
-            return Ok(Val::number(-1.0));
-        }
-        let mut index = if n >= 0.0 {
-            if n >= len as f64 { len - 1 } else { n as u64 }
-        } else {
-            let placed = len as f64 + n;
-            if placed < 0.0 {
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let search = vm.root_native(search);
+            let len = vm.strict_typed_length(cell.get(vm))? as u64;
+            if len == 0 {
                 return Ok(Val::number(-1.0));
             }
-            placed as u64
-        };
-        loop {
-            let value = self.typed_array_get(cell, index as f64)?;
-            if self.strict_eq(value, search)? {
-                return Ok(Val::number(index as f64));
+            let n = if has_from {
+                vm.to_integer(from)?
+            } else {
+                (len - 1) as f64
+            };
+            // Same post-coercion leniency as the forward search — a backing
+            // shrunk or detached inside valueOf answers not-found here
+            // (ECMA-262 §23.2.3.19 step 10).
+            let view = vm.typed_view(cell.get(vm))?;
+            if vm.is_detached(view.buffer)? || vm.view_oob(&view)? {
+                return Ok(Val::number(-1.0));
             }
-            if index == 0 {
-                break;
+            // Position arithmetic uses the length captured at entry — positions
+            // a mid-coercion shrink exposed read back undefined during the scan
+            // (ECMA-262 §23.2.3.19, align-detached semantics).
+            if n == f64::NEG_INFINITY {
+                return Ok(Val::number(-1.0));
             }
-            index -= 1;
-        }
-        Ok(Val::number(-1.0))
+            let mut index = if n >= 0.0 {
+                if n >= len as f64 { len - 1 } else { n as u64 }
+            } else {
+                let placed = len as f64 + n;
+                if placed < 0.0 {
+                    return Ok(Val::number(-1.0));
+                }
+                placed as u64
+            };
+            loop {
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                if vm.strict_eq(value, search.get(vm))? {
+                    return Ok(Val::number(index as f64));
+                }
+                if index == 0 {
+                    break;
+                }
+                index -= 1;
+            }
+            Ok(Val::number(-1.0))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.3.11 through §23.2.3.14.
@@ -2399,36 +2626,45 @@ impl<'gc> Interp<'gc> {
         index_mode: bool,
         from_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        self.require_callback(callback, "TypedArray find callback")?;
-        let mut index = if from_end { len } else { 0 };
-        while if from_end { index > 0 } else { index < len } {
-            if from_end {
-                index -= 1;
+        // The callback runs page script, so the receiver, callback and
+        // `thisArg` are rooted before the loop and reread after every call
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            vm.require_callback(callback, "TypedArray find callback")?;
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let this_arg = vm.root_native(this_arg);
+            let mut index = if from_end { len } else { 0 };
+            while if from_end { index > 0 } else { index < len } {
+                if from_end {
+                    index -= 1;
+                }
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                let selected = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, Val::number(index as f64), this.get(vm)],
+                    CallMode::Call,
+                )?;
+                if vm.to_boolean(selected)? {
+                    return Ok(if index_mode {
+                        Val::number(index as f64)
+                    } else {
+                        value
+                    });
+                }
+                if !from_end {
+                    index += 1;
+                }
             }
-            let value = self.typed_array_get(cell, index as f64)?;
-            let selected = self.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(index as f64), this],
-                CallMode::Call,
-            )?;
-            if self.to_boolean(selected)? {
-                return Ok(if index_mode {
-                    Val::number(index as f64)
-                } else {
-                    value
-                });
-            }
-            if !from_end {
-                index += 1;
-            }
-        }
-        Ok(if index_mode {
-            Val::number(-1.0)
-        } else {
-            Val::undef()
+            Ok(if index_mode {
+                Val::number(-1.0)
+            } else {
+                Val::undef()
+            })
         })
     }
 
@@ -2440,23 +2676,29 @@ impl<'gc> Interp<'gc> {
         this_arg: Val<'gc>,
         every: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        self.require_callback(callback, "TypedArray predicate")?;
-        for index in 0..len {
-            let value = self.typed_array_get(cell, index as f64)?;
-            let called = self.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(index as f64), this],
-                CallMode::Call,
-            )?;
-            let selected = self.to_boolean(called)?;
-            if selected != every {
-                return Ok(Val::bool(!every));
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let len = vm.element_count(cell.get(vm))?;
+            vm.require_callback(callback, "TypedArray predicate")?;
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let this_arg = vm.root_native(this_arg);
+            for index in 0..len {
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                let called = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, Val::number(index as f64), this.get(vm)],
+                    CallMode::Call,
+                )?;
+                let selected = vm.to_boolean(called)?;
+                if selected != every {
+                    return Ok(Val::bool(!every));
+                }
             }
-        }
-        Ok(Val::bool(every))
+            Ok(Val::bool(every))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.2.1. `this` is the constructor.
@@ -2471,52 +2713,84 @@ impl<'gc> Interp<'gc> {
         if !self.is_constructor(ctor)? {
             return Err(self.type_error("TypedArray constructor is not a constructor"));
         }
-        let mapper = if !has_map || self.is_undefined(mapfn) {
-            None
-        } else {
-            self.require_callback(mapfn, "TypedArray from mapper")?;
-            Some(mapfn)
-        };
-        // GetMethod treats a null `@@iterator` exactly like an absent one, so
-        // the source is an array-like object either way (§7.3.10 step 3).
-        let method = self.get(source, PKey::Sym(SYM_ITERATOR), source)?;
-        if self.is_nullish(method) {
-            // Array-like path: LengthOfArrayLike is read first, the
-            // destination is created (and validated for write access) next,
-            // and only then are elements visited (immutable-arraybuffer
-            // revision of §23.2.2.1 steps 8-12).
-            let object = self.to_object(source)?;
-            let length = self.get_str(object, "length")?;
-            let length = self.to_integer(length)?;
-            let len = self.list_len(length)?;
-            let created = self.create_for_write(ctor, len)?;
-            let Some(dest) = created.cell else {
+        // Every step below can run page script: the mapper check, the
+        // `@@iterator` getter, the iterator calls, the array-like length and
+        // element getters, and the species/constructor invocation. Each value
+        // still needed afterwards is a native root reread through its pin
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let ctor = vm.root_native(ctor);
+            let source = vm.root_native(source);
+            let this_arg = vm.root_native(this_arg);
+            let mapper = if !has_map || vm.is_undefined(mapfn) {
+                None
+            } else {
+                vm.require_callback(mapfn, "TypedArray from mapper")?;
+                Some(vm.root_native(mapfn))
+            };
+            // GetMethod treats a null `@@iterator` exactly like an absent one,
+            // so the source is an array-like object either way
+            // (§7.3.10 step 3).
+            let method = vm.get(source.get(vm), PKey::Sym(SYM_ITERATOR), source.get(vm))?;
+            if vm.is_nullish(method) {
+                // Array-like path: LengthOfArrayLike is read first, the
+                // destination is created (and validated for write access) next,
+                // and only then are elements visited (immutable-arraybuffer
+                // revision of §23.2.2.1 steps 8-12).
+                let object = vm.to_object(source.get(vm))?;
+                let object = vm.root_native(object);
+                let length = vm.get_str(object.get(vm), "length")?;
+                let length = vm.to_integer(length)?;
+                let len = vm.list_len(length)?;
+                let created = vm.create_for_write(ctor.get(vm), len)?;
+                let Some(dest) = created.cell else {
+                    return Ok(created);
+                };
+                let created = vm.root_native(created);
+                let dest = vm.root_cell(dest);
+                for index in 0..len {
+                    let value = vm.value_at(object.get(vm), index)?;
+                    let mapped = match mapper {
+                        Some(mapper) => vm.call_value(
+                            mapper.get(vm),
+                            this_arg.get(vm),
+                            &[value, Val::number(index as f64)],
+                            CallMode::Call,
+                        )?,
+                        None => value,
+                    };
+                    vm.typed_array_set(dest.get(vm), index as f64, mapped)?;
+                }
+                return Ok(created.get(vm));
+            }
+            if !vm.is_callable(method)? {
+                return Err(vm.type_error("Value is not iterable"));
+            }
+            let iter = vm.call_value(method, source.get(vm), &[], CallMode::Call)?;
+            if !vm.is_object(iter)? {
+                return Err(vm.type_error("Iterator is not an object"));
+            }
+            // The iterable path drains the iterator completely before the
+            // destination exists, so construction is observable only afterwards
+            // (§23.2.2.1 steps 5-6). The drained values are rooted before the
+            // destination construction, which runs page script again.
+            let values = vm.drain_iterator(iter)?;
+            let values: Vec<NativeRoot<'gc>> = values
+                .into_iter()
+                .map(|value| vm.root_native(value))
+                .collect();
+            let Ok(len) = u64::try_from(values.len()) else {
+                return Err(vm.range_error("Invalid typed array length"));
+            };
+            let created = vm.create_for_write(ctor.get(vm), len)?;
+            let Some(dest_cell) = created.cell else {
                 return Ok(created);
             };
-            for index in 0..len {
-                let value = self.value_at(object, index)?;
-                let mapped = self.map_element(mapper, this_arg, value, index)?;
-                self.typed_array_set(dest, index as f64, mapped)?;
-            }
-            return Ok(created);
-        }
-        if !self.is_callable(method)? {
-            return Err(self.type_error("Value is not iterable"));
-        }
-        let iter = self.call_value(method, source, &[], CallMode::Call)?;
-        if !self.is_object(iter)? {
-            return Err(self.type_error("Iterator is not an object"));
-        }
-        // The iterable path drains the iterator completely before the
-        // destination exists, so construction is observable only afterwards
-        // (§23.2.2.1 steps 5-6).
-        let values = self.drain_iterator(iter)?;
-        let Ok(len) = u64::try_from(values.len()) else {
-            return Err(self.range_error("Invalid typed array length"));
-        };
-        let created = self.create_for_write(ctor, len)?;
-        self.write_created(created, &values, mapper, this_arg)?;
-        Ok(created)
+            let created = vm.root_native(created);
+            let dest = vm.root_cell(dest_cell);
+            vm.write_created(dest, &values, mapper, this_arg)?;
+            Ok(created.get(vm))
+        })
     }
 
     /// Spec: ECMA-262 §23.2.2.2.
@@ -2524,9 +2798,23 @@ impl<'gc> Interp<'gc> {
         let Ok(len) = u64::try_from(args.len()) else {
             return Err(self.range_error("Invalid typed array length"));
         };
-        let created = self.create_for_write(ctor, len)?;
-        self.write_created(created, args, None, Val::undef())?;
-        Ok(created)
+        // The destination construction runs page script, so the element
+        // arguments are rooted before it and the loop rereads them
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let ctor = vm.root_native(ctor);
+            let this_arg = vm.root_native(Val::undef());
+            let values: Vec<NativeRoot<'gc>> =
+                args.iter().map(|value| vm.root_native(*value)).collect();
+            let created = vm.create_for_write(ctor.get(vm), len)?;
+            let Some(dest_cell) = created.cell else {
+                return Ok(created);
+            };
+            let created = vm.root_native(created);
+            let dest = vm.root_cell(dest_cell);
+            vm.write_created(dest, &values, None, this_arg)?;
+            Ok(created.get(vm))
+        })
     }
 
     fn ta_for_each(
@@ -2535,21 +2823,27 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.typed_cell(this)?;
-        if !self.is_callable(callback)? {
-            return Err(self.type_error("TypedArray forEach callback is not a function"));
-        }
-        let len = self.strict_typed_length(cell)?;
-        for index in 0..len as u64 {
-            let value = self.typed_array_get(cell, index as f64)?;
-            self.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(index as f64), this],
-                CallMode::Call,
-            )?;
-        }
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let cell = vm.typed_cell(this)?;
+            let cell = vm.root_cell(cell);
+            if !vm.is_callable(callback)? {
+                return Err(vm.type_error("TypedArray forEach callback is not a function"));
+            }
+            let len = vm.strict_typed_length(cell.get(vm))?;
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let this_arg = vm.root_native(this_arg);
+            for index in 0..len as u64 {
+                let value = vm.typed_array_get(cell.get(vm), index as f64)?;
+                vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, Val::number(index as f64), this.get(vm)],
+                    CallMode::Call,
+                )?;
+            }
+            Ok(Val::undef())
+        })
     }
 
     fn dv_buffer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -3013,34 +3307,42 @@ impl<'gc> Interp<'gc> {
         if !construct {
             return Err(self.type_error("SharedArrayBuffer must be called with new"));
         }
-        let byte_len = if self.is_undefined(length) {
-            0
-        } else {
-            self.to_index(length)?
-        };
-        let mut max = None;
-        // Non-object options carry no maxByteLength at all — the spec treats
-        // them as empty rather than rejecting them
-        // (GetArrayBufferMaxByteLengthOption step 1).
-        if has_options && !self.is_undefined(options) && self.is_object(options)? {
-            let raw = self.get_str(options, "maxByteLength")?;
-            if !self.is_undefined(raw) {
-                let limit = self.to_index(raw)?;
-                if limit < byte_len {
-                    return Err(self.range_error("maxByteLength is less than byteLength"));
+        // Same native-local hazards as the ArrayBuffer constructor: the length
+        // conversion, the options getter and the NewTarget prototype getter all
+        // run page script (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let options = vm.root_native(options);
+            let new_target = vm.root_native(new_target);
+            let byte_len = if vm.is_undefined(length) {
+                0
+            } else {
+                vm.to_index(length)?
+            };
+            let mut max = None;
+            // Non-object options carry no maxByteLength at all — the spec
+            // treats them as empty rather than rejecting them
+            // (GetArrayBufferMaxByteLengthOption step 1).
+            if has_options && !vm.is_undefined(options.get(vm)) && vm.is_object(options.get(vm))? {
+                let raw = vm.get_str(options.get(vm), "maxByteLength")?;
+                if !vm.is_undefined(raw) {
+                    let limit = vm.to_index(raw)?;
+                    if limit < byte_len {
+                        return Err(vm.range_error("maxByteLength is less than byteLength"));
+                    }
+                    vm.validate_reservation(limit)?;
+                    max = Some(limit);
                 }
-                self.validate_reservation(limit)?;
-                max = Some(limit);
             }
-        }
-        // AllocateSharedArrayBuffer runs OrdinaryCreateFromConstructor before
-        // CreateSharedByteDataBlock, so a NewTarget `prototype` getter throws
-        // ahead of any allocation-limit RangeError (ECMA-262 §25.2.2.1.1).
-        if self.is_object(new_target)? {
-            let _ = self.get_str(new_target, "prototype")?;
-        }
-        let cell = self.alloc_shared_buffer(byte_len, max, None)?;
-        native::apply_new_target(self, Val::from_cell(cell), new_target)
+            // AllocateSharedArrayBuffer runs OrdinaryCreateFromConstructor
+            // before CreateSharedByteDataBlock, so a NewTarget `prototype`
+            // getter throws ahead of any allocation-limit RangeError
+            // (ECMA-262 §25.2.2.1.1).
+            if vm.is_object(new_target.get(vm))? {
+                let _ = vm.get_str(new_target.get(vm), "prototype")?;
+            }
+            let cell = vm.alloc_shared_buffer(byte_len, max, None)?;
+            native::apply_new_target(vm, Val::from_cell(cell), new_target.get(vm))
+        })
     }
 
     fn shared_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
@@ -3085,46 +3387,56 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.shared_cell(this)?;
-        let info = self.buf_of(cell)?;
-        let from = clamp_byte(info.len, self.to_integer(start)?);
-        // An explicit undefined end is the same as no end at all
-        // (ResolveBounds treats both as the byte length).
-        let final_at = if has_end && !self.is_undefined(end) {
-            clamp_byte(info.len, self.to_integer(end)?)
-        } else {
-            info.len
-        };
-        let count = final_at.saturating_sub(from);
-        // SpeciesConstructor: the default %SharedArrayBuffer% is signalled by
-        // `None` and allocates the copy directly, exactly like the intrinsic
-        // constructor would (ECMA-262 §7.3.23, §25.2.5.3 step 14).
-        let produced = match self.buffer_species_constructor(this)? {
-            None => self.alloc_shared_buffer(count, None, None)?,
-            Some(species) => {
-                let out = self.construct(species, vec![Val::number(count as f64)])?;
-                let Some(out_cell) = self.kind_cell(out, KIND_SHARED_ARRAY_BUFFER)? else {
-                    return Err(self.type_error("slice species result is not a SharedArrayBuffer"));
-                };
-                // The species result cannot be the receiver itself and cannot
-                // be shorter than the slice; both checks run after the user
-                // constructor (ECMA-262 §25.2.5.3 steps 16-19).
-                if out_cell == cell {
-                    return Err(
-                        self.type_error("slice species result is the same SharedArrayBuffer")
-                    );
+        // Both bound coercions and the species construction run page script,
+        // so the receiver handle and the unconverted end are native roots
+        // (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let cell = vm.shared_cell(this)?;
+            let cell = vm.root_cell(cell);
+            let this = vm.root_native(this);
+            let end = vm.root_native(end);
+            let info = vm.buf_of(cell.get(vm))?;
+            let from = clamp_byte(info.len, vm.to_integer(start)?);
+            // An explicit undefined end is the same as no end at all
+            // (ResolveBounds treats both as the byte length).
+            let final_at = if has_end && !vm.is_undefined(end.get(vm)) {
+                clamp_byte(info.len, vm.to_integer(end.get(vm))?)
+            } else {
+                info.len
+            };
+            let count = final_at.saturating_sub(from);
+            // SpeciesConstructor: the default %SharedArrayBuffer% is signalled by
+            // `None` and allocates the copy directly, exactly like the intrinsic
+            // constructor would (ECMA-262 §7.3.23, §25.2.5.3 step 14).
+            let produced = match vm.buffer_species_constructor(this.get(vm))? {
+                None => vm.alloc_shared_buffer(count, None, None)?,
+                Some(species) => {
+                    let out = vm.construct(species, vec![Val::number(count as f64)])?;
+                    let Some(out_cell) = vm.kind_cell(out, KIND_SHARED_ARRAY_BUFFER)? else {
+                        return Err(
+                            vm.type_error("slice species result is not a SharedArrayBuffer")
+                        );
+                    };
+                    // The species result cannot be the receiver itself and cannot
+                    // be shorter than the slice; both checks run after the user
+                    // constructor (ECMA-262 §25.2.5.3 steps 16-19).
+                    if out_cell == cell.get(vm) {
+                        return Err(
+                            vm.type_error("slice species result is the same SharedArrayBuffer")
+                        );
+                    }
+                    let out_info = vm.buf_of(out_cell)?;
+                    if out_info.len < count {
+                        return Err(vm.type_error("slice species result is smaller than the slice"));
+                    }
+                    out_cell
                 }
-                let out_info = self.buf_of(out_cell)?;
-                if out_info.len < count {
-                    return Err(self.type_error("slice species result is smaller than the slice"));
-                }
-                out_cell
-            }
-        };
-        let bytes = self.read_span(info.handle, from, count)?;
-        let dest = self.buf_of(produced)?;
-        self.write_span(dest.handle, 0, &bytes)?;
-        Ok(Val::from_cell(produced))
+            };
+            let bytes = vm.read_span(info.handle, from, count)?;
+            let dest = vm.buf_of(produced)?;
+            vm.write_span(dest.handle, 0, &bytes)?;
+            Ok(Val::from_cell(produced))
+        })
     }
 
     /// Spec: ECMA-262 §25.2.5.4 — growing extends the backing store in place
@@ -3383,33 +3695,45 @@ impl<'gc> Interp<'gc> {
         timeout: Val<'gc>,
         has_timeout: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view_waitable(typed_array, index, true, true)?;
-        let (expect_bits, _) = self.atomic_operand_bits(view.kind, value)?;
-        let width = element_size(view.kind);
-        let mask = mask_for_width(width);
-        let ms = if has_timeout {
-            self.to_number(timeout)?
-        } else {
-            f64::INFINITY
-        };
-        // §25.4.11 step 5: NaN becomes +∞; otherwise the timeout clamps at +0.
-        let t = if ms.is_nan() {
-            f64::INFINITY
-        } else {
-            ms.max(0.0)
-        };
-        // A mismatched value returns before any suspension decision; the
-        // harness relies on this to probe shareability without blocking.
-        let prior = self.atomic_bits_read(&view, position)?;
-        if prior & mask != expect_bits & mask {
-            return self.new_string("not-equal");
-        }
-        if t == 0.0 {
-            // §25.4.11 step 14: a zero timeout still compares the value first.
-            return self.new_string("timed-out");
-        }
-        // §25.4.11 step 7: this shell is not an agent that may block.
-        Err(self.type_error("Atomics.wait cannot block on the main agent"))
+        // `ToNumber(timeout)` runs page script after the view was validated, so
+        // the viewed buffer is a native root and the bit read rebuilds the
+        // view from it (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let (view, position) = vm.atomic_view_waitable(typed_array, index, true, true)?;
+            let (expect_bits, _) = vm.atomic_operand_bits(view.kind, value)?;
+            let width = element_size(view.kind);
+            let mask = mask_for_width(width);
+            let buffer = vm.root_cell(view.buffer);
+            let ms = if has_timeout {
+                vm.to_number(timeout)?
+            } else {
+                f64::INFINITY
+            };
+            // §25.4.11 step 5: NaN becomes +∞; otherwise the timeout clamps at +0.
+            let t = if ms.is_nan() {
+                f64::INFINITY
+            } else {
+                ms.max(0.0)
+            };
+            let view = View {
+                buffer: buffer.get(vm),
+                kind: view.kind,
+                offset: view.offset,
+                stored: view.stored,
+            };
+            // A mismatched value returns before any suspension decision; the
+            // harness relies on this to probe shareability without blocking.
+            let prior = vm.atomic_bits_read(&view, position)?;
+            if prior & mask != expect_bits & mask {
+                return vm.new_string("not-equal");
+            }
+            if t == 0.0 {
+                // §25.4.11 step 14: a zero timeout still compares the value first.
+                return vm.new_string("timed-out");
+            }
+            // §25.4.11 step 7: this shell is not an agent that may block.
+            Err(vm.type_error("Atomics.wait cannot block on the main agent"))
+        })
     }
 
     /// Spec: ECMA-262 §25.4.12 `Atomics.waitAsync`: argument validation mirrors
@@ -3425,44 +3749,53 @@ impl<'gc> Interp<'gc> {
         timeout: Val<'gc>,
         has_timeout: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view_waitable(typed_array, index, true, true)?;
-        let (expect_bits, _) = self.atomic_operand_bits(view.kind, value)?;
-        let width = element_size(view.kind);
-        let mask = mask_for_width(width);
-        let ms = if has_timeout {
-            self.to_number(timeout)?
-        } else {
-            f64::INFINITY
-        };
-        let t = if ms.is_nan() {
-            f64::INFINITY
-        } else {
-            ms.max(0.0)
-        };
-        let prior = self.atomic_bits_read(&view, position)?;
-        let result = self.new_object()?;
-        let same = prior & mask == expect_bits & mask;
-        let immediate = if !same {
-            Some("not-equal")
-        } else if t == 0.0 {
-            Some("timed-out")
-        } else {
-            None
-        };
-        if let Some(word) = immediate {
-            self.create_data_str(result, "async", Val::bool(false))?;
-            let text = self.new_string(word)?;
-            self.create_data_str(result, "value", text)?;
-            return Ok(result);
-        }
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        // The host replaces this placeholder promise; resolving it keeps the
-        // observable shape valid for embedders without an agent host.
-        let word = self.new_string("timed-out")?;
-        let promise = self.promise_resolve_op(intrinsic, word)?;
-        self.create_data_str(result, "async", Val::bool(true))?;
-        self.create_data_str(result, "value", promise)?;
-        Ok(result)
+        self.with_native_roots(|vm| {
+            let (view, position) = vm.atomic_view_waitable(typed_array, index, true, true)?;
+            let (expect_bits, _) = vm.atomic_operand_bits(view.kind, value)?;
+            let width = element_size(view.kind);
+            let mask = mask_for_width(width);
+            let buffer = vm.root_cell(view.buffer);
+            let ms = if has_timeout {
+                vm.to_number(timeout)?
+            } else {
+                f64::INFINITY
+            };
+            let t = if ms.is_nan() {
+                f64::INFINITY
+            } else {
+                ms.max(0.0)
+            };
+            let view = View {
+                buffer: buffer.get(vm),
+                kind: view.kind,
+                offset: view.offset,
+                stored: view.stored,
+            };
+            let prior = vm.atomic_bits_read(&view, position)?;
+            let result = vm.new_object()?;
+            let same = prior & mask == expect_bits & mask;
+            let immediate = if !same {
+                Some("not-equal")
+            } else if t == 0.0 {
+                Some("timed-out")
+            } else {
+                None
+            };
+            if let Some(word) = immediate {
+                vm.create_data_str(result, "async", Val::bool(false))?;
+                let text = vm.new_string(word)?;
+                vm.create_data_str(result, "value", text)?;
+                return Ok(result);
+            }
+            let intrinsic = Val::from_cell(vm.promise_ctor);
+            // The host replaces this placeholder promise; resolving it keeps the
+            // observable shape valid for embedders without an agent host.
+            let word = vm.new_string("timed-out")?;
+            let promise = vm.promise_resolve_op(intrinsic, word)?;
+            vm.create_data_str(result, "async", Val::bool(true))?;
+            vm.create_data_str(result, "value", promise)?;
+            Ok(result)
+        })
     }
 
     /// Spec: ECMA-262 §25.4.14 — `notify` validates the integer typed array,
@@ -3598,16 +3931,22 @@ impl<'gc> Interp<'gc> {
         end: Val<'gc>,
         has_end: bool,
     ) -> Result<(u64, u64), Fail<'gc>> {
-        let from = clamp_byte(len, self.to_integer(start)?);
-        // An explicit undefined end defaults exactly like an omitted one —
-        // only a present non-undefined value converts
-        // (ECMA-262 §23.2.3.27 step 9).
-        let to = if has_end && !self.is_undefined(end) {
-            clamp_byte(len, self.to_integer(end)?)
-        } else {
-            len
-        };
-        Ok((from, to.max(from)))
+        // Both bounds are the native call's argument copies and the `start`
+        // conversion runs page script, so the unconverted `end` is a native
+        // root across it (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let end = vm.root_native(end);
+            let from = clamp_byte(len, vm.to_integer(start)?);
+            // An explicit undefined end defaults exactly like an omitted one —
+            // only a present non-undefined value converts
+            // (ECMA-262 §23.2.3.27 step 9).
+            let to = if has_end && !vm.is_undefined(end.get(vm)) {
+                clamp_byte(len, vm.to_integer(end.get(vm))?)
+            } else {
+                len
+            };
+            Ok((from, to.max(from)))
+        })
     }
 
     fn fit(&mut self, start: u64, count: u64, len: u64) -> Result<(), Fail<'gc>> {
@@ -3691,16 +4030,19 @@ impl<'gc> Interp<'gc> {
     fn sorted_copy(
         &mut self,
         cell: Gc<'gc, JsCell>,
-        compare: Option<Val<'gc>>,
+        compare: NativeRoot<'gc>,
     ) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
         let len = self.element_count(cell)?;
         let mut items = Vec::new();
         for index in 0..len {
             items.push(self.typed_array_get(cell, index as f64)?);
         }
-        if let Some(comparefn) = compare {
+        // Element values are immediates; only the comparator is a handled
+        // value, and each comparison rereads it through the pin because the
+        // previous comparison may have collected (SPEC.md §9).
+        if !self.is_undefined(compare.get(self)) {
             sort_values(&mut items, &mut |left, right| {
-                self.order_by_compare(left, right, comparefn)
+                self.order_by_compare(left, right, compare.get(self))
             })?;
         } else {
             let bigint = element_is_bigint(self.cell_u32(cell)?);
@@ -3766,21 +4108,32 @@ impl<'gc> Interp<'gc> {
         // Spec: ECMA-262 §23.2.4.3 (`TypedArraySpeciesCreate`). The constructor
         // property is read first; when it is an object its `@@species` value
         // overrides, with nullish species falling back to the type intrinsic.
-        let found = self.get_str(exemplar, "constructor")?;
-        let ctor = if self.is_undefined(found) {
-            self.intrinsic_ctor(kind)?
-        } else {
-            if !self.is_object(found)? {
-                return Err(self.type_error("TypedArray constructor is not an object"));
-            }
-            let sp = self.get(found, PKey::Sym(crate::native::SYM_SPECIES), found)?;
-            if self.is_undefined(sp) || self.is_null(sp) {
-                self.intrinsic_ctor(kind)?
+        // Both reads run page script, so the exemplar and the constructor
+        // arguments are published as roots before the first getter and reread
+        // afterwards (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let exemplar = vm.root_native(exemplar);
+            let args: Vec<NativeRoot<'gc>> = args
+                .into_iter()
+                .map(|value| vm.root_native(value))
+                .collect();
+            let found = vm.get_str(exemplar.get(vm), "constructor")?;
+            let ctor = if vm.is_undefined(found) {
+                vm.intrinsic_ctor(kind)?
             } else {
-                sp
-            }
-        };
-        self.typed_array_create(ctor, args, Some(kind), access)
+                if !vm.is_object(found)? {
+                    return Err(vm.type_error("TypedArray constructor is not an object"));
+                }
+                let sp = vm.get(found, PKey::Sym(crate::native::SYM_SPECIES), found)?;
+                if vm.is_undefined(sp) || vm.is_null(sp) {
+                    vm.intrinsic_ctor(kind)?
+                } else {
+                    sp
+                }
+            };
+            let args: Vec<Val<'gc>> = args.iter().map(|arg| arg.get(vm)).collect();
+            vm.typed_array_create(ctor, args, Some(kind), access)
+        })
     }
 
     /// Spec: ECMA-262 §23.2.4.2. The built-in constructor for `kind` is used,
@@ -3804,12 +4157,23 @@ impl<'gc> Interp<'gc> {
         if !self.is_constructor(ctor)? {
             return Err(self.type_error("TypedArray constructor is not a constructor"));
         }
-        let requested = if args.len() == 1 {
-            self.as_number(args[0])
-        } else {
-            None
-        };
-        let created = self.construct(ctor, args)?;
+        // The constructor is page script: it can collect while its arguments
+        // are still live, so both are rooted before the call (SPEC.md §9).
+        let (requested, created) = self.with_native_roots(|vm| {
+            let ctor = vm.root_native(ctor);
+            let args: Vec<NativeRoot<'gc>> = args
+                .into_iter()
+                .map(|value| vm.root_native(value))
+                .collect();
+            let requested = if args.len() == 1 {
+                vm.as_number(args[0].get(vm))
+            } else {
+                None
+            };
+            let resolved: Vec<Val<'gc>> = args.iter().map(|arg| arg.get(vm)).collect();
+            let created = vm.construct(ctor.get(vm), resolved)?;
+            Ok((requested, created))
+        })?;
         let Some(cell) = self.kind_cell(created, KIND_TYPED_ARRAY)? else {
             return Err(self.type_error("TypedArray constructor returned a non-typed array"));
         };
@@ -3843,43 +4207,31 @@ impl<'gc> Interp<'gc> {
         self.typed_array_create(ctor, vec![Val::number(len_value)], None, Access::Write)
     }
 
-    /// One mapper application of `%TypedArray%.from`'s element loop.
-    fn map_element(
-        &mut self,
-        mapper: Option<Val<'gc>>,
-        this_arg: Val<'gc>,
-        value: Val<'gc>,
-        index: u64,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(mapper) = mapper else {
-            return Ok(value);
-        };
-        self.call_value(
-            mapper,
-            this_arg,
-            &[value, Val::number(index as f64)],
-            CallMode::Call,
-        )
-    }
-
     /// The element loop shared by `%TypedArray%.of` and the iterable path of
-    /// `%TypedArray%.from`, whose destination already exists.
+    /// `%TypedArray%.from`, whose destination already exists. The mapper runs
+    /// page script, so the destination, the mapper and the element list are
+    /// pins the loop rereads after every call (SPEC.md §9).
     fn write_created(
         &mut self,
-        created: Val<'gc>,
-        values: &[Val<'gc>],
-        mapper: Option<Val<'gc>>,
-        this_arg: Val<'gc>,
+        dest: NativeCell,
+        values: &[NativeRoot<'gc>],
+        mapper: Option<NativeRoot<'gc>>,
+        this_arg: NativeRoot<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let Some(dest) = created.cell else {
-            return Ok(());
-        };
-        for (index, value) in values.iter().copied().enumerate() {
+        for (index, value) in values.iter().enumerate() {
             let Ok(index) = u64::try_from(index) else {
                 break;
             };
-            let mapped = self.map_element(mapper, this_arg, value, index)?;
-            self.typed_array_set(dest, index as f64, mapped)?;
+            let mapped = match mapper {
+                Some(mapper) => self.call_value(
+                    mapper.get(self),
+                    this_arg.get(self),
+                    &[value.get(self), Val::number(index as f64)],
+                    CallMode::Call,
+                )?,
+                None => value.get(self),
+            };
+            self.typed_array_set(dest.get(self), index as f64, mapped)?;
         }
         Ok(())
     }

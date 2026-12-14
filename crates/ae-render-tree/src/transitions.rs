@@ -215,6 +215,7 @@ pub(crate) fn apply_display_transitions(document: &Document, map: &mut StyleMap)
                 .properties
                 .insert("display".to_owned(), PropertyValue::Keyword(display));
             *slot = Arc::new(patched);
+            map.transitions_active = true;
         }
     }
 }
@@ -406,6 +407,7 @@ pub(crate) fn apply_opacity_transitions(document: &Document, map: &mut StyleMap)
                 .properties
                 .insert("opacity".to_owned(), PropertyValue::Number(value));
             *slot = Arc::new(patched);
+            map.transitions_active = true;
         }
     }
 }

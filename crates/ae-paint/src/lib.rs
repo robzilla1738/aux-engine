@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_filters_and_rounded_clips_are_explicit_errors() -> Result<(), PaintError> {
+    fn blur_lowers_to_a_filter_and_other_gaps_stay_explicit() -> Result<(), PaintError> {
         let mut trees = PaintPropertyTrees::new();
         let blur =
             trees
@@ -199,7 +199,17 @@ mod tests {
             scroll: ScrollNodeId::ROOT,
         };
         let list = DisplayList { items: vec![item] };
-        assert!(lower_display_list(8, 8, LinearColor::TRANSPARENT, &list, &trees).is_err());
+        let scene = lower_display_list(8, 8, LinearColor::TRANSPARENT, &list, &trees)?;
+        assert!(
+            scene.commands.iter().any(|command| matches!(
+                command,
+                ae_raster::DisplayCommand::EndLayer {
+                    filter: ae_raster::LayerFilter::Blur { .. },
+                    ..
+                }
+            )),
+            "a blur is a layer filter, not a refusal"
+        );
         Ok(())
     }
 

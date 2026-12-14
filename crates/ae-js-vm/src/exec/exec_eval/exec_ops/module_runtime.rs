@@ -11,7 +11,9 @@ use crate::cell::{
     BIND_IMPORT, JsCell, KIND_ENV, KIND_MODULE_NS, KIND_MODULE_SOURCE, KIND_ORDINARY,
 };
 use crate::exec::exec_run::fail_gc;
-use crate::exec::{Fail, Interp, Microtask, ModuleProgress, OwnProperty, PKey, Val, host};
+use crate::exec::{
+    Fail, Interp, Microtask, ModuleProgress, NativeCell, OwnProperty, PKey, Val, host,
+};
 
 /// Export names that are canonical numeric indices are integer property keys.
 ///
@@ -1038,12 +1040,19 @@ impl<'gc> Interp<'gc> {
         phase: u8,
         kind: crate::module_rec::ModuleType,
     ) -> Result<(), Fail<'gc>> {
-        match self.finish_dynamic_import(promise, referrer, specifier, phase, kind) {
-            Ok(Some(namespace)) => self.resolve_promise(promise, namespace),
-            Ok(None) => Ok(()),
-            Err(Fail::Throw(error)) => self.reject_promise(promise, error),
-            Err(fail) => Err(fail),
-        }
+        // Module evaluation runs page script (top-level await, module bodies)
+        // and can reach a safepoint that relocates this job's promise, so the
+        // handle is a native root and every later settle rereads it through
+        // the pin (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let promise = vm.root_cell(promise);
+            match vm.finish_dynamic_import(promise, referrer, specifier, phase, kind) {
+                Ok(Some(namespace)) => vm.resolve_promise(promise.get(vm), namespace),
+                Ok(None) => Ok(()),
+                Err(Fail::Throw(error)) => vm.reject_promise(promise.get(vm), error),
+                Err(fail) => Err(fail),
+            }
+        })
     }
 
     pub(crate) fn import_referrer(&mut self) -> Result<String, Fail<'gc>> {
@@ -1076,7 +1085,7 @@ impl<'gc> Interp<'gc> {
     /// `None` means a waiter will resolve the caller's promise later.
     fn finish_dynamic_import(
         &mut self,
-        promise: Gc<'gc, JsCell>,
+        promise: NativeCell,
         referrer: &str,
         specifier: &str,
         phase: u8,
@@ -1151,7 +1160,7 @@ impl<'gc> Interp<'gc> {
     fn finish_deferred_import(
         &mut self,
         entry: usize,
-        promise: Gc<'gc, JsCell>,
+        promise: NativeCell,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let mut seen = Vec::new();
         let mut extra = Vec::new();
@@ -1167,7 +1176,8 @@ impl<'gc> Interp<'gc> {
                 .get(dep)
                 .is_some_and(|module| module.status != ST_EVALUATED);
             if pending {
-                self.module_import_waiters.push((dep, promise, 2, entry));
+                self.module_import_waiters
+                    .push((dep, promise.get(self), 2, entry));
                 return Ok(None);
             }
         }
@@ -1177,7 +1187,7 @@ impl<'gc> Interp<'gc> {
     fn namespace_after_evaluation(
         &mut self,
         index: usize,
-        promise: Gc<'gc, JsCell>,
+        promise: NativeCell,
         phase: u8,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         if phase == 2 {
@@ -1223,7 +1233,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Some(self.namespace_object(index)?));
         }
         self.module_import_waiters
-            .push((index, promise, phase, index));
+            .push((index, promise.get(self), phase, index));
         Ok(None)
     }
 

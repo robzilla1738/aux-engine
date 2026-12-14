@@ -996,22 +996,15 @@ fn canvas_fallback_content_generates_no_box() -> TestResult {
     Ok(())
 }
 
-/// The canvas projection does not drop the other replaced-element refusals.
+/// Media elements without a rendering this tier implements stay typed gaps.
 #[test]
 fn unsupported_replaced_elements_still_refuse() -> TestResult {
-    for name in ["audio", "embed", "iframe", "object"] {
-        let markup = if name == "embed" {
-            format!("<html><body><{name}></body></html>")
-        } else {
-            format!("<html><body><{name}></{name}></body></html>")
-        };
-        match arena(&markup) {
-            Err(LayoutTreeError::Unsupported { property, value }) => {
-                assert_eq!(property, "element", "{name}");
-                assert_eq!(value, name, "{name}");
-            }
-            other => return Err(missing(&format!("{name}: {other:?}")).into()),
+    match arena("<html><body><audio></audio></body></html>") {
+        Err(LayoutTreeError::Unsupported { property, value }) => {
+            assert_eq!(property, "element");
+            assert_eq!(value, "audio");
         }
+        other => return Err(missing(&format!("audio: {other:?}")).into()),
     }
     Ok(())
 }
@@ -1066,6 +1059,56 @@ fn widget_inputs_project_atomic_boxes() -> TestResult {
         assert!(
             input.rect.width > 0.0 && input.rect.height > 0.0,
             "{markup}: positive box"
+        );
+    }
+    Ok(())
+}
+
+/// A frame without a bitmap still occupies its UA replaced box.
+///
+/// Spec: CSS 2.2 §10.3.2 (300x150 default), WHATWG HTML §4.8.5 (dimension
+/// attributes), §15.5.1.1 (the UA draws the frame's box).
+#[test]
+fn unloaded_frames_project_their_ua_box() -> TestResult {
+    // The UA frame border is 2px on each side and content-box sizing applies,
+    // so the border box is the attribute size plus 4 px (or 304x154 default).
+    for (markup, width, height) in [
+        (
+            "<html><body><iframe width=200 height=100></iframe></body></html>",
+            204.0,
+            104.0,
+        ),
+        ("<html><body><iframe></iframe></body></html>", 304.0, 154.0),
+        ("<html><body><embed></body></html>", 300.0, 150.0),
+        ("<html><body><object></object></body></html>", 300.0, 150.0),
+    ] {
+        let (document, laid_arena) = arena(markup)?;
+        let laid = laid_arena.layout(&ConstraintSpace::horizontal(800.0))?;
+        let mut all = Vec::new();
+        fragments(&laid.fragment_tree.root, &mut all);
+        let frame = all
+            .iter()
+            .find(|fragment| {
+                fragment.node.is_some_and(|slot| {
+                    document
+                        .element_local_name(slot)
+                        .is_ok_and(|name| matches!(name, "iframe" | "embed" | "object"))
+                })
+            })
+            .ok_or_else(|| missing("no frame fragment"))?;
+        assert!(
+            matches!(frame.kind, FragmentKind::InlineBlock),
+            "{markup}: a frame is an atomic replaced box"
+        );
+        assert!(
+            near(frame.rect.width, width),
+            "{markup}: width {}",
+            frame.rect.width
+        );
+        assert!(
+            near(frame.rect.height, height),
+            "{markup}: height {}",
+            frame.rect.height
         );
     }
     Ok(())
@@ -1146,7 +1189,8 @@ fn unloaded_images_project_alternative_presentation() -> TestResult {
     Ok(())
 }
 
-/// Replaced elements, soft wrap opportunities, and generated content are typed gaps.
+/// A soft wrap opportunity this formatter has no representation for stays a
+/// typed gap. Element `content` is not one: it lays out as generated boxes.
 #[test]
 fn unsupported_boxes_are_reported() -> TestResult {
     match arena("<html><body><p>a<wbr>b</p></body></html>") {
@@ -1158,17 +1202,116 @@ fn unsupported_boxes_are_reported() -> TestResult {
             return Err(missing(&format!("expected Unsupported for wbr: {other:?}")).into());
         }
     }
+    Ok(())
+}
 
-    match built(
-        "<html><body><div>replaced</div></body></html>",
-        "div { content: \"y\" }",
-    ) {
-        Err(LayoutTreeError::Unsupported { property, value }) => {
-            assert_eq!(property, "content");
-            assert!(value.contains('y'), "serialized value {value}");
-        }
-        other => return Err(missing(&format!("expected Unsupported content: {other:?}")).into()),
-    }
+/// `content` on an element replaces its contents with generated boxes.
+///
+/// Spec: CSS Generated Content 3 §2. `content: ""` lays out the element's empty
+/// box, and `content: "2"` lays out one text run whose glyph bounds match the
+/// same character written in the document. Neither value refuses the document.
+#[test]
+fn element_content_strings_lay_out_text() -> TestResult {
+    let (document, arena) = built(
+        "<html><body><div id=empty>replaced</div>\
+         <div id=two>replaced</div><div id=literal>2</div></body></html>",
+        "#empty { content: \"\"; height: 10px; } #two { content: \"2\"; }",
+    )?;
+    let laid = arena.layout(&ConstraintSpace::horizontal(800.0))?;
+    let slot = |id: &str| -> Result<NodeSlot, Box<dyn Error>> {
+        document
+            .get_element_by_id(id)?
+            .ok_or_else(|| missing(id).into())
+    };
+    let empty = slot("empty")?;
+    let two = slot("two")?;
+    let literal = slot("literal")?;
+    let mut all = Vec::new();
+    fragments(&laid.fragment_tree.root, &mut all);
+
+    let empty_box = all
+        .iter()
+        .find(|fragment| fragment.node == Some(empty))
+        .ok_or_else(|| missing("no empty element box"))?;
+    assert!(
+        empty_box.children.is_empty(),
+        "the replaced DOM child generates no box"
+    );
+    assert!(
+        near(empty_box.rect.height, 10.0),
+        "height {} for an empty generated box",
+        empty_box.rect.height
+    );
+
+    let run = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text) && fragment.node == Some(two))
+        .ok_or_else(|| missing("no generated text run"))?;
+    let reference = all
+        .iter()
+        .find(|fragment| {
+            matches!(fragment.kind, FragmentKind::Text) && fragment.node == Some(literal)
+        })
+        .ok_or_else(|| missing("no literal text run"))?;
+    assert_eq!(run.glyphs.len(), 1, "content: \"2\" is one glyph");
+    assert_eq!(
+        run.glyphs[0].glyph_id, reference.glyphs[0].glyph_id,
+        "the generated run shapes the same character"
+    );
+    assert!(
+        near(run.glyphs[0].advance, reference.glyphs[0].advance),
+        "advance {} != {}",
+        run.glyphs[0].advance,
+        reference.glyphs[0].advance
+    );
+    assert!(
+        near(run.rect.width, reference.rect.width) && run.rect.width > 0.0,
+        "generated run width {} != {}",
+        run.rect.width,
+        reference.rect.width
+    );
+    Ok(())
+}
+
+/// An absolutely positioned box under a `display: contents` ancestor is placed
+/// against the nearest ancestor that generates a box.
+///
+/// Spec: CSS Position 3 §2 and §3.1 (nearest containing block), CSS Display 3
+/// §2.5 (a contents element generates no box). `right: 0` resolves against the
+/// host's padding box, which a boxless ancestor cannot provide.
+#[test]
+fn absolute_under_contents_ancestor_uses_the_next_box() -> TestResult {
+    let (document, arena) = built(
+        "<html><body><div id=host><div id=contents><div id=abs></div></div></div></body></html>",
+        "#host { position: relative; padding: 10px; height: 50px; } \
+         #contents { display: contents; position: relative; padding-left: 30px; } \
+         #abs { position: absolute; top: 7px; right: 0; width: 20px; height: 10px; }",
+    )?;
+    let laid = arena.layout(&ConstraintSpace::horizontal(800.0))?;
+    let host_slot = document
+        .get_element_by_id("host")?
+        .ok_or_else(|| missing("host"))?;
+    let mut all = Vec::new();
+    fragments(&laid.fragment_tree.root, &mut all);
+    let host = all
+        .iter()
+        .find(|fragment| fragment.node == Some(host_slot))
+        .ok_or_else(|| missing("no host box"))?;
+    let abs = all
+        .iter()
+        .find(|fragment| near(fragment.rect.width, 20.0) && near(fragment.rect.height, 10.0))
+        .ok_or_else(|| missing("no absolute box"))?;
+    assert!(
+        near(abs.rect.y, host.rect.y + 7.0),
+        "top resolves against the host padding edge: {}",
+        abs.rect.y
+    );
+    assert!(
+        near(abs.rect.x, host.rect.x + host.rect.width - 20.0),
+        "right resolves against the host padding box, not the boxless ancestor: {}",
+        abs.rect.x
+    );
+    assert_eq!(laid.dropped_out_of_flow, 0);
     Ok(())
 }
 

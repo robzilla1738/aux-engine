@@ -109,13 +109,22 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     };
     std::fs::write(&output, &page.png)
         .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
-    Ok(format!(
+    let mut message = format!(
         "rendered {} ({}x{}, {} bytes)",
         output.display(),
         page.width,
         page.height,
         page.png.len()
-    ))
+    );
+    if page.diagnostics.resource_timeouts > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            message,
+            ", {} resource deadlines",
+            page.diagnostics.resource_timeouts
+        );
+    }
+    Ok(message)
 }
 
 /// Returns the URL when `input` is an `http` or `https` document address.

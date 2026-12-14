@@ -2064,7 +2064,7 @@ mod mutation_observer;
 pub(crate) mod perf_api;
 mod promise;
 mod safepoint;
-pub(crate) use safepoint::NativeRoot;
+pub(crate) use safepoint::{NativeCell, NativeRoot};
 mod selection;
 mod shadow;
 mod structured_clone;

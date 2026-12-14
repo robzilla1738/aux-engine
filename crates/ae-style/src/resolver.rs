@@ -292,6 +292,14 @@ pub struct StyleResolver {
     /// Tree-abiding pseudo-element chains present in registered sheets, keyed by
     /// canonical concatenated spelling.
     pseudo_chains: HashSet<String>,
+    /// Document timeline time for CSS animations, in milliseconds since the
+    /// time origin.
+    ///
+    /// Spec: CSS Animations 1 §4.9 (an animation runs on its own timeline,
+    /// started from the document timeline) and Web Animations 1 §4.4. `0.0`
+    /// freezes every running animation at the origin, which is the initial
+    /// value: a caller that never opts in never sees time pass.
+    animation_time_ms: f64,
 }
 
 const PSEUDO_FIRST_LINE: u8 = 1 << 0;
@@ -475,9 +483,36 @@ impl StyleResolver {
             pseudo_flags,
             pseudo_keys,
             pseudo_chains,
+            animation_time_ms: 0.0,
         };
         resolver.rebuild_conditional_state();
         resolver
+    }
+
+    /// Sets the document timeline time CSS animations sample, in milliseconds
+    /// since the time origin.
+    ///
+    /// Spec: CSS Animations 1 §4.9 and Web Animations 1 §4.4. Non-finite values
+    /// are ignored and negative values clamp to the origin, so a host clock that
+    /// has not advanced yet samples at `t = 0`. Changing the time invalidates
+    /// the style-sharing cache: an equal declaration no longer implies an equal
+    /// animated style.
+    pub fn set_animation_time_ms(&mut self, ms: f64) {
+        if !ms.is_finite() {
+            return;
+        }
+        let ms = ms.max(0.0);
+        if ms.total_cmp(&self.animation_time_ms).is_eq() {
+            return;
+        }
+        self.animation_time_ms = ms;
+        self.sharing_cache.clear();
+    }
+
+    /// The document timeline time CSS animations sample, in milliseconds.
+    #[must_use]
+    pub fn animation_time_ms(&self) -> f64 {
+        self.animation_time_ms
     }
 
     /// Adds a user sheet (participates in the user origin) and re-registers its layers in
@@ -1597,7 +1632,8 @@ impl StyleResolver {
                 }
             }
         }
-        self.markers.animate(&mut style, &cascaded, inner, outer);
+        self.markers
+            .animate(&mut style, &cascaded, inner, outer, self.animation_time_ms);
         project_logical_padding(&mut style, &cascaded);
         // CSS Color 5 §7 and CSS Color Adjustment 1 §3.1. Select the
         // image before inheritance by descendants. Honor the user's
@@ -3572,6 +3608,73 @@ mod tests {
             resolver.resolve(&first).marker_text(2).as_deref(),
             Some("M. ")
         );
+    }
+
+    /// Computed `opacity` of `.a` after resolving at `time_ms` on the document
+    /// timeline.
+    fn animated_opacity(css: &str, time_ms: f64) -> Option<f64> {
+        let sheet = Stylesheet::parse(css);
+        let mut resolver = StyleResolver::new(&[sheet], media_env());
+        resolver.set_animation_time_ms(time_ms);
+        let tree = Rc::new(TestTree::new());
+        let node = tree.add("div", None);
+        let element = tree.element(node);
+        element.add_class("a");
+        match resolver.resolve(&element).get("opacity") {
+            Some(crate::computed::PropertyValue::Number(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Spec: CSS Animations 1 §4.9. A running animation advances on the
+    /// document timeline instead of freezing at its first keyframe.
+    #[test]
+    fn css_animation_samples_the_document_timeline() {
+        let forwards = "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+            .a { animation: fade 1000ms linear forwards }";
+        assert_eq!(animated_opacity(forwards, 0.0), Some(0.0));
+        assert_eq!(animated_opacity(forwards, 250.0), Some(0.25));
+        assert_eq!(animated_opacity(forwards, 500.0), Some(0.5));
+        assert_eq!(animated_opacity(forwards, 1000.0), Some(1.0));
+        // `forwards` keeps the end frame past the active interval.
+        assert_eq!(animated_opacity(forwards, 4000.0), Some(1.0));
+    }
+
+    #[test]
+    fn animation_without_forwards_reverts_to_the_base_style() {
+        let css = "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+            .a { opacity: 0.25; animation: fade 1000ms linear }";
+        assert_eq!(animated_opacity(css, 500.0), Some(0.5));
+        assert_eq!(animated_opacity(css, 1500.0), Some(0.25));
+    }
+
+    #[test]
+    fn backwards_fill_paints_the_from_value_before_a_positive_delay() {
+        let css = "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+            .a { opacity: 0.25; animation: fade 1000ms 500ms linear backwards }";
+        assert_eq!(animated_opacity(css, 100.0), Some(0.0));
+        assert_eq!(animated_opacity(css, 1000.0), Some(0.5));
+    }
+
+    #[test]
+    fn infinite_iteration_wraps_and_differs_between_quarters() {
+        let css = "@keyframes pulse { from { opacity: 0.2 } to { opacity: 1 } }
+            .a { animation: pulse 1000ms linear infinite }";
+        assert_eq!(animated_opacity(css, 250.0), Some(0.4));
+        assert_eq!(animated_opacity(css, 750.0), Some(0.8));
+        assert_eq!(animated_opacity(css, 1250.0), Some(0.4));
+    }
+
+    #[test]
+    fn paused_animation_holds_its_pause_offset_across_document_time() {
+        let paused = "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+            .a { opacity: 0.25; animation: fade 1000ms -400ms linear paused }";
+        assert_eq!(animated_opacity(paused, 0.0), Some(0.4));
+        assert_eq!(animated_opacity(paused, 2000.0), Some(0.4));
+        let running = "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+            .a { opacity: 0.25; animation: fade 1000ms -400ms linear }";
+        assert_eq!(animated_opacity(running, 0.0), Some(0.4));
+        assert_eq!(animated_opacity(running, 2000.0), Some(0.25));
     }
 
     #[test]

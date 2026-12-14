@@ -9,7 +9,7 @@ use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_paint::{DisplayListBuilder, fragment_slot};
-use ae_render_tree::{RenderTree, StyleMap};
+use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::dom::layout_tree::LayoutArena;
 use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
 use ae_shell_headless::render::{RenderOptions, render_html};
@@ -186,8 +186,17 @@ pub(super) fn layout_live_document(
     };
     let sheets = collected.sheets_matching(&media);
     let shadow_sheets = collected.shadow_sheets_matching(&media);
-    let styles = RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media)
-        .map_err(|err| InteractionError::Render(err.to_string()))?;
+    // Spec: CSS Animations 1 §4.9. CSS animations advance on the document
+    // timeline, which the live event loop sets to its virtual frame clock at
+    // every rendering opportunity — so each re-render shows the state the
+    // previous frame advanced to instead of freezing at the first keyframe.
+    let options = ScopedBuildOptions {
+        animation_time_ms: document.transition_time_ms(),
+        ..ScopedBuildOptions::default()
+    };
+    let styles =
+        RenderTree::build_scoped_with_options(document, &sheets, &shadow_sheets, &media, options)
+            .map_err(|err| InteractionError::Render(err.to_string()))?;
     let fonts =
         Arc::new(FontSet::builtin().map_err(|err| InteractionError::Render(err.to_string()))?);
     let arena = LayoutArena::build(document, &styles, fonts)

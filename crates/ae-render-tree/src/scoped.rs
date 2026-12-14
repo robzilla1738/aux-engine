@@ -25,8 +25,8 @@ impl StyleMap {
     }
 }
 
-/// Options controlling scoped cascade passes (CSSOM `:visited` privacy and
-/// two-pass `@container` size resolution).
+/// Options controlling scoped cascade passes (CSSOM `:visited` privacy,
+/// two-pass `@container` size resolution, and the CSS animation clock).
 #[derive(Debug, Clone, Default)]
 pub struct ScopedBuildOptions {
     /// When `true` (`getComputedStyle` / `computedStyleMap`), `:visited` links
@@ -34,6 +34,17 @@ pub struct ScopedBuildOptions {
     pub suppress_visited: bool,
     /// Measured query container content boxes keyed by originating [`NodeSlot`].
     pub container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
+    /// Document timeline time for CSS animations, in milliseconds since the
+    /// time origin. Defaults to `0.0`, which samples every running animation at
+    /// its first frame.
+    ///
+    /// Spec: CSS Animations 1 §4.9 — an animation advances on the document
+    /// timeline of the document that owns it. A rendering host passes the clock
+    /// its event loop advanced, so paint, hit-testing, and `getComputedStyle`
+    /// observe the same animated value (CSS Transitions 2 §2.3 already
+    /// samples this same timeline inside the cascade); callers that want a
+    /// frozen origin leave the default.
+    pub animation_time_ms: f64,
 }
 
 impl RenderTree {
@@ -71,15 +82,22 @@ impl RenderTree {
         media: &MediaEnvironment,
         options: ScopedBuildOptions,
     ) -> Result<StyleMap, DomError> {
+        let ScopedBuildOptions {
+            suppress_visited,
+            container_boxes,
+            animation_time_ms,
+        } = options;
         let cache = FactCache::with_options(
             SlotAssignments::collect(document, document.root())?,
-            options.suppress_visited,
-            options.container_boxes,
+            suppress_visited,
+            container_boxes,
         );
         let part_assignments = PartAssignments::collect(document, document.root())?;
         let element = |node| DomElement::new(document, &cache, node);
         let mut builder = StyleBuilder::default();
-        let mut scopes = HashMap::from([(None, StyleResolver::new(sheets, media.clone()))]);
+        let mut document_resolver = StyleResolver::new(sheets, media.clone());
+        document_resolver.set_animation_time_ms(animation_time_ms);
+        let mut scopes = HashMap::from([(None, document_resolver)]);
         document.visit_shadow_including_elements(|node, host| {
             let slot = cache.assignments.assigned_slot(node);
             // Keep the current resolver mutable while consulting the
@@ -110,6 +128,7 @@ impl RenderTree {
                     shadow_sheets.get(&node).map_or(&[], Vec::as_slice),
                     media.clone(),
                 );
+                tree.set_animation_time_ms(animation_time_ms);
                 tree.set_font_scope(format!("__ae_ff_{}_", node.index()));
                 tree.inherit_names_from(&outer);
                 tree

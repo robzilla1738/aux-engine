@@ -20,6 +20,32 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-14 the final tree of the same batch, after three more fatal-refusal
+removals (outline-less glyphs paint blank, frames without bitmaps occupy their
+UA box, `blur()` is a real layer filter, variable faces fall back to their
+default instance with a counter) and the paint-test corrections those forced,
+passed `cargo xtask verify` on macOS arm64 with Rust 1.99.0: EXIT 0 in 4m30s,
+**4,118 passed, 0 failed and 7 ignored across 216 test suites**, clippy
+`-D warnings` clean, cargo-deny clean, oxlint 0/0, ledger 0 violations. Log
+sha256
+`a7cfea49caa0e646c9cc91bf203e2f27359a57e23152ec840bb3610ef4ef293b`. The four
+reftest lanes on this tree remain css-color 313/321, css-display 224/226,
+css-nesting 17/17, css-shadow 114/114 (668/678, 667 pixel-identical).
+
+On 2026-12-14 the working tree carrying the render-time batch (Test262 GC
+rooting, per-frame restyle removal, CSS animation timeline, bounded-parallel
+subresource prefetch with typed deadlines, counted out-of-flow degradation,
+generated `content` strings, subgrid auto-placement clamping, `img` dimension
+hints, non-solid decorations, and modality-aware focus) passed
+`cargo xtask verify` on macOS arm64 with Rust 1.99.0: EXIT 0,
+**4,115 passed, 0 failed and 7 ignored across 216 test suites**, clippy
+`-D warnings` clean, cargo-deny clean, oxlint 0/0, and the unsafe-ledger audit
+at 0 violations with no new `unsafe` block. Log sha256
+`8c21b8e49f9b2ace82cfd962ec184005ccd9fb74e168a935f8d5f42046d9e560`. The
+four WPT reftest lanes measured on this tree are unchanged: css-color 313/321
+(312 pixel-identical), css-display 224/226, css-nesting 17/17, css-shadow
+114/114 (668/678, 667 identical).
+
 On 2026-12-14 the working tree carrying the live-site breadth batch (JS inline
 handlers, form submission, dynamic/defer scripts, PNG+JPEG+GIF+WebP decoding,
 browser request headers, the image fallback projection, the timer GC fix, the
@@ -880,46 +906,53 @@ The first repair batch (this change) addresses the fatal classes:
   reproduce the original pointer fault on the pre-fix code; microsoft.com now
   renders 1024x899.
 
-The same 30-URL sweep re-run on the batch above (same URLs, 120 s cap,
-2026-12-14) measured **16 of 30 URLs producing a PNG, 13 of them with more
-than 2% non-white content** (previously 2 and 0):
+The same 30-URL sweep re-run on the final tree of this batch (same URLs,
+120 s cap, debug binary, 2026-12-14) measured **21 of 30 URLs producing a PNG,
+18 of them with more than 2% non-white content** (the starting point was 2
+rendered and 0 non-blank):
 
-| URL | Size | Non-white | Note |
-| --- | --- | ---: | --- |
-| crates.io | 1024x720 | 99.97% | request-header fix |
-| apple.com | 1024x8481 | 98.05% | CSS wave 2/4 |
-| microsoft.com | 1024x899 | 83.75% | timer GC fix |
-| python.org | 1024x3242 | 73.62% | auto inset fix |
-| rust-lang.org | 1024x6288 | 61.96% | image fallback |
-| linkedin.com | 1024x11272 | 49.79% | CSS wave 3 |
-| bbc.com/news | 1024x9912 | 47.22% | SVG font lengths + img fallback |
-| developer.mozilla.org | 1024x3208 | 46.30% | unitless zero |
-| en.wikipedia.org | 1024x10443 | 27.16% | flex-item float + img fallback |
-| amazon.com | 1024x48 | 19.33% | short consent/redirect shell |
-| vercel.com | 1024x13241 | 15.08% | `text-wrap` fallback |
-| news.ycombinator.com | 1024x1038 | 11.81% | image fallback |
-| x.com | 1024x857 | 8.59% | SVG font lengths |
-| reddit.com | 1024x736 | 1.73% | renders a loading shell |
-| lobste.rs | 1024x2581 | 0.22% | paints almost blank |
-| figma.com | 1024x29790 | 0.00% | full layout, blank paint |
+| URL | Size | Non-white | Wall |
+| --- | --- | ---: | ---: |
+| crates.io | 1024x720 | 99.97% | 5.8 s |
+| netflix.com | 1024x9427 | 100.00% | 19.4 s |
+| discord.com | 1024x7201 | 99.73% | 103.7 s |
+| apple.com | 1024x8481 | 98.05% | 19.6 s |
+| microsoft.com | 1024x899 | 83.75% | 14.5 s |
+| python.org | 1024x3242 | 73.73% | 21.3 s |
+| rust-lang.org | 1024x6288 | 61.96% | 14.2 s |
+| linkedin.com | 1024x11272 | 49.79% | 16.3 s |
+| bbc.com/news | 1024x9819 | 47.56% | 25.1 s |
+| developer.mozilla.org | 1024x3208 | 46.30% | 11.0 s |
+| stripe.com | 1024x21564 | 43.64% | 77.8 s |
+| en.wikipedia.org | 1024x10443 | 27.44% | 73.0 s |
+| slack.com | 1024x11257 | 22.72% | 80.1 s |
+| amazon.com | 1024x48 | 19.33% | 18.7 s |
+| theguardian.com | 1024x29041 | 18.07% | 91.1 s |
+| vercel.com | 1024x13241 | 15.08% | 74.3 s |
+| news.ycombinator.com | 1024x1005 | 12.38% | 3.2 s |
+| x.com | 1024x857 | 8.59% | 9.8 s |
+| reddit.com | 1024x736 | 1.73% | 1.0 s |
+| lobste.rs | 1024x2581 | 0.22% | 3.7 s |
+| figma.com | 1024x29790 | 0.00% | 40.9 s |
 
-The remaining 14 are one of four classes, none of them a CSS-value refusal:
-five 403/401/404 server walls (`stackoverflow.com`, `nytimes.com`, `npr.org`,
-`reuters.com`, `ebay.com`), five 120 s timeouts dominated by synchronous
-subresource fetching (`github.com`, `cloudflare.com`, `notion.so`,
-`discord.com`, `youtube.com`), one out-of-flow placement refusal
-(`stripe.com`: `unsupported layout value position: absolute` when the box's
-parent generates no box), and three generated-content refusals
-(`slack.com` `content: ""`, `netflix.com` `content: "2"`, and the
-`theguardian.com` run timing out after 92 s inside the harness). figma's blank
-paint is tracked separately from layout: the document lays out to 29,790 px but
-nothing paints, which points at hydration/paint, not the box tree.
+The nine remaining URLs are two classes: **four 120 s timeouts**
+(`github.com`, `cloudflare.com`, `notion.so`, `youtube.com` — script/style/
+layout-bound, not network: the parallel prefetch removes 0.7–10.7 s of network
+from renders that still take minutes) and **five server walls**
+(`stackoverflow.com`, `nytimes.com`, `npr.org`, `ebay.com` answer 403 to this
+client; `reuters.com` answers 401 — reproducible with plain `curl`). figma
+lays out a 29,790 px document but paints blank (1,313/1,595 elements render,
+only 3 text fragments survive paint, and its JS bundles never load: 16
+resource failures), which is a hydration/paint investigation, not a typed
+refusal; reddit and lobste.rs render loading/placeholder states.
 
 Remaining gaps this section records rather than hides: SVG image
-rasterization, descriptor-based `srcset` selection, out-of-flow placement under
-box-less parents (needs a counted degradation, not a page abort), generated
-`content` on elements, figma's blank paint, subresource fetch latency, and the
-native-window startup cost.
+rasterization, descriptor-based `srcset` selection, the native-window startup
+cost, and dynamic images — `HTMLImageElement` has no installed interface, so
+`image.src = url` writes an expando instead of reflecting to the attribute
+(and dynamic images therefore do not load; `setAttribute('src', ...)` does
+work), and `link.href` has the same shape. That reflection surface is the next
+interactive-web item after the restyle cost.
 
 ## Offline and network rendering
 The [offline resource loader](../crates/ae-runtime/src/dom/stylesheets.rs)
@@ -1079,6 +1112,98 @@ window path is not yet, and the cost is the sandboxed `ae-renderer` process
 spawn plus `NSWindow`/layer setup, not parsing or layout. A pre-warmed spare
 renderer shared across the first window is the next reduction.
 
+Keyboard focus is visible, with modality: the UA sheet paints a 2 px
+`:focus-visible` ring (CSS UI 4 §3.3) only when the document records keyboard
+focus (`InteractiveBrowser::tab_next`/`tab_prev` set it; a pointer click and
+`element.focus()` from script clear it, Selectors 4 §8.2). Author `outline`
+rules still win. `focus_ring.rs` asserts the ring paints on keyboard focus,
+does not paint for script focus (the `css-shadow`
+`interaction-with-nested-pseudo-class` reftest depends on that), and that an
+author override replaces it.
+- **No layout refusal aborts a page any more.** An absolutely positioned
+  descendant whose nearest positioned ancestor generates no box (a box-less
+  `transform`/`filter` ancestor, a relative split inline, a fragmented
+  containing block) now places against the nearest box containing block where
+  the box tree can represent it, and is otherwise skipped and **counted**:
+  `LayoutResult::dropped_out_of_flow` flows into
+  `RenderDiagnostics::dropped_out_of_flow` and the renderer's status note. A
+  relative split inline uses the union of its first and last padding boxes
+  (CSS Position 3 §2.1); a box-less ancestor is never claimed as a containing
+  block (CSS Display 3 §2.5). `content: ""` and `content: "2"` on an element
+  project text (CSS Generated Content 3 §2) instead of refusing. Netflix now
+  renders 1024x9427 (289,372 bytes, 618 fragments, 10 scripts) and stripe no
+  longer fails on out-of-flow placement; its next refusal is a separate
+  subgrid auto-placement case (`grid-column: occupied`) handled under the CSS
+  work item below.
+- **The rendering pump no longer restyles per frame.** `update_rendering`
+  cascaded the whole document after every frame; the renderer pumps 32 frames,
+  so a render did 33 full cascades. A shared `StyleInvalidation` between the
+  realm and its DOM host now records exactly what can change selector matching
+  or declarations (tree/attribute changes, innerHTML, shadow attach, slot
+  assignment, focus/hover, control state, CSSOM and adopted sheets, animation
+  samples), text-only edits dirty layout but not style unless they flip
+  `:empty`, and a pass runs only when dirty or a transition is running. A
+  32-frame pump now performs **one** cascade instead of 32, with byte-identical
+  output. Release-build before/after on the same tree: local 2,000-element rAF
+  page 0.51 s → 0.21 s; stripe.com **75.9 s → 18.3 s** (1024x21564 PNG, 42.8%
+  non-white, exit 0 — it previously exceeded a 180 s cap); wikipedia
+  **14.2 s → 6.1 s** (1024x7399, 76.6% non-white). `sample` showed 3,096
+  main-thread cascading samples in a 4 s window before and 284 in one style
+  pass after. Tests assert `style_builds() == 1` after a 32-frame pump, one
+  build per coalesced mutation burst, layout-only text edits, and transition
+  sampling while running.
+- **CSS animations run on the document timeline.** Style resolution sampled
+  every `@keyframes` animation at t=0, so an entry animation that begins at
+  `opacity: 0` left its content invisible forever. The resolver now threads an
+  animation time through `ScopedBuildOptions` and `evaluate_active`, honouring
+  delay, iteration count, direction, fill mode, and play state; the renderer
+  passes the document clock after its 32-frame pump. A local fade-in now
+  paints at its real intermediate opacity and figma.com's hydration animations
+  have a timeline to land on. A `css_animation_timeline` test pins the
+  end-to-end paint.
+- **Subresources fetch in bounded parallel with typed deadlines.** Independent
+  images, stylesheets, fonts, and scripts are prefetched by 6 workers into the
+  existing cache (network phase 2–4x faster on the measured sites), while
+  parser-blocking scripts, stylesheet application order, and `@import` chains
+  stay strictly ordered. Each fetch has a 10 s budget and each prefetch phase
+  a fresh 45 s network window (script/style time no longer starves resources),
+  and an expired fetch is recorded as `ResourceFailureReason::Deadline`
+  (`resource_timeouts` in diagnostics) rather than a silent blank. A local
+  concurrency/bound test, a hanging-resource test, an ordering test, and a
+  fresh-budget-after-slow-script test cover it. This does **not** by itself fix
+  the remaining timeouts: their time is in scripts, style, layout, and raster,
+  not the network (measured breakdown in the report).
+- **No paint-side refusal aborts a page either.** Three gaps that
+  previously failed the whole render now degrade with a stated behaviour: a
+  glyph the face maps but has no outline for (a space, or an inkless face
+  entry) paints nothing instead of failing the run; a frame (`iframe`,
+  `embed`, childless `object`) without a bitmap occupies its UA replaced box
+  (300x150, or its `width`/`height` attributes, CSS 2.2 §10.3.2) instead of
+  refusing; `filter: blur()` is a real Gaussian layer filter (Filter Effects 1
+  §8.3) implemented as three box passes in the CPU rasterizer; and a variable
+  face without variation coordinates in the glyph atlas draws its default
+  instance, counted as `RenderDiagnostics::variable_font_glyphs`. Discord now
+  renders 1024x7201 (1,638,928 bytes) and theguardian.com 1024x28916
+  (1,678,893 bytes).
+- **Dotted, dashed, double, and wavy text decorations paint their UA
+  patterns.** The paint lowering implemented every style but began with an
+  over-broad `style != Solid` refusal, so a dotted underline aborted the whole
+  page (the wikipedia failure after the layout fixes). Two pixel tests cover
+  the patterns and the double stroke.
+- **Subgrid auto-placement clamps instead of refusing**
+  (`grid-column: occupied`): items wrap to the next subgrid row with the
+  auto-placement cursor rules of CSS Grid 1 §8.5 inside the subgrid span
+  (CSS Grid 2 §9.2), with a failing-first geometry test.
+- **`img` dimension attributes are presentational hints.** `width`/`height`
+  (including percentages) map to the `width`/`height` properties at the start
+  of the author origin (WHATWG HTML §15.5.1.1, CSS Cascade 5 §6.4.4), filling
+  only an author-unspecified `auto` axis; an author declaration wins. Before
+  this, every sized image rendered at its intrinsic pixel size, which broke
+  real pages whose images carry attributes. `image_formats.rs` now proves the
+  full pipeline for PNG/JPEG/GIF/WebP: decode through the page loader, paint
+  the decoded colors, honor the dimension hint, and let an author override
+  win.
+
 Native browser chrome (2026-12-14): the window now has a tab strip, back,
 forward, reload, and an editable address bar. The chrome is engine-rendered
 HTML (`ae_shell::window_chrome::chrome_html`) rasterized with the same
@@ -1216,10 +1341,40 @@ These changes are on `main`. Node acceptance remains separate.
 - `Object.groupBy` uses `ToPropertyKey` and closes the iterator when the key
   conversion is abrupt.
 - `Iterator.zip` longest-mode padding stays reachable across a minor GC.
-  `test/built-ins/Iterator` tier 0 was 684/684 on `4d6e60eed0`. The full
-  52,341-file Test262 corpus has not been re-run on this commit. Tier 2
-  still deoptimizes most calls (`call at pc N is not inlinable`). Tier 3 is
-  not a substitute for tier 0.
+  `test/built-ins/Iterator` tier 0 was 684/684 on `4d6e60eed0`.
+- **The full Test262 corpus was measured on 2026-12-14** at pinned revision
+  `380d42b73e4b` (`.corpora/test262`, provisioned with
+  `provision-corpora.ts --test262-only`; 265 MB). The loader counts **52,336
+  cases** (54,117 `.js` files minus 1,495 `staging/` minus 286
+  `*_FIXTURE.js`; the older "52,341-file" wording is a counting convention,
+  not a different corpus). Command:
+  `target/release/test262_runner --tests .corpora/test262/test --harness
+  .corpora/test262/harness --tier 0 --jobs 10`. The first run measured
+  **52,329 passed / 52,336 = 99.9866%** with seven harness errors, all one host
+  fault (`invalid, freed, or pending-sweep GC pointer`) in
+  `built-ins/ArrayBuffer/prototype/sliceToImmutable/argument-coercion.js`,
+  `built-ins/Temporal/Duration/compare/order-of-operations.js`,
+  `built-ins/TypedArray/prototype/{filter,map}/callbackfn-this.js`,
+  `built-ins/TypedArray/prototype/map/resizable-buffer.js`,
+  `intl402/NumberFormat/prototype/format/bound-to-numberformat-instance.js`,
+  and the async `language/expressions/dynamic-import/await-import-evaluation.js`.
+  The fixes (a shared `NativeCell` pin in `ae-js-vm` plus rooting across
+  TypedArray/ArrayBuffer callbacks, the `add`/comparison operators,
+  `Duration.compare`, Intl `NumberFormat` initialization, and dynamic-import
+  jobs) raised the same corpus to **52,336 / 52,336 = 100.000%**, zero harness
+  errors, zero failures, with seven regression tests that fail on the
+  pre-fix sources under the production 8 MiB nursery.
+  Ten control cases (an injected wrong-value assertion, an injected throw, a
+  wrong `negative.type`, and an undefined function, including inside
+  `module`/`async` flags) all fail with the right verbatim errors, so the pass
+  rate is not produced by swallowing exceptions. By section: built-ins
+  23,896 (99.98%), language 23,832 (100%), intl402 3,405 (99.97%), annexB
+  1,086 (100%), harness 117 (100%).
+  **This is Tier 0 (the interpreter) only.** Tiers 1–3 were not measured over
+  the full corpus, and no cross-engine oracle was applied, so this is not the
+  four-tier or oracle headline. The nine-directory CI slice above is 2.5% of
+  this corpus. Tier 2 still deoptimizes most calls (`call at pc N is not
+  inlinable`), and Tier 3 is not a substitute for Tier 0.
 
 ## Leave alone
 

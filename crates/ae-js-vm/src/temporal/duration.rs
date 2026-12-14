@@ -121,13 +121,22 @@ pub(crate) fn call<'gc>(
         }
         // Temporal §7.2.3 Temporal.Duration.compare ( one, two [ , options ] )
         (Place::Static, "compare") => {
-            let one = to_duration(vm, call.arg(0))?;
-            let two = to_duration(vm, call.arg(1))?;
-            let options = options_object(vm, call.arg(2))?;
-            let relative = relative_to(vm, options)?;
-            let ordering = one.compare_with_provider(&two, relative, &*COMPILED_TZ_PROVIDER);
-            let ordering = ok(vm, ordering)?;
-            Ok(Val::number(f64::from(ordering as i8)))
+            // Each duration conversion and the options coercion run page
+            // script (getters, `valueOf`), and the dispatcher's argument slice
+            // is a copy: the three arguments are roots reread before each use
+            // (SPEC.md §9).
+            vm.with_native_roots(|vm| {
+                let one = vm.root_native(call.arg(0));
+                let two = vm.root_native(call.arg(1));
+                let options = vm.root_native(call.arg(2));
+                let one = to_duration(vm, one.get(vm))?;
+                let two = to_duration(vm, two.get(vm))?;
+                let options = options_object(vm, options.get(vm))?;
+                let relative = relative_to(vm, options)?;
+                let ordering = one.compare_with_provider(&two, relative, &*COMPILED_TZ_PROVIDER);
+                let ordering = ok(vm, ordering)?;
+                Ok(Val::number(f64::from(ordering as i8)))
+            })
         }
         (Place::Getter, name) => {
             let duration = this_duration(vm, entry, call)?;

@@ -115,10 +115,16 @@ pub(crate) struct LaidBox {
     /// Line counts when this box's inline content broke.
     pub line_split: Option<LineSplit>,
     pub containers: Vec<LaidQueryContainer>,
+    /// Out-of-flow subtrees this box's subtree could not place and skipped.
+    ///
+    /// Spec: CSS Position 3 §2 and §3.1. The counter is summed at every
+    /// adoption boundary so the layout result reports the whole document.
+    pub dropped_out_of_flow: usize,
     static_anchors: BTreeMap<Vec<usize>, StaticAnchor>,
     /// Border box of each explicit table row, keyed by its element path.
     row_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
-    /// Padding box of a relative inline that generated one box.
+    /// Padding box of a relative inline, unioned across its line fragments when
+    /// it split (CSS Position 3 §2.1).
     inline_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
 }
 
@@ -799,10 +805,13 @@ pub(crate) struct FlowState {
     static_anchors: BTreeMap<Vec<usize>, StaticAnchor>,
     /// Explicit table-row border boxes. The path is relative to this box.
     row_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
-    /// Padding boxes of single-line relative inlines. The path is relative to this box.
+    /// Padding box of each relative inline, unioned across its line fragments.
+    /// The path is relative to this box.
     inline_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
     /// Width removed by `visibility: collapse` on table columns.
     pub collapsed_inline: f64,
+    /// Out-of-flow subtrees this box and its descendants skipped.
+    pub dropped_out_of_flow: usize,
 }
 
 struct StaticAnchor {
@@ -831,6 +840,7 @@ impl FlowState {
             row_bounds: BTreeMap::new(),
             inline_bounds: BTreeMap::new(),
             collapsed_inline: 0.0,
+            dropped_out_of_flow: 0,
         }
     }
 
@@ -843,19 +853,43 @@ impl FlowState {
             .insert(path, StaticAnchor { x, y: Some(y), ltr });
     }
 
-    pub(crate) fn adopt_laid_static_anchors(
+    /// Adopts a laid-out child's out-of-flow records under `prefix`.
+    ///
+    /// Static anchors, table-row border boxes, and relative-inline padding
+    /// boxes are all relative to the child's border box, so they take the
+    /// child's path prefix and the offset the child's box was placed at. The
+    /// child's dropped-subtree count joins this box's count.
+    pub(crate) fn adopt_laid_flow_records(
         &mut self,
-        prefix: usize,
+        prefix: &[usize],
         laid: &mut LaidBox,
         dx: f64,
         dy: f64,
     ) {
-        for (mut path, mut anchor) in std::mem::take(&mut laid.static_anchors) {
-            path.insert(0, prefix);
+        let prefix_path = |mut path: Vec<usize>| {
+            for index in prefix.iter().rev() {
+                path.insert(0, *index);
+            }
+            path
+        };
+        for (path, mut anchor) in std::mem::take(&mut laid.static_anchors) {
             anchor.x += dx;
             anchor.y = anchor.y.map(|y| y + dy);
-            self.static_anchors.insert(path, anchor);
+            self.static_anchors.insert(prefix_path(path), anchor);
         }
+        for (path, mut rect) in std::mem::take(&mut laid.row_bounds) {
+            rect.x += dx;
+            rect.y += dy;
+            self.row_bounds.insert(prefix_path(path), rect);
+        }
+        for (path, mut rect) in std::mem::take(&mut laid.inline_bounds) {
+            rect.x += dx;
+            rect.y += dy;
+            self.inline_bounds.insert(prefix_path(path), rect);
+        }
+        self.dropped_out_of_flow = self
+            .dropped_out_of_flow
+            .saturating_add(laid.dropped_out_of_flow);
     }
 }
 
@@ -1092,6 +1126,9 @@ pub(crate) fn adopt_column(outer: &mut FlowState, mut column: FlowState, dx: f64
         rect.x += dx;
         outer.inline_bounds.insert(path, rect);
     }
+    outer.dropped_out_of_flow = outer
+        .dropped_out_of_flow
+        .saturating_add(column.dropped_out_of_flow);
 }
 
 fn element_is_ifc(element: &ElementNode<'_>, inherited: &Inherited) -> Result<bool, LayoutError> {
@@ -1331,6 +1368,9 @@ fn place_rendered_legend(
         container.path.insert(0, 0);
     }
     state.containers.append(&mut laid.containers);
+    state.dropped_out_of_flow = state
+        .dropped_out_of_flow
+        .saturating_add(laid.dropped_out_of_flow);
     state.children.push(laid.fragment);
     Ok(())
 }
@@ -2723,32 +2763,13 @@ fn adopt_child_at(
             state.cursor = border_y + laid.fragment.rect.height;
         }
     }
-    if let Some(index) = child_index {
-        for (mut path, mut anchor) in laid.static_anchors {
-            path.insert(0, index);
-            anchor.x += x;
-            anchor.y = anchor.y.map(|y| y + border_y);
-            state.static_anchors.insert(path, anchor);
-        }
-        for (mut path, mut rect) in laid.row_bounds {
-            path.insert(0, index);
-            rect.x += x;
-            rect.y += border_y;
-            state.row_bounds.insert(path, rect);
-        }
-        for (mut path, mut rect) in laid.inline_bounds {
-            path.insert(0, index);
-            rect.x += x;
-            rect.y += border_y;
-            state.inline_bounds.insert(path, rect);
-        }
-    } else {
-        for (path, mut rect) in laid.inline_bounds {
-            rect.x += x;
-            rect.y += border_y;
-            state.inline_bounds.insert(path, rect);
-        }
-    }
+    // An anonymous run keeps the flattened items' own paths, which are already
+    // relative to this box, so it adopts without a prefix.
+    let prefix: &[usize] = match &child_index {
+        Some(index) => std::slice::from_ref(index),
+        None => &[],
+    };
+    state.adopt_laid_flow_records(prefix, &mut laid, x, border_y);
     shift_fragment(&mut laid.fragment, x, border_y);
     state.floats.extend(laid.floats);
     state.children.push(laid.fragment);
@@ -2916,11 +2937,9 @@ fn finish_box(
     let border_width = (metrics.solved.border_box - state.collapsed_inline).max(0.0);
     // An anonymous block wraps inline content but generates no element box, so
     // it never claims the slot it carries for its text runs' identity.
-    let node = if ctx.role == Role::Anonymous {
-        None
-    } else {
-        element.node
-    };
+    let node = (ctx.role != Role::Anonymous)
+        .then_some(element.node)
+        .flatten();
     let mut fragment = Fragment::new(
         kind,
         PhysicalRect::new(0.0, 0.0, border_width, border_height),
@@ -2964,6 +2983,7 @@ fn finish_box(
         },
         row_bounds: state.row_bounds,
         inline_bounds: state.inline_bounds,
+        dropped_out_of_flow: state.dropped_out_of_flow,
     })
 }
 
@@ -3102,20 +3122,21 @@ fn place_abs_descendant(
             &used,
             parent_display,
             fixed_cb,
+            fixed_only,
             walk,
         );
     }
     if fixed_cb {
-        // This box already ran `place_absolutes` for both absolute and fixed
-        // descendants. A non-box cannot be their containing block.
+        // A box already ran `place_absolutes` for both absolute and fixed
+        // descendants. A boxless element cannot be their containing block:
+        // CSS Transforms 1 §3 does not apply `transform` to a non-replaced
+        // inline, and CSS Display 3 §2.5 gives `display: contents` no box at
+        // all, so the walk cannot carry a containing block on it.
         if laid_out_as_box(parent_display, &used) {
             return Ok(());
         }
         let next = inherited.child(&used);
-        if subtree_needs_box(element, &next, used.display)? {
-            return Err(LayoutError::unsupported("position", "absolute"));
-        }
-        return Ok(());
+        return drop_out_of_flow(element, &next, used.display, fixed_only, walk);
     }
     descend_through(element, inherited, &used, fixed_only, walk)
 }
@@ -3129,28 +3150,24 @@ fn place_relative_descendant(
     used: &UsedStyle,
     parent_display: Display,
     fixed_cb: bool,
+    fixed_only: bool,
     walk: &mut AbsWalk<'_>,
 ) -> Result<(), LayoutError> {
-    // A relative table-row uses its border box. A relative inline uses its
-    // padding box when that inline generates one box (CSS 2.2 §10.1.4).
-    // A split inline's containing block stays unsupported.
+    // A relative table-row uses its border box, and a relative inline the
+    // bounding box around its first and last inline boxes (CSS Position 3
+    // §2.1). A relative inline split across lines has no single fragment, so
+    // the walk reads the union recorded by inline layout.
     let next = inherited.child(used);
     if !laid_out_as_box(parent_display, used) {
-        if fixed_cb && subtree_needs_box(element, &next, used.display)? {
-            return Err(LayoutError::unsupported("position", "absolute"));
-        }
         if used.position == Position::Relative
             && let Some(rect) = relative_padding_box(walk)
         {
             return place_against_row(element, inherited, used, rect, walk);
         }
-        if contains_unplaced_absolute(element, &next, used.display)? {
-            return Err(LayoutError::unsupported("position", "absolute"));
-        }
-        if walk.place_fixed && contains_fixed(element, &next, used.display)? {
-            return Err(LayoutError::unsupported("position", "fixed"));
-        }
-        return Ok(());
+        // The box is positioned but this walk has no box fragment to attach its
+        // containing block to. Its out-of-flow descendants cannot be placed
+        // without aborting the document, so skip them and count the gap.
+        return drop_out_of_flow(element, &next, used.display, fixed_only, walk);
     }
     if fixed_cb || !walk.place_fixed {
         return Ok(());
@@ -3248,9 +3265,13 @@ fn place_out_of_flow(
     value: &str,
     walk: &mut AbsWalk<'_>,
 ) -> Result<(), LayoutError> {
-    // A fragmented containing block is not the continuous padding edge.
+    // A fragmented containing block is not the continuous padding edge, and
+    // this box tree has no fragmentainer-anchored containing block to attach
+    // the box to. Spec: CSS Fragmentation 3 §4. Skip the subtree; the counter
+    // keeps the gap visible instead of aborting the document.
     if walk.fragmented {
-        return Err(LayoutError::unsupported("position", value));
+        walk.state.dropped_out_of_flow = walk.state.dropped_out_of_flow.saturating_add(1);
+        return Ok(());
     }
     let row = walk.row_cb.as_ref().filter(|_| value == "absolute");
     let cb = row.map_or(walk.cb, |row| &row.cb);
@@ -3273,6 +3294,10 @@ fn place_out_of_flow(
             })
     };
     let mut laid = layout_absolute(element, inherited, cb, origin, walk.ctx, static_pos)?;
+    walk.state.dropped_out_of_flow = walk
+        .state
+        .dropped_out_of_flow
+        .saturating_add(laid.dropped_out_of_flow);
     prepend_path(&mut laid.containers, walk.path);
     walk.state.containers.append(&mut laid.containers);
     // The viewport shift belongs to the root walk only. A transform or filter
@@ -3321,11 +3346,40 @@ fn find_fragment(fragments: &mut [Fragment], node: NodeSlot) -> Option<&mut Frag
     None
 }
 
-fn contains_fixed(
+/// Skips the out-of-flow boxes this walk owns below `element`, and counts them.
+///
+/// Spec: CSS Position 3 §2 and §3.1. The containing block of an out-of-flow box
+/// is an ancestor box; when the nearest positioned ancestor generates no box
+/// this walk can carry a containing block on (a relative inline inside an
+/// atomic inline or a table cell, or a boxless `transform` containing block),
+/// the box tree cannot represent the placement. The subtree is skipped instead
+/// of aborting the document, and the layout result's `dropped_out_of_flow`
+/// counter keeps the gap visible.
+fn drop_out_of_flow(
     element: &ElementNode<'_>,
     inherited: &Inherited,
     display: Display,
-) -> Result<bool, LayoutError> {
+    fixed_only: bool,
+    walk: &mut AbsWalk<'_>,
+) -> Result<(), LayoutError> {
+    let dropped = count_owned_out_of_flow(element, inherited, display, fixed_only, walk)?;
+    walk.state.dropped_out_of_flow = walk.state.dropped_out_of_flow.saturating_add(dropped);
+    Ok(())
+}
+
+/// Counts the out-of-flow subtrees this walk owns below `element`.
+///
+/// A box that laid itself out already placed its own out-of-flow descendants,
+/// so only the boxes this walk would have placed are counted, and each counted
+/// root drops its whole subtree.
+fn count_owned_out_of_flow(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    display: Display,
+    fixed_only: bool,
+    walk: &AbsWalk<'_>,
+) -> Result<usize, LayoutError> {
+    let mut count = 0;
     for child in &element.children {
         let Node::Element(child) = child else {
             continue;
@@ -3334,29 +3388,36 @@ fn contains_fixed(
         if used.display == Display::None {
             continue;
         }
-        if used.position == Position::Fixed {
-            return Ok(true);
+        match used.position {
+            Position::Fixed if walk.place_fixed => {
+                count += 1;
+                continue;
+            }
+            Position::Absolute if !fixed_only => {
+                count += 1;
+                continue;
+            }
+            _ => {}
         }
-        // A box that is itself a fixed containing block places its own fixed
-        // descendants during its layout.
-        if forms_fixed_containing_block(child.style) && laid_out_as_box(display, &used) {
+        if used.position.is_out_of_flow() {
+            // The walk that owns this box, or the box's own layout, places the
+            // subtree; this walk leaves it alone.
             continue;
         }
-        if contains_fixed(child, &inherited.child(&used), used.display)? {
-            return Ok(true);
+        if laid_out_as_box(display, &used)
+            && (used.position != Position::Static || forms_fixed_containing_block(child.style))
+        {
+            continue;
         }
+        count += count_owned_out_of_flow(
+            child,
+            &inherited.child(&used),
+            used.display,
+            fixed_only,
+            walk,
+        )?;
     }
-    Ok(false)
-}
-
-/// True when an out-of-flow descendant would need this element to be a box.
-fn subtree_needs_box(
-    element: &ElementNode<'_>,
-    inherited: &Inherited,
-    display: Display,
-) -> Result<bool, LayoutError> {
-    Ok(contains_unplaced_absolute(element, inherited, display)?
-        || contains_fixed(element, inherited, display)?)
+    Ok(count)
 }
 
 /// Properties whose specified value other than `none` makes a box the
@@ -3462,36 +3523,6 @@ fn table_lays_out_cell(display: Display) -> bool {
             | Display::TableHeaderGroup
             | Display::TableFooterGroup
     )
-}
-
-fn contains_unplaced_absolute(
-    element: &ElementNode<'_>,
-    inherited: &Inherited,
-    display: Display,
-) -> Result<bool, LayoutError> {
-    for child in &element.children {
-        let Node::Element(child) = child else {
-            continue;
-        };
-        let used = resolve(child.style, inherited)?;
-        if used.display == Display::None {
-            continue;
-        }
-        if used.position == Position::Absolute {
-            return Ok(true);
-        }
-        // A non-static box, and a static box that is a transform or filter
-        // containing block, already placed its own absolute descendants.
-        if laid_out_as_box(display, &used)
-            && (used.position != Position::Static || forms_fixed_containing_block(child.style))
-        {
-            continue;
-        }
-        if contains_unplaced_absolute(child, &inherited.child(&used), used.display)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn prepend_path(containers: &mut [LaidQueryContainer], path: &[usize]) {
@@ -4446,6 +4477,7 @@ pub(crate) fn fragment_box(fragment: Fragment) -> LaidBox {
         static_anchors: BTreeMap::new(),
         row_bounds: BTreeMap::new(),
         inline_bounds: BTreeMap::new(),
+        dropped_out_of_flow: 0,
     }
 }
 
@@ -4468,6 +4500,7 @@ fn empty_box() -> LaidBox {
         static_anchors: BTreeMap::new(),
         row_bounds: BTreeMap::new(),
         inline_bounds: BTreeMap::new(),
+        dropped_out_of_flow: 0,
     }
 }
 

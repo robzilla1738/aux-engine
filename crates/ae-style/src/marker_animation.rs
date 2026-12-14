@@ -1,5 +1,5 @@
-//! CSS Animations 1 §§3–4. Sample a paused list marker at its initial
-//! hold time. The caller owns the name map for the originating tree scope.
+//! CSS Animations 1 §§3–4. Sample `@keyframes` declarations on the document
+//! timeline. The caller owns the name map for the originating tree scope.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -131,8 +131,12 @@ impl MarkerAnimation {
 
     /// Spec: Web Animations 1 §§5.2, 5.3.3. Only keyframes for this
     /// property form intervals. Discrete values switch at eased progress ½.
+    ///
+    /// Markers paint only for a `paused` animation (see [`sample`]), whose
+    /// local time this tier freezes at the timeline origin — so the sample is
+    /// taken at `t = 0` and the authored delay shifts it.
     fn at(&self, style: &ComputedStyle, timing: &AnimationTiming) -> Option<String> {
-        let (progress, before) = directed_progress(timing)?;
+        let (progress, before) = directed_progress(timing, 0.0)?;
         let split = self
             .frames
             .partition_point(|frame| frame.offset <= progress);
@@ -149,8 +153,18 @@ impl MarkerAnimation {
         frame.marker.as_ref()?.resolve(style)
     }
 
-    fn declarations_at(&self, timing: &AnimationTiming) -> Vec<ae_css::parser::RawDeclaration> {
-        let Some((progress, before)) = directed_progress(timing) else {
+    /// Declarations the animation supplies at `time_ms`, in milliseconds since
+    /// the document timeline origin.
+    ///
+    /// Spec: CSS Animations 1 §§4.9–4.10 and Web Animations 1 §§5.2–5.4. The
+    /// animation contributes nothing outside its active interval unless
+    /// `animation-fill-mode` keeps an end frame.
+    fn declarations_at_time(
+        &self,
+        timing: &AnimationTiming,
+        time_ms: f64,
+    ) -> Vec<ae_css::parser::RawDeclaration> {
+        let Some((progress, before)) = directed_progress(timing, time_ms) else {
             return Vec::new();
         };
         let split = self
@@ -178,6 +192,31 @@ impl MarkerAnimation {
         };
         let frame = if e < 0.5 { a } else { b };
         let mut declarations = frame.declarations.clone();
+        // Spec: Web Animations 1 §6.1. A property declared with a number on
+        // both sides of the interval blends across it; every other pair keeps
+        // the discrete ½ choice above. Only the properties this tier paints as
+        // a continuously varying scalar blend here — lengths, colors, and
+        // transforms still switch discretely.
+        if e > 0.0 && e < 1.0 {
+            declarations.extend(
+                b.declarations
+                    .iter()
+                    .filter(|decl| blends(decl.name.as_str()))
+                    .filter_map(|decl| {
+                        let start = a
+                            .declarations
+                            .iter()
+                            .rev()
+                            .find(|other| other.name.eq_ignore_ascii_case(&decl.name))?;
+                        let text = blend_numbers(&start.value, &decl.value, e)?;
+                        Some(ae_css::parser::RawDeclaration {
+                            name: decl.name.clone(),
+                            value: ae_css::parser::parse_component_values_str(&text),
+                            important: false,
+                        })
+                    }),
+            );
+        }
         // CSS Display 3 §2.7. Display interpolation is per-property, not
         // per-keyframe: a `none` endpoint yields the non-`none` value for the
         // whole interior of the interval, so a flip-at-½ frame choice must not
@@ -206,6 +245,32 @@ impl MarkerAnimation {
         }
         declarations
     }
+}
+
+/// Spec: Web Animations 1 §6.1. The properties whose keyframe values blend
+/// continuously between two numbers. Every other property keeps the discrete
+/// keyframe switch at eased progress ½.
+fn blends(name: &str) -> bool {
+    name.eq_ignore_ascii_case("opacity")
+        || name.eq_ignore_ascii_case("fill-opacity")
+        || name.eq_ignore_ascii_case("stroke-opacity")
+}
+
+/// Reads a single finite `<number>` from a declaration value.
+fn single_number(values: &[ComponentValue]) -> Option<f64> {
+    match trim_whitespace_slice(values) {
+        [ComponentValue::PreservedToken(Token::Number { value, .. })] if value.is_finite() => {
+            Some(*value)
+        }
+        _ => None,
+    }
+}
+
+/// Spec: Web Animations 1 §6.1. Linear blend of two number-valued endpoints.
+fn blend_numbers(from: &[ComponentValue], to: &[ComponentValue], progress: f64) -> Option<String> {
+    let (start, end) = (single_number(from)?, single_number(to)?);
+    let blended = start + (end - start) * progress;
+    blended.is_finite().then(|| format!("{blended}"))
 }
 
 /// Spec: CSS Lists 3 §3.3 and CSS Counter Styles 3 §2.1. A string is a
@@ -389,8 +454,10 @@ fn timings(style: &ComputedStyle) -> Vec<AnimationTiming> {
     items
 }
 
-/// Spec: CSS Animations 1 §§2, 4.6. At the initial pause, later active
-/// animations that affect this property override earlier ones.
+/// Spec: CSS Animations 1 §§2, 4.6. A paused animation holds the time it was
+/// paused at — the timeline origin in this tier — so the sample is taken there
+/// and the authored delay shifts it. Later active animations that affect this
+/// property override earlier ones.
 pub(crate) fn sample<'a>(
     style: &ComputedStyle,
     find: impl Fn(&str) -> Option<&'a MarkerAnimation>,
@@ -410,11 +477,16 @@ pub(crate) fn sample<'a>(
     })
 }
 
-/// Evaluates all tree-scoped `@keyframes` animations matching `style` at initial
-/// document time `t = 0`, returning `(resolved_animation_names, sampled_declarations)`.
+/// Evaluates all tree-scoped `@keyframes` animations matching `style` at
+/// `time_ms` (milliseconds since the document timeline origin), returning
+/// `(resolved_animation_names, sampled_declarations)`.
+///
+/// An animation that is not active at `time_ms` and has no fill for that phase
+/// contributes no declarations, so the element keeps its own style.
 #[must_use]
 pub(crate) fn evaluate_active<'a>(
     style: &ComputedStyle,
+    time_ms: f64,
     find: impl Fn(&str) -> Option<&'a MarkerAnimation>,
 ) -> (Vec<String>, Vec<ae_css::parser::RawDeclaration>) {
     if style.get("animation").is_none() && style.get("animation-name").is_none() {
@@ -430,16 +502,23 @@ pub(crate) fn evaluate_active<'a>(
             continue;
         };
         names.push(name.as_str().to_owned());
-        decls.extend(anim.declarations_at(&timing));
+        decls.extend(anim.declarations_at_time(&timing, time_ms));
     }
     (names, decls)
 }
 
-/// Spec: Web Animations 1 §§4.8–4.10. A paused animation begins at
-/// local time zero. Delay shifts the active interval relative to that time.
-fn directed_progress(timing: &AnimationTiming) -> Option<(f64, bool)> {
+/// Spec: Web Animations 1 §§4.8–4.10. `time_ms` is the document timeline time;
+/// the delay shifts the animation's active interval relative to it. A `paused`
+/// animation holds the time at which it was paused, which this tier takes to be
+/// the timeline origin, so an already-painted `paused` sample keeps painting.
+fn directed_progress(timing: &AnimationTiming, time_ms: f64) -> Option<(f64, bool)> {
     let duration = timing.duration.to_millis();
-    let elapsed = -timing.delay.to_millis();
+    let now = if timing.play_state == AnimationPlayState::Paused {
+        0.0
+    } else {
+        time_ms
+    };
+    let elapsed = now - timing.delay.to_millis();
     let count = timing.iteration_count.finite().unwrap_or(f64::INFINITY);
     let active = if duration == 0.0 {
         0.0

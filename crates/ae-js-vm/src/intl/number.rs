@@ -29,7 +29,7 @@ use super::{
     tag, unwrap_legacy, write_parts,
 };
 use crate::cell::JsCell;
-use crate::exec::{Fail, Hint, Interp, Val};
+use crate::exec::{Fail, Hint, Interp, NativeRoot, Val};
 
 pub(crate) const SVC_NUMBER_FORMAT: u32 = 2;
 const N_BASE: u32 = N_INTL_BASE + 200;
@@ -492,10 +492,26 @@ pub(crate) fn initialize<'gc>(
     locales: Val<'gc>,
     options: Val<'gc>,
 ) -> Result<Slots, Fail<'gc>> {
-    let requested = canonicalize_locale_list(vm, locales)?;
-    let options = coerce_options_to_object(vm, options)?;
-    get_locale_matcher(vm, options)?;
-    let numbering_system = numbering_system_option(vm, options)?;
+    // `CanonicalizeLocaleList` and every option getter below run page script,
+    // and the dispatcher's argument slice is a copy: both arguments are native
+    // roots, and the coerced options object becomes one too (SPEC.md §9).
+    vm.with_native_roots(|vm| {
+        let locales = vm.root_native(locales);
+        let options = vm.root_native(options);
+        initialize_rooted(vm, locales, options)
+    })
+}
+
+fn initialize_rooted<'gc>(
+    vm: &mut Interp<'gc>,
+    locales: NativeRoot<'gc>,
+    options: NativeRoot<'gc>,
+) -> Result<Slots, Fail<'gc>> {
+    let requested = canonicalize_locale_list(vm, locales.get(vm))?;
+    let coerced = coerce_options_to_object(vm, options.get(vm))?;
+    let options = coerced.map(|value| vm.root_native(value));
+    get_locale_matcher(vm, options.map(|root| root.get(vm)))?;
+    let numbering_system = numbering_system_option(vm, options.map(|root| root.get(vm)))?;
     let resolved = resolve_locale(
         &requested,
         &[("nu", numbering_system)],
@@ -513,12 +529,12 @@ pub(crate) fn initialize<'gc>(
 
     let style = get_string_option(
         vm,
-        options,
+        options.map(|root| root.get(vm)),
         "style",
         &["decimal", "percent", "currency", "unit"],
     )?
     .unwrap_or_else(|| "decimal".to_owned());
-    let currency = get_string_option(vm, options, "currency", &[])?;
+    let currency = get_string_option(vm, options.map(|root| root.get(vm)), "currency", &[])?;
     match &currency {
         Some(code) if !is_well_formed_currency(code) => {
             return Err(vm.range_error(&format!("invalid currency code: {code}")));
@@ -530,15 +546,19 @@ pub(crate) fn initialize<'gc>(
     }
     let currency_display = get_string_option(
         vm,
-        options,
+        options.map(|root| root.get(vm)),
         "currencyDisplay",
         &["code", "symbol", "narrowSymbol", "name"],
     )?
     .unwrap_or_else(|| "symbol".to_owned());
-    let currency_sign =
-        get_string_option(vm, options, "currencySign", &["standard", "accounting"])?
-            .unwrap_or_else(|| "standard".to_owned());
-    let unit = get_string_option(vm, options, "unit", &[])?;
+    let currency_sign = get_string_option(
+        vm,
+        options.map(|root| root.get(vm)),
+        "currencySign",
+        &["standard", "accounting"],
+    )?
+    .unwrap_or_else(|| "standard".to_owned());
+    let unit = get_string_option(vm, options.map(|root| root.get(vm)), "unit", &[])?;
     match &unit {
         Some(id) if !is_well_formed_unit(id) => {
             return Err(vm.range_error(&format!("invalid unit: {id}")));
@@ -546,8 +566,13 @@ pub(crate) fn initialize<'gc>(
         None if style == "unit" => return Err(vm.type_error("unit style requires a unit")),
         _ => {}
     }
-    let unit_display = get_string_option(vm, options, "unitDisplay", &["short", "narrow", "long"])?
-        .unwrap_or_else(|| "short".to_owned());
+    let unit_display = get_string_option(
+        vm,
+        options.map(|root| root.get(vm)),
+        "unitDisplay",
+        &["short", "narrow", "long"],
+    )?
+    .unwrap_or_else(|| "short".to_owned());
     put(&mut slots, "style", &style);
     let mut currency_code = String::new();
     if style == "currency" {
@@ -562,7 +587,7 @@ pub(crate) fn initialize<'gc>(
     }
     let notation = get_string_option(
         vm,
-        options,
+        options.map(|root| root.get(vm)),
         "notation",
         &["standard", "scientific", "engineering", "compact"],
     )?
@@ -577,20 +602,25 @@ pub(crate) fn initialize<'gc>(
     set_digit_options(
         vm,
         &mut slots,
-        options,
+        options.map(|root| root.get(vm)),
         mnfd_default,
         mxfd_default,
         notation == "compact",
     )?;
-    let compact_display = get_string_option(vm, options, "compactDisplay", &["short", "long"])?
-        .unwrap_or_else(|| "short".to_owned());
+    let compact_display = get_string_option(
+        vm,
+        options.map(|root| root.get(vm)),
+        "compactDisplay",
+        &["short", "long"],
+    )?
+    .unwrap_or_else(|| "short".to_owned());
     let mut default_grouping = "auto";
     if notation == "compact" {
         put(&mut slots, "compactDisplay", compact_display);
         default_grouping = "min2";
     }
     // Spec: §16.1.x GetBooleanOrStringNumberFormatOption for `useGrouping`.
-    let grouping_value = option_value(vm, options, "useGrouping")?;
+    let grouping_value = option_value(vm, options.map(|root| root.get(vm)), "useGrouping")?;
     let grouping = if vm.is_undefined(grouping_value) {
         default_grouping.to_owned()
     } else if vm.as_bool(grouping_value) == Some(true) {
@@ -608,7 +638,7 @@ pub(crate) fn initialize<'gc>(
     put(&mut slots, "useGrouping", grouping);
     let sign_display = get_string_option(
         vm,
-        options,
+        options.map(|root| root.get(vm)),
         "signDisplay",
         &["auto", "never", "always", "exceptZero", "negative"],
     )?

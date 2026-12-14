@@ -65,6 +65,15 @@ pub struct LayoutResult {
     pub break_token: Option<BreakToken>,
     /// Size query containers produced by this fragment, paths relative to `root`.
     pub query_containers: Vec<LaidQueryContainer>,
+    /// Out-of-flow subtrees layout could not place and skipped.
+    ///
+    /// Spec: CSS Position 3 §2 and §3.1. An absolutely or fixed positioned box
+    /// whose nearest containing block is not a box this projection can attach
+    /// to (a relative inline inside an atomic inline or a table cell whose
+    /// formatter records no inline padding box, or a fragmented containing
+    /// block) is skipped rather than failing the document. This counts the
+    /// skipped subtrees so the gap is measured rather than silent.
+    pub dropped_out_of_flow: usize,
 }
 
 /// Lays out `root` in `constraint`.
@@ -108,5 +117,6 @@ pub fn layout_with_break(
         },
         break_token: laid.break_token,
         query_containers: laid.containers,
+        dropped_out_of_flow: laid.dropped_out_of_flow,
     })
 }

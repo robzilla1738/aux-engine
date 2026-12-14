@@ -10,6 +10,7 @@
 //! the collector, scavenges, then rebuilds cached value words from the moved
 //! capabilities.
 
+use ae_gc::Gc;
 use ae_gc::cage::CompressedPtr;
 
 use super::exec_run::fail_gc;
@@ -32,6 +33,20 @@ impl<'gc> NativeRoot<'gc> {
             Self::Immediate(value) => value,
             Self::Pinned(index) => Val::from_cell(vm.resume_pins[index]),
         }
+    }
+}
+
+/// One immutable object handle that survives a moving collection inside the
+/// enclosing `with_native_roots` call. Unlike [`NativeRoot`] the value is known
+/// to be an object, so every read is a direct pin lookup rather than an
+/// immediate branch.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeCell(usize);
+
+impl NativeCell {
+    /// The current address of the cell this root names.
+    pub(crate) fn get<'gc>(self, vm: &Interp<'gc>) -> Gc<'gc, JsCell> {
+        vm.resume_pins[self.0]
     }
 }
 
@@ -84,6 +99,14 @@ impl<'gc> Interp<'gc> {
         } else {
             NativeRoot::Immediate(value)
         }
+    }
+
+    /// Publishes one object handle as a native root. Cheap enough to call for
+    /// a receiver that a callback loop rereads after every call.
+    pub(crate) fn root_cell(&mut self, cell: Gc<'gc, JsCell>) -> NativeCell {
+        let index = self.resume_pins.len();
+        self.resume_pins.push(cell);
+        NativeCell(index)
     }
 
     /// Creates one mutable native local inside the enclosing root scope.

@@ -10281,15 +10281,20 @@ fn date_to_utc_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'
 /// the internal time value — it calls the object's own `toISOString` after a
 /// non-finite primitive check.
 fn date_to_json<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-    let obj = vm.to_object(this)?;
-    let tv = vm.to_primitive(obj, Hint::Number)?;
-    if let Some(n) = vm.as_number(tv) {
-        if !n.is_finite() {
-            return Ok(Val::null());
+    // `ToPrimitive` and the `toISOString` getter run page script, so the
+    // receiver object is a native root across both (SPEC.md §9).
+    vm.with_native_roots(|vm| {
+        let obj = vm.to_object(this)?;
+        let obj = vm.root_native(obj);
+        let tv = vm.to_primitive(obj.get(vm), Hint::Number)?;
+        if let Some(n) = vm.as_number(tv) {
+            if !n.is_finite() {
+                return Ok(Val::null());
+            }
         }
-    }
-    let iso = vm.get_str(obj, "toISOString")?;
-    vm.call_value(iso, obj, &[], CallMode::Call)
+        let iso = vm.get_str(obj.get(vm), "toISOString")?;
+        vm.call_value(iso, obj.get(vm), &[], CallMode::Call)
+    })
 }
 
 /// Date `Symbol.toPrimitive` (ECMA-262 §21.4.4.45): unlike ordinary objects,

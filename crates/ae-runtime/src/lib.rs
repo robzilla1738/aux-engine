@@ -25,10 +25,17 @@
 //! queue. Jobs enqueued during the checkpoint run in that same checkpoint.
 //!
 //! [`WindowProxy`] is one realm. There is no cross-origin wrapper, no HTML parser,
-//! and update the rendering runs only its animation-frame step:
-//! [`WindowProxy::pump_animation_frames`] advances a virtual clock and invokes
-//! the `requestAnimationFrame` callbacks that step 1 of the rendering update
-//! would take. Rejected-promise notification and mutation-observer delivery are
+//! and update the rendering runs its animation-frame step plus a *conditional*
+//! style pass: [`WindowProxy::pump_animation_frames`] advances a virtual clock
+//! and invokes the `requestAnimationFrame` callbacks that step 1 of the
+//! rendering update would take. The cascade runs at that boundary only when a
+//! mutation marked the document stale or a CSS transition is running, which is
+//! what detects/starts transitions and lets `transitionend` fire on the right
+//! frame. An idle frame, or a frame whose only changes are layout (a text run,
+//! a scroll), does no style work: every style consumer rebuilds from the live
+//! tree and samples the document clock itself. [`WindowProxy::flush_styles`] is
+//! the same pass exposed for an embedder that presents a frame directly.
+//! Rejected-promise notification and mutation-observer delivery are
 //! empty because no environment is registered.
 //! DOM `EventTarget` dispatch is real for script-dispatched events, but storage
 //! events are still delivered as standards-shaped records: the task source has
@@ -134,6 +141,21 @@ pub struct WindowProxy {
     /// rendering can force a style computation without going through script
     /// (the transition flush). `None` until a DOM is installed.
     dom_view: Option<Rc<dyn dom::DocumentView>>,
+    /// Shared eager-restyle hint with the realm's DOM host, `None` until a DOM
+    /// is installed.
+    ///
+    /// Spec: WHATWG HTML, "update the rendering" and CSSOM §5.2 (the
+    /// style-recalculation boundary). Every mutating host method sets it; a
+    /// successful full style pass clears it. See [`dom::StyleInvalidation`] for
+    /// the model and its limits.
+    style: Option<dom::StyleInvalidation>,
+    /// `true` while the last style pass patched a running CSS transition.
+    ///
+    /// Spec: CSS Transitions 2 §2.4. Transitions carry per-element state and
+    /// queue `transitionend`, so the rendering update samples them every frame
+    /// until they finish. CSS animations need no such sample: their clock is the
+    /// only state, and it advances whether or not the cascade runs.
+    transitions_running: bool,
     /// Capture buffer behind this window's `console` output.
     console: ConsoleBuffer,
     /// Classic script elements already prepared or executed for the installed
@@ -288,6 +310,8 @@ impl WindowProxy {
             dom: None,
             shared_dom: None,
             dom_view: None,
+            style: None,
+            transitions_running: false,
             console,
             classic_scripts_prepared: HashSet::new(),
             draining_scripts: false,
@@ -339,6 +363,13 @@ impl WindowProxy {
     /// its `this` value is `undefined`. Update the rendering precedes timer
     /// tasks, so an embedder that also runs timers pumps frames first.
     ///
+    /// The cascade is not part of the per-frame contract: this step runs one
+    /// style pass only when the host marked the document stale (a DOM mutation,
+    /// a CSSOM edit, input state) or a CSS transition is running. An idle frame
+    /// therefore does O(1) work, and a frame that only changes text or geometry
+    /// defers its restyle to the next style consumer. See
+    /// [`dom::StyleInvalidation`].
+    ///
     /// Returns the number of callbacks invoked.
     ///
     /// # Errors
@@ -352,7 +383,9 @@ impl WindowProxy {
         // CSS Transitions 2 §2.3: transitions run on the document timeline.
         // Drive it from the frame clock before callbacks, so a transition
         // started by a callback (e.g. followed by an elementFromPoint flush)
-        // samples the same instant the callback observed.
+        // samples the same instant the callback observed. CSS animations read
+        // this same field, so their sampled values advance even on a frame that
+        // rebuilds no cascade: the clock is the animation's only state.
         if let Some(document) = &self.dom {
             let document = document
                 .try_borrow()
@@ -363,48 +396,154 @@ impl WindowProxy {
             .realm
             .run_rendering_update(self.animation_clock_ms)
             .map_err(RuntimeError::Realm)?;
-        // CSS Transitions 2 §4: completions are detected on the animation
-        // timeline update and queued as tasks — never synchronously inside
-        // style computation. Force one style computation now (the flush a
-        // script's elementFromPoint would perform) so running transitions
-        // sample and finish, drain the queued completions, then dispatch
-        // them after dropping the document borrow, since listeners mutate
-        // the document through the host.
+        // Spec: WHATWG HTML, "update the rendering", step 8 and CSSOM §5.2.
+        // The document has no retained computed-style table, so rebuilding the
+        // cascade during the update is only needed for work the update itself
+        // owns: stepping running CSS transitions (per-element state and
+        // `transitionend` completions) and noticing transitions that a
+        // style-affecting mutation just started. A page whose frames only
+        // change layout (a text run, a scroll) does not restyle here at all;
+        // the next real style consumer (paint, layout, a CSSOM read) rebuilds
+        // from the live tree and samples the same document clock.
         let mut more_work = fonts_ready;
-        if let (Some(view), Some(document_ref)) = (&self.dom_view, &self.dom) {
-            let (pending, still_active) = {
-                let document = document_ref
-                    .try_borrow()
-                    .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
-                view.styles(&document).map_err(|error| {
-                    RuntimeError::Realm(VmError::Host(format!(
-                        "transition style flush failed: {error}"
-                    )))
-                })?;
-                let mut pending = document.drain_pending_transition_events();
-                pending.retain(|(slot, _)| document.is_connected(*slot).unwrap_or(false));
-                (pending, document.has_active_transitions())
-            };
-            if !pending.is_empty() {
-                more_work = true;
-            }
-            for (slot, event) in pending {
-                self.realm
-                    .fire_transition_end(
-                        dom::pack_primary(slot),
-                        &event.property,
-                        event.elapsed_seconds,
-                        &event.pseudo_element,
-                    )
-                    .map_err(RuntimeError::Realm)?;
-            }
-            more_work |= still_active;
+        if self.style_pass_needed() {
+            let pending = self.run_style_pass()?;
+            more_work |= !pending.is_empty() || self.transitions_running;
+            self.dispatch_transition_ends(pending)?;
         }
         // A transition listener or any earlier callback can have connected a
         // script element; prepare the inline ones now, at this rendering
         // boundary.
         self.drain_inline_pending_scripts()?;
         Ok((frames, more_work))
+    }
+
+    /// Whether the rendering update owes the document a cascade.
+    fn style_pass_needed(&self) -> bool {
+        let Some(style) = &self.style else {
+            return false;
+        };
+        if style.is_dirty() || self.transitions_running {
+            return true;
+        }
+        self.dom
+            .as_ref()
+            .and_then(|document| document.try_borrow().ok())
+            .is_some_and(|document| document.has_active_transitions())
+    }
+
+    /// Runs one full style pass and returns its `transitionend` completions.
+    ///
+    /// The pass clears the stale hint only after the view built the cascade, so
+    /// a failed build leaves the document marked for the next opportunity.
+    fn run_style_pass(
+        &mut self,
+    ) -> Result<Vec<(ae_base::NodeSlot, ae_dom::PendingTransitionEnd)>, RuntimeError> {
+        let (Some(view), Some(document_ref), Some(style)) =
+            (&self.dom_view, &self.dom, &self.style)
+        else {
+            return Ok(Vec::new());
+        };
+        let (styles, pending, document_active) = {
+            let document = document_ref
+                .try_borrow()
+                .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+            let styles = view.styles(&document).map_err(|error| {
+                RuntimeError::Realm(VmError::Host(format!(
+                    "rendering style pass failed: {error}"
+                )))
+            })?;
+            let mut pending = document.drain_pending_transition_events();
+            pending.retain(|(slot, _)| document.is_connected(*slot).unwrap_or(false));
+            (styles, pending, document.has_active_transitions())
+        };
+        style.note_build();
+        // A transition that finished on the last sample has already cleared its
+        // active record, so the map reports only samples that are still
+        // running; the document's own flag is the defensive second opinion.
+        self.transitions_running = styles.transitions_active() || document_active;
+        Ok(pending)
+    }
+
+    /// Fires the queued `transitionend` completions after a style pass.
+    ///
+    /// Spec: CSS Transitions 2 §4. Completions are queued as tasks by the style
+    /// engine and dispatched after the cascade, never synchronously inside it;
+    /// a listener mutates the document through the host.
+    fn dispatch_transition_ends(
+        &mut self,
+        pending: Vec<(ae_base::NodeSlot, ae_dom::PendingTransitionEnd)>,
+    ) -> Result<(), RuntimeError> {
+        for (slot, event) in pending {
+            self.realm
+                .fire_transition_end(
+                    dom::pack_primary(slot),
+                    &event.property,
+                    event.elapsed_seconds,
+                    &event.pseudo_element,
+                )
+                .map_err(RuntimeError::Realm)?;
+        }
+        Ok(())
+    }
+
+    /// Runs one eager style pass when a restyle is pending.
+    ///
+    /// This is CSSOM's style-recalculation boundary for embedders that present a
+    /// frame without going through [`WindowProxy::pump_animation_frames`]: after
+    /// mutating the document, a host that keeps a style/layout snapshot asks for
+    /// one pass instead of restyling on every mutation. Returns whether a pass
+    /// ran.
+    ///
+    /// Spec: CSSOM §5.2 and WHATWG HTML, "update the rendering".
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] when the document borrow or the view's cascade
+    /// fails.
+    pub fn flush_styles(&mut self) -> Result<bool, RuntimeError> {
+        if !self.style_pass_needed() {
+            return Ok(false);
+        }
+        let pending = self.run_style_pass()?;
+        self.dispatch_transition_ends(pending)?;
+        self.drain_inline_pending_scripts()?;
+        Ok(true)
+    }
+
+    /// Full style passes this window's rendering-update seam has performed.
+    ///
+    /// CSSOM and geometry reads rebuild the cascade on their own; they are not
+    /// counted here. The counter exists so an embedder (and the tests below) can
+    /// prove that an idle rendering update does no style work.
+    #[must_use]
+    pub fn style_builds(&self) -> u64 {
+        self.style
+            .as_ref()
+            .map_or(0, dom::StyleInvalidation::builds)
+    }
+
+    /// Whether the document's computed style is marked stale.
+    ///
+    /// Spec: WHATWG HTML, "update the rendering" and CSSOM §5.2. A mutation, a
+    /// CSSOM edit, an input state change, or an embedder signal (viewport resize,
+    /// a newly settled stylesheet) sets this; a successful style pass clears it.
+    #[must_use]
+    pub fn style_is_dirty(&self) -> bool {
+        self.style
+            .as_ref()
+            .is_some_and(dom::StyleInvalidation::is_dirty)
+    }
+
+    /// Marks the document's computed style stale.
+    ///
+    /// The runtime's DOM host already does this for every mutation it performs.
+    /// An embedder calls it for changes the host cannot see: a viewport or
+    /// container size change, a media feature change, or a stylesheet that
+    /// arrived outside the document.
+    pub fn mark_style_dirty(&self) {
+        if let Some(style) = &self.style {
+            style.mark_dirty();
+        }
     }
 
     /// Evaluates `source` in this realm.
@@ -527,6 +666,7 @@ impl WindowProxy {
         view: Rc<dyn dom::DocumentView>,
     ) -> Result<(), RuntimeError> {
         self.dom_view = Some(Rc::clone(&view));
+        let style = host.style_invalidation();
         host.view = view;
         let shared = host.shared_documents();
         self.realm
@@ -534,6 +674,11 @@ impl WindowProxy {
             .map_err(RuntimeError::Realm)?;
         self.dom = Some(document);
         self.shared_dom = Some(shared);
+        // The installed tree has never been styled: the first rendering
+        // opportunity must run one pass so running transitions are discovered.
+        style.mark_dirty();
+        self.style = Some(style);
+        self.transitions_running = false;
         self.classic_scripts_prepared.clear();
         self.draining_scripts = false;
         self.implicit_scripts = ClassicScriptReport::default();
@@ -571,6 +716,9 @@ impl WindowProxy {
         {
             table.clear_primary_nested();
         }
+        // The whole tree was replaced: the upstream document and the fresh one
+        // both need one style pass.
+        self.mark_style_dirty();
         self.classic_scripts_prepared.clear();
         self.implicit_scripts = ClassicScriptReport::default();
         Ok(())
@@ -973,6 +1121,109 @@ mod tests {
 
     fn runtime() -> WebStorageRuntime {
         WebStorageRuntime::new(StoragePartitionId::new(1))
+    }
+
+    /// Spec: WHATWG HTML, "update the rendering", and CSSOM §5.2 (the style
+    /// recalc boundary). An idle rendering update must not run the cascade, a
+    /// style-affecting mutation must run it exactly once (coalescing every
+    /// mutation since the last pass), and a non-empty-to-non-empty text rewrite
+    /// is a layout change (`:empty` cannot flip), not a restyle.
+    #[test]
+    fn rendering_updates_rebuild_style_only_for_style_changes() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+
+        // Installation leaves one restyle pending; the first frame consumes it.
+        window.pump_animation_frames()?;
+        assert_eq!(window.style_builds(), 1, "the installed tree restyles once");
+        assert!(!window.style_is_dirty());
+
+        // Idle frames are O(1): no mutation, no transition, no style pass.
+        window.pump_animation_frames()?;
+        window.pump_animation_frames()?;
+        assert_eq!(
+            window.style_builds(),
+            1,
+            "an idle rendering update must not rebuild styles"
+        );
+
+        // Two mutations before one rendering update coalesce into exactly one
+        // rebuild, and the frame after it does nothing.
+        window.eval(
+            "document.body.setAttribute('class', 'stage');
+             document.body.setAttribute('data-frame', '12');",
+        )?;
+        window.pump_animation_frames()?;
+        assert_eq!(window.style_builds(), 2, "a DOM mutation rebuilds once");
+        window.pump_animation_frames()?;
+        assert_eq!(
+            window.style_builds(),
+            2,
+            "a repeated idle update must not rebuild again"
+        );
+
+        // Setting the first text on an empty element flips `:empty`, which the
+        // cascade can match (Selectors 4 §13.1).
+        window.eval("document.body.textContent = 'one'")?;
+        window.pump_animation_frames()?;
+        assert_eq!(window.style_builds(), 3, "`:empty` can flip on new text");
+
+        // Replacing one non-empty run with another cannot change any selector,
+        // so the animation loop that rewrites a label does not restyle.
+        window.eval("document.body.textContent = 'two'")?;
+        window.pump_animation_frames()?;
+        assert_eq!(
+            window.style_builds(),
+            3,
+            "a text rewrite that keeps `:empty` false is a layout change"
+        );
+
+        // Removing the last text flips `:empty` back.
+        window.eval("document.body.textContent = ''")?;
+        window.pump_animation_frames()?;
+        assert_eq!(window.style_builds(), 4, "removing the text restyles");
+        Ok(())
+    }
+
+    /// Spec: CSS Transitions 2 §§2.4–2.5 and §4. A running transition must be
+    /// sampled every animation frame (its active phase and completion are
+    /// document state), and the pump must stop restyling once it finishes.
+    #[test]
+    fn running_transitions_keep_sampling_and_then_settle() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.pump_animation_frames()?;
+
+        window.eval(
+            "var host = document.createElement('div');
+             host.setAttribute('style', 'transition: opacity 50ms linear; opacity: 1');
+             document.body.appendChild(host);",
+        )?;
+        // The first pass records the before-change opacity as the transition
+        // baseline; a change is only a transition when the cascade sees both.
+        window.pump_animation_frames()?;
+        let started = window.style_builds();
+        window
+            .eval("host.setAttribute('style', 'transition: opacity 50ms linear; opacity: 0.2')")?;
+        for _ in 0..6 {
+            window.pump_animation_frames()?;
+        }
+        let sampled = window.style_builds();
+        assert!(
+            sampled > started + 1,
+            "a running transition is sampled again on later frames ({started} -> {sampled})"
+        );
+
+        // 50 ms at 60 Hz finishes inside six frames; the next updates are idle.
+        for _ in 0..4 {
+            window.pump_animation_frames()?;
+        }
+        assert_eq!(
+            window.style_builds(),
+            sampled,
+            "a finished transition stops forcing style passes"
+        );
+        Ok(())
     }
 
     #[test]

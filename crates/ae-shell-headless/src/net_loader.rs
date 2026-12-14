@@ -6,6 +6,14 @@
 //! a transport error becomes a [`ResourceFailure`]. The bytes are not replaced
 //! with an empty sheet, a blank image, or a fallback font.
 //!
+//! Independent subresources (stylesheet links, images, background images, and
+//! `@font-face` sources) are fetched through a bounded worker pool before the
+//! ordered read loop asks for them. Scripts, `@import` chains, and every
+//! content-type decision stay ordered: the pool only fills the same
+//! resolved-URL cache a synchronous read uses. Every fetch is bounded by a
+//! per-resource budget and a shared per-page budget; an expired budget records
+//! [`ResourceFailureReason::Deadline`] and the page still renders.
+//!
 //! CSS `url()` values use the document URL, the same single base
 //! [`ae_runtime::dom::stylesheets::FileLoader`] uses for offline files.
 //! Stylesheet-relative bases are not a second root.
@@ -13,10 +21,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ae_base::StoragePartitionId;
 use ae_encoding::{decode_with_bom_sniffing, determine_character_encoding};
-use ae_net::client::{ClientError, FetchRequest, FetchResponse, HttpClient};
+use ae_net::client::{
+    ClientError, FetchRequest, FetchResponse, HttpClient, TimeoutStage, Timeouts,
+};
 use ae_net::mime::MimeType;
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::ua::{Platform, UserAgent};
@@ -64,6 +75,13 @@ pub enum NetworkError {
     },
     /// The URL has no tuple origin, so it cannot form a partition key.
     Partition(String),
+    /// The fetch exceeded its wall-clock budget.
+    Timeout {
+        /// URL being fetched when the budget expired.
+        url: String,
+        /// The last stage that ran out of budget.
+        stage: TimeoutStage,
+    },
 }
 
 impl std::fmt::Display for NetworkError {
@@ -84,6 +102,9 @@ impl std::fmt::Display for NetworkError {
                 )
             }
             Self::Partition(url) => write!(formatter, "document {url} has no network partition"),
+            Self::Timeout { url, stage } => {
+                write!(formatter, "document {url} fetch timed out during {stage}")
+            }
         }
     }
 }
@@ -99,15 +120,78 @@ enum Slot {
     Failed(ResourceFailure),
 }
 
+/// Fetch budgets and prefetch width for HTTP(S) documents and subresources.
+///
+/// Every HTTP fetch is bounded. The document has its own budget; subresources
+/// share a per-page budget, and each one has a smaller individual budget so a
+/// single stalled peer cannot consume the whole page. When either expires the
+/// resource is recorded as [`ResourceFailureReason::Deadline`] and the page
+/// still renders with that use site unloaded. Values above 24 hours are clamped
+/// to that bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkPolicy {
+    /// Whole-document fetch budget, including redirects. Default 30 s.
+    pub document_timeout: Duration,
+    /// One subresource fetch budget, including redirects. Default 10 s.
+    pub resource_timeout: Duration,
+    /// Wall-clock budget for subresource fetches in one page render, measured
+    /// from when that render's loader opens (after the document has been
+    /// fetched). Default 45 s.
+    ///
+    /// Time spent in scripts, style, or layout before a fetch consumes what
+    /// remains. Once it expires, every remaining subresource is recorded as
+    /// [`ResourceFailureReason::Deadline`] without opening a connection. A
+    /// headed host that opens a new loader for a later snapshot gets a fresh
+    /// budget; the deadline bounds one render, not the page's lifetime.
+    pub page_deadline: Duration,
+    /// Maximum concurrent prefetch connections. Clamped to 1–16. Default 6.
+    pub prefetch_workers: usize,
+}
+
+impl NetworkPolicy {
+    /// Largest worker count [`Self::prefetch_workers`] can select.
+    pub const MAX_PREFETCH_WORKERS: usize = 16;
+
+    /// The configured worker count clamped to a usable range.
+    #[must_use]
+    pub fn workers(self) -> usize {
+        self.prefetch_workers.clamp(1, Self::MAX_PREFETCH_WORKERS)
+    }
+}
+
+impl Default for NetworkPolicy {
+    fn default() -> Self {
+        Self {
+            document_timeout: Duration::from_secs(30),
+            resource_timeout: Duration::from_secs(10),
+            page_deadline: Duration::from_secs(45),
+            prefetch_workers: 6,
+        }
+    }
+}
+
+/// Upper bound on any configured budget. Longer values are treated as this
+/// bound, which keeps `Instant` arithmetic and socket deadlines total.
+const MAX_FETCH_BUDGET: Duration = Duration::from_hours(24);
+
 /// HTTP sibling of the filesystem page loader.
 ///
-/// Fetches are synchronous. After [`Self::read_text`], [`Self::read_script`],
-/// or [`Self::read_bytes`] returns, that reference is no longer in flight.
+/// A read returns only after its reference is resolved: either the bytes are
+/// cached, the fetch finished, or the typed failure was recorded. Independent
+/// references can be fetched ahead of the ordered read loop through
+/// [`PageLoader::prefetch`]; the cache, keys, and content-type decisions are the
+/// same ones a synchronous read uses.
 #[derive(Debug)]
 pub(crate) struct NetLoader {
     base: Url,
     partition: NetworkPartitionKey,
+    policy: NetworkPolicy,
+    /// Expiry of the shared per-page subresource budget.
+    deadline: std::cell::Cell<Instant>,
     client: RefCell<HttpClient>,
+    /// Worker clients kept between prefetch phases so their connection pools
+    /// survive; only prefetch threads ever borrow one.
+    workers: RefCell<Vec<HttpClient>>,
     cache: RefCell<HashMap<String, Slot>>,
     failures: RefCell<Vec<ResourceFailure>>,
 }
@@ -118,13 +202,22 @@ impl NetLoader {
     /// # Errors
     /// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
     /// with a tuple origin, or when the HTTP client cannot be built.
-    pub(crate) fn open(document_url: &str) -> Result<Self, NetworkError> {
+    pub(crate) fn open(document_url: &str, policy: NetworkPolicy) -> Result<Self, NetworkError> {
         let base = parse_http_url(document_url)?;
-        let (client, partition) = session_for(&base)?;
+        let (client, partition) = session_for(&base, policy.resource_timeout)?;
+        let now = Instant::now();
+        // An absurd policy (`Duration::MAX`) must not overflow `Instant`; it
+        // becomes effectively unbounded rather than a panic.
+        let deadline = now
+            .checked_add(policy.page_deadline.min(MAX_FETCH_BUDGET))
+            .unwrap_or_else(|| now + MAX_FETCH_BUDGET);
         Ok(Self {
             base,
             partition,
+            policy,
+            deadline: std::cell::Cell::new(deadline),
             client: RefCell::new(client),
+            workers: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
             failures: RefCell::new(Vec::new()),
         })
@@ -139,6 +232,19 @@ impl NetLoader {
         }
     }
 
+    /// Budget for the next fetch: the smaller of the per-resource limit and
+    /// what remains of the page budget, or `None` when the page budget expired.
+    fn next_budget(&self) -> Option<Duration> {
+        let remaining = self
+            .deadline
+            .get()
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        Some(self.policy.resource_timeout.min(remaining))
+    }
+
     fn load(&self, href: &str) -> Result<ReadyBody, ResourceFailure> {
         let key = match resolve_reference(&self.base, href) {
             Ok(key) => key,
@@ -148,9 +254,31 @@ impl NetLoader {
             }
         };
         if let Some(hit) = self.cached(&key) {
+            // A prefetched failure is recorded when, and only when, the use
+            // site asks for it, so the record keeps the authored reference.
+            if let Err(failure) = &hit {
+                self.record(ResourceFailure::new(
+                    href,
+                    Some(key.clone()),
+                    failure.reason.clone(),
+                ));
+            }
             return hit;
         }
-        match fetch_body(&self.client, &self.partition, &key) {
+        let Some(budget) = self.next_budget() else {
+            let failure = ResourceFailure::new(href, Some(key), ResourceFailureReason::Deadline);
+            self.record(failure.clone());
+            return Err(failure);
+        };
+        let outcome = match self.client.try_borrow_mut() {
+            Ok(mut client) => fetch_body(&mut client, &self.partition, href, &key, budget),
+            Err(_) => Err(ResourceFailure::new(
+                href,
+                Some(key.clone()),
+                ResourceFailureReason::Transport("loader is already fetching".to_owned()),
+            )),
+        };
+        match outcome {
             Ok(body) => {
                 self.store_ready(&key, &body);
                 Ok(body)
@@ -161,6 +289,94 @@ impl NetLoader {
                 Err(failure)
             }
         }
+    }
+
+    /// Fetches independent references with a bounded worker pool.
+    ///
+    /// References that do not resolve are left for the ordered read, which
+    /// records their typed resolution failure at the use site. Results and
+    /// failures are merged into the same cache a synchronous read uses, so the
+    /// later `read_*` calls stay ordered and decide content-type acceptance
+    /// exactly as before.
+    fn prefetch_parallel(&self, hrefs: &[String]) {
+        if hrefs.is_empty() {
+            return;
+        }
+        // A prefetch starts a fresh network window. The page budget bounds time
+        // spent fetching, not script, style, or layout time: a page whose
+        // scripts run for a minute must not lose its stylesheets because of it.
+        self.deadline.set(
+            Instant::now()
+                .checked_add(self.policy.page_deadline.min(MAX_FETCH_BUDGET))
+                .unwrap_or_else(|| Instant::now() + MAX_FETCH_BUDGET),
+        );
+        let keys = self.uncached_keys(hrefs);
+        if keys.is_empty() {
+            return;
+        }
+        let count = self.policy.workers().min(keys.len());
+        let mut clients = self.take_worker_clients(count);
+        let buckets = split_buckets(keys, count);
+        let partition = self.partition.clone();
+        let policy = self.policy;
+        let deadline = self.deadline.get();
+        let mut fetched = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .zip(clients.drain(..))
+                .map(|(bucket, client)| {
+                    let partition = partition.clone();
+                    scope.spawn(move || fetch_bucket(bucket, client, &partition, policy, deadline))
+                })
+                .collect();
+            for handle in handles {
+                let Ok((client, slots)) = handle.join() else {
+                    // A worker panic leaves its bucket uncached; the ordered
+                    // read still attempts each reference synchronously and
+                    // records a typed result rather than dropping it. The other
+                    // workers' completed fetches are kept.
+                    continue;
+                };
+                if let Some(client) = client
+                    && let Ok(mut pool) = self.workers.try_borrow_mut()
+                {
+                    pool.push(client);
+                }
+                fetched.extend(slots);
+            }
+        });
+        if let Ok(mut cache) = self.cache.try_borrow_mut() {
+            for (key, slot) in fetched {
+                cache.entry(key).or_insert(slot);
+            }
+        }
+    }
+
+    /// Resolves `hrefs`, de-duplicates, and keeps only keys not already cached.
+    fn uncached_keys(&self, hrefs: &[String]) -> Vec<String> {
+        let Ok(cache) = self.cache.try_borrow() else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for href in hrefs {
+            let Ok(key) = resolve_reference(&self.base, href) else {
+                continue;
+            };
+            if cache.contains_key(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            keys.push(key);
+        }
+        keys
+    }
+
+    fn take_worker_clients(&self, count: usize) -> Vec<Option<HttpClient>> {
+        let Ok(mut pool) = self.workers.try_borrow_mut() else {
+            return (0..count).map(|_| None).collect();
+        };
+        (0..count).map(|_| pool.pop()).collect()
     }
 
     fn cached(&self, key: &str) -> Option<Result<ReadyBody, ResourceFailure>> {
@@ -202,6 +418,74 @@ impl NetLoader {
         }
         Some(body)
     }
+}
+
+/// Fetches one worker's bucket in order with its own connection pool and
+/// cookie jar.
+///
+/// Returns the client so its pooled connections can be reused by the next
+/// prefetch phase, plus one slot per attempted key. Remaining keys are left
+/// uncached when the page budget expires; the ordered read records their
+/// [`ResourceFailureReason::Deadline`] at the use site. The page cache is the
+/// authority for later reads; per-worker transport state never decides which
+/// bytes a use site sees.
+fn fetch_bucket(
+    keys: Vec<String>,
+    client: Option<HttpClient>,
+    partition: &NetworkPartitionKey,
+    policy: NetworkPolicy,
+    deadline: Instant,
+) -> (Option<HttpClient>, Vec<(String, Slot)>) {
+    let mut slots = Vec::with_capacity(keys.len());
+    let mut client = match client {
+        Some(client) => client,
+        None => match new_client(policy.resource_timeout) {
+            Ok(client) => client,
+            Err(error) => {
+                // The pool could not open a transport; keep a typed failure per
+                // key instead of leaving the bucket to a silent re-fetch.
+                for key in keys {
+                    slots.push((
+                        key.clone(),
+                        Slot::Failed(ResourceFailure::new(
+                            key.clone(),
+                            Some(key),
+                            ResourceFailureReason::Transport(error.to_string()),
+                        )),
+                    ));
+                }
+                return (None, slots);
+            }
+        },
+    };
+    for key in keys {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let budget = policy.resource_timeout.min(remaining);
+        let slot = match fetch_body(&mut client, partition, &key, &key, budget) {
+            Ok(body) => Slot::Ready {
+                content_type: body.content_type,
+                body: body.body,
+            },
+            Err(failure) => Slot::Failed(failure),
+        };
+        slots.push((key, slot));
+    }
+    (Some(client), slots)
+}
+
+/// Splits `keys` round-robin into at most `count` buckets.
+fn split_buckets(keys: Vec<String>, count: usize) -> Vec<Vec<String>> {
+    let mut buckets: Vec<Vec<String>> = (0..count).map(|_| Vec::new()).collect();
+    for (index, key) in keys.into_iter().enumerate() {
+        if let Some(bucket) = buckets.get_mut(index % count) {
+            bucket.push(key);
+        }
+    }
+    buckets.retain(|bucket| !bucket.is_empty());
+    buckets
 }
 
 struct ReadyBody {
@@ -252,12 +536,35 @@ impl PageLoader for NetLoader {
                 return None;
             }
         };
-        let fetched = fetch_document(&resolved).ok()?;
+        let Some(budget) = self.next_budget() else {
+            self.record(ResourceFailure::new(
+                href,
+                Some(resolved),
+                ResourceFailureReason::Deadline,
+            ));
+            return None;
+        };
+        let budget = self.policy.document_timeout.min(budget);
+        let fetched = match fetch_document_with(&resolved, budget) {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                self.record(ResourceFailure::new(
+                    href,
+                    Some(resolved),
+                    subdocument_reason(error),
+                ));
+                return None;
+            }
+        };
         Some(crate::page_loader::SubdocumentLoad {
             html: fetched.html,
             document_dir: None,
             document_url: Some(fetched.final_url),
         })
+    }
+
+    fn prefetch(&self, hrefs: &[String]) {
+        self.prefetch_parallel(hrefs);
     }
 
     fn resolve_key(&self, href: &str) -> Option<String> {
@@ -300,8 +607,20 @@ impl PageLoader for NetLoader {
 /// not successful, or the transport fails. Redirects are followed by the client.
 /// The returned [`FetchedDocument::final_url`] is the URL after those redirects.
 pub fn fetch_document(url: &str) -> Result<FetchedDocument, NetworkError> {
+    fetch_document_with(url, NetworkPolicy::default().document_timeout)
+}
+
+/// Fetches the main resource under an explicit overall deadline.
+///
+/// The budget bounds DNS, connect, TLS, redirects, response headers, and the
+/// body. An expired budget is [`NetworkError::Timeout`] and is never retried.
+///
+/// # Errors
+/// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
+/// non-HTML response, a transport failure, or an expired budget.
+pub fn fetch_document_with(url: &str, budget: Duration) -> Result<FetchedDocument, NetworkError> {
     let parsed = parse_http_url(url)?;
-    let (mut client, partition) = session_for(&parsed)?;
+    let (mut client, partition) = session_for(&parsed, budget)?;
     let response = client
         .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
         .map_err(|error| map_client(&parsed.href(), error))?;
@@ -339,7 +658,7 @@ pub fn fetch_document_post(
 ) -> Result<FetchedDocument, NetworkError> {
     use ae_net::headers::{HeaderName, HeaderValue};
     let parsed = parse_http_url(url)?;
-    let (mut client, partition) = session_for(&parsed)?;
+    let (mut client, partition) = session_for(&parsed, NetworkPolicy::default().document_timeout)?;
     let mut request = FetchRequest::get(&parsed.serialize(true), partition);
     "POST".clone_into(&mut request.method);
     request.body = body.to_vec();
@@ -379,7 +698,7 @@ pub fn fetch_document_post(
 /// non-JavaScript type, or a transport failure.
 pub fn fetch_script(url: &str) -> Result<String, NetworkError> {
     let parsed = parse_http_url(url)?;
-    let (mut client, partition) = session_for(&parsed)?;
+    let (mut client, partition) = session_for(&parsed, NetworkPolicy::default().document_timeout)?;
     let response = client
         .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
         .map_err(|error| map_client(&parsed.href(), error))?;
@@ -438,12 +757,28 @@ fn parse_http_url(url: &str) -> Result<Url, NetworkError> {
     Ok(parsed)
 }
 
-fn session_for(url: &Url) -> Result<(HttpClient, NetworkPartitionKey), NetworkError> {
+fn session_for(
+    url: &Url,
+    budget: Duration,
+) -> Result<(HttpClient, NetworkPartitionKey), NetworkError> {
     let partition = NetworkPartitionKey::from_urls(StoragePartitionId::new(0), url, url)
         .ok_or_else(|| NetworkError::Partition(url.href()))?;
-    let client = HttpClient::new(user_agent())
-        .map_err(|error| NetworkError::Transport(error.to_string()))?;
+    let client = new_client(budget)?;
     Ok((client, partition))
+}
+
+/// Builds a client whose stage and total budgets cannot exceed `budget`.
+fn new_client(budget: Duration) -> Result<HttpClient, NetworkError> {
+    let budget = budget.min(MAX_FETCH_BUDGET);
+    let mut client = HttpClient::new(user_agent())
+        .map_err(|error| NetworkError::Transport(error.to_string()))?;
+    client.timeouts = Timeouts {
+        connect: budget,
+        read: budget,
+        write: budget,
+        total: Some(budget),
+    };
+    Ok(client)
 }
 
 fn user_agent() -> UserAgent {
@@ -457,24 +792,21 @@ fn user_agent() -> UserAgent {
     UserAgent::chromium_compatible(platform, 131)
 }
 
+/// Fetches one subresource with `budget` bounding every stage and the total.
 fn fetch_body(
-    client: &RefCell<HttpClient>,
+    client: &mut HttpClient,
     partition: &NetworkPartitionKey,
+    reference: &str,
     url: &str,
+    budget: Duration,
 ) -> Result<ReadyBody, ResourceFailure> {
-    let mut client = client.try_borrow_mut().map_err(|_| {
-        ResourceFailure::new(
-            url,
-            Some(url.to_owned()),
-            ResourceFailureReason::Transport("loader is already fetching".to_owned()),
-        )
-    })?;
+    client.timeouts.total = Some(budget);
     let response = client
         .fetch(&FetchRequest::get(url, partition.clone()))
-        .map_err(|error| transport_failure(url, error))?;
+        .map_err(|error| transport_failure(reference, error))?;
     if !(200..300).contains(&response.status) {
         return Err(ResourceFailure::new(
-            url,
+            reference,
             Some(response.url),
             ResourceFailureReason::HttpStatus(response.status),
         ));
@@ -487,6 +819,7 @@ fn fetch_body(
 
 fn transport_failure(url: &str, error: ClientError) -> ResourceFailure {
     let reason = match error {
+        ClientError::Timeout(_) => ResourceFailureReason::Deadline,
         ClientError::InvalidUrl(message) if message.contains("unsupported") => {
             ResourceFailureReason::UnsupportedScheme(message)
         }
@@ -496,8 +829,25 @@ fn transport_failure(url: &str, error: ClientError) -> ResourceFailure {
     ResourceFailure::new(url, Some(url.to_owned()), reason)
 }
 
+/// Maps a subdocument fetch error onto the page's resource-failure record.
+fn subdocument_reason(error: NetworkError) -> ResourceFailureReason {
+    match error {
+        NetworkError::Status { status, .. } => ResourceFailureReason::HttpStatus(status),
+        NetworkError::ContentType { content_type, .. } => {
+            ResourceFailureReason::ContentType(content_type)
+        }
+        NetworkError::UnsupportedScheme(scheme) => ResourceFailureReason::UnsupportedScheme(scheme),
+        NetworkError::Timeout { .. } => ResourceFailureReason::Deadline,
+        other => ResourceFailureReason::Transport(other.to_string()),
+    }
+}
+
 fn map_client(url: &str, error: ClientError) -> NetworkError {
     match error {
+        ClientError::Timeout(stage) => NetworkError::Timeout {
+            url: url.to_owned(),
+            stage,
+        },
         ClientError::InvalidUrl(message) if message.contains("unsupported") => {
             NetworkError::UnsupportedScheme(message)
         }
@@ -602,8 +952,12 @@ fn binary_mime(mime: &MimeType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{NetworkError, ResourceFailureReason, fetch_document, resolve_reference};
+    use super::{
+        NetworkError, NetworkPolicy, ResourceFailureReason, fetch_document, resolve_reference,
+        split_buckets,
+    };
     use ae_url::Url;
+    use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -648,6 +1002,42 @@ mod tests {
         };
         assert_eq!(empty.reason, ResourceFailureReason::Empty);
         Ok(())
+    }
+
+    #[test]
+    fn network_policy_defaults_and_worker_clamp() {
+        let policy = NetworkPolicy::default();
+        assert_eq!(policy.document_timeout, Duration::from_secs(30));
+        assert_eq!(policy.resource_timeout, Duration::from_secs(10));
+        assert_eq!(policy.page_deadline, Duration::from_secs(45));
+        assert_eq!(policy.prefetch_workers, 6);
+        assert_eq!(policy.workers(), 6);
+        assert_eq!(
+            NetworkPolicy {
+                prefetch_workers: 0,
+                ..policy
+            }
+            .workers(),
+            1
+        );
+        assert_eq!(
+            NetworkPolicy {
+                prefetch_workers: usize::MAX,
+                ..policy
+            }
+            .workers(),
+            NetworkPolicy::MAX_PREFETCH_WORKERS
+        );
+    }
+
+    #[test]
+    fn split_buckets_assigns_each_key_once() {
+        let keys = ["a", "b", "c", "d", "e"].map(str::to_owned).to_vec();
+        let buckets = split_buckets(keys.clone(), 3);
+        assert_eq!(buckets.len(), 3);
+        let mut seen: Vec<String> = buckets.into_iter().flatten().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, keys);
     }
 
     #[test]

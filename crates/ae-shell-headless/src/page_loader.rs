@@ -59,6 +59,9 @@ pub enum ResourceFailureReason {
     HttpStatus(u16),
     /// The response `Content-Type` is not acceptable for this use.
     ContentType(String),
+    /// The per-resource or per-page fetch budget expired before the bytes
+    /// arrived. The page still renders; the use site stays unloaded.
+    Deadline,
 }
 
 /// Resolved HTML subdocument (`iframe` `src` or `object` `data`) and its base context.
@@ -85,6 +88,15 @@ pub(crate) trait PageLoader: StylesheetLoader {
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>>;
     /// HTML subdocument for a nested browsing context (`iframe` / `object`), or `None`.
     fn read_subdocument(&self, href: &str) -> Option<SubdocumentLoad>;
+    /// Fetches independent references ahead of the ordered read loop.
+    ///
+    /// Each reference is independent: the caller never passes a reference whose
+    /// bytes must be fetched in a specific order (scripts are executed in order;
+    /// `@import` chains are discovered only after the parent text arrives). The
+    /// results are cached by resolved URL and served by later `read_*` calls, so
+    /// ordering, decoding, and per-use content-type decisions do not change.
+    /// A no-op default keeps filesystem loading synchronous.
+    fn prefetch(&self, _hrefs: &[String]) {}
     /// Canonical paint/cache key for `href`, without fetching.
     fn resolve_key(&self, href: &str) -> Option<String>;
     /// Resolver owned by the paint store. It must not borrow `self`.

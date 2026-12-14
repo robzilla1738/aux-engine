@@ -2951,14 +2951,20 @@ fn empty_relative_inline_places_the_absolute_at_the_line_start() -> Result<(), S
     Ok(())
 }
 
+/// A relative inline split across lines keeps a containing block: the bounding
+/// box around the padding boxes of its first and last inline boxes.
+///
+/// Spec: CSS Position 3 §2.1. `bottom: 0` resolves against the union, so the box
+/// sits on the second line instead of inside the first one, and no out-of-flow
+/// subtree is dropped.
 #[test]
-fn split_relative_inline_containing_block_stays_unsupported() -> Result<(), String> {
+fn split_relative_inline_uses_the_union_padding_box() -> Result<(), String> {
     let root_style = mono_styles(&[("display", "block"), ("word-break", "break-all")]);
     let inline_style = mono_styles(&[("position", "relative"), ("word-break", "break-all")]);
     let abs_style = styles(&[
         ("position", "absolute"),
-        ("top", "0px"),
-        ("left", "0px"),
+        ("bottom", "0px"),
+        ("left", "2px"),
         ("width", "10px"),
         ("height", "10px"),
     ]);
@@ -2970,11 +2976,59 @@ fn split_relative_inline_containing_block_stays_unsupported() -> Result<(), Stri
         ],
     );
     let root = element(&root_style, vec![Node::Element(inline)]);
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(20.0)),
-        "position",
-        "absolute",
-    )
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(20.0))
+        .map_err(|err| err.to_string())?;
+    assert_eq!(laid.dropped_out_of_flow, 0, "the union is representable");
+    // Two 16px mono lines: the union is 0..32 in block axis.
+    let abs = find_box(&laid.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 2.0)?;
+    near("abs y", abs.rect.y, 22.0)?;
+    Ok(())
+}
+
+/// A relative inline inside a flex item keeps its own padding box as the
+/// containing block for an absolute descendant.
+///
+/// Spec: CSS Position 3 §2.1 and CSS Flexbox 1 §4. The flex item records the
+/// inline padding box while it lays out its line, and the flex formatter adopts
+/// that record into the container's flow state under the item's path, so the
+/// walk places the box against the inline instead of refusing the document.
+#[test]
+fn absolute_in_relative_inline_inside_flex_item_uses_the_inline() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "flex-start"),
+        ("padding-top", "8px"),
+        ("padding-left", "15px"),
+    ]);
+    let item_style = styles(&[("display", "block"), ("width", "80px"), ("height", "40px")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "15px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let item = element(&item_style, vec![Node::Element(inline)]);
+    let root = element(&root_style, vec![Node::Element(item)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    assert_eq!(laid.dropped_out_of_flow, 0);
+    let item = find_box(&laid.fragment_tree.root, 80.0, 40.0)?;
+    near("item x", item.rect.x, 15.0)?;
+    near("item y", item.rect.y, 8.0)?;
+    let abs = find_box(&laid.fragment_tree.root, 30.0, 15.0)?;
+    near("abs x", abs.rect.x, 35.0)?;
+    near("abs y", abs.rect.y, 18.0)?;
+    Ok(())
 }
 
 #[test]
@@ -6567,14 +6621,64 @@ fn fixed_in_relative_inline_before_a_block_stays_on_the_viewport() -> Result<(),
     Ok(())
 }
 
+/// An absolutely positioned box whose containing block the box tree cannot
+/// represent is skipped and counted, not fatal.
+///
+/// Spec: CSS Position 3 §2.1 and §3.1. The relative inline is the nearest
+/// containing block, but the table's cell formatter records no inline padding
+/// box for it, so the walk has nothing to attach the absolute box to. The page
+/// still lays out and [`ae_layout::LayoutResult::dropped_out_of_flow`] counts
+/// the skipped subtree.
 #[test]
-fn split_relative_inline_before_a_block_stays_unsupported() -> Result<(), String> {
-    let root_style = mono_styles(&[("display", "block"), ("word-break", "break-all")]);
-    let inline_style = mono_styles(&[("position", "relative"), ("word-break", "break-all")]);
+fn unrepresentable_absolute_containing_block_is_counted() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let table_style = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let row_style = styles(&[("display", "table-row")]);
+    let cell_style = mono_styles(&[("display", "table-cell")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
     let abs_style = styles(&[
         ("position", "absolute"),
         ("top", "0px"),
         ("left", "0px"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let cell = element(&cell_style, vec![Node::Element(inline)]);
+    let row = element(&row_style, vec![Node::Element(cell)]);
+    let table = element(&table_style, vec![Node::Element(row)]);
+    let root = element(&root_style, vec![Node::Element(table)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    assert_eq!(
+        laid.dropped_out_of_flow, 1,
+        "the skipped absolute subtree is counted"
+    );
+    assert!(
+        find_box(&laid.fragment_tree.root, 10.0, 10.0).is_err(),
+        "the unplaceable box is not laid out"
+    );
+    Ok(())
+}
+
+/// The union containing block of a split relative inline survives the
+/// anonymous block that wraps the inline run before the following block.
+///
+/// Spec: CSS Position 3 §2.1 and CSS 2.2 §9.2.1.1.
+#[test]
+fn split_relative_inline_before_a_block_uses_the_union_padding_box() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block"), ("word-break", "break-all")]);
+    let inline_style = mono_styles(&[("position", "relative"), ("word-break", "break-all")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("bottom", "0px"),
+        ("left", "2px"),
         ("width", "10px"),
         ("height", "10px"),
     ]);
@@ -6593,11 +6697,13 @@ fn split_relative_inline_before_a_block_stays_unsupported() -> Result<(), String
             Node::Element(element(&block, Vec::new())),
         ],
     );
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(20.0)),
-        "position",
-        "absolute",
-    )
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(20.0))
+        .map_err(|err| err.to_string())?;
+    assert_eq!(laid.dropped_out_of_flow, 0);
+    let abs = find_box(&laid.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 2.0)?;
+    near("abs y", abs.rect.y, 22.0)?;
+    Ok(())
 }
 
 fn grid_items(columns: &str, count: usize, width: f64) -> Result<ae_layout::LayoutResult, String> {
@@ -7947,6 +8053,44 @@ fn subgrid_clamps_a_line_past_its_explicit_grid() -> Result<(), String> {
         laid.fragment_tree.root.children[0].children[0].rect.width,
         10.0,
     )?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_auto_items_wrap_when_the_row_is_full() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.5 — once the row is full the auto-placement cursor
+    // advances to the next row of the subgrid, and CSS Grid 2 §9.2 keeps the
+    // item inside the subgrid's span instead of refusing the page.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "80px"),
+        ("grid-template-columns", "auto auto"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid"),
+    ]);
+    let item = styles(&[("display", "block"), ("width", "40px"), ("height", "10px")]);
+    let sub_box = element(
+        &sub,
+        vec![grid_child(&item), grid_child(&item), grid_child(&item)],
+    );
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(80.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children[0].children;
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("second x", kids[1].rect.x, 40.0)?;
+    near("second y", kids[1].rect.y, 0.0)?;
+    near("third x", kids[2].rect.x, 0.0)?;
+    near("third y", kids[2].rect.y, 10.0)?;
+    near("third width", kids[2].rect.width, 40.0)?;
     Ok(())
 }
 

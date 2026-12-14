@@ -978,6 +978,35 @@ impl InteractiveBrowser {
         Ok(())
     }
 
+    /// Advances every frame's timers and animation-frame callbacks to
+    /// `now_ms` and records the document animation clock, returning whether
+    /// any callback ran.
+    ///
+    /// The headed window calls this on its idle tick, so `setTimeout`,
+    /// `setInterval`, and `requestAnimationFrame` run without input; CSS
+    /// transitions and animations sample the same clock on the next paint.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when a frame has no live document or the
+    /// interpreter fails.
+    pub fn tick(&mut self, now_ms: i64) -> Result<bool, InteractionError> {
+        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
+        let mut worked = false;
+        for frame_id in frame_ids {
+            let frame = self.frame_mut(frame_id)?;
+            #[allow(clippy::cast_precision_loss)]
+            let now = now_ms as f64;
+            frame.view.embed_mut().with_document_mut(|document| {
+                document.set_transition_time_ms(now);
+                Ok(())
+            })?;
+            if frame.view.embed_mut().tick(now_ms)? {
+                worked = true;
+            }
+        }
+        Ok(worked)
+    }
+
     /// Resizes the root frame's viewport to `(width, height)` CSS pixels
     /// and re-composites the root frame at the new size.
     ///

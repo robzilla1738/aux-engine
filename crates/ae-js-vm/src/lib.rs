@@ -11354,6 +11354,37 @@ mod dom_tests {
     }
 
     #[test]
+    fn image_element_members_reflect_attributes() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var img = document.createElement('img');
+             img.src = '/photo.png';
+             img.alt = 'logo';
+             img.srcset = 'photo2x.png 2x';
+             img.width = 120;
+             img.height = 80;",
+        )?;
+        for (source, expected) in [
+            ("img.getAttribute('src')", "/photo.png"),
+            ("img.alt", "logo"),
+            ("img.srcset", "photo2x.png 2x"),
+            ("String(img.width)", "120"),
+            ("String(img.height)", "80"),
+            ("img.getAttribute('width')", "120"),
+            // Web IDL unsigned long wraps a negative value modulo 2^32.
+            ("img.width = -5; String(img.width)", "4294967291"),
+            ("img.alt = ''; img.hasAttribute('alt')", "true"),
+        ] {
+            assert_eval(&mut realm, source, expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn host_mouse_events_are_trusted_and_report_cancellation() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();

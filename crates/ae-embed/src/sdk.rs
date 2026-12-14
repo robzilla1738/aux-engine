@@ -367,6 +367,15 @@ impl WebView {
         self.embed.run_document_scripts(resolve_external)
     }
 
+    /// Runs due timers and animation-frame callbacks at `now_ms`, returning
+    /// whether any callback ran.
+    ///
+    /// # Errors
+    /// Returns the realm error when the interpreter fails.
+    pub fn tick(&mut self, now_ms: i64) -> Result<bool, EmbedError> {
+        self.embed.tick(now_ms)
+    }
+
     /// Evaluates `expression` in the view's realm and returns the value.
     ///
     /// # Errors

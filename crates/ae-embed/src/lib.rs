@@ -259,6 +259,15 @@ impl Embed {
         Ok(report)
     }
 
+    /// Runs due timers and animation-frame callbacks at `now_ms`, returning
+    /// whether any callback ran.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the interpreter fails.
+    pub fn tick(&mut self, now_ms: i64) -> Result<bool, EmbedError> {
+        self.session.tick(now_ms).map_err(EmbedError::Session)
+    }
+
     /// Fires one host-generated mouse event at `slot` and reports whether the
     /// event's default action may proceed (`false` means a listener called
     /// `preventDefault`).

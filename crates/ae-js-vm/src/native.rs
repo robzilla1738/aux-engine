@@ -427,6 +427,18 @@ pub(crate) const N_DOM_DIALOG_OPEN_SET: u32 = 3175;
 /// `HTMLIFrameElement.src` getter/setter (WHATWG HTML §4.8).
 pub(crate) const N_DOM_IFRAME_SRC: u32 = 3176;
 pub(crate) const N_DOM_IFRAME_SRC_SET: u32 = 3177;
+/// `HTMLImageElement.alt` getter/setter (WHATWG HTML §4.8.4).
+pub(crate) const N_DOM_IMG_ALT: u32 = 3237;
+pub(crate) const N_DOM_IMG_ALT_SET: u32 = 3238;
+/// `HTMLImageElement.srcset` getter/setter.
+pub(crate) const N_DOM_IMG_SRCSET: u32 = 3239;
+pub(crate) const N_DOM_IMG_SRCSET_SET: u32 = 3240;
+/// `HTMLImageElement.width` unsigned-long reflection.
+pub(crate) const N_DOM_IMG_WIDTH: u32 = 3241;
+pub(crate) const N_DOM_IMG_WIDTH_SET: u32 = 3242;
+/// `HTMLImageElement.height` unsigned-long reflection.
+pub(crate) const N_DOM_IMG_HEIGHT: u32 = 3243;
+pub(crate) const N_DOM_IMG_HEIGHT_SET: u32 = 3244;
 /// `HTMLIFrameElement` / `HTMLObjectElement` `contentDocument` and `contentWindow` getters.
 pub(crate) const N_DOM_CONTENT_DOCUMENT: u32 = 3178;
 pub(crate) const N_DOM_CONTENT_WINDOW: u32 = 3179;
@@ -6197,6 +6209,14 @@ pub(crate) fn call<'gc>(
         N_DOM_DIALOG_OPEN_SET => vm.dom_set_dialog_open(this, arg(0)),
         N_DOM_IFRAME_SRC => vm.dom_iframe_src(this),
         N_DOM_IFRAME_SRC_SET => vm.dom_set_iframe_src(this, arg(0)),
+        N_DOM_IMG_ALT => vm.dom_string_attribute(this, "alt"),
+        N_DOM_IMG_ALT_SET => vm.dom_set_string_attribute(this, "alt", arg(0)),
+        N_DOM_IMG_SRCSET => vm.dom_string_attribute(this, "srcset"),
+        N_DOM_IMG_SRCSET_SET => vm.dom_set_string_attribute(this, "srcset", arg(0)),
+        N_DOM_IMG_WIDTH => vm.dom_unsigned_attribute(this, "width"),
+        N_DOM_IMG_WIDTH_SET => vm.dom_set_unsigned_attribute(this, "width", arg(0)),
+        N_DOM_IMG_HEIGHT => vm.dom_unsigned_attribute(this, "height"),
+        N_DOM_IMG_HEIGHT_SET => vm.dom_set_unsigned_attribute(this, "height", arg(0)),
         N_DOM_CONTENT_DOCUMENT => vm.dom_content_document(this),
         N_DOM_CONTENT_WINDOW => vm.dom_content_window(this),
         N_DOM_OBJECT_DATA => vm.dom_object_data(this),
@@ -15177,6 +15197,22 @@ pub(crate) fn install_dom(
                 false,
             )?;
             def_accessor_pair(scope, proto, "open", Some(getter), Some(setter))?;
+        }
+        if interface.name == "HTMLImageElement" {
+            // WHATWG HTML §4.8.4: `src` is URL reflection, `alt`/`srcset` are
+            // string reflection, and `width`/`height` are unsigned-long
+            // reflection of the dimension attributes.
+            for (key, get, set) in [
+                ("src", N_DOM_IFRAME_SRC, N_DOM_IFRAME_SRC_SET),
+                ("alt", N_DOM_IMG_ALT, N_DOM_IMG_ALT_SET),
+                ("srcset", N_DOM_IMG_SRCSET, N_DOM_IMG_SRCSET_SET),
+                ("width", N_DOM_IMG_WIDTH, N_DOM_IMG_WIDTH_SET),
+                ("height", N_DOM_IMG_HEIGHT, N_DOM_IMG_HEIGHT_SET),
+            ] {
+                let getter = make_fn(scope, &format!("get {key}"), 0, get, function_proto, false)?;
+                let setter = make_fn(scope, &format!("set {key}"), 1, set, function_proto, false)?;
+                def_accessor_pair(scope, proto, key, Some(getter), Some(setter))?;
+            }
         }
         if interface.name == "HTMLIFrameElement" {
             let getter = make_fn(scope, "get src", 0, N_DOM_IFRAME_SRC, function_proto, false)?;

@@ -35,7 +35,7 @@ mod platform_impl {
     const ACTIVATION_POLICY_REGULAR: usize = 0;
     /// Event pump slice: each `nextEventMatchingMask:` call waits at most this
     /// long so timeouts and close detection stay responsive.
-    const PUMP_SLICE: Duration = Duration::from_millis(50);
+    const PUMP_SLICE: Duration = Duration::from_millis(16);
 
     /// Owned native window state. `window` is our `alloc`/`init` (+1)
     /// reference, released exactly once in `Drop`. `app` is the borrowed
@@ -465,6 +465,7 @@ mod platform_impl {
         timeout: Option<Duration>,
         frames_presented: &Cell<u64>,
         handler: &mut dyn FnMut(WindowEvent),
+        idle: &mut dyn FnMut(),
     ) -> Result<(CloseReason, EventCounts), AppKitError> {
         let deadline = timeout.map(|span| Instant::now() + span);
         let mut counts = EventCounts::default();
@@ -555,6 +556,10 @@ mod platform_impl {
             );
 
             poll_resize(platform, &ids, &mut counts, frames_presented, handler)?;
+            // The idle tick runs after every slice (event or timeout), outside
+            // any platform borrow, so the shell can run timers, animation
+            // frames, and coalesced repaints at a steady cadence.
+            idle();
         }
     }
 }
@@ -608,6 +613,7 @@ mod platform_impl {
         _timeout: Option<Duration>,
         _frames_presented: &Cell<u64>,
         _handler: &mut dyn FnMut(WindowEvent),
+        _idle: &mut dyn FnMut(),
     ) -> Result<(CloseReason, EventCounts), AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }

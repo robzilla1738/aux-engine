@@ -35,7 +35,7 @@ fn a_prefetch_after_script_time_gets_a_fresh_network_budget() -> Result<(), Test
                   var until = Date.now() + 120;\
                   while (Date.now() < until) {}\
                   var image = document.createElement('img');\
-                  image.setAttribute('src', '/late.png');\
+                  image.src = '/late.png';\
                   document.body.appendChild(image);\
                 </script></body></html>";
     let mut files = HashMap::new();

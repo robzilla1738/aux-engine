@@ -236,6 +236,30 @@ impl Session {
         self.realm.eval(source).map_err(SessionError::Realm)
     }
 
+    /// Runs due timers and animation-frame callbacks at `now_ms`, returning
+    /// whether any callback ran (or a timer callback threw).
+    ///
+    /// Spec: WHATWG HTML §8.6 (timers) and "update the rendering" (animation
+    /// frame callbacks). The embedder owns the clock, so a headed shell that
+    /// pumps on an idle tick and a conformance harness that pumps fixed
+    /// instants observe the same deterministic behaviour.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the interpreter fails.
+    pub fn tick(&mut self, now_ms: i64) -> Result<bool, SessionError> {
+        let timers = self
+            .realm
+            .run_due_timers(now_ms)
+            .map_err(SessionError::Realm)?;
+        #[allow(clippy::cast_precision_loss)]
+        let now = now_ms as f64;
+        let (frames, _) = self
+            .realm
+            .run_rendering_update(now)
+            .map_err(SessionError::Realm)?;
+        Ok(timers.fired > 0 || frames > 0 || !timers.errors.is_empty())
+    }
+
     /// Fires one host-generated mouse event at the DOM node identified by
     /// `handle`, returning `false` when a listener canceled it.
     ///

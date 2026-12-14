@@ -79,31 +79,32 @@ fn state(active: usize) -> ChromeState {
 #[test]
 fn active_tab_address_bar_and_toolbar_paint() -> TestResult {
     let chrome = render(&state(0))?;
-    assert_eq!((chrome.width, chrome.pixels.len()), (800, 800 * 68 * 4));
+    assert_eq!((chrome.width, chrome.pixels.len()), (800, 800 * 74 * 4));
     let white = [255, 255, 255, 255];
-    let strip = [0xcf, 0xcf, 0xcf, 255];
-    // Tab 0 is active: most of its 160x26 box is white. Tab 1 is the strip grey.
+    let strip = [0xf4, 0xf4, 0xf5, 255];
+    // Tab 0 is active: most of its 174x26 pill is white. Tab 1 is transparent
+    // over the page tint.
     assert!(
-        chrome.count((10, 4, 148, 22), white) > 1_500,
+        chrome.count((10, 4, 160, 22), white) > 1_500,
         "the active tab is white"
     );
     assert!(
-        chrome.count((178, 4, 148, 22), strip) > 1_500,
-        "the inactive tab is the strip grey"
+        chrome.count((190, 4, 160, 22), strip) > 1_500,
+        "the inactive tab shows the page tint"
     );
     // The address bar spans the toolbar in white with dark URL glyphs inside.
     assert!(
-        chrome.count((120, 38, 660, 24), white) > 8_000,
+        chrome.count((120, 40, 660, 26), white) > 8_000,
         "the address bar is white across its width"
     );
     assert!(
-        (130..500).any(|x| (40..58).any(|y| chrome.pixel(x, y)[0] < 120)),
+        (130..500).any(|x| (42..64).any(|y| chrome.pixel(x, y)[0] < 120)),
         "the URL text paints inside the address bar"
     );
     // The back/forward/reload buttons use the toolbar button grey.
     assert!(
-        chrome.count((8, 36, 28, 28), [0xd6, 0xd6, 0xd6, 255]) > 200,
-        "the back button paints its fill"
+        chrome.count((10, 41, 28, 28), [0xe9, 0xe9, 0xea, 255]) > 100,
+        "the back button paints its capsule fill"
     );
     Ok(())
 }
@@ -113,9 +114,9 @@ fn switching_the_active_tab_moves_the_white_fill() -> TestResult {
     let first = render(&state(0))?;
     let second = render(&state(1))?;
     let white = [255, 255, 255, 255];
-    assert!(first.count((10, 4, 148, 22), white) > 1_500);
-    assert!(second.count((10, 4, 148, 22), white) < 500);
-    assert!(second.count((178, 4, 148, 22), white) > 1_500);
+    assert!(first.count((10, 4, 160, 22), white) > 1_500);
+    assert!(second.count((10, 4, 160, 22), white) < 500);
+    assert!(second.count((190, 4, 160, 22), white) > 1_500);
     assert_ne!(first.pixels, second.pixels);
     Ok(())
 }

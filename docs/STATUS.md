@@ -20,6 +20,17 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-14 the working tree carrying the shell batch (Aux-style chrome
+tokens, system fonts on user-facing surfaces, the idle tick with coalesced
+scrolling and animation presentation) passed `cargo xtask verify` on macOS
+arm64 with Rust 1.99.0: EXIT 0 in 9m31s under load, **4,122 passed, 0 failed
+and 8 ignored across 217 test suites**, clippy `-D warnings` clean, cargo-deny
+clean, oxlint 0/0, ledger 0 violations. Log sha256
+`f843b22476ce8a53edace5ae9e77d4c908bc23e7419d1d077d61733b27cb8e43`. The extra
+suite over the previous 216 is `system_fonts`, and the extra ignored test is
+the manual `binary_window_presents_idle_animation_frames` WindowServer gate
+(which passes when run with `--ignored` on this Mac).
+
 On 2026-12-14 [`12e3c9b9c`](https://github.com/robzilla1738/aux-engine/commit/12e3c9b9c447c0cc7dde96f4290fc3939c5e436a)
 passed a native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
 `bx_x357aax3` (8 vCPU AMD EPYC, 15.6 GiB, Ubuntu 24.04.4, Linux 6.8.0-117,
@@ -967,13 +978,21 @@ only 3 text fragments survive paint, and its JS bundles never load: 16
 resource failures), which is a hydration/paint investigation, not a typed
 refusal; reddit and lobste.rs render loading/placeholder states.
 
+- **Dynamic images work.** `HTMLImageElement` now installs `src`, `alt`,
+  `srcset`, `width`, and `height` as reflected accessors (WHATWG HTML §4.8.4,
+  Web IDL `unsigned long` conversion for the dimensions), so
+  `document.createElement('img'); img.src = url; body.append(img)` creates a
+  request the renderer's prefetch and layout see. The network-prefetch test
+  now uses `image.src` rather than `setAttribute`. `new Image()` and
+  `naturalWidth/naturalHeight/complete` are still missing, as are other
+  element-reflected URL members (`link.href`, `script.src` beyond the label
+  bridge).
+
 Remaining gaps this section records rather than hides: SVG image
 rasterization, descriptor-based `srcset` selection, the native-window startup
-cost, and dynamic images — `HTMLImageElement` has no installed interface, so
-`image.src = url` writes an expando instead of reflecting to the attribute
-(and dynamic images therefore do not load; `setAttribute('src', ...)` does
-work), and `link.href` has the same shape. That reflection surface is the next
-interactive-web item after the restyle cost.
+cost, the incremental style cascade (a single frame can still outrun the pump
+budget when its rAF callback mutates a huge document), and the `Image`
+constructor.
 
 ## Offline and network rendering
 The [offline resource loader](../crates/ae-runtime/src/dom/stylesheets.rs)
@@ -1122,6 +1141,31 @@ scrollable extent; a window navigation blocks the pump while it fetches; a
 navigation keeps the same JavaScript realm globals (`Embed::load_html`
 semantics) instead of creating a fresh window.
 
+User-facing surfaces now use the host's real fonts: the native window's page
+and chrome renders and the `ae-shell-headless render` CLI set
+`RenderOptions::system_fonts`, so `sans-serif`/`serif`/`monospace` resolve to
+system faces and text looks like a browser. Conformance renders (WPT reftests,
+`wpt_dom_runner`, Test262, all in-tree goldens) keep the deterministic builtin
+faces because the flag defaults to `false`; `system_fonts.rs` asserts that the
+system path paints real ink and that the builtin path stays reproducible
+byte-for-byte. No golden was regenerated or widened.
+
+The window is now clock-driven: `run_until_closed_with_idle` calls an idle
+callback after every 16 ms pump slice, and the shell uses it to run page
+timers and `requestAnimationFrame` callbacks (`Session::tick` →
+`Embed`/`WebView`/`InteractiveBrowser`), advance the document transition
+clock, apply coalesced wheel deltas, and present a frame when anything moved.
+A wheel burst is therefore one scroll and one repaint per slice, not one
+repaint per event, and pages animate without input. Measured on this Mac: a
+`requestAnimationFrame` demo received **6 presented frames over 2.5 s with
+`events_handled=0`**, and the capture shows the box mid-colour-cycle (green)
+with system-font text ([capture](../evidence/native-window/idle-animation.png)).
+The manual `binary_window_presents_idle_animation_frames` gate asserts the
+frame count and script execution on a real WindowServer. Honest limit: the
+repaint is coalesced but still a full viewport raster; damage-region band
+blitting is the next step, and a page whose single animation callback
+mutates the DOM still pays one whole-document cascade per slice.
+
 Startup and first-frame latency (measured on this Mac, macOS arm64, release
 build, 2026-12-14): `ae-shell-headless render` of a small local document is
 **10–20 ms** wall in steady state (five runs: 0.02, 0.02, 0.02, 0.01 s; 0.44 s
@@ -1132,6 +1176,20 @@ debug. The headless startup target (<150 ms) is met by the renderer path; the
 window path is not yet, and the cost is the sandboxed `ae-renderer` process
 spawn plus `NSWindow`/layer setup, not parsing or layout. A pre-warmed spare
 renderer shared across the first window is the next reduction.
+
+The native shell now follows Aux's design language (the browser's
+[`tokens.md`](https://github.com/robzilla1738/Aux) palette and geometry)
+instead of a generic grey toolbar: a `#f4f4f5` page tint, translucent-white
+capsule tabs (9 px radius) where the active tab is a raised white pill,
+monochrome circle toolbar buttons, and an 18 px capsule address field with a
+10% black hairline that becomes a `#3b82f6` brand ring while editing; text is
+Geist-token sizes/weights rendered through the system sans face (Geist itself
+is not bundled; the tokens name system-ui for that case). Native UI text uses
+the system-font path enabled below, while conformance renders keep the
+builtin faces. A per-window capture of the result is
+[here](../evidence/native-window/aux-style-chrome.png). The chrome is still
+engine-rendered HTML, so the palette, radii, and spacing are ordinary CSS
+tokens that unit tests pin (`chrome_render.rs`) rather than AppKit drawing.
 
 Keyboard focus is visible, with modality: the UA sheet paints a 2 px
 `:focus-visible` ring (CSS UI 4 §3.3) only when the document records keyboard
@@ -1202,7 +1260,13 @@ author override replaces it.
   page with expensive `requestAnimationFrame` callbacks produces a bounded
   snapshot while conformance renders keep the deterministic full 32 frames.
   youtube.com, previously a 120 s timeout, now renders 1024x15096
-  (548,789 bytes) in 108.7 s under a 180 s cap.
+  (548,789 bytes) in 108.7 s under a 180 s cap. The pump budget is checked
+  between frames, so a page whose single `requestAnimationFrame` callback
+  mutates the DOM and forces a whole-document cascade can still exceed it:
+  notion.so is exactly that shape (a sample lands inside one
+  `run_style_pass` after 30 s). Incremental style invalidation — feeding
+  `ae-style`'s invalidation output into a per-element cascade — is the next
+  performance item, not a threshold to raise.
 
 - **No paint-side refusal aborts a page either.** Three gaps that
   previously failed the whole render now degrade with a stated behaviour: a

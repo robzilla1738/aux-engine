@@ -12,19 +12,33 @@
 //! and SPEC §21 (`ae-shell`: minimal headed reference browser).
 
 /// Height of the whole chrome band in CSS pixels.
-pub const CHROME_HEIGHT: f64 = 68.0;
+pub const CHROME_HEIGHT: f64 = 74.0;
 
 /// [`CHROME_HEIGHT`] as a whole pixel count for frame geometry.
-pub const CHROME_HEIGHT_PX: u32 = 68;
+pub const CHROME_HEIGHT_PX: u32 = 74;
 
 /// Height of the tab strip row.
-pub const TAB_ROW_HEIGHT: f64 = 30.0;
+pub const TAB_ROW_HEIGHT: f64 = 34.0;
 
 /// Width of one tab, including its trailing gap.
-pub const TAB_WIDTH: f64 = 168.0;
+pub const TAB_WIDTH: f64 = 180.0;
 
 /// Left inset of the first tab.
 pub const TAB_INSET: f64 = 8.0;
+
+/* Aux's design language (docs/spec/ui/tokens.md): Geist-like neutral text on a
+#f4f4f5 page tint, white raised surfaces at 85%, 10% black hairlines, an
+18px capsule address field, and the brand blue for focus. The native shell
+renders the same tokens through the engine so it reads as the same product. */
+const GROUND: &str = "#f4f4f5";
+const SURFACE: &str = "#ffffff";
+const BUTTON_FILL: &str = "#e9e9ea";
+const TEXT: &str = "#1d1d1f";
+const TEXT_SECONDARY: &str = "#6e6e73";
+const HAIRLINE: &str = "rgba(0, 0, 0, 0.10)";
+const STRONG_HAIRLINE: &str = "rgba(0, 0, 0, 0.15)";
+const BRAND: &str = "#3b82f6";
+const DESTRUCTIVE: &str = "#dc2626";
 
 /// Largest tab count the strip can show before it clips.
 pub const MAX_VISIBLE_TABS: usize = 12;
@@ -40,12 +54,14 @@ pub const MIN_SCROLLBAR_THUMB: f64 = 24.0;
 
 const TOOLBAR_TOP: f64 = TAB_ROW_HEIGHT;
 const BUTTON: f64 = 28.0;
-const BACK_LEFT: f64 = 8.0;
-const FORWARD_LEFT: f64 = 42.0;
-const RELOAD_LEFT: f64 = 76.0;
-const ADDRESS_LEFT: f64 = 112.0;
-const ADDRESS_RIGHT_INSET: f64 = 8.0;
-const CLOSE_WIDTH: f64 = 22.0;
+const BACK_LEFT: f64 = 10.0;
+const FORWARD_LEFT: f64 = 44.0;
+const RELOAD_LEFT: f64 = 78.0;
+const ADDRESS_LEFT: f64 = 114.0;
+const ADDRESS_RIGHT_INSET: f64 = 10.0;
+const CLOSE_WIDTH: f64 = 18.0;
+const ADDRESS_TOP: f64 = TOOLBAR_TOP + 7.0;
+const ADDRESS_HEIGHT: f64 = 28.0;
 
 /// One tab as the chrome draws it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +116,7 @@ pub enum ChromeHit {
 #[must_use]
 pub fn tab_rect(index: usize) -> (f64, f64, f64, f64) {
     let left = TAB_INSET + f64::from(u32::try_from(index).unwrap_or(u32::MAX)) * TAB_WIDTH;
-    (left, 2.0, TAB_WIDTH - 4.0, TAB_ROW_HEIGHT - 4.0)
+    (left, 4.0, TAB_WIDTH - 6.0, TAB_ROW_HEIGHT - 8.0)
 }
 
 /// The close box of one tab.
@@ -120,14 +136,14 @@ pub fn tab_close_rect(index: usize) -> (f64, f64, f64, f64) {
 pub fn new_tab_rect(tab_count: usize) -> (f64, f64, f64, f64) {
     let count = u32::try_from(tab_count).unwrap_or(u32::MAX);
     let left = TAB_INSET + f64::from(count) * TAB_WIDTH;
-    (left, 4.0, 24.0, TAB_ROW_HEIGHT - 8.0)
+    (left, 4.0, 26.0, TAB_ROW_HEIGHT - 8.0)
 }
 
 /// The address bar rectangle.
 #[must_use]
 pub fn address_rect(width: f64) -> (f64, f64, f64, f64) {
     let width = (width - ADDRESS_LEFT - ADDRESS_RIGHT_INSET).max(40.0);
-    (ADDRESS_LEFT, TOOLBAR_TOP + 6.0, width, BUTTON)
+    (ADDRESS_LEFT, ADDRESS_TOP, width, ADDRESS_HEIGHT)
 }
 
 /// The vertical scrollbar thumb in page-viewport coordinates, or `None` when
@@ -206,13 +222,13 @@ pub fn hit_test(width: f64, x: f64, y: f64, tab_count: usize, active: usize) -> 
         }
         return None;
     }
-    if inside((BACK_LEFT, TOOLBAR_TOP + 6.0, BUTTON, BUTTON)) {
+    if inside((BACK_LEFT, ADDRESS_TOP, BUTTON, BUTTON)) {
         return Some(ChromeHit::Back);
     }
-    if inside((FORWARD_LEFT, TOOLBAR_TOP + 6.0, BUTTON, BUTTON)) {
+    if inside((FORWARD_LEFT, ADDRESS_TOP, BUTTON, BUTTON)) {
         return Some(ChromeHit::Forward);
     }
-    if inside((RELOAD_LEFT, TOOLBAR_TOP + 6.0, BUTTON, BUTTON)) {
+    if inside((RELOAD_LEFT, ADDRESS_TOP, BUTTON, BUTTON)) {
         return Some(ChromeHit::Reload);
     }
     if inside(address_rect(width)) {
@@ -310,91 +326,113 @@ pub fn address_action(input: &str) -> AddressAction {
 /// Layout uses absolute positioning with fixed pixel boxes so it renders
 /// through the same subset the reftests pin: no flex, no grid, no percent
 /// heights.
+/// One tab's capsule markup (active pill or tinted inactive label).
+fn tab_html(state: &ChromeState, index: usize, tab: &ChromeTab) -> String {
+    use std::fmt::Write as _;
+    let (left, top, width, height) = tab_rect(index);
+    let active = index == state.active;
+    let background = if active { SURFACE } else { "transparent" };
+    let border = if active {
+        format!("1px solid {STRONG_HAIRLINE}")
+    } else {
+        "1px solid transparent".to_owned()
+    };
+    let title_color = if tab.has_error {
+        DESTRUCTIVE
+    } else if active {
+        TEXT
+    } else {
+        TEXT_SECONDARY
+    };
+    let title = escape_html(&truncate(&tab.title, 22));
+    let mut html = String::new();
+    let _ = write!(
+        html,
+        "<div style=\"position:absolute;left:{left}px;top:{top}px;width:{width}px;\
+         height:{height}px;background:{background};border:{border};border-radius:9px;\
+         white-space:nowrap\"><span style=\"position:absolute;left:10px;top:4px;\
+         color:{title_color}\">{title}</span>"
+    );
+    if active && state.tabs.len() > 1 {
+        let close_x = left + width - CLOSE_WIDTH - 6.0;
+        let close_y = top + (height - CLOSE_WIDTH) / 2.0;
+        let _ = write!(
+            html,
+            "<div style=\"position:absolute;left:{close_x}px;top:{close_y}px;\
+             width:{CLOSE_WIDTH}px;height:{CLOSE_WIDTH}px;text-align:center;\
+             border-radius:9px;color:{TEXT_SECONDARY}\">x</div>"
+        );
+    }
+    html.push_str("</div>");
+    html
+}
+
 #[must_use]
 pub fn chrome_html(state: &ChromeState) -> String {
     use std::fmt::Write as _;
     let mut tabs = String::new();
     for (index, tab) in state.tabs.iter().take(MAX_VISIBLE_TABS).enumerate() {
-        let (left, top, width, height) = tab_rect(index);
-        let active = index == state.active;
-        let background = if active { "#ffffff" } else { "#cfcfcf" };
-        let title_color = if tab.has_error { "#a00000" } else { "#202020" };
-        let title = escape_html(&truncate(&tab.title, 20));
-        let _ = write!(
-            tabs,
-            "<div style=\"position:absolute;left:{left}px;top:{top}px;width:{width}px;\
-             height:{height}px;background:{background};border:1px solid #a0a0a0;\
-             white-space:nowrap\"><span style=\"position:absolute;left:8px;top:5px;\
-             color:{title_color}\">{title}</span>"
-        );
-        if active && state.tabs.len() > 1 {
-            let (close_x, close_y, close_w, close_h) = {
-                let (tab_left, tab_top, tab_w, tab_h) = (left, top, width, height);
-                (
-                    tab_left + tab_w - CLOSE_WIDTH - 4.0,
-                    tab_top + (tab_h - 18.0) / 2.0,
-                    CLOSE_WIDTH,
-                    18.0,
-                )
-            };
-            let _ = write!(
-                tabs,
-                "<div style=\"position:absolute;left:{close_x}px;top:{close_y}px;\
-                 width:{close_w}px;height:{close_h}px;text-align:center\">x</div>"
-            );
-        }
-        tabs.push_str("</div>");
+        tabs.push_str(&tab_html(state, index, tab));
     }
     let (new_left, new_top, new_width, new_height) = new_tab_rect(state.tabs.len());
     let _ = write!(
         tabs,
         "<div style=\"position:absolute;left:{new_left}px;top:{new_top}px;\
-         width:{new_width}px;height:{new_height}px;text-align:center;background:#c0c0c0;\
-         border:1px solid #9a9a9a\">+</div>"
+         width:{new_width}px;height:{new_height}px;text-align:center;\
+         border-radius:9px;color:{TEXT_SECONDARY}\">+</div>"
     );
 
-    let dim = |enabled: bool| if enabled { "#303030" } else { "#a8a8a8" };
+    let dim = |enabled: bool| if enabled { TEXT } else { "#b0b0b5" };
     let back_color = dim(state.can_go_back);
     let forward_color = dim(state.can_go_forward);
     let (addr_left, addr_top, addr_width, addr_height) = address_rect(state.width);
-    let address_text = escape_html(&truncate(&state.address, 120));
-    let editing_border = if state.editing { "#1a73e8" } else { "#9a9a9a" };
+    let address_text = escape_html(&truncate(&state.address, 140));
+    let address_border = if state.editing {
+        format!("1.5px solid {BRAND}")
+    } else {
+        format!("1px solid {HAIRLINE}")
+    };
     let status = if state.status.is_empty() {
         String::new()
     } else {
         format!(
-            "<div style=\"position:absolute;left:{addr_left}px;top:{top}px;color:#a00000\">{status}</div>",
-            top = CHROME_HEIGHT - 14.0,
-            status = escape_html(&truncate(&state.status, 90)),
+            "<div style=\"position:absolute;left:{addr_left}px;top:{top}px;color:{DESTRUCTIVE}\">{status}</div>",
+            top = CHROME_HEIGHT - 15.0,
+            status = escape_html(&truncate(&state.status, 100)),
+        )
+    };
+    let button = |left: f64, glyph: &str, color: &str| -> String {
+        format!(
+            "<div style=\"position:absolute;left:{left}px;top:{ADDRESS_TOP}px;width:{BUTTON}px;\
+             height:{BUTTON}px;text-align:center;line-height:{BUTTON}px;border-radius:14px;\
+             background:{BUTTON_FILL};color:{color}\">{glyph}</div>"
         )
     };
     format!(
         "<!doctype html><html><head><style>\
-         html,body{{margin:0;width:{width}px;height:{height}px;background:#e4e4e4;\
-         font-size:13px;font-family:sans-serif;color:#202020;overflow:hidden}}\
+         html,body{{margin:0;width:{width}px;height:{height}px;background:{GROUND};\
+         font-size:13px;font-family:-apple-system,'SF Pro Text',system-ui,sans-serif;\
+         color:{TEXT};overflow:hidden}}\
          </style></head><body>\
          <div style=\"position:absolute;left:0;top:0;width:{width}px;height:{TAB_ROW_HEIGHT}px;\
-         background:#c9c9c9\"></div>\
+         background:{GROUND}\"></div>\
          {tabs}\
          <div style=\"position:absolute;left:0;top:{TAB_ROW_HEIGHT}px;width:{width}px;\
-         height:{toolbar_height}px;background:#e4e4e4;border-top:1px solid #b0b0b0\"></div>\
-         <div style=\"position:absolute;left:{BACK_LEFT}px;top:{button_top}px;width:{BUTTON}px;\
-         height:{BUTTON}px;text-align:center;background:#d6d6d6;border:1px solid #9a9a9a;\
-         color:{back_color}\">&lt;</div>\
-         <div style=\"position:absolute;left:{FORWARD_LEFT}px;top:{button_top}px;width:{BUTTON}px;\
-         height:{BUTTON}px;text-align:center;background:#d6d6d6;border:1px solid #9a9a9a;\
-         color:{forward_color}\">&gt;</div>\
-         <div style=\"position:absolute;left:{RELOAD_LEFT}px;top:{button_top}px;width:{BUTTON}px;\
-         height:{BUTTON}px;text-align:center;background:#d6d6d6;border:1px solid #9a9a9a\">R</div>\
+         height:{toolbar_height}px;background:{GROUND};\
+         border-top:1px solid {HAIRLINE}\"></div>\
+         {back}{forward}{reload}\
          <div style=\"position:absolute;left:{addr_left}px;top:{addr_top}px;width:{addr_width}px;\
-         height:{addr_height}px;background:#ffffff;border:1px solid {editing_border};\
-         white-space:nowrap;padding-left:8px;line-height:26px\">{address_text}</div>\
+         height:{addr_height}px;background:{SURFACE};border:{address_border};\
+         border-radius:14px;white-space:nowrap;padding-left:12px;line-height:26px;\
+         color:{TEXT}\">{address_text}</div>\
          {status}\
          </body></html>",
         width = state.width,
         height = CHROME_HEIGHT,
         toolbar_height = CHROME_HEIGHT - TOOLBAR_TOP,
-        button_top = TOOLBAR_TOP + 6.0,
+        back = button(BACK_LEFT, "&lt;", back_color),
+        forward = button(FORWARD_LEFT, "&gt;", forward_color),
+        reload = button(RELOAD_LEFT, "R", TEXT),
     )
 }
 
@@ -487,7 +525,7 @@ mod tests {
             ),
             Some(ChromeHit::CloseTab(1))
         );
-        assert_eq!(hit_test(width, 352.0, 10.0, 2, 1), Some(ChromeHit::NewTab));
+        assert_eq!(hit_test(width, 380.0, 10.0, 2, 1), Some(ChromeHit::NewTab));
         assert_eq!(hit_test(width, 20.0, 45.0, 2, 1), Some(ChromeHit::Back));
         assert_eq!(hit_test(width, 55.0, 45.0, 2, 1), Some(ChromeHit::Forward));
         assert_eq!(hit_test(width, 90.0, 45.0, 2, 1), Some(ChromeHit::Reload));
@@ -532,9 +570,10 @@ mod tests {
         let html = chrome_html(&state);
         assert!(!html.contains("<script>x</script>"));
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
-        // The active tab (index 1) is white and the inactive one is grey.
+        // The active tab (index 1) is a white raised pill; the inactive one is
+        // transparent over the page tint.
         assert!(html.contains("background:#ffffff"));
-        assert!(html.contains("background:#cfcfcf"));
+        assert!(html.contains("background:transparent"));
         assert!(html.contains("https://example.com/"));
     }
 

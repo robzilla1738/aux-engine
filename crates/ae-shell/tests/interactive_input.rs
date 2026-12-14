@@ -402,6 +402,65 @@ fn post_submission_sends_the_encoded_entry_list() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn tick_runs_timers_and_animation_frames_once_each() -> TestResult {
+    let page = "<!doctype html><html><body style=\"margin:0\"><div id=out></div>\
+                <script>\
+                  window.ticks = 0;\
+                  setTimeout(function () {\
+                    window.ticks += 1;\
+                    document.getElementById('out').textContent = 'later';\
+                  }, 50);\
+                  requestAnimationFrame(function () { window.ticks += 10; });\
+                </script></body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 320,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://tick.test/",
+        page,
+    )?;
+    assert_eq!(
+        eval(&mut browser, "String(window.ticks)").map_err(failure)?,
+        "0"
+    );
+    // A frame tick runs the queued animation-frame callback.
+    assert!(browser.tick(16)?, "the rAF callback ran");
+    assert_eq!(
+        eval(&mut browser, "String(window.ticks)").map_err(failure)?,
+        "10"
+    );
+    // A later tick runs the due timer; the rAF was one-shot.
+    assert!(browser.tick(100)?, "the due timer ran");
+    assert_eq!(
+        eval(&mut browser, "String(window.ticks)").map_err(failure)?,
+        "11"
+    );
+    // Nothing is due now: the tick reports no work and fires nothing twice.
+    assert!(!browser.tick(120)?, "nothing else is due");
+    assert_eq!(
+        eval(&mut browser, "String(window.ticks)").map_err(failure)?,
+        "11"
+    );
+    let visible = browser
+        .with_root_document(|document| {
+            let slot = document
+                .get_element_by_id("out")
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "output element missing".to_owned())?;
+            document
+                .text_content(slot)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(failure)?
+        .map_err(failure)?;
+    assert_eq!(visible, "later");
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

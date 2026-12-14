@@ -337,6 +337,10 @@ pub struct RenderDiagnostics {
     /// Glyph outlines painted from a variable face's default instance because
     /// the glyph atlas key carries no variation coordinates.
     pub variable_font_glyphs: usize,
+    /// Elements with a running CSS animation at this sample (`1` when the
+    /// style map reports any). An interactive host keeps presenting frames
+    /// while this is nonzero.
+    pub active_animations: usize,
     /// SVG elements with unsupported geometry, effects, or paint.
     pub unsupported_svg_elements: usize,
     /// Display-list items recorded.
@@ -735,6 +739,9 @@ pub struct LiveFrame {
     pub content_height: f64,
     /// The scroll offset this render used, already clamped to the content.
     pub scroll: (i32, i32),
+    /// Whether any element carried a running CSS animation at this sample, so
+    /// an interactive host knows it must keep presenting frames.
+    pub has_active_animations: bool,
 }
 
 /// Rasterizes a live [`Document`] and reports its scrollable extent.
@@ -758,7 +765,7 @@ pub fn render_live_document_view(
     // step that could drift.
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
-    let (image, layout_root, _diagnostics) =
+    let (image, layout_root, diagnostics) =
         rasterize_document_image(document, &options, loader.as_page(), &frames)?;
     // `layout_root` was translated by the scroll offset; its height is the
     // scrollable extent and its origin is the negative scroll. Layout produced
@@ -772,6 +779,7 @@ pub fn render_live_document_view(
         image,
         content_height: layout_root.height,
         scroll,
+        has_active_animations: diagnostics.active_animations > 0,
     })
 }
 
@@ -2126,6 +2134,7 @@ fn rasterize_document_image(
         glyph_runs: builder.text_diagnostics().glyph_runs,
         glyph_masks: text.atlas.len(),
         variable_font_glyphs: text.variable_default_instance.get(),
+        active_animations: usize::from(styles.has_active_animations()),
         glyph_atlas_hits: text.atlas.hits(),
         glyph_atlas_misses: text.atlas.misses(),
         scene_commands: scene.commands.len(),

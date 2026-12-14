@@ -90,6 +90,8 @@ struct Session {
     counters: Counters,
     /// Content height of the last presented frame, for scrollbar clicks.
     content_height: std::cell::Cell<f64>,
+    /// Whether the last presented frame carried a running CSS animation.
+    animated: std::cell::Cell<bool>,
 }
 
 impl Session {
@@ -127,6 +129,9 @@ impl Session {
         let mut options = ae_shell_headless::render::RenderOptions::new(f64::from(self.width));
         options.viewport_height = f64::from(self.page_height);
         options.canvas_covers_viewport = true;
+        // A headed window is a user-facing surface: real faces, not the
+        // deterministic builtins that conformance renders compare.
+        options.system_fonts = true;
         options.document_dir.clone_from(&tab.base_dir);
         tab.browser
             .with_root_document(|document| {
@@ -142,6 +147,7 @@ impl Session {
         let mut options = ae_shell_headless::render::RenderOptions::new(f64::from(self.width));
         options.viewport_height = CHROME_HEIGHT;
         options.canvas_covers_viewport = true;
+        options.system_fonts = true;
         let page = ae_shell_headless::render::render_html(&html, &options)
             .map_err(|error| format!("chrome render failed: {error}"))?;
         let image = ae_codec::decode_png(&page.png)
@@ -155,6 +161,7 @@ impl Session {
     fn present(&self, window: &mut ae_appkit::Window) -> Result<(), String> {
         let page = self.page_image()?;
         self.content_height.set(page.content_height);
+        self.animated.set(page.has_active_animations);
         let chrome = self.chrome_image()?;
         let mut frame = composite(&page.image, &chrome, self.width)?;
         paint_scrollbar(&mut frame, f64::from(self.page_height), &page);
@@ -642,6 +649,10 @@ fn open_initial_tabs(
     Ok(tabs)
 }
 
+/// Coalesced wheel state: pointer point and accumulated deltas, in page
+/// (chrome-removed) CSS pixels. `None` means nothing is pending.
+type PendingScroll = std::rc::Rc<std::cell::Cell<Option<(f32, f32, f32, f32)>>>;
+
 /// Runs the tabbed window until the user closes it or `timeout_ms` elapses.
 ///
 /// # Errors
@@ -657,7 +668,18 @@ pub(crate) fn run(paths: &[PathBuf], timeout_ms: Option<u64>) -> Result<String, 
     let content_height = DEFAULT_HEIGHT;
     let page_height = content_height.saturating_sub(CHROME_HEIGHT_PX).max(1);
     let tabs = open_initial_tabs(paths, &launcher, page_height)?;
-    let mut session = Session {
+    pump_window(tabs, launcher, page_height, content_height, timeout_ms)
+}
+
+/// Opens the native window for `tabs` and pumps it until close or timeout.
+fn pump_window(
+    tabs: Vec<Tab>,
+    launcher: ProcessLauncher,
+    page_height: u32,
+    content_height: u32,
+    timeout_ms: Option<u64>,
+) -> Result<String, String> {
+    let session = std::rc::Rc::new(std::cell::RefCell::new(Session {
         address: tabs[0].url.clone(),
         tabs,
         active: 0,
@@ -668,75 +690,141 @@ pub(crate) fn run(paths: &[PathBuf], timeout_ms: Option<u64>) -> Result<String, 
         status: String::new(),
         counters: Counters::default(),
         content_height: std::cell::Cell::new(0.0),
-    };
-    let title = session.active().title();
+        animated: std::cell::Cell::new(false),
+    }));
+    let title = session.borrow().active().title();
     let mut window = ae_appkit::Window::open(DEFAULT_WIDTH, content_height, &title)
         .map_err(|error| error.to_string())?;
-    session.present(&mut window)?;
+    session.borrow().present(&mut window)?;
     let backing_scale = window
         .backing_scale_factor()
         .map_err(|error| error.to_string())?;
 
-    // The handler presents re-renders through a cloned window handle; the
-    // pump never holds the platform borrow across the handler call.
-    let mut handle = window.clone();
+    // Wheel events are coalesced: the handler only accumulates deltas, and the
+    // idle tick applies them with one scroll and one repaint per pump slice.
+    let pending_scroll: PendingScroll = std::rc::Rc::new(std::cell::Cell::new(None));
     let error: std::rc::Rc<std::cell::RefCell<Option<String>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
-    let mut handler = |event: ae_appkit::WindowEvent| {
-        let result = match event {
-            ae_appkit::WindowEvent::MouseDown { point } => {
-                let (x, y) = ae_appkit::content_point_to_css(point, f64::from(content_height));
-                if y < CHROME_HEIGHT {
-                    session.chrome_click(x, y, &mut handle)
-                } else {
-                    #[allow(clippy::cast_possible_truncation)]
-                    session.page_click(x as f32, (y - CHROME_HEIGHT) as f32, &mut handle)
-                }
-            }
-            ae_appkit::WindowEvent::ScrollWheel { point, dx, dy } => {
-                let (x, y) = ae_appkit::content_point_to_css(point, f64::from(content_height));
-                if y < CHROME_HEIGHT {
-                    Ok(())
-                } else {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let (x, y) = (x as f32, (y - CHROME_HEIGHT) as f32);
-                    #[allow(clippy::cast_possible_truncation)]
-                    let (delta_x, delta_y) = (-dx as f32, -dy as f32);
-                    match session
-                        .active_mut()
-                        .browser
-                        .scroll_at(x, y, delta_x, delta_y)
-                    {
-                        Ok(_) => session.present(&mut handle),
-                        Err(problem) => Err(problem.to_string()),
-                    }
-                }
-            }
-            ae_appkit::WindowEvent::KeyDown { text } => session.key_down(&text, &mut handle),
-            ae_appkit::WindowEvent::Resized { content_pts } => {
-                let (w, h) = (pts_to_u32(content_pts.0), pts_to_u32(content_pts.1));
-                session.resize(w, h, &mut handle)
-            }
-            ae_appkit::WindowEvent::MouseUp { .. } => Ok(()),
+    let started = std::time::Instant::now();
+
+    // The handler presents re-renders through a cloned window handle; the
+    // pump never holds the platform borrow across a handler call.
+    let mut handle = window.clone();
+    let handler_session = std::rc::Rc::clone(&session);
+    let handler_scroll = std::rc::Rc::clone(&pending_scroll);
+    let handler_error = std::rc::Rc::clone(&error);
+    let mut handler = move |event: ae_appkit::WindowEvent| {
+        let Ok(mut session) = handler_session.try_borrow_mut() else {
+            return;
         };
-        if let Err(problem) = result
-            && let Ok(mut slot) = error.try_borrow_mut()
+        if let Err(problem) = handle_event(&mut session, event, &mut handle, &handler_scroll)
+            && let Ok(mut slot) = handler_error.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(problem);
+        }
+    };
+
+    // The idle tick runs page timers and animation-frame callbacks, applies
+    // coalesced scrolling, and repaints once per slice when anything moved.
+    let mut idle_handle = window.clone();
+    let idle_session = std::rc::Rc::clone(&session);
+    let idle_scroll = std::rc::Rc::clone(&pending_scroll);
+    let idle_error = std::rc::Rc::clone(&error);
+    let mut idle = move || {
+        let Ok(mut session) = idle_session.try_borrow_mut() else {
+            return;
+        };
+        if let Err(problem) = idle_tick(&mut session, &mut idle_handle, started, &idle_scroll)
+            && let Ok(mut slot) = idle_error.try_borrow_mut()
             && slot.is_none()
         {
             *slot = Some(problem);
         }
     };
     let pump_receipt = window
-        .run_until_closed_with(timeout_ms.map(Duration::from_millis), &mut handler)
+        .run_until_closed_with_idle(
+            timeout_ms.map(Duration::from_millis),
+            &mut handler,
+            &mut idle,
+        )
         .map_err(|error| error.to_string())?;
     let pending = error.try_borrow().ok().and_then(|slot| slot.clone());
     if let Some(problem) = pending {
         return Err(format!("window input failed: {problem}"));
     }
+    let session = session.borrow();
     Ok(receipt(
         &session,
         &receipt_data(content_height, title, backing_scale, &pump_receipt),
     ))
+}
+
+/// Routes one classified window event to the session.
+fn handle_event(
+    session: &mut Session,
+    event: ae_appkit::WindowEvent,
+    handle: &mut ae_appkit::Window,
+    pending_scroll: &PendingScroll,
+) -> Result<(), String> {
+    match event {
+        ae_appkit::WindowEvent::MouseDown { point } => {
+            let (x, y) = ae_appkit::content_point_to_css(
+                point,
+                f64::from(session.page_height + CHROME_HEIGHT_PX),
+            );
+            if y < CHROME_HEIGHT {
+                session.chrome_click(x, y, handle)
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                session.page_click(x as f32, (y - CHROME_HEIGHT) as f32, handle)
+            }
+        }
+        ae_appkit::WindowEvent::ScrollWheel { point, dx, dy } => {
+            let (x, y) = ae_appkit::content_point_to_css(
+                point,
+                f64::from(session.page_height + CHROME_HEIGHT_PX),
+            );
+            if y < CHROME_HEIGHT {
+                return Ok(());
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let (x, y) = (x as f32, (y - CHROME_HEIGHT) as f32);
+            #[allow(clippy::cast_possible_truncation)]
+            let (delta_x, delta_y) = (-dx as f32, -dy as f32);
+            let (_, _, acc_x, acc_y) = pending_scroll.get().unwrap_or((x, y, 0.0, 0.0));
+            pending_scroll.set(Some((x, y, acc_x + delta_x, acc_y + delta_y)));
+            Ok(())
+        }
+        ae_appkit::WindowEvent::KeyDown { text } => session.key_down(&text, handle),
+        ae_appkit::WindowEvent::Resized { content_pts } => {
+            let (w, h) = (pts_to_u32(content_pts.0), pts_to_u32(content_pts.1));
+            session.resize(w, h, handle)
+        }
+        ae_appkit::WindowEvent::MouseUp { .. } => Ok(()),
+    }
+}
+
+/// Runs one idle tick: page timers and animation frames, coalesced scrolling,
+/// and one repaint when anything moved or an animation is live.
+fn idle_tick(
+    session: &mut Session,
+    handle: &mut ae_appkit::Window,
+    started: std::time::Instant,
+    pending_scroll: &PendingScroll,
+) -> Result<(), String> {
+    let now_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let ticked = session.active_mut().browser.tick(now_ms).unwrap_or(false);
+    let mut scrolled = false;
+    if let Some((x, y, dx, dy)) = pending_scroll.take()
+        && (dx != 0.0 || dy != 0.0)
+    {
+        scrolled = session.active_mut().browser.scroll_at(x, y, dx, dy).is_ok();
+    }
+    if ticked || scrolled || session.animated.get() {
+        session.present(handle)?;
+    }
+    Ok(())
 }
 
 /// Values the receipt needs from the run.
@@ -817,7 +905,7 @@ fn pts_to_u32(value: f64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{composite, document_title, paint_scrollbar};
+    use super::{CHROME_HEIGHT_PX, composite, document_title, paint_scrollbar};
     use ae_raster::Image;
     use ae_shell_headless::render::LiveFrame;
 
@@ -838,20 +926,23 @@ mod tests {
     #[test]
     fn composite_places_chrome_above_the_page() -> TestResult {
         let page = image(4, 6, [10, 20, 30, 255])?;
-        let chrome = image(4, 68, [200, 0, 0, 255])?;
+        let chrome = image(4, CHROME_HEIGHT_PX, [200, 0, 0, 255])?;
         let frame = composite(&page, &chrome, 4)?;
-        assert_eq!((frame.width, frame.height), (4, 74));
+        assert_eq!((frame.width, frame.height), (4, CHROME_HEIGHT_PX + 6));
         assert_eq!(frame.pixel(0, 0), Some([200, 0, 0, 255]));
-        assert_eq!(frame.pixel(0, 67), Some([200, 0, 0, 255]));
-        assert_eq!(frame.pixel(0, 68), Some([10, 20, 30, 255]));
-        assert_eq!(frame.pixel(0, 73), Some([10, 20, 30, 255]));
+        assert_eq!(frame.pixel(0, CHROME_HEIGHT_PX - 1), Some([200, 0, 0, 255]));
+        assert_eq!(frame.pixel(0, CHROME_HEIGHT_PX), Some([10, 20, 30, 255]));
+        assert_eq!(
+            frame.pixel(0, CHROME_HEIGHT_PX + 5),
+            Some([10, 20, 30, 255])
+        );
         Ok(())
     }
 
     #[test]
     fn composite_rejects_mismatched_widths() -> TestResult {
         let page = image(4, 6, [0, 0, 0, 255])?;
-        let chrome = image(5, 68, [0, 0, 0, 255])?;
+        let chrome = image(5, CHROME_HEIGHT_PX, [0, 0, 0, 255])?;
         assert!(composite(&page, &chrome, 4).is_err());
         Ok(())
     }
@@ -859,18 +950,23 @@ mod tests {
     #[test]
     fn scrollbar_paints_only_when_the_document_overflows() -> TestResult {
         let page = image(40, 100, [255, 255, 255, 255])?;
-        let chrome = image(40, 68, [220, 220, 220, 255])?;
+        let chrome = image(40, CHROME_HEIGHT_PX, [220, 220, 220, 255])?;
         let mut frame = composite(&page, &chrome, 40)?;
         let scrolled = LiveFrame {
             image: image(40, 100, [255, 255, 255, 255])?,
             content_height: 400.0,
             scroll: (0, 50),
+            has_active_animations: false,
         };
         paint_scrollbar(&mut frame, 100.0, &scrolled);
         // The rightmost column is the darker thumb/track, the rest stays white.
-        let thumb = frame.pixel(39, 100).unwrap_or([255, 255, 255, 255]);
+        let thumb = frame
+            .pixel(39, CHROME_HEIGHT_PX + 20)
+            .unwrap_or([255, 255, 255, 255]);
         assert!(thumb[0] < 250, "scrollbar overlay changes the right column");
-        let body = frame.pixel(10, 120).unwrap_or([255, 255, 255, 255]);
+        let body = frame
+            .pixel(10, CHROME_HEIGHT_PX + 60)
+            .unwrap_or([255, 255, 255, 255]);
         assert_eq!(body, [255, 255, 255, 255]);
 
         // A fitting document leaves every page pixel untouched.
@@ -879,9 +975,13 @@ mod tests {
             image: image(40, 100, [255, 255, 255, 255])?,
             content_height: 80.0,
             scroll: (0, 0),
+            has_active_animations: false,
         };
         paint_scrollbar(&mut fitted, 100.0, &fitting);
-        assert_eq!(fitted.pixel(39, 100), Some([255, 255, 255, 255]));
+        assert_eq!(
+            fitted.pixel(39, CHROME_HEIGHT_PX + 20),
+            Some([255, 255, 255, 255])
+        );
         Ok(())
     }
 

@@ -2504,6 +2504,78 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// String reflection of one null-namespace content attribute, with the
+    /// empty string when absent (WHATWG HTML §2.6.4, `[CEReactions]`
+    /// reflection).
+    pub(crate) fn dom_string_attribute(
+        &mut self,
+        this: Val<'gc>,
+        name: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let value = self
+            .dom_host_call(|host| host.get_attribute_ns(element, None, name))?
+            .unwrap_or_default();
+        self.new_string(&value)
+    }
+
+    /// Sets one null-namespace content attribute from a string value.
+    pub(crate) fn dom_set_string_attribute(
+        &mut self,
+        this: Val<'gc>,
+        name: &str,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let text = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute_ns(element, None, name, &text))?;
+        Ok(Val::undef())
+    }
+
+    /// Unsigned-long reflection of a dimension attribute: the parsed
+    /// non-negative integer, or 0 when absent or invalid (WHATWG HTML §2.6.4).
+    pub(crate) fn dom_unsigned_attribute(
+        &mut self,
+        this: Val<'gc>,
+        name: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let raw = self
+            .dom_host_call(|host| host.get_attribute_ns(element, None, name))?
+            .unwrap_or_default();
+        let value = raw.trim().parse::<u32>().ok().map_or(0.0, f64::from);
+        Ok(Val::number(value))
+    }
+
+    /// Stores an unsigned-long value as its decimal attribute string.
+    pub(crate) fn dom_set_unsigned_attribute(
+        &mut self,
+        this: Val<'gc>,
+        name: &str,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let number = self.to_number(value)?;
+        // Web IDL `unsigned long` conversion: truncate, then reduce modulo
+        // 2^32 (a negative value wraps, it does not clamp).
+        let clamped = if number.is_finite() {
+            let modulus = 4_294_967_296.0_f64;
+            let mut reduced = number.trunc() % modulus;
+            if reduced < 0.0 {
+                reduced += modulus;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let narrowed = reduced as u32;
+            narrowed
+        } else {
+            0
+        };
+        self.dom_host_call(|host| {
+            host.set_attribute_ns(element, None, name, &clamped.to_string())
+        })?;
+        Ok(Val::undef())
+    }
+
     /// `HTMLObjectElement.data` getter (WHATWG HTML §4.8.7): reflects the `data` attribute.
     pub(crate) fn dom_object_data(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;

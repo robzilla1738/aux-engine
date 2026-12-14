@@ -121,6 +121,54 @@ fn binary_replays_canonical_journey_across_surfaces() -> Result<(), String> {
     Ok(())
 }
 
+/// Idle-tick gate (manual): needs a macOS `WindowServer` session. Proves the
+/// window runs `requestAnimationFrame`/timers and presents frames without any
+/// input, which is what makes CSS animations and clock-driven pages live.
+#[test]
+#[ignore = "needs a macOS WindowServer session"]
+fn binary_window_presents_idle_animation_frames() -> Result<(), String> {
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        Err("idle animation smoke only runs on macOS aarch64".to_owned())
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let path = temp_html(
+            "<div id=box style=\"width:200px;height:100px;background:#ff0000\"></div>\
+             <script>\
+               var frame = 0;\
+               function tick() {\
+                 frame += 1;\
+                 document.getElementById('box').style.background = \
+                   frame % 2 ? '#00ff00' : '#0000ff';\
+                 requestAnimationFrame(tick);\
+               }\
+               requestAnimationFrame(tick);\
+               setTimeout(function () {\
+                 document.title = 'timed ' + frame;\
+               }, 100);\
+             </script>",
+        )?;
+        let text = run(&["window", &path.to_string_lossy(), "--timeout-ms", "1200"]);
+        let _ = std::fs::remove_file(&path);
+        let text = text?;
+        let frames = text
+            .lines()
+            .find_map(|line| line.strip_prefix("frames_presented="))
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| format!("missing frames_presented receipt: {text}"))?;
+        if frames < 3 {
+            return Err(format!(
+                "idle animation presented only {frames} frames: {text}"
+            ));
+        }
+        if !text.contains("scripts_executed=1") {
+            return Err(format!("the page script did not run: {text}"));
+        }
+        Ok(())
+    }
+}
+
 /// Native-window smoke gate (manual): needs a macOS `WindowServer` session, so
 /// it is ignored in CI. Run with:
 /// `cargo build -p ae-renderer && cargo test -p ae-shell --test cli binary_opens_native_window -- --ignored`

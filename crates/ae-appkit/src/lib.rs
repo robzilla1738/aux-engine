@@ -479,9 +479,36 @@ impl Window {
         timeout: Option<Duration>,
         handler: &mut dyn FnMut(WindowEvent),
     ) -> Result<Receipt, AppKitError> {
+        let mut idle = || {};
+        self.run_until_closed_with_idle(timeout, handler, &mut idle)
+    }
+
+    /// Pumps events like [`Window::run_until_closed_with`] and also calls
+    /// `idle` after every pump slice (the event loop blocks for at most 16 ms
+    /// per slice, so an input-free window still wakes at roughly display
+    /// cadence).
+    ///
+    /// The shell uses this to run page timers and animation frames and to
+    /// coalesce repaints: `idle` is called outside any platform borrow, so it
+    /// may present a frame or call back into the window handle.
+    ///
+    /// # Errors
+    /// [`AppKitError::NotMainThread`], or a typed framework failure from the
+    /// event pump.
+    pub fn run_until_closed_with_idle(
+        &mut self,
+        timeout: Option<Duration>,
+        handler: &mut dyn FnMut(WindowEvent),
+        idle: &mut dyn FnMut(),
+    ) -> Result<Receipt, AppKitError> {
         platform::ensure_main_thread()?;
-        let (close_reason, counts) =
-            platform::run_platform_with(&self.platform, timeout, &self.frames_presented, handler)?;
+        let (close_reason, counts) = platform::run_platform_with(
+            &self.platform,
+            timeout,
+            &self.frames_presented,
+            handler,
+            idle,
+        )?;
         Ok(Receipt {
             frames_presented: self.frames_presented.get(),
             close_reason,

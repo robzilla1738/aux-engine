@@ -821,8 +821,10 @@ mod tests {
     fn window_refuses_honestly_off_macos() -> Result<(), String> {
         let path = temp_html("<p>hi</p>")?;
         let result = run([OsString::from("window"), path.into_os_string()]);
-        let error = result.unwrap_err();
-        assert_eq!(error, "native window unsupported here; use replay/headless");
+        assert_eq!(
+            result,
+            Err("native window unsupported here; use replay/headless".to_owned())
+        );
         Ok(())
     }
 

@@ -15,7 +15,9 @@ use ae_paint::{
     TextDecorationLine, TextDecorationStyle, TextProvider, lower_display_list,
     lower_display_list_with_text,
 };
-use ae_raster::{Color, CpuRasterizer, DisplayCommand, GlyphMask, LinearColor, Rect};
+use ae_raster::{
+    AffineTransform, Color, CpuRasterizer, DisplayCommand, GlyphMask, LinearColor, Path, Rect,
+};
 
 type TestResult = Result<(), String>;
 
@@ -182,6 +184,34 @@ impl TextProvider for Provider {
             .entry(glyph_id)
             .or_insert_with(|| Arc::new(square_mask()));
         Ok(Some(Arc::clone(mask)))
+    }
+
+    fn glyph_outline(
+        &mut self,
+        _face_key: u32,
+        _glyph_id: u32,
+        _size_px: f32,
+    ) -> Result<Option<Path>, PaintError> {
+        if !self.opaque {
+            return Ok(None);
+        }
+        // The same 6x8 box as `square_mask`, in glyph-local CSS pixels with
+        // the baseline at y = 0 (the mask's top is -8).
+        let mut builder = Path::builder();
+        builder
+            .move_to(1.0, -8.0)
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        builder
+            .line_to(7.0, -8.0)
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        builder
+            .line_to(7.0, 0.0)
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        builder
+            .line_to(1.0, 0.0)
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        builder.close();
+        Ok(Some(builder.finish()))
     }
 
     fn decoration_metrics(&mut self, _face_key: u32, _size_px: f32) -> Option<DecorationMetrics> {
@@ -482,5 +512,110 @@ fn lowered_text_ink_reaches_the_raster() -> TestResult {
     let outside = image.pixel(30, 30).ok_or("outside pixel")?;
     assert_eq!(inside, [0, 0, 0, 255], "the mask must paint text ink");
     assert_eq!(outside, [255, 255, 255, 255], "the margin stays white");
+    Ok(())
+}
+
+#[test]
+fn rotated_runs_fill_glyph_outlines_instead_of_masks() -> TestResult {
+    let mut list = display_list(run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?)?;
+    let mut trees = PaintPropertyTrees::new();
+    let rotated = trees
+        .transforms
+        .insert(
+            ae_paint::TransformNodeId::ROOT,
+            AffineTransform {
+                a: 0.0,
+                b: 1.0,
+                c: -1.0,
+                d: 0.0,
+                e: 64.0,
+                f: 0.0,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    for item in &mut list.items {
+        item.transform = rotated;
+    }
+    let scene = lower_display_list_with_text(
+        96,
+        96,
+        LinearColor::WHITE,
+        &list,
+        &trees,
+        &mut Provider::new(),
+    )
+    .map_err(|err| err.to_string())?;
+    assert!(
+        glyph_commands(&scene).is_empty(),
+        "a rotated run cannot use upright masks"
+    );
+    let fills = scene
+        .commands
+        .iter()
+        .filter(|command| matches!(command, DisplayCommand::FillPath { .. }))
+        .count();
+    assert_eq!(fills, 1, "one fill carries the run's outlines");
+    let image = CpuRasterizer::new()
+        .rasterize(&scene)
+        .map_err(|err| err.to_string())?;
+    // The 6x8 box at (1, 20) rotates about the origin to an 8x6 box at
+    // (64-20, 1); both orientations cover 48 pixels.
+    let ink = image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] < 200 || pixel[1] < 200 || pixel[2] < 200)
+        .count();
+    assert!(ink >= 40, "the outline paints the rotated glyph: {ink}");
+    Ok(())
+}
+
+#[test]
+fn rotated_decorations_lower_to_quads_not_device_rects() -> TestResult {
+    let decorations = vec![decoration(
+        TextDecorationLine::Underline,
+        TextDecorationStyle::Solid,
+        DecorationMetric::Px(2.0),
+        DecorationMetric::Px(3.0),
+    )?];
+    let mut list = display_list(run(vec![glyph(3, 0.0, BASELINE)], decorations)?)?;
+    let mut trees = PaintPropertyTrees::new();
+    let rotated = trees
+        .transforms
+        .insert(
+            ae_paint::TransformNodeId::ROOT,
+            AffineTransform {
+                a: 0.0,
+                b: 1.0,
+                c: -1.0,
+                d: 0.0,
+                e: 64.0,
+                f: 0.0,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    for item in &mut list.items {
+        item.transform = rotated;
+    }
+    let scene = lower_display_list_with_text(
+        64,
+        64,
+        LinearColor::WHITE,
+        &list,
+        &trees,
+        &mut Provider::new(),
+    )
+    .map_err(|err| err.to_string())?;
+    assert!(
+        solid_rects(&scene).is_empty(),
+        "a rotated underline is not an axis-aligned rect"
+    );
+    let fills = scene
+        .commands
+        .iter()
+        .filter(|command| matches!(command, DisplayCommand::FillPath { .. }))
+        .count();
+    assert_eq!(fills, 2, "one glyph outline plus one underline quad");
     Ok(())
 }

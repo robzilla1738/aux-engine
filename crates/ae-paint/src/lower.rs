@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ae_raster::{
     AffineTransform, DisplayCommand, DisplayScene, FillRule, GlyphMask, GlyphPlacement,
-    LayerFilter, LinearColor, LinearGradient, Path, Point, Rect,
+    LayerFilter, LinearColor, LinearGradient, Path, PathCommand, Point, Rect,
 };
 
 use crate::PaintError;
@@ -81,6 +81,24 @@ pub trait TextProvider {
         glyph_id: u32,
         device_ppem: f32,
     ) -> Result<Option<Arc<GlyphMask>>, PaintError>;
+
+    /// Vector outline for one glyph at `size_px` CSS pixels per em.
+    ///
+    /// Coordinates are CSS pixels, `y` down, in the glyph origin's frame:
+    /// `(0, 0)` is the pen position on the alphabetic baseline. Rotated or
+    /// non-uniformly scaled runs are filled from these outlines because a
+    /// glyph mask can only be placed upright.
+    ///
+    /// # Errors
+    /// Returns the provider's typed error when the outline cannot be read.
+    fn glyph_outline(
+        &mut self,
+        _face_key: u32,
+        _glyph_id: u32,
+        _size_px: f32,
+    ) -> Result<Option<Path>, PaintError> {
+        Ok(None)
+    }
 
     /// Automatic decoration geometry for `face_key` at `size_px`.
     fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics>;
@@ -181,7 +199,8 @@ struct LayerCursor {
     closed: HashSet<EffectNodeId>,
 }
 
-/// Lowers one glyph run: placed masks for the glyphs, rects for the decorations.
+/// Lowers one glyph run: placed masks for upright runs, filled outlines for
+/// transformed runs, and rect or quad decorations that follow the transform.
 fn lower_glyph_run(
     run: &GlyphRun,
     paint: DirectPaint<'_>,
@@ -190,11 +209,9 @@ fn lower_glyph_run(
     text: &mut dyn TextProvider,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
-    let scale = uniform_text_scale(transform)?;
     // A zero used size has no ink and no decoration extent; paint nothing rather
-    // than asking the atlas for a 0 px mask.
-    let device_ppem = run.face.size_px * scale;
-    if device_ppem <= 0.0 || !device_ppem.is_finite() {
+    // than asking the font for a 0 px glyph.
+    if !run.face.size_px.is_finite() || run.face.size_px <= 0.0 {
         return Ok(());
     }
     let Some(face_key) = text.face_key(&run.face) else {
@@ -205,45 +222,136 @@ fn lower_glyph_run(
         )));
     };
 
-    let mut placements = Vec::with_capacity(run.glyphs.len());
-    for glyph in &run.glyphs {
-        // A cluster the face does not cover was kept by layout with the missing
-        // sentinel. It draws nothing: substitution is forbidden.
-        if glyph.missing || glyph.glyph_id == u32::MAX {
-            continue;
+    // Glyph masks are rasterized upright at one size, so only a uniform,
+    // axis-aligned, positive scale can place them exactly. Every other
+    // transform (rotation, skew, flip, anisotropic scale) fills the face's
+    // vector outlines instead. Spec: CSS Transforms 1 §5 and CSS Fonts 4 §4.
+    let plain = is_axis_aligned(transform)
+        && transform.a > 0.0
+        && transform.a.to_bits() == transform.d.to_bits();
+    if plain {
+        let device_ppem = run.face.size_px * transform.a;
+        if !device_ppem.is_finite() || device_ppem <= 0.0 {
+            return Ok(());
         }
-        let Some(mask) = text.glyph_mask(face_key, glyph.glyph_id, device_ppem)? else {
-            // An outline-less glyph (a space, or a face entry with no ink)
-            // draws nothing. Layout already marks clusters the face does not
-            // cover with the missing sentinel; a mapped glyph with an empty
-            // outline is blank by definition, not a page failure.
-            continue;
-        };
-        if mask.is_empty() {
-            continue;
+        let mut placements = Vec::with_capacity(run.glyphs.len());
+        for glyph in &run.glyphs {
+            // A cluster the face does not cover was kept by layout with the missing
+            // sentinel. It draws nothing: substitution is forbidden.
+            if glyph.missing || glyph.glyph_id == u32::MAX {
+                continue;
+            }
+            let Some(mask) = text.glyph_mask(face_key, glyph.glyph_id, device_ppem)? else {
+                // An outline-less glyph (a space, or a face entry with no ink)
+                // draws nothing. Layout already marks clusters the face does not
+                // cover with the missing sentinel; a mapped glyph with an empty
+                // outline is blank by definition, not a page failure.
+                continue;
+            };
+            if mask.is_empty() {
+                continue;
+            }
+            let origin = transform.transform_point(Point {
+                x: glyph.x,
+                y: glyph.y,
+            });
+            placements.push(GlyphPlacement {
+                mask,
+                x: origin.x,
+                y: origin.y,
+            });
         }
-        let origin = transform.transform_point(Point {
-            x: glyph.x,
-            y: glyph.y,
-        });
-        placements.push(GlyphPlacement {
-            mask,
-            x: origin.x,
-            y: origin.y,
-        });
-    }
-    if !placements.is_empty() {
-        commands.push(DisplayCommand::GlyphRun {
-            glyphs: placements,
-            color: tone(run.color, paint),
-            clip,
-        });
+        if !placements.is_empty() {
+            commands.push(DisplayCommand::GlyphRun {
+                glyphs: placements,
+                color: tone(run.color, paint),
+                clip,
+            });
+        }
+    } else {
+        lower_glyph_outlines(run, face_key, paint, transform, clip, text, commands)?;
     }
 
     lower_decorations(run, face_key, paint, transform, clip, text, commands)
 }
 
-/// Lowers the run's decoration lines into axis-aligned device rects.
+/// Fills one run's glyph outlines in the run's transformed space.
+fn lower_glyph_outlines(
+    run: &GlyphRun,
+    face_key: u32,
+    paint: DirectPaint<'_>,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let mut builder = Path::builder();
+    let mut painted = false;
+    for glyph in &run.glyphs {
+        if glyph.missing || glyph.glyph_id == u32::MAX {
+            continue;
+        }
+        let Some(outline) = text.glyph_outline(face_key, glyph.glyph_id, run.face.size_px)? else {
+            continue;
+        };
+        let place = |local: Point| {
+            let x = glyph.x + local.x;
+            let y = glyph.y + local.y;
+            Point {
+                x: transform.a * x + transform.c * y + transform.e,
+                y: transform.b * x + transform.d * y + transform.f,
+            }
+        };
+        for command in outline.commands() {
+            let result = match *command {
+                PathCommand::MoveTo(target) => {
+                    let target = place(target);
+                    builder.move_to(target.x, target.y)
+                }
+                PathCommand::LineTo(target) => {
+                    let target = place(target);
+                    builder.line_to(target.x, target.y)
+                }
+                PathCommand::QuadTo { control, end } => {
+                    let control = place(control);
+                    let end = place(end);
+                    builder.quad_to(control.x, control.y, end.x, end.y)
+                }
+                PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    end,
+                } => {
+                    let control1 = place(control1);
+                    let control2 = place(control2);
+                    let end = place(end);
+                    builder.cubic_to(control1.x, control1.y, control2.x, control2.y, end.x, end.y)
+                }
+                PathCommand::Close => {
+                    builder.close();
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                return Err(PaintError::Validation(format!(
+                    "transformed glyph outline failed: {error}"
+                )));
+            }
+        }
+        painted = true;
+    }
+    if painted {
+        commands.push(DisplayCommand::FillPath {
+            path: builder.finish(),
+            fill_rule: FillRule::NonZero,
+            color: tone(run.color, paint),
+            clip,
+        });
+    }
+    Ok(())
+}
+
+/// Lowers the run's decoration lines into device rects or transformed quads.
 ///
 /// Spec: CSS Text Decoration 4 §2.4 (thickness floored at one device pixel),
 /// §5.1 (underline and overline paint below the glyphs, line-through above).
@@ -306,48 +414,134 @@ fn lower_decoration(
     // Patterns derive from the device thickness so dashes and dots stay
     // proportionate at every text size.
     let color = tone(decoration.color, paint);
+    // An axis-aligned rect lowers to a device rect exactly; a rotated or
+    // skewed run needs the quad itself. Spec: CSS Transforms 1 §5.
+    let rotated = !is_axis_aligned(transform);
+    let mut rect = |part: Rect| {
+        if rotated {
+            push_decoration_quad(part, color, transform, clip, commands);
+        } else {
+            push_decoration_rect(part, color, transform, clip, commands);
+        }
+    };
     match decoration.style {
         TextDecorationStyle::Solid => {
-            push_decoration_rect(local, color, transform, clip, commands);
+            rect(local);
         }
         TextDecorationStyle::Double => {
             // Spec: CSS Text Decoration 3 §2.4 — two parallel strokes with a
             // gap; thirds of the thickness each.
             let third = thickness / 3.0;
-            push_decoration_rect(
-                Rect {
-                    y1: local.y0 + third,
-                    ..local
-                },
-                color,
-                transform,
-                clip,
-                commands,
-            );
-            push_decoration_rect(
-                Rect {
-                    y0: local.y1 - third,
-                    ..local
-                },
-                color,
-                transform,
-                clip,
-                commands,
-            );
+            rect(Rect {
+                y1: local.y0 + third,
+                ..local
+            });
+            rect(Rect {
+                y0: local.y1 - third,
+                ..local
+            });
         }
         TextDecorationStyle::Dotted => {
             // UA-defined dot pattern: square dots with a 1:1 dot:gap ratio.
-            push_decoration_dashes(local, color, transform, clip, commands, 1.0, 1.0);
+            if rotated {
+                push_rotated_dashes(local, color, transform, clip, commands, 1.0, 1.0);
+            } else {
+                push_decoration_dashes(local, color, transform, clip, commands, 1.0, 1.0);
+            }
         }
         TextDecorationStyle::Dashed => {
             // UA-defined dash pattern: 3:1 dash:gap ratio.
-            push_decoration_dashes(local, color, transform, clip, commands, 3.0, 1.0);
+            if rotated {
+                push_rotated_dashes(local, color, transform, clip, commands, 3.0, 1.0);
+            } else {
+                push_decoration_dashes(local, color, transform, clip, commands, 3.0, 1.0);
+            }
         }
         TextDecorationStyle::Wavy => {
             push_decoration_wavy(local, color, transform, clip, commands)?;
         }
     }
     Ok(())
+}
+
+/// Fills one decoration rectangle as a transformed quad.
+fn push_decoration_quad(
+    local: Rect,
+    color: LinearColor,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    if local.x1 <= local.x0 || local.y1 <= local.y0 {
+        return;
+    }
+    let corners = [
+        Point {
+            x: local.x0,
+            y: local.y0,
+        },
+        Point {
+            x: local.x1,
+            y: local.y0,
+        },
+        Point {
+            x: local.x1,
+            y: local.y1,
+        },
+        Point {
+            x: local.x0,
+            y: local.y1,
+        },
+    ];
+    let mut builder = Path::builder();
+    for (index, corner) in corners.into_iter().enumerate() {
+        let point = transform.transform_point(corner);
+        let result = if index == 0 {
+            builder.move_to(point.x, point.y)
+        } else {
+            builder.line_to(point.x, point.y)
+        };
+        if result.is_err() {
+            return;
+        }
+    }
+    builder.close();
+    commands.push(DisplayCommand::FillPath {
+        path: builder.finish(),
+        fill_rule: FillRule::NonZero,
+        color,
+        clip,
+    });
+}
+
+/// Emits a dash pattern along a rotated decoration line, in local space.
+fn push_rotated_dashes(
+    local: Rect,
+    color: LinearColor,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+    dash: f32,
+    gap: f32,
+) {
+    let thickness = local.y1 - local.y0;
+    if thickness <= 0.0 || local.x1 <= local.x0 {
+        return;
+    }
+    let dash_len = (dash * thickness).max(f32::MIN_POSITIVE);
+    let gap_len = (gap * thickness).max(0.0);
+    let mut x = local.x0;
+    while x < local.x1 {
+        let x1 = (x + dash_len).min(local.x1);
+        push_decoration_quad(
+            Rect { x0: x, x1, ..local },
+            color,
+            transform,
+            clip,
+            commands,
+        );
+        x += dash_len + gap_len;
+    }
 }
 
 /// Emits one axis-aligned decoration rect (floored at one device pixel tall).
@@ -485,25 +679,6 @@ fn push_decoration_wavy(
         clip,
     });
     Ok(())
-}
-
-/// Requires an axis-aligned, uniformly scaled text transform.
-///
-/// Glyph masks are rasterized at one device size and placed upright, so a rotated,
-/// skewed, or anisotropically scaled run cannot be lowered exactly.
-fn uniform_text_scale(transform: AffineTransform) -> Result<f32, PaintError> {
-    if !is_axis_aligned(transform) {
-        return Err(PaintError::Unsupported(
-            "rotated/skewed text requires per-run glyph outline rasterization".into(),
-        ));
-    }
-    if transform.a <= 0.0 || transform.a.to_bits() != transform.d.to_bits() {
-        return Err(PaintError::Unsupported(format!(
-            "non-uniform text scale ({}, {}) requires anisotropic glyph rasterization",
-            transform.a, transform.d
-        )));
-    }
-    Ok(transform.a)
 }
 
 /// Human-readable face identity for typed errors.

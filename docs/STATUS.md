@@ -1,7 +1,12 @@
 # Current integration status
 
-This page covers the 2026-12-12 integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
-on `main` (extending [`c5fca18b7`](https://github.com/robzilla1738/aux-engine/commit/c5fca18b78cda584399dd9c2de44c1dc9907b55d) with multi-tier JS JIT callback inlining, live CSSOM & constructible stylesheets, CSS Color 4/5 & CSS Nesting `testharness.js` completion, color-managed Canvas 2D, and CSS Display & Shadow DOM `testharness.js` conformance). The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
+This page covers the current integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
+on `main` (Aux-style native chrome, system fonts on user-facing surfaces, the
+idle pump with coalesced scrolling, and the live-site CSS/paint repairs below),
+extending [`c5fca18b7`](https://github.com/robzilla1738/aux-engine/commit/c5fca18b78cda584399dd9c2de44c1dc9907b55d)
+with multi-tier JS JIT callback inlining, live CSSOM & constructible stylesheets,
+CSS Color 4/5 & CSS Nesting `testharness.js` completion, color-managed Canvas 2D,
+and CSS Display & Shadow DOM `testharness.js` conformance. The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
 lists the next tasks, dependencies and completion checks.
 Its dated measurements and the [Wave 1 handoff](HANDOFF-WAVE1.md) describe
 earlier builds.
@@ -30,6 +35,39 @@ clean, oxlint 0/0, ledger 0 violations. Log sha256
 suite over the previous 216 is `system_fonts`, and the extra ignored test is
 the manual `binary_window_presents_idle_animation_frames` WindowServer gate
 (which passes when run with `--ignored` on this Mac).
+
+On 2026-12-14 the live-site repair batch (size/margin grammars,
+`text-align: justify`, unknown named grid lines, rotated/skewed text
+outlines) passed `cargo xtask verify` on macOS arm64 with Rust 1.99.0:
+EXIT 0 in 12m30s, **4,129 passed, 0 failed and 8 ignored across 217 test
+suites**, clippy `-D warnings` clean, cargo-deny clean, oxlint 0/0, unsafe
+ledger 0 violations, and no warning or failure marker in the log. The seven
+new passes are the two justification geometry tests, the two implicit-grid
+placement tests, the size-keyword grammar test, and the two rotated-text
+paint tests. Log sha256
+`beddd7555ead255ca251dc21c64173fd9ef95dfa02284bd8346567820e112006`.
+
+On 2026-12-14 the same shell batch at commit
+[`13a675861`](https://github.com/robzilla1738/aux-engine/commit/13a6758615defe2cd3b08dea7285d8a7ea4bf05f)
+passed a cold native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
+`bx_pjmxgyny` (8 vCPU, 16 GiB, Ubuntu 24.04.4, kernel 7.0.0-44-generic,
+rustc/cargo 1.99.0, cargo-deny 0.20.2, Node 22.24.0, pnpm 11.28.12): EXIT 0 in
+433 s, **4,096 passed, 0 failed and 8 ignored across 217 suites**, every gate
+green (fmt, build, clippy `-D warnings`, tests, specgen emit+check, four
+corpus smokes, three parse audits, oracle pixel smoke, fuzz compile,
+cargo-deny, unsafe ledger 0 violations, oxlint 0/0, WPT exclusions). The
+verified bytes were `git archive` of the commit, not the worktree, and all
+1,056 blob hashes matched `git ls-tree` (0 missing, 0 extra, 0 mismatched);
+the C-locale manifest sha256 is
+`89fdc80516173d065a34097d3bbdc4bdfc35c8100612e9a2b6889a40bd073987`. Log sha256
+`3ce47e1cb9bebf46d41e967d7be48730f6ce4f7a0634599d593441309bbd457c`, identical
+on the sandbox and locally. The macOS-to-Linux delta of −26 passed tests is
+macOS-cfg-only test code (suite and ignored counts are identical). One
+procedure deviation is recorded: at this commit `xtask` has no
+`provision-corpora` subcommand, so the corpora were provisioned through the
+documented `node tools/ci/provision-corpora.ts --workspace-tests` path (wpt
+`791182be1d23`, html5lib `c5495c539ca8`, 0 failures). Linux arm64 native
+verification remains externally blocked (every Boat machine is x86-64).
 
 On 2026-12-14 [`12e3c9b9c`](https://github.com/robzilla1738/aux-engine/commit/12e3c9b9c447c0cc7dde96f4290fc3939c5e436a)
 passed a native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
@@ -818,6 +856,84 @@ lookup and reduce families), the copy methods, `join`/`toString`, `splice`,
 
 ## Live-site rendering breadth
 
+On 2026-12-14 a Tranco top-100 sweep measured the frozen
+[`8d4a5b7`](https://github.com/robzilla1738/aux-engine/commit/8d4a5b7f528dacdca74a7f5986dd742601d1b9d4)
+release build (`ae-shell-headless` sha256 `ee572681…`, built from a detached
+clean worktree) with a 90 s cap per URL: **46 of 100 produced a PNG, 39 were
+non-blank** (>2% non-white pixels), 37 carried more than one colour, and 9 were
+single-colour canvases (7 white, 2 dark). Total wall 967.9 s, median 1.68 s.
+The list is Tranco id `8PNXV` (daily, created 2026-12-13T22:00:02Z, window
+2026-11-14 to 2026-12-13); `top-1m.csv` sha256
+`df87f69bbdf9de219fce116524326f63cd47c1ed5fca94f278006dd151170480`. Every
+claimed render was decoded from disk (chunk CRCs verified, 8-bit RGBA asserted,
+all five PNG filters inverted, alpha composited over white), and the decoder
+was cross-checked against ffmpeg/libpng on five pages with 0.000000
+percentage-point difference.
+
+Of the 54 failures, 46 were the sites' own state: 27 apex names have no address
+record (confirmed with the local resolver, `1.1.1.1` and `8.8.8.8`), 6 answered
+HTTP 400, 5 404, 3 403, 2 presented a certificate not valid for the name, 1
+answered 417, 1 refused the connection, and 1 connect timed out. Eight were
+engine-side: four layout refusals (`grid-line: name` on github.com,
+`grid-template-columns: auto minmax(0, 1fr)` on amazonvideo.com,
+`margin-bottom: none` on astrumu.io, `text-align: justify` on nginx.org), one
+paint refusal (rotated/skewed text on baidu.com), and three 90 s cap hits
+(cloudflare.com and office.com CPU-bound, azure.com idle on subresources).
+Two of the listed pages render past 90 s when allowed (azure 141 s, office
+96 s); cloudflare was still running at 300 s. Site content also moves between
+runs: a minimal page with `grid-template-columns: auto minmax(0, 1fr)` renders
+at HEAD, so that specific sweep failure is not reproducible independently of
+the site's A/B CSS.
+
+The second repair batch removes four of the five engine refusals:
+
+- **Margins and sizes have distinct grammars.** `margin-*`, insets and offsets
+  accept `auto | <length-percentage>`; intrinsic sizing keywords and `none`
+  are rejected at parse time instead of reaching layout (CSS Box Model 3 §1,
+  CSS Sizing 3 §4.1). `width`/`height`/`min-*` accept the intrinsic keywords,
+  only `max-*` accepts `none`, and `text-decoration-thickness` accepts
+  `auto | from-font | <length-percentage>` (CSS Text Decoration 4 §2.4). The
+  previous shared grammar accepted `margin-bottom: none` and then aborted the
+  page in layout; the declaration is now dropped like any other invalid value.
+- **`text-align: justify` is implemented, not aliased to start.** Justified
+  lines expand their word separators to the line box; a line with no spaces
+  uses inter-character spacing (`text-justify: auto`); the last line of a
+  block and a line ended by a forced break stay start-aligned (CSS Text 3
+  §7.3). A trailing collapsible space that is trimmed off the painted line
+  still counts as a word separator, so such a line is not letter-spaced.
+  Unit tests pin the exact glyph positions on justified, last, and
+  pre-`<br>` lines.
+- **Unknown named grid lines resolve against the implicit grid.** Per CSS
+  Grid 1 §8.3, a `<custom-ident>` that names no line treats every implicit
+  line as carrying that name; the item lands on the first implicit line after
+  the explicit grid, and `span <n> <unknown-name>` becomes an ordinary span.
+  This matches `grid-placement-unknown-named-area-001` and Chromium's measured
+  placement (verified side by side in Chromium 1234 for the same markup).
+  A subgrid clamps such an item to its own span.
+- **Rotated and skewed text paints vector outlines.** `TextProvider` gained
+  `glyph_outline`; runs whose transform is not a positive uniform axis-aligned
+  scale fill the face's glyph outlines in the run's transformed space instead
+  of refusing. Decorations lower to transformed quads (solid and double) or
+  transformed dash quads (dotted/dashed); wavy decorations already built a
+  path. Plain text still uses the glyph atlas. Unit tests lower a 90-degree
+  run and a rotated underline and assert `FillPath` commands plus painted ink.
+
+Measured on the current debug build at 1280 CSS px (not the frozen release
+binary, so these are existence/shape receipts, not timing):
+
+| page | result | was |
+| --- | --- | --- |
+| nginx.org | 1280x2501, 461,274 B | `unsupported layout value text-align: justify` |
+| astrumu.io | 1280x154, 15,030 B | `unsupported layout value margin-bottom: none` |
+| baidu.com | 1280x692, 42,605 B | `rotated/skewed text requires per-run glyph outline rasterization` |
+| github.com | 1280x10606, 413,900 B | `unsupported layout value grid-line: name` |
+
+Honest remaining gaps: the three 90 s cap pages still exceed the sweep budget
+(incremental style invalidation and subresource scheduling are the open perf
+items), the amazonvideo grid value is not independently reproducible at HEAD,
+and the top-100 numbers above belong to `8d4a5b7`, not to this tree, so a fresh
+sweep on this commit is still owed.
+
 On 2026-12-14 a 30-URL sweep of real sites through
 `ae-shell-headless render <url> <out.png>` measured the starting point
 honestly: **2 of 30 produced a PNG and 0 of 30 produced non-blank content.**
@@ -835,7 +951,7 @@ failure classes were:
 Both "successful" PNGs were effectively blank: `amazon.com` answered `202`
 with a zero-byte body, and `reddit.com` painted a single loading spinner.
 
-The first repair batch (this change) addresses the fatal classes:
+The first repair batch (the image/network slice) addresses the fatal classes:
 
 - **An `<img>` never aborts the page.** A source-less, alt-less image stays a
   0x0 spacer (unchanged); an image with `width`/`height` attributes uses

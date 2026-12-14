@@ -224,6 +224,12 @@ enum Grammar {
     Length,
     LengthPercentage,
     LengthPercentageOrAuto,
+    /// `<length-percentage> | auto | <intrinsic-size-keyword>` (`width`, etc.).
+    Size,
+    /// [`Grammar::Size`] plus `none` (`max-width`, etc.).
+    MaxSize,
+    /// `<length-percentage> | auto | from-font`.
+    TextDecorationThickness,
     LengthOrAuto,
     Gap,
     FontSize,
@@ -340,19 +346,15 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "stop-color"
         | "accent-color" => (Color, full),
         // Lengths / length-percentages
-        "width"
-        | "height"
-        | "min-width"
-        | "min-height"
-        | "max-width"
-        | "max-height"
-        | "inline-size"
-        | "block-size"
-        | "min-inline-size"
-        | "min-block-size"
-        | "max-inline-size"
-        | "max-block-size"
-        | "top"
+        // Spec: CSS Sizing 3 §4.1 — the sizing keywords (`min-content`,
+        // `max-content`, `fit-content`) apply to sizes, not to margins.
+        "width" | "height" | "min-width" | "min-height" | "inline-size" | "block-size"
+        | "min-inline-size" | "min-block-size" => (Grammar::Size, full),
+        // Spec: CSS Sizing 3 §4.1 — `none` is a max-size-only keyword.
+        "max-width" | "max-height" | "max-inline-size" | "max-block-size" => {
+            (Grammar::MaxSize, full)
+        }
+        "top"
         | "right"
         | "bottom"
         | "left"
@@ -519,7 +521,8 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             Keywords(&["solid", "double", "dotted", "dashed", "wavy"]),
             full,
         ),
-        "text-decoration-thickness" | "text-underline-offset" => (LengthPercentageOrAuto, full),
+        "text-decoration-thickness" => (Grammar::TextDecorationThickness, full),
+        "text-underline-offset" => (LengthPercentageOrAuto, full),
         "text-justify" => (
             Keywords(&["auto", "none", "inter-word", "inter-character"]),
             full,
@@ -963,27 +966,78 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     if coverage == GrammarCoverage::Structural {
         return validate_structural(&lname, trimmed);
     }
+    if grammar == Grammar::Number && matches!(lname.as_str(), "flood-opacity" | "stop-opacity") {
+        return is_number(trimmed)
+            || matches!(
+                trimmed,
+                [ComponentValue::PreservedToken(Token::Percentage { .. })]
+            );
+    }
+    if let Some(valid) = numeric_grammar(grammar, trimmed) {
+        return valid;
+    }
     match grammar {
-        // Cascade-wide keywords and var() already returned true above.
-        Grammar::CssWideOnly => false,
+        // Cascade-wide keywords and var() already returned true above, and
+        // the numeric families were handled by `numeric_grammar`; anything
+        // left (including `CssWideOnly`) only accepts those keywords.
         Grammar::BorderSpacing => is_border_spacing(trimmed),
         // SVG 2 §§13.2, 14.2 and Filter Effects 1 §9.13.
         Grammar::Color if lname == "fill" => is_svg_fill(trimmed),
-        Grammar::Number if matches!(lname.as_str(), "flood-opacity" | "stop-opacity") => {
-            is_number(trimmed)
-                || matches!(
-                    trimmed,
-                    [ComponentValue::PreservedToken(Token::Percentage { .. })]
-                )
-        }
         Grammar::Color => is_color(trimmed),
+        Grammar::Keywords(keywords) => {
+            // Multi-keyword grammars (display-outside/inside pairs etc.) validate as: every
+            // whitespace-separated ident must be in the keyword set, at least one present.
+            let mut idents = Vec::new();
+            for value in trimmed {
+                match value {
+                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                        idents.push(ident.clone());
+                    }
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    _ => return false,
+                }
+            }
+            !idents.is_empty()
+                && idents
+                    .iter()
+                    .any(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
+                && idents
+                    .iter()
+                    .all(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
+        }
+        Grammar::Structural => true,
+        _ => false,
+    }
+}
+
+/// Validates the numeric, length, and length-percentage grammars.
+///
+/// Returns `None` when `grammar` is not one of those families, so the caller
+/// can keep the color, keyword, and structural dispatch small.
+fn numeric_grammar(grammar: Grammar, trimmed: &[ComponentValue]) -> Option<bool> {
+    Some(match grammar {
         Grammar::Length => is_length(trimmed),
         Grammar::LengthPercentage => is_length_percentage(trimmed),
+        // Spec: CSS Box Model 3 §1 and CSS Sizing 3 §4.1 — `auto | <length-percentage>`
+        // for margins, insets and offsets; `none` and the intrinsic keywords belong
+        // to other property families and must be rejected at parse time.
         Grammar::LengthPercentageOrAuto => {
+            is_single_ident_in(trimmed, &["auto"]) || is_length_percentage(trimmed)
+        }
+        Grammar::Size => {
+            is_single_ident_in(
+                trimmed,
+                &["auto", "min-content", "max-content", "fit-content"],
+            ) || is_length_percentage(trimmed)
+        }
+        Grammar::MaxSize => {
             is_single_ident_in(
                 trimmed,
                 &["auto", "none", "min-content", "max-content", "fit-content"],
             ) || is_length_percentage(trimmed)
+        }
+        Grammar::TextDecorationThickness => {
+            is_single_ident_in(trimmed, &["auto", "from-font"]) || is_length_percentage(trimmed)
         }
         Grammar::LengthOrAuto => {
             is_single_ident_in(trimmed, &["auto", "normal"]) || is_length(trimmed)
@@ -1019,29 +1073,8 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
             is_single_ident_in(trimmed, &["thin", "medium", "thick"])
                 || (is_length(trimmed) && is_non_negative_length_percentage(trimmed))
         }
-        Grammar::Keywords(keywords) => {
-            // Multi-keyword grammars (display-outside/inside pairs etc.) validate as: every
-            // whitespace-separated ident must be in the keyword set, at least one present.
-            let mut idents = Vec::new();
-            for value in trimmed {
-                match value {
-                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
-                        idents.push(ident.clone());
-                    }
-                    ComponentValue::PreservedToken(Token::Whitespace) => {}
-                    _ => return false,
-                }
-            }
-            !idents.is_empty()
-                && idents
-                    .iter()
-                    .any(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
-                && idents
-                    .iter()
-                    .all(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
-        }
-        Grammar::Structural => true,
-    }
+        _ => return None,
+    })
 }
 
 /// Structural validation for complex-grammar properties: every bare top-level identifier
@@ -1733,6 +1766,48 @@ mod tests {
         assert!(!valid("line-height", "bold"));
         assert!(!valid("line-height", "auto"));
         assert!(!valid("line-height", "-1"));
+    }
+
+    #[test]
+    fn size_keywords_belong_only_to_the_size_properties() {
+        // Spec: CSS Box Model 3 §1 — margins and insets are `auto | <length-percentage>`.
+        // `none` and the intrinsic sizing keywords are invalid there and must be
+        // dropped at parse time instead of reaching layout.
+        for name in [
+            "margin-top",
+            "margin-right",
+            "margin-bottom",
+            "margin-left",
+            "margin-block-start",
+            "margin-inline-end",
+            "top",
+            "left",
+            "inset-block-end",
+        ] {
+            assert!(valid(name, "auto"), "{name}: auto");
+            assert!(valid(name, "12px"), "{name}: length");
+            assert!(valid(name, "-10%"), "{name}: percentage");
+            for keyword in ["none", "min-content", "max-content", "fit-content"] {
+                assert!(!valid(name, keyword), "{name}: {keyword} must be invalid");
+            }
+        }
+        // Spec: CSS Sizing 3 §4.1 — sizes accept the intrinsic keywords; only
+        // max sizes accept `none`.
+        for name in ["width", "height", "min-width", "block-size"] {
+            assert!(valid(name, "auto"), "{name}: auto");
+            assert!(valid(name, "min-content"), "{name}: min-content");
+            assert!(valid(name, "fit-content"), "{name}: fit-content");
+            assert!(!valid(name, "none"), "{name}: none must be invalid");
+        }
+        for name in ["max-width", "max-height", "max-inline-size"] {
+            assert!(valid(name, "none"), "{name}: none");
+            assert!(valid(name, "max-content"), "{name}: max-content");
+        }
+        // Spec: CSS Text Decoration 4 §2.4 — thickness is `auto | from-font | <length-percentage>`.
+        assert!(valid("text-decoration-thickness", "from-font"));
+        assert!(!valid("text-decoration-thickness", "none"));
+        assert!(valid("text-underline-offset", "auto"));
+        assert!(!valid("text-underline-offset", "none"));
     }
 
     #[test]

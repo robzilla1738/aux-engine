@@ -138,6 +138,9 @@ pub(crate) enum TextAlign {
     Left,
     Right,
     Center,
+    /// Spec: CSS Text 3 §7.3 — expand the line's word separators to fill the
+    /// line box, except on the last line of a block or before a forced break.
+    Justify,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,13 +1164,14 @@ fn text_align_of(style: &ComputedStyle) -> Result<TextAlign, LayoutError> {
         style,
         "text-align",
         "start",
-        &["start", "end", "left", "right", "center"],
+        &["start", "end", "left", "right", "center", "justify"],
     )?;
     Ok(match value.as_str() {
         "end" => TextAlign::End,
         "left" => TextAlign::Left,
         "right" => TextAlign::Right,
         "center" => TextAlign::Center,
+        "justify" => TextAlign::Justify,
         _ => TextAlign::Start,
     })
 }

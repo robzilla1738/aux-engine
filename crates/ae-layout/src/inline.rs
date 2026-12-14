@@ -413,6 +413,10 @@ pub(crate) fn layout_lines(
         }
         let height = fitted.height.max(strut_height);
         let ascent = fitted.ascent.max(strut_ascent);
+        let justify = ctx.block.text_align == TextAlign::Justify
+            && !fitted.stuck
+            && !ends_at_forced_break(&runs, fitted.end)
+            && has_remaining_content(&runs, fitted.end);
         let frame = LineFrame {
             band: &band,
             indent,
@@ -421,6 +425,7 @@ pub(crate) fn layout_lines(
             ascent,
             ctx,
             first_line: use_first_line,
+            justify,
         };
         let (fragment, line_spans, line_static_marks) = build_line(&runs, cursor, &fitted, &frame);
         spans.extend(line_spans);
@@ -1525,6 +1530,8 @@ struct LineFrame<'a> {
     ascent: f64,
     ctx: &'a LineContext<'a>,
     first_line: bool,
+    /// Expand this line's spaces (or clusters) to the line box.
+    justify: bool,
 }
 
 /// One painted unit of a line, in logical order.
@@ -1550,7 +1557,25 @@ fn build_line(
 ) -> (Fragment, LineSpans, StaticMarks) {
     let units = line_units(runs, start, fitted.content_end, frame.first_line);
     let levels = unit_levels(runs, &units, frame.ctx.block.direction, frame.first_line);
-    let mut painter = Painter::new(runs, units, visual_order(&levels), frame, fitted.ink);
+    // A trailing collapsible space is trimmed off the painted line but still
+    // separates words: its presence means the line is word-separated even
+    // though the painted portion has no space left to expand.
+    let full = line_units(runs, start, fitted.end, frame.first_line);
+    let word_separated = full.iter().any(|unit| {
+        unit.cluster.is_some_and(|index| {
+            shaped_for(&runs[unit.run], frame.first_line)
+                .and_then(|shaped| shaped.clusters.get(index))
+                .is_some_and(|cluster| cluster.is_space)
+        })
+    });
+    let mut painter = Painter::new(
+        runs,
+        units,
+        visual_order(&levels),
+        frame,
+        fitted.ink,
+        word_separated,
+    );
     painter.paint();
     // Static marks past `content_end` were trimmed off the line end with a
     // trailing collapsible space; they still anchor at the trimmed pen.
@@ -1595,6 +1620,12 @@ struct Painter<'a, 'b> {
     strut: Strut,
     pen: f64,
     baseline: f64,
+    /// Extra space after each word separator on a justified line.
+    space_extra: f64,
+    /// Extra space between clusters when a justified line has no spaces.
+    cluster_extra: f64,
+    /// No cluster has been painted yet on this line.
+    first_cluster: bool,
     children: Vec<Fragment>,
     static_marks: Vec<(Vec<usize>, f64)>,
     open: std::collections::BTreeMap<Vec<usize>, OpenInline>,
@@ -1607,6 +1638,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         order: Vec<usize>,
         frame: &'a LineFrame<'b>,
         ink: f64,
+        word_separated: bool,
     ) -> Self {
         let mut first = vec![usize::MAX; runs.len()];
         let mut last = vec![usize::MAX; runs.len()];
@@ -1620,6 +1652,22 @@ impl<'a, 'b> Painter<'a, 'b> {
         let extents = run_extents(runs, &units, frame.first_line);
         let free = (frame.band.width - frame.indent - ink).max(0.0);
         let align = align_offset(frame.ctx.block.text_align, frame.ctx.block, free);
+        // Spec: CSS Text 3 §7.3 — justification adds space at expansion
+        // opportunities. Inter-word (spaces) is preferred; a line with no
+        // spaces uses inter-character spacing, which is what `auto` means for
+        // scripts written without word separators.
+        let (space_extra, cluster_extra) = if frame.justify {
+            let (spaces, clusters) = expansion_opportunities(runs, &units, frame.first_line);
+            if spaces > 0 {
+                (free / count_as_f64(spaces), 0.0)
+            } else if !word_separated && clusters > 1 {
+                (0.0, free / count_as_f64(clusters - 1))
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
         Self {
             runs,
             units,
@@ -1631,6 +1679,9 @@ impl<'a, 'b> Painter<'a, 'b> {
             strut: strut(frame.ctx),
             pen: frame.band.x + frame.indent + align,
             baseline: frame.y + frame.ascent,
+            space_extra,
+            cluster_extra,
+            first_cluster: true,
             children: Vec::new(),
             static_marks: Vec::new(),
             open: std::collections::BTreeMap::new(),
@@ -1726,6 +1777,12 @@ impl<'a, 'b> Painter<'a, 'b> {
             };
             let (ascent, descent) = cluster_extent(cluster, line_height);
             let shift = align.shift(ascent, descent, &basis);
+            if !cluster.is_newline {
+                if !self.first_cluster {
+                    self.pen += self.cluster_extra;
+                }
+                self.first_cluster = false;
+            }
             paint_cluster(
                 cluster,
                 &mut self.pen,
@@ -1734,6 +1791,9 @@ impl<'a, 'b> Painter<'a, 'b> {
                 shaped.word_spacing,
                 &mut glyphs,
             );
+            if cluster.is_space {
+                self.pen += self.space_extra;
+            }
             *slot += 1;
         }
         if !glyphs.is_empty() {
@@ -2053,13 +2113,78 @@ fn text_fragment(
     fragment
 }
 
+/// Unit counts as binary64. A line cannot approach `u32::MAX` clusters, so the
+/// narrowing never changes a real count.
+fn count_as_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Whether the cursor sits after a forced break (`<br>` or a preserved newline).
+fn ends_at_forced_break(runs: &[Run], end: Cursor) -> bool {
+    end.item
+        .checked_sub(1)
+        .and_then(|index| runs.get(index))
+        .is_some_and(|run| run.is_break)
+}
+
+/// Whether paintable content remains at `cursor`, ignoring out-of-flow runs.
+fn has_remaining_content(runs: &[Run], cursor: Cursor) -> bool {
+    for (index, run) in runs.iter().enumerate().skip(cursor.item) {
+        if run.is_float || run.static_mark.is_some() {
+            continue;
+        }
+        if run.is_break || run.is_marker || run.atomic.is_some() {
+            return true;
+        }
+        if let Some(shaped) = run.shaped.as_ref() {
+            let start = if index == cursor.item {
+                cursor.cluster
+            } else {
+                0
+            };
+            if shaped.clusters.len() > start {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Counts word separators and typographic clusters on one line.
+///
+/// Spec: CSS Text 3 §7.3 — inter-word justification expands spaces; when the
+/// line has none, `text-justify: auto` expands between characters instead.
+fn expansion_opportunities(runs: &[Run], units: &[Unit], first_line: bool) -> (usize, usize) {
+    let mut spaces = 0;
+    let mut clusters = 0;
+    for unit in units {
+        let Some(index) = unit.cluster else {
+            continue;
+        };
+        let Some(shaped) = shaped_for(&runs[unit.run], first_line) else {
+            continue;
+        };
+        let Some(cluster) = shaped.clusters.get(index) else {
+            continue;
+        };
+        if cluster.is_newline {
+            continue;
+        }
+        clusters += 1;
+        if cluster.is_space {
+            spaces += 1;
+        }
+    }
+    (spaces, clusters)
+}
+
 fn align_offset(align: TextAlign, style: &UsedStyle, free: f64) -> f64 {
     let ltr = style.direction == ae_text::BaseDirection::Ltr;
     match align {
         TextAlign::Center => free / 2.0,
         TextAlign::Start if ltr => 0.0,
         TextAlign::End if ltr => free,
-        TextAlign::Left | TextAlign::End => 0.0,
+        TextAlign::Left | TextAlign::End | TextAlign::Justify => 0.0,
         TextAlign::Right | TextAlign::Start => free,
     }
 }

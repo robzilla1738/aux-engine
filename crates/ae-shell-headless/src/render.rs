@@ -2343,6 +2343,29 @@ impl TextProvider for GlyphText {
         }
     }
 
+    fn glyph_outline(
+        &mut self,
+        face_key: u32,
+        glyph_id: u32,
+        size_px: f32,
+    ) -> Result<Option<Path>, PaintError> {
+        let Ok(key) = GlyphKey::new(FaceId(face_key), size_px, glyph_id) else {
+            return Ok(None);
+        };
+        let Self {
+            fonts,
+            variable_default_instance,
+            ..
+        } = self;
+        let source = FaceOutlines {
+            fonts,
+            variable_default_instance,
+        };
+        source
+            .outline(key)
+            .map_err(|error| PaintError::Validation(error.to_string()))
+    }
+
     fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics> {
         let index = usize::try_from(face_key).ok()?;
         let face = self.fonts.get(index)?;

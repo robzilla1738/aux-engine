@@ -3640,6 +3640,19 @@ fn bind_line(
         RawLine::Span(span) => Ok(GridLine::Span(span)),
         RawLine::Name { nth, name } => css_line(area_or_named_line(names, &name, nth, side)?),
         RawLine::SpanName { nth, name } => {
+            if !names
+                .iter()
+                .any(|line| line.iter().any(|item| item == &name))
+            {
+                // Spec: CSS Grid 1 §8.3 — when no line carries the name, all
+                // implicit lines do, so `span <n> <name>` is an ordinary span.
+                let span = usize::try_from(nth)
+                    .map_err(|_| LayoutError::unsupported("grid-line", "span"))?;
+                if span == 0 {
+                    return Err(LayoutError::unsupported("grid-line", "span"));
+                }
+                return Ok(GridLine::Span(span));
+            }
             let Some(after) = after else {
                 return Err(LayoutError::unsupported("grid-line", "name"));
             };
@@ -3710,7 +3723,25 @@ fn named_line(
             .checked_sub(mag)
             .and_then(|slot| hits.get(slot).copied())
     };
-    chosen.ok_or_else(|| LayoutError::unsupported("grid-line", "name"))
+    if let Some(chosen) = chosen {
+        return Ok(chosen);
+    }
+    if after.is_some() {
+        return Err(LayoutError::unsupported("grid-line", "name"));
+    }
+    // Spec: CSS Grid 1 §8.3 — "If not enough lines with that name exist, all
+    // implicit grid lines are assumed to have that name". The first implicit
+    // line on the end side sits one track past the explicit grid; both
+    // Chromium and the CSS Grid WPT
+    // (`grid-placement-unknown-named-area-001`) place a named start there.
+    if nth > 0 {
+        let offset =
+            usize::try_from(nth - 1).map_err(|_| LayoutError::unsupported("grid-line", "name"))?;
+        return Ok(lines.len().saturating_add(offset));
+    }
+    // Lines before the explicit grid are not modeled; the nearest
+    // representable implicit line is the start edge.
+    Ok(0)
 }
 
 fn resolve_axis(

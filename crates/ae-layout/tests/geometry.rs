@@ -7198,6 +7198,82 @@ fn named_lines_place_the_span_between_them() -> Result<(), String> {
     Ok(())
 }
 
+/// Spec: CSS Grid 1 §8.3 — a `<custom-ident>` that names no line resolves
+/// against the implicit grid, so the item lands in the implicit tracks after
+/// the explicit grid. This mirrors the CSS Grid WPT
+/// `grid-placement-unknown-named-area-001` and Chromium's placement.
+#[test]
+fn unknown_named_lines_place_after_the_explicit_grid() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "70px"),
+        ("grid-template-columns", "30px 40px"),
+        ("grid-auto-columns", "15px"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "10px"),
+    ]);
+    let unknown = styles(&[
+        ("display", "block"),
+        ("grid-column", "missingArea / span 3"),
+        ("grid-row", "1"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&first, Vec::new())),
+            Node::Element(element(&unknown, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(70.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("unknown x", kids[1].rect.x, 85.0)?;
+    near("unknown width", kids[1].rect.width, 45.0)?;
+    Ok(())
+}
+
+/// The block axis follows the same rule: both named edges land on the first
+/// implicit line pair, which is one track past the explicit grid.
+#[test]
+fn unknown_named_rows_place_both_edges_in_the_implicit_grid() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "30px"),
+        ("grid-template-rows", "10px 20px"),
+        ("grid-auto-rows", "5px"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "10px"),
+    ]);
+    let unknown = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "missingArea / missingArea"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&first, Vec::new())),
+            Node::Element(element(&unknown, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(30.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("unknown y", kids[1].rect.y, 35.0)?;
+    near("unknown height", kids[1].rect.height, 5.0)?;
+    Ok(())
+}
+
 #[test]
 fn repeated_line_name_uses_the_requested_occurrence() -> Result<(), String> {
     let root_style = styles(&[
@@ -7258,10 +7334,14 @@ fn repeat_repeats_the_line_name() -> Result<(), String> {
     Ok(())
 }
 
+/// Spec: CSS Grid 1 §8.3 — an unknown line name falls back to the implicit
+/// grid instead of refusing the page; the item lands on the first line after
+/// the explicit grid, which has no intrinsic size here.
 #[test]
-fn unknown_line_name_is_unsupported() -> Result<(), String> {
+fn unknown_line_name_uses_the_first_implicit_line() -> Result<(), String> {
     let root_style = styles(&[
         ("display", "grid"),
+        ("justify-content", "start"),
         ("width", "80px"),
         ("grid-template-columns", "[a] 40px [b] 40px"),
     ]);
@@ -7271,11 +7351,12 @@ fn unknown_line_name_is_unsupported() -> Result<(), String> {
         ("height", "10px"),
     ]);
     let root = element(&root_style, vec![Node::Element(element(&item, Vec::new()))]);
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0)),
-        "grid-line",
-        "name",
-    )
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0))
+        .map_err(|err| err.to_string())?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("missing line x", item.rect.x, 80.0)?;
+    near("missing line width", item.rect.width, 0.0)?;
+    Ok(())
 }
 
 fn grid_child(style: &ComputedStyle) -> Node<'_> {
@@ -8243,15 +8324,21 @@ fn subgrid_ignores_names_past_its_lines() -> Result<(), String> {
         ("height", "8px"),
     ]);
     let sub_box = element(&sub, vec![grid_child(&dropped)]);
-    expect_unsupported(
-        layout(
-            &element(&root_style, vec![Node::Element(sub_box)]),
-            &fonts()?,
-            &ConstraintSpace::horizontal(200.0),
-        ),
-        "grid-line",
-        "name",
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
     )
+    .map_err(|err| err.to_string())?;
+    // Spec: CSS Grid 1 §8.3 and CSS Grid 2 §9. A name past the subgrid's own
+    // lines falls back to the implicit grid, which the subgrid clamps to its
+    // span; the item therefore lands on the subgrid's end edge.
+    near(
+        "dropped",
+        laid.fragment_tree.root.children[0].children[0].rect.x,
+        100.0,
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -14541,5 +14628,75 @@ fn hidden_br_does_not_break_the_line() -> Result<(), String> {
         .nth(1)
         .ok_or("missing second run")?;
     near("second x", second.rect.x, 40.0)?;
+    Ok(())
+}
+
+/// Spec: CSS Text 3 §7.3 — a justified line expands its word separators to the
+/// line box; the last line of the block stays start-aligned.
+#[test]
+fn justification_expands_spaces_but_not_the_last_line() -> Result<(), String> {
+    let root_style = mono_inline(&[("text-align", "justify")]);
+    let root = element(&root_style, vec![Node::Text("AB CD EF")]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(120.0))
+        .map_err(|err| err.to_string())?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    if lines.len() != 2 {
+        return Err(format!("{} lines, expected 2", lines.len()));
+    }
+    let first = lines[0]
+        .children
+        .iter()
+        .find(|child| matches!(child.kind, FragmentKind::Text))
+        .ok_or("missing first line text")?;
+    // "AB CD" inks 100px of a 120px line (Aux Mono advances 20px at 20px),
+    // so the single space takes the 20px free. Spaces carry no glyph: the
+    // painted glyphs are A, B, C, D and C starts at 40 + 20 + 20 = 80.
+    let c = first
+        .glyphs
+        .iter()
+        .find(|glyph| glyph.cluster == 3)
+        .ok_or("missing justified C")?;
+    near("justified C x", c.x, 80.0)?;
+    let second = lines[1]
+        .children
+        .iter()
+        .find(|child| matches!(child.kind, FragmentKind::Text))
+        .ok_or("missing second line text")?;
+    // The last line is not justified: "EF" starts at the line's inline start.
+    near("last line E x", second.glyphs[0].x, 0.0)?;
+    Ok(())
+}
+
+/// Spec: CSS Text 3 §7.3 — the last line before a forced break is not
+/// justified either, because the break ends the paragraph line early.
+#[test]
+fn justification_skips_lines_ended_by_a_forced_break() -> Result<(), String> {
+    let root_style = mono_inline(&[("text-align", "justify")]);
+    let br_style = styles(&[("display", "inline")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("AB CD"),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Text("EF"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(160.0))
+        .map_err(|err| err.to_string())?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    let first = lines
+        .first()
+        .ok_or("missing line")?
+        .children
+        .iter()
+        .find(|child| matches!(child.kind, FragmentKind::Text))
+        .ok_or("missing line text")?;
+    // 60px of slack must not move C: the forced break means no justification.
+    let c = first
+        .glyphs
+        .iter()
+        .find(|glyph| glyph.cluster == 3)
+        .ok_or("missing C")?;
+    near("pre-break C x", c.x, 60.0)?;
     Ok(())
 }

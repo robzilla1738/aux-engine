@@ -867,14 +867,14 @@ fn resolve_imports(modules: &[PreparedModule]) -> Result<(), ResolveError> {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum ExportResolution {
+enum ExportResolution {
     Found(ResolvedBinding),
     Missing,
     Ambiguous,
 }
 
 /// Resolves `name` exported by `module`.
-pub(crate) fn resolve_export(
+fn resolve_export(
     modules: &[PreparedModule],
     module: usize,
     name: &str,
@@ -964,26 +964,24 @@ fn resolve_export_inner(
     Ok(found.map_or(ExportResolution::Missing, ExportResolution::Found))
 }
 
-/// Sorted unambiguous export names of `module`.
-///
-/// `GetModuleNamespace` drops a name whose `ResolveExport` is `"ambiguous"`
-/// and does not throw for that name (ECMA-262 §10.4.6.11). `default` is not
-/// copied by `export *`.
-pub(crate) fn exported_names(modules: &[PreparedModule], module: usize) -> Vec<String> {
+/// Spec: ECMA-262 §10.4.6.11, GetModuleNamespace. Exclude ambiguous
+/// star exports and sort the remaining names by UTF-16 code unit.
+pub(crate) fn namespace_exports(
+    modules: &[PreparedModule],
+    module: usize,
+) -> Result<Vec<(String, ResolvedBinding)>, ResolveError> {
     let mut names = BTreeSet::new();
-    let mut stack = Vec::new();
-    collect_exported_names(modules, module, &mut names, &mut stack);
-    let mut list: Vec<String> = names
-        .into_iter()
-        .filter(|name| {
-            !matches!(
-                resolve_export(modules, module, name, &mut Vec::new()),
-                Ok(ExportResolution::Ambiguous)
-            )
-        })
-        .collect();
-    list.sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
-    list
+    collect_exported_names(modules, module, &mut names, &mut Vec::new());
+    let mut exports = Vec::with_capacity(names.len());
+    for name in names {
+        if let ExportResolution::Found(binding) =
+            resolve_export(modules, module, &name, &mut Vec::new())?
+        {
+            exports.push((name, binding));
+        }
+    }
+    exports.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+    Ok(exports)
 }
 
 fn collect_exported_names(

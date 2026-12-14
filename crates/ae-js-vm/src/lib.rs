@@ -2025,6 +2025,34 @@ mod tests {
     }
 
     #[test]
+    fn module_namespace_keeps_live_exports_across_evaluation_and_restore() -> Result<(), VmError> {
+        let mut original = realm()?;
+        original.eval_modules(
+            &[
+                ("/entry.js".into(), "import * as ns from './exports.js'; globalThis.saved = ns;".into()),
+                ("/exports.js".into(), "export { count, bump } from './counter.js'; export * as counter from './counter.js';".into()),
+                ("/counter.js".into(), "export let count = 1; export function bump() { return ++count; } export function meta() { return import.meta; } export * as parent from './exports.js';".into()),
+            ],
+            "/entry.js",
+        )?;
+        let image = original.snapshot()?;
+        let mut copy = realm()?;
+        copy.restore(&image)?;
+        for vm in [&mut original, &mut copy] {
+            vm.collect_minor()?;
+            assert_eq!(eval(vm, "saved.counter.parent === saved")?, "true");
+            assert_eq!(eval(vm, "saved.counter.meta().url")?, "/counter.js");
+            assert_eq!(eval(vm, "saved.bump() + saved.counter.count")?, "4");
+            assert_eq!(eval(vm, "Object.keys(saved).join()")?, "bump,count,counter");
+            assert_eq!(
+                eval(vm, "Object.getOwnPropertyDescriptor(saved, 'count').value")?,
+                "2"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn array_from_async_constructs_this_and_closes_on_define_failure() -> Result<(), VmError> {
         let mut realm = realm()?;
         eval(

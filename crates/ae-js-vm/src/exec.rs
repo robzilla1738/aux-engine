@@ -741,8 +741,8 @@ impl Realm {
     /// Parse `source` as a module, then compile, link, and run it.
     ///
     /// The module goal is strict, reserves `await` as a binding name, and
-    /// allows `using` at the top level. Import and export declarations are
-    /// still rejected by the parser.
+    /// allows `using` at the top level. Use [`Self::eval_modules`] to supply
+    /// additional source files for static imports and re-exports.
     ///
     /// # Errors
     /// Syntax, compile, exception, or host failure.

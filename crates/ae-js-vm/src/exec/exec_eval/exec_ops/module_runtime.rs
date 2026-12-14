@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use ae_gc::Gc;
 
 use crate::cell::{
-    BIND_IMPORT, JsCell, KIND_ENV, KIND_MODULE_NS, KIND_MODULE_SOURCE, KIND_ORDINARY,
+    BIND_CONST, BIND_IMPORT, JsCell, KIND_ENV, KIND_MODULE_NS, KIND_MODULE_SOURCE, KIND_ORDINARY,
 };
 use crate::exec::exec_run::fail_gc;
 use crate::exec::{
@@ -31,26 +31,30 @@ const ST_LINKED: u8 = 0;
 const ST_EVALUATING: u8 = 1;
 const ST_EVALUATING_ASYNC: u8 = 2;
 const ST_EVALUATED: u8 = 3;
-use crate::module_rec::{
-    ExportResolution, HOST_MODULE_SOURCE, SOURCE_BINDING, exported_names, resolve_export,
-    resolved_import,
-};
+use crate::module_rec::{HOST_MODULE_SOURCE, SOURCE_BINDING, namespace_exports, resolved_import};
 use crate::native::SYM_TO_STRING_TAG;
 
 impl<'gc> Interp<'gc> {
+    /// Spec: ECMA-262 §10.4.6.7–8. Resolve membership without reading a
+    /// potentially uninitialized binding. Deferred access may run the module.
+    fn namespace_slot(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        name: &str,
+    ) -> Result<Option<usize>, Fail<'gc>> {
+        if self.defer_symbol_like(cell, name)? {
+            return Ok(None);
+        }
+        self.ensure_deferred_namespace(cell)?;
+        self.find_binding(cell, name)
+    }
+
     pub(crate) fn namespace_has(
         &mut self,
         cell: Gc<'gc, JsCell>,
         name: &str,
     ) -> Result<bool, Fail<'gc>> {
-        if self.defer_symbol_like(cell, name)? {
-            return Ok(false);
-        }
-        self.ensure_deferred_namespace(cell)?;
-        let index = self.module_index(cell)?;
-        Ok(exported_names(&self.module_graph, index)
-            .iter()
-            .any(|export| export == name))
+        Ok(self.namespace_slot(cell, name)?.is_some())
     }
 
     pub(crate) fn namespace_get(
@@ -58,18 +62,10 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         name: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        if self.defer_symbol_like(cell, name)? {
-            return Ok(Val::undef());
+        match self.namespace_slot(cell, name)? {
+            Some(slot) => self.read_binding(cell, slot, true),
+            None => Ok(Val::undef()),
         }
-        self.ensure_deferred_namespace(cell)?;
-        let index = self.module_index(cell)?;
-        if !exported_names(&self.module_graph, index)
-            .iter()
-            .any(|export| export == name)
-        {
-            return Ok(Val::undef());
-        }
-        self.read_resolved_export(index, name)
     }
 
     pub(crate) fn namespace_own_str(
@@ -77,19 +73,11 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         name: &str,
     ) -> Result<Option<OwnProperty<'gc>>, Fail<'gc>> {
-        if self.defer_symbol_like(cell, name)? {
+        let Some(slot) = self.namespace_slot(cell, name)? else {
             return Ok(None);
-        }
-        self.ensure_deferred_namespace(cell)?;
-        let index = self.module_index(cell)?;
-        if !exported_names(&self.module_graph, index)
-            .iter()
-            .any(|export| export == name)
-        {
-            return Ok(None);
-        }
+        };
         Ok(Some(OwnProperty {
-            value: self.read_resolved_export(index, name)?,
+            value: self.read_binding(cell, slot, true)?,
             getter: None,
             setter: None,
             writable: true,
@@ -101,13 +89,13 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn namespace_keys(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<PKey>, Fail<'gc>> {
         self.ensure_deferred_namespace(cell)?;
-        let index = self.module_index(cell)?;
+        let object = self.scope.get(cell).map_err(fail_gc)?;
         let mut indexed = Vec::new();
         let mut named = Vec::new();
-        for export in exported_names(&self.module_graph, index) {
-            match crate::exec::exec_run::parse_key(&export) {
+        for binding in &object.bindings {
+            match crate::exec::exec_run::parse_key(&binding.name) {
                 PKey::Index(index) => indexed.push(index),
-                _ => named.push(PKey::Str(export)),
+                _ => named.push(PKey::Str(binding.name.clone())),
             }
         }
         indexed.sort_unstable();
@@ -126,50 +114,25 @@ impl<'gc> Interp<'gc> {
         Ok(index)
     }
 
-    fn read_resolved_export(&mut self, module: usize, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
-        match resolve_export(&self.module_graph, module, name, &mut Vec::new())
-            .map_err(|err| host(err.message))?
-        {
-            ExportResolution::Found(binding) if binding.local == "*namespace*" => {
-                self.namespace_object(binding.module)
-            }
-            ExportResolution::Found(binding) if binding.local == "*deferred-namespace*" => {
-                self.deferred_namespace_object(binding.module)
-            }
-            ExportResolution::Found(binding) if binding.local == SOURCE_BINDING => {
-                self.module_source_object(binding.module, true)
-            }
-            ExportResolution::Found(binding) => {
-                let env = self.module_env(binding.module)?;
-                let Some(index) = self.find_binding(env, &binding.local)? else {
-                    return Err(host(format!(
-                        "export binding '{}' is missing",
-                        binding.local
-                    )));
-                };
-                self.read_binding(env, index, true)
-            }
-            ExportResolution::Missing => Ok(Val::undef()),
-            ExportResolution::Ambiguous => Err(self.syntax_error("ambiguous module export")),
-        }
-    }
-
     pub(crate) fn install_module_envs(&mut self) -> Result<(), Fail<'gc>> {
         let count = self.module_graph.len();
         let parent = self.lexical;
         self.module_parent = Some(parent);
         self.module_envs.clear();
         for index in 0..count {
-            self.push_module_env(parent, index)?;
+            self.push_module_env(parent, self.module_graph[index].id.clone())?;
         }
         Ok(())
     }
 
-    fn push_module_env(&mut self, parent: Gc<'gc, JsCell>, index: usize) -> Result<(), Fail<'gc>> {
+    fn push_module_env(&mut self, parent: Gc<'gc, JsCell>, id: String) -> Result<(), Fail<'gc>> {
         let env = self.alloc_env(Some(parent), true, false, None)?;
-        let id = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
+        // Keep the referrer with the closure, independent of subsequent graphs.
         self.scope
-            .mutate_cell(env, |cell, _| cell.primitive_id = id)
+            .mutate_cell(env, |cell, _| {
+                cell.primitive_id = 1;
+                cell.name = id;
+            })
             .map_err(fail_gc)?;
         self.module_envs.push(env);
         Ok(())
@@ -705,29 +668,38 @@ impl<'gc> Interp<'gc> {
                     self.write_binding(env, slot, namespace, true)?;
                     continue;
                 }
-                let target_env = self.module_env(resolved.module)?;
-                let Some(target_index) = self.find_binding(target_env, &resolved.local)? else {
-                    return Err(self.syntax_error(&format!(
-                        "exported binding '{}' is missing",
-                        resolved.local
-                    )));
-                };
-                let target_index = u32::try_from(target_index).unwrap_or(u32::MAX);
-                self.scope
-                    .mutate_cell(env, |cell, token| {
-                        let Some(binding) = cell.bindings.get_mut(slot) else {
-                            return;
-                        };
-                        binding.kind = BIND_IMPORT;
-                        binding.mutable = false;
-                        binding.initialized = true;
-                        binding.alias_env = token.field(target_env);
-                        binding.alias_index = target_index;
-                    })
-                    .map_err(fail_gc)?;
+                self.alias_export(env, slot, resolved.module, &resolved.local)?;
             }
         }
         Ok(())
+    }
+
+    fn alias_export(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        slot: usize,
+        module: usize,
+        local: &str,
+    ) -> Result<(), Fail<'gc>> {
+        let target = self.module_env(module)?;
+        let Some(index) = self.find_binding(target, local)? else {
+            return Err(self.syntax_error(&format!("exported binding '{local}' is missing")));
+        };
+        let index = u32::try_from(index).map_err(|_| host("module binding index overflow"))?;
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                let binding = object
+                    .bindings
+                    .get_mut(slot)
+                    .ok_or_else(|| host("missing import binding"))?;
+                binding.kind = BIND_IMPORT;
+                binding.mutable = false;
+                binding.initialized = true;
+                binding.alias_env = token.field(target);
+                binding.alias_index = index;
+                Ok(())
+            })
+            .map_err(fail_gc)?
     }
 
     fn namespace_object(&mut self, module: usize) -> Result<Val<'gc>, Fail<'gc>> {
@@ -738,7 +710,47 @@ impl<'gc> Interp<'gc> {
         self.module_namespace(module, true)
     }
 
+    /// Spec: ECMA-262 §10.4.6.11. Keep live aliases in the GC heap so
+    /// they survive the linking graph, later evaluations and snapshots.
     fn module_namespace(&mut self, module: usize, deferred: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        // Cache before traversing namespace re-exports to handle cycles.
+        let mut pending = Vec::new();
+        let namespace = self.cache_namespace(module, deferred, &mut pending)?;
+        while let Some((index, cell)) = pending.pop() {
+            let exports =
+                namespace_exports(&self.module_graph, index).map_err(|err| host(err.message))?;
+            for (slot, (name, binding)) in exports.into_iter().enumerate() {
+                self.add_binding(cell, &name, BIND_CONST, false, false, false)?;
+                let value = match binding.local.as_str() {
+                    "*namespace*" | "*deferred-namespace*" => self.cache_namespace(
+                        binding.module,
+                        binding.local == "*deferred-namespace*",
+                        &mut pending,
+                    )?,
+                    SOURCE_BINDING => {
+                        // Unavailable sources stay uninitialized until Get raises ReferenceError.
+                        if self.module_graph[binding.module].id != HOST_MODULE_SOURCE {
+                            continue;
+                        }
+                        self.module_source_object(binding.module, true)?
+                    }
+                    local => {
+                        self.alias_export(cell, slot, binding.module, local)?;
+                        continue;
+                    }
+                };
+                self.write_binding(cell, slot, value, true)?;
+            }
+        }
+        Ok(namespace)
+    }
+
+    fn cache_namespace(
+        &mut self,
+        module: usize,
+        deferred: bool,
+        pending: &mut Vec<(usize, Gc<'gc, JsCell>)>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let env = self.module_env(module)?;
         let cache = if deferred {
             "*deferred-namespace*"
@@ -748,12 +760,10 @@ impl<'gc> Interp<'gc> {
         if let Some(index) = self.find_binding(env, cache)? {
             return self.read_binding(env, index, false);
         }
-        let names = exported_names(&self.module_graph, module);
         let id = u32::try_from(module).unwrap_or(u32::MAX);
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_MODULE_NS);
             object.primitive_id = id;
-            object.keys = names;
             object.env = token.field(env);
             // `arrow` marks a deferred namespace. Namespaces are not functions.
             object.arrow = deferred;
@@ -778,24 +788,12 @@ impl<'gc> Interp<'gc> {
                 object.extensible = false;
             })
             .map_err(fail_gc)?;
-        self.scope
-            .mutate_cell(env, |cell, _| {
-                cell.bindings.push(crate::cell::Binding {
-                    name: cache.to_owned(),
-                    kind: crate::cell::BIND_CONST,
-                    mutable: false,
-                    initialized: true,
-                    deletable: false,
-                    slot: crate::cell::Slot::undef(),
-                    alias_env: ae_gc::GcField::null(),
-                    alias_index: 0,
-                });
-            })
-            .map_err(fail_gc)?;
+        self.add_binding(env, cache, BIND_CONST, false, false, false)?;
         let Some(slot) = self.find_binding(env, cache)? else {
             return Err(host("namespace cache binding is missing"));
         };
         self.write_binding(env, slot, object, true)?;
+        pending.push((module, cell));
         Ok(object)
     }
 
@@ -809,43 +807,27 @@ impl<'gc> Interp<'gc> {
     /// `import.meta` (ECMA-262 `ImportMeta`). One ordinary null-prototype
     /// object per module, cached on that module's environment.
     pub(crate) fn op_load_import_meta(&mut self, dst: u32) -> Result<(), Fail<'gc>> {
-        let module = self.active_module_index()?;
-        let env = self.module_env(module)?;
+        let Some(env) = self.active_module_env()? else {
+            return Err(self.syntax_error("import.meta is only valid in a module"));
+        };
         if let Some(slot) = self.find_binding(env, "*import-meta*")? {
             let value = self.read_binding(env, slot, false)?;
             return self.store_result(dst, value);
         }
         let object = self.alloc_with(|_token| JsCell::blank(KIND_ORDINARY))?;
         let value = Val::from_cell(object);
-        self.scope
-            .mutate_cell(env, |cell, _| {
-                cell.bindings.push(crate::cell::Binding {
-                    name: "*import-meta*".to_owned(),
-                    kind: crate::cell::BIND_CONST,
-                    mutable: false,
-                    initialized: true,
-                    deletable: false,
-                    slot: crate::cell::Slot::undef(),
-                    alias_env: ae_gc::GcField::null(),
-                    alias_index: 0,
-                });
-            })
-            .map_err(fail_gc)?;
+        self.add_binding(env, "*import-meta*", BIND_CONST, false, false, false)?;
         let Some(slot) = self.find_binding(env, "*import-meta*")? else {
             return Err(host("import.meta cache binding is missing"));
         };
         self.write_binding(env, slot, value, true)?;
-        let id = self
-            .module_graph
-            .get(module)
-            .map(|record| record.id.clone())
-            .unwrap_or_default();
+        let id = self.scope.get(env).map_err(fail_gc)?.name.clone();
         let url = self.new_string(&id)?;
         self.def_val(object, &PKey::Str("url".to_owned()), url, true, true, true)?;
         self.store_result(dst, value)
     }
 
-    fn active_module_index(&mut self) -> Result<usize, Fail<'gc>> {
+    fn active_module_env(&self) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         // The active environment is the top of the env stack. `lexical` is the
         // realm's outer environment and stays on the caller while a nested
         // function runs, so a function's `import.meta` must follow its own
@@ -858,21 +840,16 @@ impl<'gc> Interp<'gc> {
                 break;
             }
             seen.push(raw);
-            if self.kind(cell)? == KIND_ENV {
-                let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
-                if id > 0 {
-                    let index = usize::try_from(id - 1).unwrap_or(usize::MAX);
-                    if index < self.module_graph.len() {
-                        return Ok(index);
-                    }
-                }
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            if object.kind == KIND_ENV && object.primitive_id != 0 {
+                return Ok(Some(cell));
             }
             env = self
                 .scope
                 .read_field(cell, |object| &object.parent)
                 .map_err(fail_gc)?;
         }
-        Err(self.syntax_error("import.meta is only valid in a module"))
+        Ok(None)
     }
 
     pub(crate) fn op_dynamic_import(
@@ -1055,30 +1032,11 @@ impl<'gc> Interp<'gc> {
         })
     }
 
-    pub(crate) fn import_referrer(&mut self) -> Result<String, Fail<'gc>> {
-        let mut env = Some(self.lexical);
-        let mut seen = Vec::new();
-        while let Some(cell) = env {
-            let raw = cell.compressed().raw();
-            if seen.contains(&raw) {
-                break;
-            }
-            seen.push(raw);
-            if self.kind(cell)? == crate::cell::KIND_ENV {
-                let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
-                if id > 0 {
-                    let index = usize::try_from(id - 1).unwrap_or(usize::MAX);
-                    if let Some(module) = self.module_graph.get(index) {
-                        return Ok(module.id.clone());
-                    }
-                }
-            }
-            env = self
-                .scope
-                .read_field(cell, |object| &object.parent)
-                .map_err(fail_gc)?;
+    pub(crate) fn import_referrer(&self) -> Result<String, Fail<'gc>> {
+        match self.active_module_env()? {
+            Some(env) => Ok(self.scope.get(env).map_err(fail_gc)?.name.clone()),
+            None => Ok(self.script_referrer.clone()),
         }
-        Ok(self.script_referrer.clone())
     }
 
     /// Loads `specifier`, evaluates it once, and returns the namespace.
@@ -1115,8 +1073,7 @@ impl<'gc> Interp<'gc> {
                 .map_err(|err| host(err.to_string()))?;
             self.module_mains.push(main);
             self.module_eval_pcs.push(compiled.eval_pc);
-            let index = self.module_envs.len();
-            self.push_module_env(parent, index)?;
+            self.push_module_env(parent, module.id.clone())?;
             let has_tla = self.meta(main)?.is_async;
             self.module_progress.push(ModuleProgress {
                 status: ST_LINKED,

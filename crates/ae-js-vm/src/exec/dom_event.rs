@@ -37,7 +37,7 @@ use super::{CallMode, Fail, Interp, NativeRoot, PKey, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT};
 use crate::native::{
     DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DOCUMENT_ROOT, DOM_EVENT_PROTO_ROOT, DOM_LAST_ERROR_ROOT,
-    DOM_LISTENERS_ROOT, apply_new_target,
+    DOM_LISTENERS_ROOT, DOM_TRANSITION_EVENT_PROTO_ROOT, apply_new_target,
 };
 use crate::value;
 
@@ -884,6 +884,27 @@ impl<'gc> Interp<'gc> {
         event: Val<'gc>,
         path: &[String],
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_dispatch_path_tracked(event, path, false)
+    }
+
+    /// Host dispatch over `path`, preserving the trusted bit.
+    ///
+    /// Spec: WHATWG DOM §2.9 — only a script `dispatchEvent` clears
+    /// `isTrusted`; host-fired events (load, transitionend) stay trusted.
+    pub(crate) fn dom_dispatch_path_host_trusted(
+        &mut self,
+        event: Val<'gc>,
+        path: &[String],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_dispatch_path_tracked(event, path, true)
+    }
+
+    fn dom_dispatch_path_tracked(
+        &mut self,
+        event: Val<'gc>,
+        path: &[String],
+        keep_trusted: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         self.with_native_roots(|vm| {
             let event = vm.root_native(event);
             let window = vm.window_object()?;
@@ -894,7 +915,7 @@ impl<'gc> Interp<'gc> {
             if track {
                 vm.set_str(window.get(vm), "event", event.get(vm), true)?;
             }
-            let result = vm.dom_dispatch_path_inner(event.get(vm), path);
+            let result = vm.dom_dispatch_path_inner(event.get(vm), path, keep_trusted);
             if track {
                 // Restore even when dispatch threw: a failing listener must not
                 // leak the event onto the window.
@@ -920,6 +941,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         event: Val<'gc>,
         path: &[String],
+        keep_trusted: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.with_native_roots(|vm| {
             let event = vm.root_native(event);
@@ -936,14 +958,16 @@ impl<'gc> Interp<'gc> {
             }
             let type_name = vm.scope.get(event_cell).map_err(fail_gc)?.text.clone();
             // Spec: WHATWG DOM §2.9 dispatch step 1 and §2.9 dispatchEvent step 2:
-            // mark the event running, drop the trusted bit (a script dispatch is
-            // never trusted), and leave the stop flags as they are — an event that
-            // was stopped before dispatch runs no listener and is cleared at the
-            // end. The canceled (`defaultPrevented`) flag persists across
-            // dispatches, as in the spec.
-            let flags = (vm.dom_event_flags(event_cell)?
-                & !(PHASE_MASK | FLAG_TRUSTED | FLAG_DISPATCHING))
+            // mark the event running, drop the trusted bit for a script dispatch
+            // (a script dispatch is never trusted; host dispatch keeps it), and
+            // leave the stop flags as they are — an event that was stopped before
+            // dispatch runs no listener and is cleared at the end. The canceled
+            // (`defaultPrevented`) flag persists across dispatches, as in the spec.
+            let mut flags = (vm.dom_event_flags(event_cell)? & !(PHASE_MASK | FLAG_DISPATCHING))
                 | FLAG_DISPATCHING;
+            if !keep_trusted {
+                flags &= !FLAG_TRUSTED;
+            }
             vm.dom_event_set_flags(event_cell, flags)?;
             vm.dom_event_set_target_key(event_cell, 0, path.first().map(String::as_str))?;
             vm.dom_event_set_target_key(event_cell, 1, None)?;
@@ -1232,6 +1256,9 @@ const H_FILENAME: &str = "\0filename";
 const H_LINENO: &str = "\0lineno";
 const H_COLNO: &str = "\0colno";
 const H_ERROR: &str = "\0error";
+const H_TRANS_PROPERTY: &str = "\0propertyName";
+const H_TRANS_ELAPSED: &str = "\0elapsedTime";
+const H_TRANS_PSEUDO: &str = "\0pseudoElement";
 
 impl<'gc> Interp<'gc> {
     /// Stores one hidden UI-event member (writable, non-enumerable, configurable).
@@ -1884,6 +1911,61 @@ impl<'gc> Interp<'gc> {
         crate::native::apply_new_target(self, event, new_target)
     }
 
+    /// `new TransitionEvent(type, transitionEventInitDict)` (CSS Transitions
+    /// Level 2 §4). The init dictionary extends `UIEventInit`: `view` and
+    /// `detail` are consumed exactly as `UIEvent` consumes them.
+    /// `propertyName` and `pseudoElement` default to the empty string;
+    /// `elapsedTime` defaults to `0` seconds.
+    pub(crate) fn dom_transition_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor TransitionEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let property_name = self.dom_ui_string(probe, has_dictionary, "propertyName", "")?;
+        let elapsed_time = self.dom_ui_number(dictionary, "elapsedTime", 0.0)?;
+        let pseudo_element = self.dom_ui_string(probe, has_dictionary, "pseudoElement", "")?;
+        let view = if has_dictionary {
+            let raw = self.get_str(probe, "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_TRANSITION_EVENT_PROTO_ROOT,
+        )?;
+        let property_value = self.new_string(&property_name)?;
+        let pseudo_value = self.new_string(&pseudo_element)?;
+        self.dom_ui_store(cell, H_TRANS_PROPERTY, property_value)?;
+        self.dom_ui_store(cell, H_TRANS_ELAPSED, Val::number(elapsed_time))?;
+        self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_value)?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
     /// Reads a hidden member or answers `default` when storage is absent.
     fn dom_ui_or(
         &mut self,
@@ -2115,6 +2197,27 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         Ok(value)
+    }
+
+    /// `TransitionEvent.propertyName` (CSS Transitions Level 2 §4).
+    pub(crate) fn dom_trans_property_name(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_TRANS_PROPERTY)
+    }
+
+    /// `TransitionEvent.elapsedTime` in seconds (CSS Transitions Level 2 §4).
+    pub(crate) fn dom_trans_elapsed_time(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_TRANS_ELAPSED)
+    }
+
+    /// `TransitionEvent.pseudoElement` (CSS Transitions Level 2 §4).
+    pub(crate) fn dom_trans_pseudo_element(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_TRANS_PSEUDO)
     }
 
     /// Shared legacy-init guard: a no-op while the event is dispatching (WHATWG
@@ -2442,7 +2545,61 @@ impl<'gc> Interp<'gc> {
             call_res?;
         }
         let path = vec![handle.to_string()];
-        self.dom_dispatch_path(event, &path)?;
+        self.dom_dispatch_path_host_trusted(event, &path)?;
+        self.drain_microtasks()?;
+        Ok(())
+    }
+
+    /// Fires a trusted `transitionend` event at the DOM node identified by
+    /// `handle` (CSS Transitions Level 2 §4). The event bubbles and is
+    /// composed but not cancelable, as the transition event kinds are; the
+    /// `ontransitionend` property handler runs at the target before the
+    /// listener path, mirroring `fire_element_load`.
+    pub(crate) fn fire_transition_end_event(
+        &mut self,
+        handle: u64,
+        property: &str,
+        elapsed_s: f64,
+        pseudo_element: &str,
+    ) -> Result<(), Fail<'gc>> {
+        let target = self.dom_wrap(handle)?;
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_TRANSITION_EVENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let time_stamp = self.dom_event_next_time_stamp()?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES | FLAG_COMPOSED;
+            "transitionend".clone_into(&mut object.text);
+            object.number = time_stamp;
+            object
+        })?;
+        let event = Val::from_cell(cell);
+        self.dom_event_attach_own_is_trusted(event)?;
+        let property_value = self.new_string(property)?;
+        let pseudo_value = self.new_string(pseudo_element)?;
+        self.dom_ui_store(cell, H_TRANS_PROPERTY, property_value)?;
+        let elapsed = if elapsed_s.is_finite() {
+            elapsed_s
+        } else {
+            0.0
+        };
+        self.dom_ui_store(cell, H_TRANS_ELAPSED, Val::number(elapsed))?;
+        self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_value)?;
+        let on_transitionend = self.get_str(target, "ontransitionend")?;
+        if self.is_callable(on_transitionend)? {
+            self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
+            self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
+            self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
+            let call_res = self.call_value(on_transitionend, target, &[event], CallMode::Call);
+            self.dom_event_set_target_key(cell, 1, None)?;
+            self.dom_event_set_phase(cell, 0)?;
+            call_res?;
+        }
+        let path = self.dom_event_dispatch_keys(&handle.to_string(), "transitionend")?;
+        self.dom_dispatch_path_host_trusted(event, &path)?;
         self.drain_microtasks()?;
         Ok(())
     }
@@ -2456,6 +2613,25 @@ impl crate::Realm {
     pub fn fire_dom_load(&mut self, handle: u64) -> Result<(), crate::VmError> {
         self.with_interp(|vm| {
             vm.fire_element_load(handle)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a `transitionend` event at the DOM node identified by `handle`
+    /// (CSS Transitions Level 2 §4). `elapsed_s` is the active-phase duration
+    /// in seconds, excluding delay.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the callback throws or the interpreter fails.
+    pub fn fire_transition_end(
+        &mut self,
+        handle: u64,
+        property: &str,
+        elapsed_s: f64,
+        pseudo_element: &str,
+    ) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_transition_end_event(handle, property, elapsed_s, pseudo_element)
                 .map_err(|fail| vm.fail_to_vm(fail))
         })
     }

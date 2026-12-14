@@ -287,6 +287,15 @@ pub struct Document {
     animated_displays: std::collections::HashMap<NodeSlot, String>,
     /// Persistent CSS Transitions state per element; see [`ElementTransitions`].
     transition_states: std::cell::RefCell<std::collections::HashMap<NodeSlot, ElementTransitions>>,
+    /// Host-driven transition clock in milliseconds; `None` until a host sets it,
+    /// in which case [`Document::transition_time_ms`] reports milliseconds since
+    /// document creation. Interior mutability because style resolution borrows
+    /// the document immutably while hosts drive the clock from the event loop.
+    ///
+    /// Spec: CSS Transitions 2 §2.3 (transitions are timed by the document timeline).
+    transition_clock_ms: std::cell::Cell<Option<f64>>,
+    /// Document creation instant backing the default transition clock.
+    transition_epoch: std::time::Instant,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     /// Explicit `HTMLSlotElement.assign(...nodes)` lists keyed by slot element.
@@ -297,21 +306,65 @@ pub struct Document {
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
 
-/// Per-element CSS Transitions state for the `display` longhand.
+/// Per-element CSS Transitions state for the `display` and `opacity` longhands.
 ///
 /// Spec: CSS Transitions 2 §§2–3. Transitions are inherently stateful: the
 /// before-change value, endpoints, and start time must survive across style
 /// computations. The state lives on the document because elements do — the
 /// spec models transitions as element-associated animation state. Evaluation
 /// (diffing, easing, interpolation) is the style engine's job; this is only
-/// the persistent record. Stored behind [`RefCell`] because style resolution
-/// borrows the document immutably while the transition diff updates state.
+/// the persistent record. Stored behind [`RefCell`](std::cell::RefCell) because
+/// style resolution borrows the document immutably while the transition diff
+/// updates state.
 #[derive(Debug, Clone, Default)]
 pub struct ElementTransitions {
     /// Last computed natural (non-transitioned) display, the before-change baseline.
     pub natural_display: Option<String>,
-    /// The running transition, if any.
+    /// The running display transition, if any.
     pub active: Option<ActiveDisplayTransition>,
+    /// Last computed natural (non-transitioned) opacity, the before-change baseline.
+    pub natural_opacity: Option<f64>,
+    /// The running opacity transition, if any.
+    pub active_opacity: Option<ActiveOpacityTransition>,
+    /// Completed transitions awaiting `transitionend` dispatch, in completion order.
+    pub pending_events: Vec<PendingTransitionEnd>,
+}
+
+/// One running `opacity` transition record.
+///
+/// Spec: CSS Transitions 2 §2.4. Parameters are captured when the transition
+/// starts on the document timeline; only a change of the after-change end
+/// value interrupts it. `easing` stores the serialized
+/// `transition-timing-function`, re-parsed at evaluation.
+#[derive(Debug, Clone)]
+pub struct ActiveOpacityTransition {
+    /// Before-change opacity in `[0, 1]`.
+    pub from: f64,
+    /// After-change opacity in `[0, 1]`.
+    pub to: f64,
+    /// Transition start time in milliseconds on the document transition clock.
+    pub start_ms: f64,
+    /// `transition-duration` in milliseconds (positive).
+    pub duration_ms: f64,
+    /// `transition-delay` in milliseconds (negative shifts the active phase earlier).
+    pub delay_ms: f64,
+    /// Serialized `transition-timing-function`, re-parsed at evaluation.
+    pub easing: String,
+}
+
+/// One completed transition queued for a `transitionend` event.
+///
+/// Spec: CSS Transitions 2 §4 — `transitionend` fires at the end of the active
+/// phase; `elapsed_seconds` is the active duration (delay excluded), and
+/// `pseudo_element` is empty for element transitions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingTransitionEnd {
+    /// Transitioned property name (canonical longhand name).
+    pub property: String,
+    /// Active-phase duration in seconds, excluding delay.
+    pub elapsed_seconds: f64,
+    /// Pseudo-element name, empty for element transitions.
+    pub pseudo_element: String,
 }
 
 /// One running `display` transition record.
@@ -408,6 +461,8 @@ impl Document {
             animated_list_images: std::collections::HashMap::new(),
             animated_displays: std::collections::HashMap::new(),
             transition_states: std::cell::RefCell::new(std::collections::HashMap::new()),
+            transition_clock_ms: std::cell::Cell::new(None),
+            transition_epoch: std::time::Instant::now(),
             canvas_bitmaps: std::collections::HashMap::new(),
             manual_slot_assignments: std::collections::HashMap::new(),
             hovered_element: None,
@@ -1778,6 +1833,62 @@ impl Document {
     #[must_use]
     pub fn transition_tracked_nodes(&self) -> Vec<NodeSlot> {
         self.transition_states.borrow().keys().copied().collect()
+    }
+
+    /// Sets the host-driven transition clock in milliseconds.
+    ///
+    /// Spec: CSS Transitions 2 §2.3 — transitions run on the document timeline,
+    /// which the host advances at each rendering opportunity. Non-finite values
+    /// are ignored; negative values clamp to the timeline origin. Hosts that
+    /// never set the clock get milliseconds since document creation.
+    pub fn set_transition_time_ms(&self, ms: f64) {
+        if ms.is_finite() {
+            self.transition_clock_ms.set(Some(ms.max(0.0)));
+        }
+    }
+
+    /// The current transition-clock time in milliseconds.
+    ///
+    /// Returns the host-set value when a host drives the clock, otherwise
+    /// milliseconds elapsed since document creation.
+    #[must_use]
+    pub fn transition_time_ms(&self) -> f64 {
+        match self.transition_clock_ms.get() {
+            Some(ms) => ms,
+            None => self.transition_epoch.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    /// Drains every queued `transitionend` completion, oldest slot first.
+    ///
+    /// Spec: CSS Transitions 2 §4. Completions are queued as tasks by the style
+    /// engine and dispatched by the host after style computation finishes, so
+    /// each completion is returned exactly once.
+    #[must_use]
+    pub fn drain_pending_transition_events(&self) -> Vec<(NodeSlot, PendingTransitionEnd)> {
+        let mut states = self.transition_states.borrow_mut();
+        let mut drained: Vec<(NodeSlot, PendingTransitionEnd)> = Vec::new();
+        for (node, state) in states.iter_mut() {
+            for event in state.pending_events.drain(..) {
+                drained.push((*node, event));
+            }
+        }
+        drained.sort_by_key(|(node, _)| (node.raw_index(), node.generation()));
+        drained
+    }
+
+    /// Whether any connected element has a running `opacity` transition.
+    ///
+    /// Hosts use this as a work signal so an idle event loop keeps advancing
+    /// the transition clock until running transitions complete. Detached
+    /// elements are ignored: their transitions are never restyled, so
+    /// counting them would spin an interactive host's pump forever.
+    #[must_use]
+    pub fn has_active_transitions(&self) -> bool {
+        let states = self.transition_states.borrow();
+        states.iter().any(|(slot, state)| {
+            state.active_opacity.is_some() && self.is_connected(*slot).unwrap_or(false)
+        })
     }
 
     /// CSSOM §6.2.1. Reads the style sheet's disabled flag.

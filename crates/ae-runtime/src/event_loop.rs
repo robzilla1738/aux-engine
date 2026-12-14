@@ -113,8 +113,11 @@ impl EventLoop {
         let mut report = PumpReport::default();
         let mut idle = false;
         for _ in 0..max_steps {
-            let (frames, fonts_ready) = self.window.update_rendering()?;
-            let mut worked = frames > 0 || fonts_ready;
+            // The second result is the host's more-work signal (settled fonts,
+            // running transitions, dispatched transitionend events): like a
+            // frame callback, it keeps an otherwise idle pump advancing.
+            let (frames, more_work) = self.window.update_rendering()?;
+            let mut worked = frames > 0 || more_work;
             if frames > 0 {
                 report.turns.push(PumpTurn::Frame(frames));
             }
@@ -403,6 +406,39 @@ mod tests {
              t3:second|second:blur:second|second:focusout:second|t4:body"
         );
         assert_eq!(event_loop.next_timer_deadline()?, None);
+        Ok(())
+    }
+
+    /// Spec: CSS Transitions 2 §§2.3–2.5 and §4 (update the rendering; transitionend
+    /// at the end of the active phase). A transition started inside the second
+    /// frame callback completes on the virtual frame clock — past the frames
+    /// that carry callbacks — and its `transitionend` fires exactly once with
+    /// the active duration as `elapsedTime`.
+    #[test]
+    fn opacity_transition_end_fires_when_frames_elapse() -> TestResult {
+        let mut event_loop = loop_with_dom()?;
+        event_loop.window().eval(
+            "var order = [];
+             var host = document.createElement('div');
+             host.setAttribute('style', 'transition: opacity 50ms step-start; opacity: 1');
+             document.body.appendChild(host);
+             host.addEventListener('transitionend', function (e) {
+               order.push('end:' + e.propertyName + ':' + e.elapsedTime + ':' + e.pseudoElement);
+             });
+             requestAnimationFrame(function () {
+               requestAnimationFrame(function () {
+                 host.setAttribute('style', 'transition: opacity 50ms step-start; opacity: 0.2');
+                 document.elementFromPoint(10, 10);
+                 order.push('started');
+               });
+             });",
+        )?;
+        let report = event_loop.pump(32)?;
+        assert_eq!(
+            event_loop.window().eval("order.join(',')")?.value,
+            "started,end:opacity:0.05:"
+        );
+        assert!(!report.exhausted, "{report:?}");
         Ok(())
     }
 

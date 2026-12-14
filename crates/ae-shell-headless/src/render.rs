@@ -2833,6 +2833,38 @@ document.getElementById('t').style.backgroundColor = 'green';
         Ok(())
     }
 
+    /// Spec: CSS Transitions Level 2 §§2.1, 2.3, 4 and CSS Color 3 §3.2. The
+    /// `transition` shorthand starts an opacity transition when the class
+    /// changes in the second frame; after the active phase elapses on the
+    /// virtual frame clock, `transitionend` fires and clears `reftest-wait`,
+    /// leaving the faded blue bar (opacity 0.2 over white).
+    #[test]
+    fn opacity_transition_end_clears_reftest_wait() -> TestResult {
+        let html = "<!doctype html><html class=\"reftest-wait\"><head><style>\
+                    html,body{margin:0;background:#fff}\
+                    #t{width:20px;height:20px;background:blue;transition:opacity 50ms step-start}\
+                    #t.fade{opacity:0.2}\
+                    </style></head><body><div id=\"t\"></div><script>\
+                    document.getElementById('t').addEventListener('transitionend', function () {\
+                      document.documentElement.classList.remove('reftest-wait');\
+                    });\
+                    requestAnimationFrame(function () {\
+                      document.elementFromPoint(10, 10);\
+                      requestAnimationFrame(function () {\
+                        document.getElementById('t').classList.add('fade');\
+                        document.elementFromPoint(10, 10);\
+                      });\
+                    });\
+                    </script></body></html>";
+        let page = render_html(html, &options(80.0))?;
+        assert_eq!(page.diagnostics.scripts_executed, 1);
+        assert_eq!(page.diagnostics.script_errors, 0);
+        assert!(!page.diagnostics.reftest_wait);
+        let image = decode(&page)?;
+        assert_eq!(image.pixel(4, 4), [204, 204, 255, 255]);
+        Ok(())
+    }
+
     #[test]
     fn local_classic_script_and_window_onload_paint_before_layout() -> TestResult {
         let dir = std::env::temp_dir().join(format!("ae-classic-{}", std::process::id()));

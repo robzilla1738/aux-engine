@@ -2,10 +2,10 @@ use ae_base::NodeSlot;
 use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};
 
 use crate::{
-    ClosedBy, CustomElementDefinition, CustomElementState, DialogPointer, Document, DomError,
-    EventInit, EventPhase, ListenerEffect, ListenerOptions, MutationKind, ObserveOptions,
-    PopoverKind, PopoverToggle, Reaction, ShadowOptions, StorageEvent, StorageEventInit,
-    dialog_command_valid,
+    ActiveOpacityTransition, ClosedBy, CustomElementDefinition, CustomElementState, DialogPointer,
+    Document, DomError, EventInit, EventPhase, ListenerEffect, ListenerOptions, MutationKind,
+    ObserveOptions, PopoverKind, PopoverToggle, Reaction, ShadowOptions, StorageEvent,
+    StorageEventInit, dialog_command_valid,
 };
 
 fn document() -> Result<Document, DomError> {
@@ -41,6 +41,31 @@ fn child_list() -> ObserveOptions {
         character_data: false,
         character_data_old_value: false,
     }
+}
+
+/// Spec: CSS Transitions 2 §2. A transition record stranded on a detached
+/// element must not count as active work: the element is never restyled, so
+/// counting it would spin a host event loop's pump forever.
+#[test]
+fn active_transition_counts_only_while_connected() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.root();
+    let host = doc.create_element("div")?;
+    doc.append_child(root, host)?;
+    doc.with_transitions_mut(host, |state| {
+        state.active_opacity = Some(ActiveOpacityTransition {
+            from: 1.0,
+            to: 0.0,
+            start_ms: 0.0,
+            duration_ms: 100.0,
+            delay_ms: 0.0,
+            easing: "linear".to_owned(),
+        });
+    })?;
+    assert!(doc.has_active_transitions());
+    doc.remove_child(root, host)?;
+    assert!(!doc.has_active_transitions());
+    Ok(())
 }
 
 #[test]

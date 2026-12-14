@@ -11223,6 +11223,74 @@ mod dom_tests {
     }
 
     #[test]
+    fn transition_events_construct_and_fire() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "function throwsType(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+             var ended = new TransitionEvent('transitionend', {
+               propertyName: 'opacity', elapsedTime: 0.05, pseudoElement: '',
+               bubbles: true, cancelable: true,
+             });",
+        )?;
+        for source in [
+            "typeof TransitionEvent === 'function'",
+            "ended instanceof TransitionEvent",
+            "ended instanceof UIEvent",
+            "ended instanceof Event",
+            "Object.getPrototypeOf(ended) === TransitionEvent.prototype",
+            "Object.getPrototypeOf(TransitionEvent.prototype) === UIEvent.prototype",
+            "Object.getPrototypeOf(TransitionEvent) === UIEvent",
+            "TransitionEvent.AT_TARGET === 2",
+            "ended.type === 'transitionend'",
+            "ended.propertyName === 'opacity'",
+            "ended.elapsedTime === 0.05",
+            "ended.pseudoElement === ''",
+            "ended.bubbles === true && ended.cancelable === true",
+            "ended.isTrusted === false",
+            "new TransitionEvent('x').propertyName === ''",
+            "new TransitionEvent('x').elapsedTime === 0",
+            "new TransitionEvent('x').pseudoElement === ''",
+            "new TransitionEvent('x').bubbles === false",
+            "new TransitionEvent('x', { view: null, detail: 7 }).view === null",
+            "new TransitionEvent('x', { view: null, detail: 7 }).detail === 7",
+            "new TransitionEvent('x').view === null && new TransitionEvent('x').detail === 0",
+            "throwsType(function () { TransitionEvent('x'); })",
+            "throwsType(function () { new TransitionEvent('x', { view: {} }); })",
+            "throwsType(function () { new TransitionEvent(); })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Host firing: trusted, bubbling, non-cancelable `transitionend` at
+        // the target; the property handler runs at the target, then capture/
+        // bubble listeners, then queued microtasks drain.
+        eval(
+            &mut realm,
+            "var seen = [];
+             document.body.ontransitionend = function (e) { seen.push('prop:' + e.propertyName); };
+             document.body.addEventListener('transitionend', function (e) {
+               seen.push('body:' + e.type + ':' + e.elapsedTime + ':' + e.pseudoElement
+                 + ':' + e.bubbles + ':' + e.cancelable + ':' + e.isTrusted
+                 + ':' + (e.target === document.body) + ':' + (e instanceof TransitionEvent)
+                 + ':' + (e instanceof UIEvent) + ':' + (e.view === null) + ':' + e.detail);
+               Promise.resolve().then(function () { seen.push('micro'); });
+             });
+             document.addEventListener('transitionend', function () { seen.push('doc'); });",
+        )?;
+        realm.fire_transition_end(body, "opacity", 0.05, "")?;
+        assert_eval(
+            &mut realm,
+            "seen.join(',')",
+            "prop:opacity,body:transitionend:0.05::true:false:true:true:true:true:true:0,doc,micro",
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn dom_events_dispatch_order_and_phases() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();

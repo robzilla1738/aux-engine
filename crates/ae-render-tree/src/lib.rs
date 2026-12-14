@@ -394,6 +394,7 @@ impl StyleBuilder {
         // diffing and patching here keeps transitions out of the cascade inputs,
         // so detection never feeds back into itself.
         transitions::apply_display_transitions(document, &mut self.map);
+        transitions::apply_opacity_transitions(document, &mut self.map);
         // Inject layout-only hints after inheritance. A nested cell must not
         // inherit the enclosing cell's synthetic row or column span.
         for &node in &self.cells {

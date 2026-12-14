@@ -334,7 +334,9 @@ fn region_stack_maps_follow_the_guard_plan() -> Test {
         .ok_or("program has no entry function")?;
     let layout = FrameLayout::for_function(entry)?;
     let safepoints = SafepointTable::from_region(layout, &region)?;
-    assert_eq!(safepoints.covered(), 2);
+    // The single binding guard sits at the region start, so start and guard
+    // share one safepoint entry.
+    assert_eq!(safepoints.covered(), 1);
     assert!(safepoints.lookup(region.start_pc).is_some());
     for site in &region.guards {
         assert!(safepoints.lookup(site.pc).is_some());

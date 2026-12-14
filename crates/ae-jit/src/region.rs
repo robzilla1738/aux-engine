@@ -516,7 +516,28 @@ pub(crate) fn plan_for(
                 }
                 UnsupportedReason::NoRegion
             }
-            Ok(plan) => return Ok(plan),
+            Ok(plan) => {
+                // A plan whose binding guard the leaf cannot publish (for
+                // example a remainder against a wide constant, which
+                // codegen refuses) must not shadow a shorter suffix that
+                // publishes: record the typed compile refusal and keep
+                // searching. Plans without a name guard keep the existing
+                // publish-or-refuse behaviour at the caller.
+                let has_name_guard = plan.region.guards.iter().any(|site| {
+                    matches!(
+                        site.guard,
+                        Guard::Int32 {
+                            source: ValueSource::Name(_),
+                            ..
+                        }
+                    )
+                });
+                if has_name_guard && let Err(reason) = compile(&plan) {
+                    reason
+                } else {
+                    return Ok(plan);
+                }
+            }
             Err(reason) => reason,
         };
         // Prefixes resume before a binding write or argument construction.
@@ -666,6 +687,16 @@ fn effect(op: &Op, pc: usize) -> Result<Effect, UnsupportedReason> {
         Op::Move { dst, src } | Op::Un { dst, src, .. } => {
             effect.value.push(src);
             effect.write = Some(dst);
+        }
+        // Spec: ECMA-262 §9.1.2.1 (`GetIdentifierReference`) completing to
+        // §6.2.5.5 (`GetValue`). A name read may throw (TDZ, unresolvable)
+        // or run a global getter, so it is effectful: never eliminated even
+        // when its destination is dead. The planner's binding guard bails
+        // out before any observable lookup, and Tier 0 then performs the
+        // real read exactly once at the resume `pc`.
+        Op::GetName { dst, .. } => {
+            effect.write = Some(dst);
+            effect.effectful = true;
         }
         Op::Bin {
             dst, left, right, ..
@@ -918,7 +949,11 @@ fn suffix(
     // A longer suffix containing only operand loads would guard every
     // live-in as int32. For e.g. `call() === false` that guard misses the
     // very type being tested. Let Tier 0 finish the loads and compare the
-    // actual tagged operands at the operator. Keep arithmetic regions intact.
+    // actual tagged operands at the operator. Keep arithmetic regions
+    // intact. A guarded property read is an operand load for this rule:
+    // an int32-equality leaf over a `GetName`/`GetProp` comparison would
+    // shadow the typed strict-equality template at the operator, which
+    // completes for operands of any type.
     let is_load_only = |ops: &[Op]| {
         ops.iter().all(|op| {
             matches!(
@@ -926,6 +961,7 @@ fn suffix(
                 Op::Move { .. }
                     | Op::LoadArg { .. }
                     | Op::GetName { .. }
+                    | Op::GetProp { .. }
                     | Op::LoadConst { .. }
                     | Op::LoadBool { .. }
                     | Op::LoadNull { .. }
@@ -991,8 +1027,53 @@ fn suffix_linear(
     let ops = tail
         .get(..=return_offset)
         .ok_or(UnsupportedReason::NoRegion)?;
-    let kept = keep(ops, start, func.ops.len())?;
     let bound = func.ops.len();
+    // Spec: ECMA-262 §9.1.2.1 (`GetIdentifierReference`), §9.1.1.1
+    // (declarative environment records, `GetBindingValue` §9.1.1.1.6),
+    // §6.2.5.5 (`GetValue`). A `GetName` guard proves the binding's current
+    // int32 once, at its own `pc`; that proof is sound only while no op in
+    // the region can write a binding, so the whole straight-line slice is
+    // scanned before liveness or guard placement. The scan also validates
+    // every `GetName` destination and name index up front: untrusted
+    // bytecode must meet typed refusals here, never a bounds panic in
+    // `keep` or the guard loop below.
+    for (offset, op) in ops.iter().enumerate() {
+        let pc = pc_of(start + offset);
+        match op {
+            Op::InitName { .. }
+            | Op::SetName { .. }
+            | Op::SetNameRef { .. }
+            | Op::SetVarName { .. }
+            | Op::Declare { .. } => {
+                return Err(UnsupportedReason::Opcode {
+                    pc,
+                    op: format!("{op:?}")
+                        .chars()
+                        .take_while(|ch| *ch != ' ')
+                        .collect(),
+                });
+            }
+            Op::GetName { dst, name } => {
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                if !matches!(
+                    constants.get(usize::try_from(*name).unwrap_or(usize::MAX)),
+                    Some(Constant::String(_))
+                ) {
+                    return Err(UnsupportedReason::Opcode {
+                        pc,
+                        op: format!("{op:?}")
+                            .chars()
+                            .take_while(|ch| *ch != ' ')
+                            .collect(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let kept = keep(ops, start, func.ops.len())?;
     let mut defined = vec![false; bound];
     let mut strings: Vec<Option<String>> = vec![None; bound];
     let mut string_pc: Vec<Option<usize>> = vec![None; bound];
@@ -1000,6 +1081,7 @@ fn suffix_linear(
     let mut provenance: Vec<Option<SnapshotValue>> = vec![None; bound];
     let mut property_reads: Vec<(usize, u32)> = Vec::new();
     let mut argument_reads: Vec<(usize, u32)> = Vec::new();
+    let mut name_reads: Vec<(usize, u32, u32)> = Vec::new();
     let mut guards: Vec<GuardSite> = Vec::new();
     let mut used_key_load: Vec<usize> = Vec::new();
     let mut next_arg = 0_u32;
@@ -1202,6 +1284,45 @@ fn suffix_linear(
                 provenance[slot] = Some(SnapshotValue::Guard(arg));
                 mark_defined(&mut defined, *dst);
             }
+            // Spec: ECMA-262 §9.1.2.1 (`GetIdentifierReference`): resolve
+            // the name, then §9.1.1.1.6 (`GetBindingValue`) for a
+            // declarative binding or the global-object fallback, read
+            // through §6.2.5.5 (`GetValue`). The shape mirrors `LoadArg`:
+            // an `Int32` guard on the binding at this `pc`, safepoint slots
+            // from the provenance written so far, and the destination
+            // provenanced to the guard result. The runtime guard proves
+            // only a plain initialized int32 binding without running
+            // script (object environments, TDZ, import bindings, and
+            // accessor globals are typed bailouts), so Tier 0 performs the
+            // real lookup once on bailout. Admitted only before any
+            // computed op: after one, a live register's provenance is
+            // `None` and the safepoint could not rebuild it.
+            Op::GetName { dst, name } => {
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                if computed {
+                    return Err(UnsupportedReason::GuardAfterComputation { pc });
+                }
+                let arg = next_arg;
+                next_arg = next_arg
+                    .checked_add(1)
+                    .ok_or(UnsupportedReason::TooManyArguments)?;
+                guards.push(GuardSite {
+                    pc,
+                    guard: Guard::Int32 {
+                        source: ValueSource::Name(*name),
+                        arg,
+                    },
+                    slots: snapshot_of(&provenance),
+                });
+                name_reads.push((index, *dst, arg));
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                provenance[slot] = Some(SnapshotValue::Guard(arg));
+                mark_defined(&mut defined, *dst);
+            }
             Op::Move { dst, src } => {
                 let slot = usize::try_from(*src).unwrap_or(usize::MAX);
                 let dst_slot = usize::try_from(*dst).unwrap_or(usize::MAX);
@@ -1324,6 +1445,19 @@ fn suffix_linear(
             // The runtime commits the store from the leaf's result; the leaf
             // itself computes only the value, exactly like the `Return` that
             // follows it.
+            continue;
+        }
+        // `GetName` is written directly from its guard argument, exactly as
+        // `lower_value_region` does: the shared lowering does not model
+        // name reads, and `Shape` needs no name-read signature to carry a
+        // proven int32 into the same cell a `LoadArg` would.
+        if let Some((_, dst, arg)) = name_reads.iter().find(|(read, _, _)| *read == index) {
+            let Ok(arg) = u8::try_from(*arg) else {
+                return Err(UnsupportedReason::TooManyArguments);
+            };
+            if !shape.write(*dst, Sym::Arg(arg)) {
+                return Err(UnsupportedReason::Lowering { pc });
+            }
             continue;
         }
         if !shape.record_region(index, op, constants) {
@@ -4065,6 +4199,249 @@ mod tests {
                 reason,
                 Err(UnsupportedReason::RegisterOutOfRange { register: 99, .. })
             ),
+            "{reason:?}"
+        );
+    }
+
+    // Spec: ECMA-262 §9.1.2.1 (`GetIdentifierReference`), §9.1.1.1.6
+    // (`GetBindingValue`), §6.2.5.5 (`GetValue`). A `GetName` in the linear
+    // planner mirrors `LoadArg`: an `Int32` guard on the binding at the
+    // read's own `pc`, safepoint slots from provenance so far, and the
+    // destination provenanced to the guard result.
+    #[test]
+    fn get_name_guards_a_binding_argument() -> Result<(), Box<dyn std::error::Error>> {
+        let func = make_func(
+            vec![
+                Op::GetName { dst: 0, name: 0 },
+                Op::LoadConst { dst: 1, idx: 1 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_ADD,
+                    left: 0,
+                    right: 1,
+                },
+                Op::Return { src: 2 },
+            ],
+            3,
+            0,
+        );
+        let planned = suffix_linear(
+            0,
+            &func,
+            &[Constant::String("x".to_owned()), Constant::Number(1.0)],
+            0,
+        )?;
+        assert_eq!(planned.region.start_pc, 0);
+        assert_eq!(planned.region.return_pc, 3);
+        assert_eq!(
+            planned.region.guards,
+            vec![ae_js_vm::jit::GuardSite {
+                pc: 0,
+                guard: Guard::Int32 {
+                    source: ValueSource::Name(0),
+                    arg: 0,
+                },
+                slots: Vec::new(),
+            }]
+        );
+        assert_eq!(run(&planned, &[41])?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn get_name_guard_snapshots_prior_provenance() -> Result<(), Box<dyn std::error::Error>> {
+        // The safepoint under the binding guard must carry register 0 as
+        // `SnapshotValue::Boolean(true)`, so a bailout there rebuilds it
+        // exactly instead of a stale frame slot.
+        let func = make_func(
+            vec![
+                Op::LoadBool {
+                    dst: 0,
+                    value: true,
+                },
+                Op::GetName { dst: 1, name: 0 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_SEQ,
+                    left: 1,
+                    right: 0,
+                },
+                Op::Bin {
+                    dst: 3,
+                    op: BIN_ADD,
+                    left: 2,
+                    right: 1,
+                },
+                Op::Return { src: 3 },
+            ],
+            4,
+            0,
+        );
+        let planned = plan(0, &func, &[Constant::String("x".to_owned())])?;
+        assert_eq!(
+            planned.region.guards.len(),
+            1,
+            "{:?}",
+            planned.region.guards
+        );
+        assert_eq!(
+            planned.region.guards[0].slots,
+            vec![ae_js_vm::jit::SnapshotSlot {
+                register: 0,
+                value: ae_js_vm::jit::SnapshotValue::Boolean(true),
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn get_name_after_computation_is_a_typed_refusal() {
+        // A computed register's provenance is `None`, so no safepoint under
+        // a later binding guard could rebuild it: typed refusal.
+        let func = make_func(
+            vec![
+                Op::LoadArg { dst: 0, index: 0 },
+                Op::LoadConst { dst: 1, idx: 1 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_ADD,
+                    left: 0,
+                    right: 1,
+                },
+                Op::GetName { dst: 3, name: 0 },
+                Op::Bin {
+                    dst: 4,
+                    op: BIN_ADD,
+                    left: 2,
+                    right: 3,
+                },
+                Op::Return { src: 4 },
+            ],
+            5,
+            1,
+        );
+        let reason = suffix_linear(
+            0,
+            &func,
+            &[Constant::String("x".to_owned()), Constant::Number(1.0)],
+            0,
+        );
+        assert!(
+            matches!(
+                reason,
+                Err(UnsupportedReason::GuardAfterComputation { pc: 3 })
+            ),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn get_name_with_a_binding_write_is_a_typed_refusal() {
+        // Any binding write anywhere in the slice invalidates the guard's
+        // proof that the binding still holds the guarded value.
+        for write in [
+            Op::InitName { name: 0, src: 1 },
+            Op::SetName { name: 0, src: 1 },
+            Op::SetNameRef {
+                name: 0,
+                ref_obj: 1,
+                src: 1,
+            },
+            Op::SetVarName { name: 0, src: 1 },
+            Op::Declare { name: 0, kind: 1 },
+        ] {
+            let func = make_func(
+                vec![
+                    Op::GetName { dst: 0, name: 0 },
+                    Op::LoadConst { dst: 1, idx: 1 },
+                    write,
+                    Op::Bin {
+                        dst: 2,
+                        op: BIN_ADD,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Return { src: 2 },
+                ],
+                3,
+                0,
+            );
+            let reason = suffix_linear(
+                0,
+                &func,
+                &[Constant::String("x".to_owned()), Constant::Number(1.0)],
+                0,
+            );
+            assert!(
+                matches!(reason, Err(UnsupportedReason::Opcode { pc: 2, .. })),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_name_with_an_unresolvable_name_index_is_typed() {
+        // The name must resolve to a constant string; an out-of-pool index
+        // or a non-string constant is a typed refusal, never a panic on
+        // untrusted bytecode.
+        for name in [9_u32, 1] {
+            let func = make_func(
+                vec![
+                    Op::GetName { dst: 0, name },
+                    Op::LoadConst { dst: 1, idx: 1 },
+                    Op::Bin {
+                        dst: 2,
+                        op: BIN_ADD,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Return { src: 2 },
+                ],
+                3,
+                0,
+            );
+            let reason = suffix_linear(
+                0,
+                &func,
+                &[Constant::String("x".to_owned()), Constant::Number(1.0)],
+                0,
+            );
+            assert!(
+                matches!(reason, Err(UnsupportedReason::Opcode { pc: 0, .. })),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_name_destination_out_of_range_is_typed() {
+        let func = make_func(
+            vec![Op::GetName { dst: 99, name: 0 }, Op::Return { src: 99 }],
+            2,
+            0,
+        );
+        let reason = suffix_linear(0, &func, &[Constant::String("x".to_owned())], 0);
+        assert!(
+            matches!(
+                reason,
+                Err(UnsupportedReason::RegisterOutOfRange { register: 99, .. })
+            ),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn pure_get_name_return_is_not_a_region() {
+        // A bare load returning its own value must not fake native credit:
+        // `computed_output` is false for a `GetName` result.
+        let func = make_func(
+            vec![Op::GetName { dst: 0, name: 0 }, Op::Return { src: 0 }],
+            1,
+            0,
+        );
+        let reason = suffix_linear(0, &func, &[Constant::String("x".to_owned())], 0);
+        assert!(
+            matches!(reason, Err(UnsupportedReason::NoRegion)),
             "{reason:?}"
         );
     }

@@ -403,12 +403,16 @@ fn remainder_guards_replay_wide_operands_bit_exactly() -> Test {
             assert_eq!(run.completed, 0, "{arguments}");
             assert_eq!(run.unsupported, None, "{arguments}");
             assert_eq!(run.bailouts.len(), 1, "{arguments}");
+            // Params are environment bindings, so the wide operand is now
+            // rejected by the `GetName` binding guard rather than a
+            // register guard at the operator.
             assert!(
                 matches!(
                     run.bailouts[0].reason,
-                    ae_js_vm::jit::BailoutReason::RegisterNotInt32 { .. }
+                    ae_js_vm::jit::BailoutReason::NameNotInt32 { .. }
                 ),
-                "{arguments}"
+                "{arguments}: {:?}",
+                run.bailouts[0].reason
             );
             assert_eq!(run.outcome.value, tier0(&source)?, "{arguments}");
         }

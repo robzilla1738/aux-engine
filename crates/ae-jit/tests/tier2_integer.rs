@@ -634,22 +634,34 @@ fn predicate_live_out_reaches_a_method_argument() -> Test {
 
 #[test]
 fn boolean_snapshot_survives_guard_replay() -> Test {
+    // `a` is read through a `GetName`, so the region starts at the binding
+    // read itself: its guard rejects the boolean binding before the leaf,
+    // and Tier 0 resumes at that `pc` performing the real lookup once.
+    // (Boolean provenance inside a later guard's safepoint slots is
+    // covered at the planner level in `region::tests`.)
     let source = "var a = true; a === true";
     let program = ae_jit::tier1(source)?.map_err(|reason| reason.to_string())?;
     let plan = program.plan();
     let guard = plan.guards.first().ok_or("missing guarded input")?;
-    assert!(
-        guard
-            .slots
-            .iter()
-            .any(|slot| matches!(slot.value, ae_js_vm::jit::SnapshotValue::Boolean(true))),
-        "{plan:?}"
+    assert_eq!(
+        guard.guard,
+        ae_js_vm::jit::Guard::Int32 {
+            source: ae_js_vm::jit::ValueSource::Name(0),
+            arg: 0,
+        }
     );
+    assert_eq!(guard.pc, plan.start_pc);
     let pc = guard.pc;
     let run = program.eval_in(&mut Realm::new()?, source, Tier1Options::default())?;
     assert_eq!(run.completed, 0, "{run:?}");
     assert_eq!(run.bailouts.len(), 1, "{run:?}");
     assert_eq!(run.bailouts[0].pc, pc);
+    assert_eq!(
+        run.bailouts[0].reason,
+        BailoutReason::NameNotInt32 {
+            name: "a".to_owned()
+        }
+    );
     assert_eq!(run.outcome.value, "true");
     assert_eq!(run.outcome, tier0(source)?);
     Ok(())
@@ -754,11 +766,10 @@ fn remainder_replays_non_int32_operands_and_refuses_inexact_expansions() -> Test
             assert_eq!(run.path, Tier1Path::Interpreted, "{source}: {run:?}");
             assert_eq!(run.unsupported, None, "{source}");
             assert_eq!(run.bailouts.len(), 1, "{source}");
+            // Params are environment bindings: the non-int32 operand is
+            // rejected by its `GetName` guard, replayed by Tier 0.
             assert!(
-                matches!(
-                    run.bailouts[0].reason,
-                    BailoutReason::RegisterNotInt32 { .. }
-                ),
+                matches!(run.bailouts[0].reason, BailoutReason::NameNotInt32 { .. }),
                 "{source}: {run:?}"
             );
             assert_eq!(run.outcome, tier0(&source)?, "{source}");
@@ -785,14 +796,20 @@ fn remainder_replays_non_int32_operands_and_refuses_inexact_expansions() -> Test
 
 #[test]
 fn negative_zero_argument_replays_the_region_start() -> Test {
-    // `-0` is not an `int32`. `a / -1` reads `a` after the `-1` constant, so
-    // the guard is anchored at the region start; resuming beside the read
-    // would lose `-1` and produce NaN.
+    // `-0` is not an `int32`. The binding guard on `a` fails at the read;
+    // resuming there lets Tier 0 recompute `a / -1` exactly instead of
+    // producing NaN from a lost constant.
     let source = "function f(a, b) { return a / -1 } f(-0, 0)";
     let run = run_function(source, 1)?;
     assert_eq!(run.path, Tier1Path::Interpreted, "{run:?}");
     assert_eq!(run.bailouts.len(), 1, "{run:?}");
-    assert_eq!(run.bailouts[0].pc, 11, "{run:?}");
+    assert_eq!(run.bailouts[0].pc, 10, "{run:?}");
+    assert_eq!(
+        run.bailouts[0].reason,
+        BailoutReason::NameNotInt32 {
+            name: "a".to_owned()
+        }
+    );
     assert_eq!(run.outcome.value, "0");
     assert_eq!(run.outcome, tier0(source)?);
 

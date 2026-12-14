@@ -43,22 +43,24 @@ fn entry_leaf_completes_and_matches_tier0() -> Test {
 
 #[test]
 fn guarded_integer_completes() -> Test {
-    // `a` is a live-in register: the region starts at the trailing constant
-    // load, and the guard proves the value is the integer the leaf ABI needs.
+    // `a` is read through a `GetName`: the region starts at the binding
+    // read and its guard proves the binding is the integer the leaf ABI
+    // needs, with no register safepoint slots before it.
     let source = "var a = 20; a + 22";
     let program = ae_jit::tier1(source)?.map_err(|reason| reason.to_string())?;
     let plan = program.plan();
-    assert_eq!(plan.start_pc, 6);
+    assert_eq!(plan.start_pc, 5);
     assert_eq!(plan.return_pc, 10);
     assert_eq!(plan.args, 1);
     assert_eq!(plan.guards.len(), 1);
-    assert_eq!(plan.guards[0].pc, 7);
+    assert_eq!(plan.guards[0].pc, 5);
+    assert_eq!(plan.guards[0].slots, Vec::<SnapshotSlot>::new());
     assert_eq!(
-        plan.guards[0].slots,
-        vec![SnapshotSlot {
-            register: 3,
-            value: SnapshotValue::Number(22.0),
-        }]
+        plan.guards[0].guard,
+        Guard::Int32 {
+            source: ValueSource::Name(0),
+            arg: 0,
+        }
     );
     let run = with(Tier1Options::default(), source)?;
     assert_eq!(run.path, Tier1Path::Compiled);
@@ -95,8 +97,9 @@ fn guarded_property_completes() -> Test {
 
 #[test]
 fn guard_failure_resumes_mid_expression() -> Test {
-    // The live-in is `a = 1.5`, not an integer. The region cannot run, so the
-    // frame is rebuilt from the `pc 7` safepoint and Tier 0 evaluates `1.5+22`.
+    // The binding `a = 1.5`, not an integer. The region cannot run, so the
+    // frame is rebuilt from the `pc 5` safepoint (the binding read itself)
+    // and Tier 0 evaluates `1.5+22` with the real lookup performed once.
     let source = "var a = 1.5; a + 22";
     let run = with(Tier1Options::default(), source)?;
     assert_eq!(run.path, Tier1Path::Interpreted);
@@ -104,8 +107,10 @@ fn guard_failure_resumes_mid_expression() -> Test {
         run.bailouts,
         vec![Bailout {
             function: 0,
-            pc: 7,
-            reason: BailoutReason::RegisterNotInt32 { register: 2 },
+            pc: 5,
+            reason: BailoutReason::NameNotInt32 {
+                name: "a".to_owned()
+            },
         }]
     );
     assert_eq!(run.outcome.value, "23.5");
@@ -161,15 +166,15 @@ fn callee_region_completes() -> Test {
     let program = ae_jit::tier1_function(source, 1)?.map_err(|reason| reason.to_string())?;
     let plan = program.plan();
     assert_eq!(plan.function, 1);
-    assert_eq!(plan.start_pc, 8);
+    assert_eq!(plan.start_pc, 7);
     assert_eq!(plan.return_pc, 10);
     assert_eq!(plan.args, 1);
     assert_eq!(plan.guards.len(), 1);
-    assert_eq!(plan.guards[0].pc, 9);
+    assert_eq!(plan.guards[0].pc, 7);
     assert_eq!(
         plan.guards[0].guard,
         Guard::Int32 {
-            source: ValueSource::Register(2),
+            source: ValueSource::Name(2),
             arg: 0,
         }
     );
@@ -196,8 +201,8 @@ fn callee_region_is_entered_on_every_call() -> Test {
 
 #[test]
 fn natural_deopt_on_a_callee_frame() -> Test {
-    // `f(1.5)`: the live-in `x` is not an integer, so the callee's region
-    // bails and Tier 0 finishes that frame with 2.5.
+    // `f(1.5)`: the binding `x` is not an integer, so the callee's region
+    // bails at its `GetName` guard and Tier 0 finishes that frame with 2.5.
     let source = "function f(x) { return x + 1 } f(1.5)";
     let run = ae_jit::run_function(source, 1, Tier1Options::default())?;
     assert_eq!(run.path, Tier1Path::Interpreted);
@@ -205,8 +210,10 @@ fn natural_deopt_on_a_callee_frame() -> Test {
         run.bailouts,
         vec![Bailout {
             function: 1,
-            pc: 9,
-            reason: BailoutReason::RegisterNotInt32 { register: 2 },
+            pc: 7,
+            reason: BailoutReason::NameNotInt32 {
+                name: "x".to_owned()
+            },
         }]
     );
     assert_eq!(run.outcome.value, "2.5");
@@ -234,17 +241,17 @@ fn forced_deopt_at_entry_rebuilds_the_frame() -> Test {
 
 #[test]
 fn forced_mid_expression_deopt_restores_the_safepoint() -> Test {
-    // Force the guard site itself. Tier 0 resumes at pc 7 with register 3
-    // restored from the snapshot's `Number(22.0)` and register 2 still holding
-    // the global read.
+    // Force the guard site itself: the binding read at pc 5. Tier 0 resumes
+    // there and performs the real `a` lookup exactly once, then evaluates
+    // `a + 22` in the interpreter.
     let source = "var a = 20; a + 22";
-    let run = with(forced(7), source)?;
+    let run = with(forced(5), source)?;
     assert_eq!(run.path, Tier1Path::Interpreted);
     assert_eq!(
         run.bailouts,
         vec![Bailout {
             function: 0,
-            pc: 7,
+            pc: 5,
             reason: BailoutReason::Forced,
         }]
     );
@@ -322,7 +329,7 @@ fn deopt_loop_terminates() -> Test {
 
 #[test]
 fn wide_live_ins_bail_out_to_tier0() -> Test {
-    // 2147483648 is an exact integer but not an int32, so the type guard
+    // 2147483648 is an exact integer but not an int32, so the binding guard
     // fails and Tier 0 computes the wide result.
     let source = "var a = 2147483648; a + 22";
     let run = with(Tier1Options::default(), source)?;
@@ -331,8 +338,10 @@ fn wide_live_ins_bail_out_to_tier0() -> Test {
         run.bailouts,
         vec![Bailout {
             function: 0,
-            pc: 7,
-            reason: BailoutReason::RegisterNotInt32 { register: 2 },
+            pc: 5,
+            reason: BailoutReason::NameNotInt32 {
+                name: "a".to_owned()
+            },
         }]
     );
     assert_eq!(run.outcome.value, "2147483670");
@@ -719,5 +728,196 @@ fn tier2_bailout_after_load_undef_rebuilds_the_register() -> Test {
         "{forced_run:?}"
     );
     assert_eq!(forced_run.outcome?, tier0(source)?);
+    Ok(())
+}
+
+#[test]
+fn tier2_get_name_binding_reads_complete_natively() -> Test {
+    // Spec: ECMA-262 §9.1.2.1 (`GetIdentifierReference`), §9.1.1.1.6
+    // (`GetBindingValue`), §6.2.5.5 (`GetValue`). Declarative `let`/`var`/
+    // `const` bindings and captured parameters are read through a binding
+    // guard; in both strictness modes the region completes natively with
+    // no bailouts and Tier 0 parity. (Planner-level guard shape:
+    // `region::tests::get_name_guards_a_binding_argument`.)
+    for (kind, directive) in [
+        ("let", ""),
+        ("let", "'use strict';"),
+        ("var", ""),
+        ("var", "'use strict';"),
+        ("const", ""),
+        ("const", "'use strict';"),
+    ] {
+        let source = format!("{directive} function f() {{ {kind} x = 20; return x + 1; }} f()");
+        let run = tier2_run(&source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        assert!(run.bailouts.is_empty(), "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(&source)?, "{source}");
+        assert_eq!(outcome.value, "21", "{source}");
+    }
+    // A captured parameter is an environment binding read by name.
+    for directive in ["", "'use strict';"] {
+        let source = format!("{directive} function f(x) {{ return x + 1; }} f(20)");
+        let run = tier2_run(&source, Tier1Options::default())?;
+        assert!(run.completed >= 1, "{source}: {run:?}");
+        assert!(run.bailouts.is_empty(), "{source}: {run:?}");
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(&source)?, "{source}");
+        assert_eq!(outcome.value, "21", "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_get_name_tdz_and_unresolved_replay_in_tier0() -> Test {
+    // A TDZ read: the binding guard refuses the uninitialized binding
+    // (typed `BindingUnavailable`, the same capsule refusal an import
+    // binding takes), Tier 0 resumes at the read and throws the real
+    // `ReferenceError` exactly once.
+    let source = "function f() { return x + 1; let x = 20; } f()";
+    let expected = Realm::new()?.eval(source);
+    assert!(
+        matches!(expected, Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "ReferenceError"),
+        "{expected:?}"
+    );
+    // The planner must still emit the region (the strict-form proof that
+    // the refusal above is a runtime binding refusal, not a planner miss):
+    // the same read with an initialized binding completes natively.
+    let (programs, _) = tier2_regions(source)?;
+    assert!(
+        programs.iter().any(|program| program.plan().function == 1
+            && program.plan().guards.iter().any(|site| matches!(
+                site.guard,
+                Guard::Int32 {
+                    source: ValueSource::Name(_),
+                    ..
+                }
+            ))),
+        "missing GetName region for f: {programs:?}"
+    );
+    let run = tier2_run(source, Tier1Options::default())?;
+    assert_eq!(run.completed, 0, "{run:?}");
+    assert_eq!(run.bailouts.len(), 1, "{run:?}");
+    assert_eq!(run.bailouts[0].function, 1, "{run:?}");
+    assert!(
+        matches!(
+            run.bailouts[0].reason,
+            BailoutReason::BindingUnavailable { .. }
+        ),
+        "{run:?}"
+    );
+    assert_eq!(run.outcome, expected);
+
+    // An unresolvable name: typed `UnresolvedName` bailout, Tier 0 throws.
+    let source = "function f() { return missing + 1; } f()";
+    let expected = Realm::new()?.eval(source);
+    assert!(
+        matches!(expected, Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "ReferenceError"),
+        "{expected:?}"
+    );
+    let run = tier2_run(source, Tier1Options::default())?;
+    assert_eq!(run.completed, 0, "{run:?}");
+    assert_eq!(run.bailouts.len(), 1, "{run:?}");
+    assert!(
+        matches!(run.bailouts[0].reason, BailoutReason::UnresolvedName { .. }),
+        "{run:?}"
+    );
+    assert_eq!(run.outcome, expected);
+    Ok(())
+}
+
+#[test]
+fn tier2_get_name_with_object_getter_runs_exactly_once() -> Test {
+    // The binding lives on a `with` object behind a proxy. The guard stops
+    // before any observable lookup (typed `ObjectEnvironment` bailout);
+    // Tier 0 then performs the read once: the getter counter is exactly 1.
+    // The reader is defined inside the `with` block so its environment
+    // chain captures the object environment. The binding is an accessor on
+    // a plain object, so Tier 0's own read invokes the getter exactly
+    // once; any count above 1 under Tier 2 would mean the guard probed it.
+    let source = "
+        var reads = 0;
+        var probe;
+        with ({get key() { reads++; return 20; }}) { probe = (function () { return key + 1; })(); }
+        probe + ':' + reads;
+    ";
+    let run = tier2_run(source, Tier1Options::default())?;
+    assert_eq!(
+        run.bailouts
+            .iter()
+            .filter(|bailout| matches!(bailout.reason, BailoutReason::ObjectEnvironment { .. }))
+            .count(),
+        1,
+        "{run:?}"
+    );
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "21:1");
+    Ok(())
+}
+
+#[test]
+fn tier2_get_name_bailout_after_a_successful_read_resumes_the_destination() -> Test {
+    // `x` passes its binding guard; `y` (1.5) fails its own. The bailout
+    // safepoint must rebuild `x`'s register from the first guard result so
+    // Tier 0 computes `20 + 1.5` exactly once. Evaluated under `f`'s single
+    // program so the bailout is attributable to this region alone.
+    let source = "function f() { var x = 20; var y = 1.5; return x + y; } f()";
+    let program = ae_jit::tier1_function(source, 1)?.map_err(|reason| reason.to_string())?;
+    let plan = program.plan().clone();
+    assert_eq!(plan.guards.len(), 2, "{plan:?}");
+    assert!(matches!(
+        plan.guards[0].guard,
+        Guard::Int32 {
+            source: ValueSource::Name(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        plan.guards[1].guard,
+        Guard::Int32 {
+            source: ValueSource::Name(_),
+            ..
+        }
+    ));
+    let site = plan.guards[1].pc;
+    let run = program.eval_in(&mut Realm::new()?, source, Tier1Options::default())?;
+    assert_eq!(run.completed, 0, "{run:?}");
+    assert_eq!(run.bailouts.len(), 1, "{run:?}");
+    assert_eq!(run.bailouts[0].pc, site);
+    assert_eq!(
+        run.bailouts[0].reason,
+        BailoutReason::NameNotInt32 {
+            name: "y".to_owned()
+        }
+    );
+    let outcome = run.outcome;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "21.5");
+    // Strict-form proof the emitted region is the binding-read region: the
+    // same shape with an integer `y` completes natively, no bailouts.
+    let source = "function f() { var x = 20; var y = 1; return x + y; } f()";
+    let run = tier2_run(source, Tier1Options::default())?;
+    assert!(run.completed >= 1, "{run:?}");
+    assert!(run.bailouts.is_empty(), "{run:?}");
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "21");
+    Ok(())
+}
+
+#[test]
+fn tier2_get_name_global_binding_matches_tier0() -> Test {
+    // A global own-data binding: the guard may prove it natively or bail
+    // out typed; either way Tier 0 parity must hold in both modes. The
+    // declarative strict-form completions are asserted in
+    // `tier2_get_name_binding_reads_complete_natively`.
+    for directive in ["", "'use strict';"] {
+        let source = format!("{directive} var gx = 20; function f() {{ return gx + 1; }} f()");
+        let run = tier2_run(&source, Tier1Options::default())?;
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(&source)?, "{source}");
+        assert_eq!(outcome.value, "21", "{source}");
+    }
     Ok(())
 }

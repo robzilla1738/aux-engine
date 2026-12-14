@@ -74,9 +74,11 @@ fn failed_return_guard_does_not_repeat_a_prefix_write() -> Result<(), Error> {
     assert_eq!(run.completed, 1);
     assert_eq!(run.bailouts.len(), 1);
     assert_eq!(run.bailouts[0].pc, site);
+    // The param is an environment binding, so the fractional element is
+    // rejected by the `GetName` binding guard, not a register guard.
     assert!(matches!(
         run.bailouts[0].reason,
-        BailoutReason::RegisterNotInt32 { .. }
+        BailoutReason::NameNotInt32 { .. }
     ));
     Ok(())
 }

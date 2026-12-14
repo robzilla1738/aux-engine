@@ -20,6 +20,12 @@
 //!   target must be an own writable data property of a plain object
 //!   (`Guard::WritableOwnProperty`); every other store target bails out and
 //!   Tier 0 performs the real write, including its strict-mode `TypeError`.
+//! * a `let`/`const` pair (`Declare` + `InitName`) whose initialized value
+//!   is the region's result may end the region the same way
+//!   (`Guard::DeclareBinding`): the guard anchored at the region entry
+//!   proves the binding can still be created, and the runtime commits
+//!   `declare` + `init_name` after the leaf returns. Any other binding
+//!   write, and any read of a name the slice declares, stays refused.
 //!
 //! Both property guards are inline caches: the first access records the
 //! receiver's shape and the property's slot, later accesses with a cached shape
@@ -75,7 +81,7 @@
 
 use std::fmt;
 
-use ae_js_bytecode::{ByteFunc, Constant, Op};
+use ae_js_bytecode::{ByteFunc, Constant, DECL_CONST, DECL_LET, Op};
 use ae_js_vm::jit::{
     Guard, GuardSite, SnapshotSlot, SnapshotValue, StoreSite, Tier1Region, ValueSource,
 };
@@ -677,7 +683,7 @@ fn effect(op: &Op, pc: usize) -> Result<Effect, UnsupportedReason> {
     let pc = u32::try_from(pc).unwrap_or(u32::MAX);
     let mut effect = Effect::new();
     match *op {
-        Op::Nop => {}
+        Op::Nop | Op::Declare { .. } => {}
         Op::LoadConst { dst, .. }
         | Op::LoadBool { dst, .. }
         | Op::LoadArg { dst, .. }
@@ -696,6 +702,18 @@ fn effect(op: &Op, pc: usize) -> Result<Effect, UnsupportedReason> {
         // real read exactly once at the resume `pc`.
         Op::GetName { dst, .. } => {
             effect.write = Some(dst);
+            effect.effectful = true;
+        }
+        // (The `Declare` pattern above shares the `Nop` arm: a declaration
+        // creates a binding the leaf must never create early, and
+        // `suffix_linear`'s pre-scan admits it only as the credited half of
+        // the deferred pair, so liveness drops it here.)
+        // Initialization writes the binding and reads its source register.
+        // Like `SetProp`, it is effectful, so liveness always keeps it; the
+        // pair pre-scan and the deferred-store gates in `suffix_linear`
+        // decide whether this instance may be deferred to the commit.
+        Op::InitName { src, .. } => {
+            effect.value.push(src);
             effect.effectful = true;
         }
         Op::Bin {
@@ -1037,40 +1055,148 @@ fn suffix_linear(
     // every `GetName` destination and name index up front: untrusted
     // bytecode must meet typed refusals here, never a bounds panic in
     // `keep` or the guard loop below.
+    //
+    // One pattern is exempt from the binding-write refusal: a single
+    // `let`/`const` declaration pair — exactly one `Declare` of kind
+    // `DECL_LET`/`DECL_CONST` naming the same binding as exactly one
+    // `InitName`, the declaration before the initialization, and no other
+    // declaration in the slice (ECMA-262 §14.2.3). The region defers both
+    // ops: a `DeclareBinding` guard anchored at the region entry proves
+    // the binding can still be created, the leaf computes the initialized
+    // value, and the runtime commits `declare` + `init_name` once after
+    // the leaf. Any other `Declare` kind, an unpaired or second
+    // `InitName`, a declaration for any other name, and every
+    // `SetName`/`SetNameRef`/`SetVarName` stay refused, as do
+    // `EnterEnv`/`LeaveEnv`/`Unwind`, which would move the environment
+    // the guard and the commit derive. A `GetName` of the declared name
+    // is refused too: before the initialization it would read the
+    // temporal dead zone, and after it a binding the leaf has not yet
+    // committed, so neither read's provenance is the register snapshot
+    // the commit writes. `GetName` of any other name keeps the landed
+    // rule above.
+    let opcode_name = |op: &Op| -> String {
+        format!("{op:?}")
+            .chars()
+            .take_while(|ch| *ch != ' ')
+            .collect()
+    };
+    let name_text = |name: u32| -> Option<String> {
+        match constants.get(usize::try_from(name).unwrap_or(usize::MAX)) {
+            Some(Constant::String(text)) => Some(text.clone()),
+            _ => None,
+        }
+    };
+    // The slice's lexical declarations (`DECL_LET`/`DECL_CONST` only):
+    // (text, kind, offset). The slice's initializations: (name index,
+    // text, offset). The slice's name reads: (text, offset).
+    let mut declared: Vec<(String, u8, usize)> = Vec::new();
+    let mut initialized: Vec<(u32, String, usize)> = Vec::new();
+    let mut name_reads_scan: Vec<(String, usize)> = Vec::new();
     for (offset, op) in ops.iter().enumerate() {
         let pc = pc_of(start + offset);
         match op {
-            Op::InitName { .. }
-            | Op::SetName { .. }
+            Op::Declare { name, kind } => {
+                if !matches!(*kind, DECL_LET | DECL_CONST) {
+                    return Err(UnsupportedReason::Opcode {
+                        pc,
+                        op: opcode_name(op),
+                    });
+                }
+                let Some(text) = name_text(*name) else {
+                    return Err(UnsupportedReason::Opcode {
+                        pc,
+                        op: opcode_name(op),
+                    });
+                };
+                declared.push((text, *kind, offset));
+            }
+            Op::InitName { name, .. } => {
+                let Some(text) = name_text(*name) else {
+                    return Err(UnsupportedReason::Opcode {
+                        pc,
+                        op: opcode_name(op),
+                    });
+                };
+                initialized.push((*name, text, offset));
+            }
+            // Binding writes other than the admitted pair, and the ops
+            // that move the environment the guard/commit derive, stay
+            // refused anywhere in the slice.
+            Op::SetName { .. }
             | Op::SetNameRef { .. }
             | Op::SetVarName { .. }
-            | Op::Declare { .. } => {
+            | Op::EnterEnv
+            | Op::LeaveEnv
+            | Op::Unwind { .. } => {
                 return Err(UnsupportedReason::Opcode {
                     pc,
-                    op: format!("{op:?}")
-                        .chars()
-                        .take_while(|ch| *ch != ' ')
-                        .collect(),
+                    op: opcode_name(op),
                 });
             }
             Op::GetName { dst, name } => {
                 if !in_bounds(*dst, bound) {
                     return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
                 }
-                if !matches!(
-                    constants.get(usize::try_from(*name).unwrap_or(usize::MAX)),
-                    Some(Constant::String(_))
-                ) {
+                let Some(text) = name_text(*name) else {
                     return Err(UnsupportedReason::Opcode {
                         pc,
-                        op: format!("{op:?}")
-                            .chars()
-                            .take_while(|ch| *ch != ' ')
-                            .collect(),
+                        op: opcode_name(op),
                     });
-                }
+                };
+                name_reads_scan.push((text, offset));
             }
             _ => {}
+        }
+    }
+    if let Some((_, _, second)) = initialized.get(1) {
+        return Err(UnsupportedReason::Opcode {
+            pc: pc_of(start + *second),
+            op: "InitName".to_owned(),
+        });
+    }
+    if let Some((_, _, second)) = declared.get(1) {
+        return Err(UnsupportedReason::Opcode {
+            pc: pc_of(start + *second),
+            op: "Declare".to_owned(),
+        });
+    }
+    // The admitted pair, when the slice holds exactly one declaration and
+    // one initialization of the same name, declaration first: (name
+    // index, kind). Anything else with a declaration or an initialization
+    // in the slice is typed-refused at the offending op.
+    let mut pair: Option<(u32, u8)> = None;
+    match (declared.first(), initialized.first()) {
+        (Some((declared_text, kind, declared_offset)), Some((name, init_text, init_offset))) => {
+            if declared_text != init_text || declared_offset >= init_offset {
+                return Err(UnsupportedReason::Opcode {
+                    pc: pc_of(start + *init_offset),
+                    op: "InitName".to_owned(),
+                });
+            }
+            pair = Some((*name, *kind));
+        }
+        (Some((_, _, declared_offset)), None) => {
+            return Err(UnsupportedReason::Opcode {
+                pc: pc_of(start + *declared_offset),
+                op: "Declare".to_owned(),
+            });
+        }
+        (None, Some((_, _, init_offset))) => {
+            return Err(UnsupportedReason::Opcode {
+                pc: pc_of(start + *init_offset),
+                op: "InitName".to_owned(),
+            });
+        }
+        (None, None) => {}
+    }
+    if let Some((_, init_text, _)) = initialized.first() {
+        for (read_text, read_offset) in &name_reads_scan {
+            if read_text == init_text {
+                return Err(UnsupportedReason::Opcode {
+                    pc: pc_of(start + *read_offset),
+                    op: "GetName".to_owned(),
+                });
+            }
         }
     }
     let kept = keep(ops, start, func.ops.len())?;
@@ -1363,7 +1489,45 @@ fn suffix_linear(
                 strings[slot] = None;
                 string_pc[slot] = None;
             }
-            Op::SetProp { .. } | Op::Nop | Op::Return { .. } => {}
+            // The deferred declaration half of the admitted pair (see the
+            // pre-scan): `Declare` is dropped by liveness, so this arm is
+            // the typed backstop if that ever changes. The initialization
+            // defers exactly like a `SetProp` ending the region: its guard
+            // is anchored at the region entry with no safepoint slots, its
+            // source register earns the ordinary value-operand guard above,
+            // and the deferred-store gates after the loop require this op
+            // to be the last kept op with its source as the returned
+            // register. The runtime commits `declare` + `init_name` from
+            // the leaf result after every guard passed.
+            Op::InitName { name, src } => {
+                if store.is_some() {
+                    return Err(UnsupportedReason::DeferredStore { pc });
+                }
+                let Some((_, kind)) = pair else {
+                    return Err(UnsupportedReason::Opcode {
+                        pc,
+                        op: "InitName".to_owned(),
+                    });
+                };
+                let guard =
+                    u32::try_from(guards.len()).map_err(|_| UnsupportedReason::TooManyArguments)?;
+                guards.push(GuardSite {
+                    pc: pc_of(start),
+                    guard: Guard::DeclareBinding { name: *name, kind },
+                    slots: Vec::new(),
+                });
+                store = Some(DeferredStore {
+                    pc,
+                    offset,
+                    guard,
+                    source: *src,
+                });
+            }
+            // `Declare` is dropped by liveness (see `effect`): the pair
+            // pre-scan admits it only as the credited half of the deferred
+            // declaration, so reaching it kept would be a planner bug this
+            // arm refuses to lower silently either way.
+            Op::Declare { .. } | Op::SetProp { .. } | Op::Nop | Op::Return { .. } => {}
             _ => {
                 return Err(UnsupportedReason::Opcode {
                     pc,
@@ -1406,6 +1570,20 @@ fn suffix_linear(
             return Err(UnsupportedReason::DeferredStore { pc: store.pc });
         }
     }
+    if pair.is_some() {
+        // The deferred binding is created only at commit, after the leaf:
+        // a bailout resuming at any later guard `pc` would skip the
+        // `Declare` and lose the binding, replaying `InitName` against a
+        // name that was never declared. Anchor every guard of a pair
+        // region at the region entry with an empty safepoint, so any
+        // failure replays the whole region in Tier 0 (the deferred-store
+        // contract), where `Declare`/`InitName` execute normally and
+        // exactly once.
+        for site in &mut guards {
+            site.pc = pc_of(start);
+            site.slots.clear();
+        }
+    }
     let stores: Vec<StoreSite> = store
         .iter()
         .map(|store| StoreSite {
@@ -1441,10 +1619,12 @@ fn suffix_linear(
                 return Err(UnsupportedReason::NonNumericConstant { pc });
             }
         }
-        if matches!(op, Op::SetProp { .. }) {
+        if matches!(op, Op::SetProp { .. } | Op::InitName { .. }) {
             // The runtime commits the store from the leaf's result; the leaf
             // itself computes only the value, exactly like the `Return` that
-            // follows it.
+            // follows it. A paired `InitName` commits the same way: the
+            // leaf computes the initialized value and the runtime declares
+            // and initializes the binding from that result.
             continue;
         }
         // `GetName` is written directly from its guard argument, exactly as
@@ -3481,10 +3661,10 @@ mod tests {
     use crate::{Tier1Options, Tier1Path};
     use ae_js_bytecode::{
         BIN_ADD, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_REM,
-        BIN_SEQ, BIN_SHL, BIN_SNE, BIN_SUB, ByteFunc, CALL_METHOD, Constant, Op, UN_MINUS,
-        WHEN_FALSY, WHEN_TRUTHY,
+        BIN_SEQ, BIN_SHL, BIN_SNE, BIN_SUB, ByteFunc, CALL_METHOD, Constant, DECL_CONST,
+        DECL_GLOBAL, DECL_LET, DECL_VAR, Op, UN_MINUS, WHEN_FALSY, WHEN_TRUTHY,
     };
-    use ae_js_vm::jit::{Guard, ValueSource};
+    use ae_js_vm::jit::{Guard, StoreSite, ValueSource};
 
     fn make_func(ops: Vec<Op>, registers: u32, length: u32) -> ByteFunc {
         ByteFunc {
@@ -4444,6 +4624,359 @@ mod tests {
             matches!(reason, Err(UnsupportedReason::NoRegion)),
             "{reason:?}"
         );
+    }
+
+    // The admitted declaration pair: one `DECL_LET`/`DECL_CONST` `Declare`
+    // before the matching `InitName`, the initialized register returned
+    // directly. The plan carries a `DeclareBinding` guard site anchored at
+    // the region entry with no safepoint slots and one deferred store
+    // against the `InitName` pc.
+    #[test]
+    fn declare_init_pair_plans_for_let_and_const() -> Result<(), UnsupportedReason> {
+        for kind in [DECL_LET, DECL_CONST] {
+            let func = make_func(
+                vec![
+                    Op::Declare { name: 0, kind },
+                    Op::LoadConst { dst: 0, idx: 1 },
+                    Op::LoadConst { dst: 1, idx: 2 },
+                    Op::Bin {
+                        dst: 2,
+                        op: BIN_ADD,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::InitName { name: 0, src: 2 },
+                    Op::Return { src: 2 },
+                ],
+                3,
+                0,
+            );
+            let planned = suffix_linear(
+                0,
+                &func,
+                &[
+                    Constant::String("x".to_owned()),
+                    Constant::Number(20.0),
+                    Constant::Number(22.0),
+                ],
+                0,
+            )?;
+            let region = &planned.region;
+            assert_eq!(region.start_pc, 0);
+            assert_eq!(region.return_pc, 5);
+            assert_eq!(region.return_register, 2);
+            assert_eq!(
+                region.guards,
+                vec![ae_js_vm::jit::GuardSite {
+                    pc: 0,
+                    guard: Guard::DeclareBinding { name: 0, kind },
+                    slots: Vec::new(),
+                }],
+                "kind {kind}"
+            );
+            assert_eq!(
+                region.stores,
+                vec![StoreSite { guard: 0, pc: 4 }],
+                "kind {kind}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn second_init_name_is_refused() {
+        let func = make_func(
+            vec![
+                Op::Declare {
+                    name: 0,
+                    kind: DECL_LET,
+                },
+                Op::LoadConst { dst: 0, idx: 1 },
+                Op::InitName { name: 0, src: 0 },
+                Op::InitName { name: 0, src: 0 },
+                Op::Return { src: 0 },
+            ],
+            1,
+            0,
+        );
+        let reason = suffix_linear(
+            0,
+            &func,
+            &[Constant::String("x".to_owned()), Constant::Number(20.0)],
+            0,
+        );
+        assert!(
+            matches!(reason, Err(UnsupportedReason::Opcode { pc: 3, .. })),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn same_name_get_name_is_refused_before_and_after_init() {
+        let constants = [Constant::String("x".to_owned()), Constant::Number(20.0)];
+        // Before the initialization the read observes the dead zone;
+        // after it, a binding the commit has not created yet.
+        for (ops, expected) in [
+            (
+                vec![
+                    Op::Declare {
+                        name: 0,
+                        kind: DECL_LET,
+                    },
+                    Op::GetName { dst: 0, name: 0 },
+                    Op::InitName { name: 0, src: 0 },
+                    Op::Return { src: 0 },
+                ],
+                1,
+            ),
+            (
+                vec![
+                    Op::Declare {
+                        name: 0,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: 1 },
+                    Op::InitName { name: 0, src: 0 },
+                    Op::GetName { dst: 0, name: 0 },
+                    Op::Return { src: 0 },
+                ],
+                3,
+            ),
+        ] {
+            let func = make_func(ops, 1, 0);
+            let reason = suffix_linear(0, &func, &constants, 0);
+            assert!(
+                matches!(reason, Err(UnsupportedReason::Opcode { pc, .. }) if pc == expected),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_env_and_var_declare_are_refused_in_a_pair_slice() {
+        let constants = [Constant::String("x".to_owned()), Constant::Number(20.0)];
+        let func = make_func(
+            vec![
+                Op::EnterEnv,
+                Op::Declare {
+                    name: 0,
+                    kind: DECL_LET,
+                },
+                Op::LoadConst { dst: 0, idx: 1 },
+                Op::InitName { name: 0, src: 0 },
+                Op::Return { src: 0 },
+            ],
+            1,
+            0,
+        );
+        let reason = suffix_linear(0, &func, &constants, 0);
+        assert!(
+            matches!(reason, Err(UnsupportedReason::Opcode { pc: 0, .. })),
+            "{reason:?}"
+        );
+        for kind in [DECL_VAR, DECL_GLOBAL] {
+            let func = make_func(
+                vec![
+                    Op::Declare { name: 0, kind },
+                    Op::LoadConst { dst: 0, idx: 1 },
+                    Op::InitName { name: 0, src: 0 },
+                    Op::Return { src: 0 },
+                ],
+                1,
+                0,
+            );
+            let reason = suffix_linear(0, &func, &constants, 0);
+            assert!(
+                matches!(reason, Err(UnsupportedReason::Opcode { pc: 0, .. })),
+                "kind {kind}: {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn declare_pair_with_a_bad_name_index_is_typed() {
+        // An out-of-pool name index on either half of the pair is a typed
+        // refusal, never a panic on untrusted bytecode.
+        let constants = [Constant::String("x".to_owned()), Constant::Number(20.0)];
+        for (ops, expected) in [
+            (
+                vec![
+                    Op::Declare {
+                        name: 9,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: 1 },
+                    Op::InitName { name: 0, src: 0 },
+                    Op::Return { src: 0 },
+                ],
+                0,
+            ),
+            (
+                vec![
+                    Op::Declare {
+                        name: 0,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: 1 },
+                    Op::InitName { name: 9, src: 0 },
+                    Op::Return { src: 0 },
+                ],
+                2,
+            ),
+        ] {
+            let func = make_func(ops, 1, 0);
+            let reason = suffix_linear(0, &func, &constants, 0);
+            assert!(
+                matches!(reason, Err(UnsupportedReason::Opcode { pc, .. }) if pc == expected),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_terminal_init_name_is_refused() {
+        // The initialization must be the region's last kept op and its
+        // source the returned register (the deferred-store gates).
+        let constants = [
+            Constant::String("x".to_owned()),
+            Constant::Number(20.0),
+            Constant::Number(22.0),
+        ];
+        for (ops, registers, expected) in [
+            (
+                vec![
+                    Op::Declare {
+                        name: 0,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: 1 },
+                    Op::InitName { name: 0, src: 0 },
+                    Op::LoadConst { dst: 1, idx: 2 },
+                    Op::Return { src: 1 },
+                ],
+                2,
+                2,
+            ),
+            (
+                vec![
+                    Op::Declare {
+                        name: 0,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: 1 },
+                    Op::LoadConst { dst: 1, idx: 2 },
+                    Op::InitName { name: 0, src: 0 },
+                    Op::Return { src: 1 },
+                ],
+                2,
+                3,
+            ),
+        ] {
+            let func = make_func(ops, registers, 0);
+            let reason = suffix_linear(0, &func, &constants, 0);
+            assert!(
+                matches!(reason, Err(UnsupportedReason::DeferredStore { pc }) if pc == expected),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unpaired_declare_and_init_name_are_refused() {
+        let constants = [Constant::String("x".to_owned()), Constant::Number(20.0)];
+        let func = make_func(
+            vec![
+                Op::Declare {
+                    name: 0,
+                    kind: DECL_LET,
+                },
+                Op::LoadConst { dst: 0, idx: 1 },
+                Op::Return { src: 0 },
+            ],
+            1,
+            0,
+        );
+        let reason = suffix_linear(0, &func, &constants, 0);
+        assert!(
+            matches!(reason, Err(UnsupportedReason::Opcode { pc: 0, .. })),
+            "{reason:?}"
+        );
+        let func = make_func(
+            vec![
+                Op::LoadConst { dst: 0, idx: 1 },
+                Op::InitName { name: 0, src: 0 },
+                Op::Return { src: 0 },
+            ],
+            1,
+            0,
+        );
+        let reason = suffix_linear(0, &func, &constants, 0);
+        assert!(
+            matches!(reason, Err(UnsupportedReason::Opcode { pc: 1, .. })),
+            "{reason:?}"
+        );
+    }
+
+    // A read of any other binding keeps the landed `GetName` rule inside a
+    // pair region, and every guard of the region is anchored at the entry:
+    // a bailout resuming later would skip the deferred `Declare`.
+    #[test]
+    fn pair_region_reads_other_bindings_with_anchored_guards() -> Result<(), UnsupportedReason> {
+        let func = make_func(
+            vec![
+                Op::Declare {
+                    name: 0,
+                    kind: DECL_LET,
+                },
+                Op::GetName { dst: 0, name: 3 },
+                Op::LoadConst { dst: 1, idx: 1 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_ADD,
+                    left: 0,
+                    right: 1,
+                },
+                Op::InitName { name: 0, src: 2 },
+                Op::Return { src: 2 },
+            ],
+            3,
+            0,
+        );
+        let planned = suffix_linear(
+            0,
+            &func,
+            &[
+                Constant::String("x".to_owned()),
+                Constant::Number(20.0),
+                Constant::Number(22.0),
+                Constant::String("y".to_owned()),
+            ],
+            0,
+        )?;
+        let region = &planned.region;
+        assert!(
+            region
+                .guards
+                .iter()
+                .all(|site| site.pc == 0 && site.slots.is_empty()),
+            "{:?}",
+            region.guards
+        );
+        assert!(region.guards.iter().any(|site| matches!(
+            site.guard,
+            Guard::Int32 {
+                source: ValueSource::Name(3),
+                ..
+            }
+        )));
+        assert!(region.guards.iter().any(|site| matches!(
+            site.guard,
+            Guard::DeclareBinding {
+                name: 0,
+                kind: DECL_LET
+            }
+        )));
+        Ok(())
     }
 
     #[test]

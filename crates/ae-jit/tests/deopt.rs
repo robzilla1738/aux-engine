@@ -921,3 +921,71 @@ fn tier2_get_name_global_binding_matches_tier0() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn tier2_declare_pair_shapes_match_tier0() -> Test {
+    // The compiler never emits an admissible `Declare`+`InitName` pair
+    // slice: every return operand is produced by a fresh op after the
+    // `InitName`, and `return x` reads `x` through a same-name `GetName`,
+    // both of which the pair pre-scan refuses (planner proofs:
+    // `region::tests::declare_init_pair_plans_for_let_and_const`,
+    // `same_name_get_name_is_refused_before_and_after_init`). These sources
+    // therefore plan whatever other regions they contain and must match
+    // Tier 0 exactly — including the TDZ self-read and the `const`
+    // reassignment, which stay Tier 0 errors, never commit successes.
+    for (source, expected) in [
+        ("function f() { let x = 20 + 22; return x; } f()", "42"),
+        ("function f() { const x = 41; return x + 1; } f()", "42"),
+        (
+            "[1, 2].map(function (v) { let y = v + 1; return y; }).join()",
+            "2,3",
+        ),
+    ] {
+        let run = tier2_run(source, Tier1Options::default())?;
+        let outcome = run.outcome?;
+        assert_eq!(outcome, tier0(source)?, "{source}");
+        assert_eq!(outcome.value, expected, "{source}");
+    }
+    for directive in ["", "'use strict';"] {
+        for source in [
+            format!("{directive} function f() {{ let x = x; return x; }} f()"),
+            format!("{directive} function f() {{ const x = 41; x = 1; return x; }} f()"),
+        ] {
+            let expected = Realm::new()?.eval(&source);
+            let run = tier2_run(&source, Tier1Options::default())?;
+            assert_eq!(run.outcome, expected, "{source}");
+            assert!(run.outcome.is_err(), "{source}: {run:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_declare_duplicate_root_conflict_and_gc_pressure_match_tier0() -> Test {
+    // Duplicate lexical declaration at instantiation is a Tier 0
+    // `SyntaxError` that tiered execution must reproduce exactly, with
+    // no region completing a declaration silently.
+    {
+        let source = "eval(\"let x = 1; let x = 2;\")";
+        let expected = Realm::new()?.eval(source);
+        assert!(
+            matches!(expected, Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "SyntaxError"),
+            "{source}: {expected:?}"
+        );
+        let run = tier2_run(source, Tier1Options::default())?;
+        assert_eq!(run.outcome, expected, "{source}");
+    }
+    // (The runtime root-lexical conflict — a non-configurable global
+    // property meeting a script `let` §16.1.7 — is proved at the VM level
+    // in `ae-js-vm`'s `root_lexical_conflict_bails_out_and_configurable_`
+    // `shadowing_completes`, since a single compiled source cannot stage
+    // it: the same-script `var`+`let` form is a compile-time error.)
+    // Allocation pressure around `let` calls: environments stay stable
+    // across collections and every call matches Tier 0.
+    let source = "var junk = []; for (var i = 0; i < 2000; i++) { junk.push({a: i}); } function f(v) { let y = v + 1; return y; } f(20) + f(21)";
+    let run = tier2_run(source, Tier1Options::default())?;
+    let outcome = run.outcome?;
+    assert_eq!(outcome, tier0(source)?);
+    assert_eq!(outcome.value, "43");
+    Ok(())
+}

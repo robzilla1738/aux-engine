@@ -66,7 +66,8 @@ use crate::cell::{
 };
 use crate::exec::exec_run::{canonical_index, fail_gc, write_slot};
 use crate::exec::{
-    EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
+    EvalOutcome, Fail, Frame, Interp, PKey, Pending, Realm, TryRec, Val, VariableEnv, VmError,
+    host, link,
 };
 use crate::frame::Registers;
 use crate::native::{N_BOUND, N_FN_HAS_INSTANCE, SYM_HAS_INSTANCE};
@@ -216,6 +217,25 @@ pub enum Guard {
         /// First of two consecutive key arguments fed to the leaf.
         first_arg: u32,
     },
+    /// Spec: ECMA-262 §14.2.3 (`BlockDeclarationInstantiation`) creates the
+    /// lexical binding a `let`/`const` declaration names in the current
+    /// declarative environment record (§9.1.1.1); §9.1.1.1.4
+    /// (`InitializeBinding`) then initializes it. The region defers both
+    /// steps: this guard proves, by scope reads alone and without running
+    /// script, that the current environment is declarative, has no binding
+    /// of this name yet, and — at the root lexical environment — has no
+    /// non-configurable own global property of this name (§16.1.7). The
+    /// runtime commits the declaration and initialization after the leaf
+    /// returns (§6.2.5.8 `InitializeReferencedBinding`); any other state
+    /// is a typed bailout and Tier 0 performs the real declaration,
+    /// including its `SyntaxError`, exactly once. The guard feeds no leaf
+    /// argument.
+    DeclareBinding {
+        /// Constant-pool index of the binding name.
+        name: u32,
+        /// `DECL_LET` or `DECL_CONST` from `ae-js-bytecode`.
+        kind: u8,
+    },
 }
 
 /// How a compiled region encodes its result in `x0`.
@@ -303,24 +323,27 @@ pub struct Tier1Region {
     pub args: u32,
     /// Guards, in evaluation order. Every `pc` is inside the region.
     pub guards: Vec<GuardSite>,
-    /// Indices in [`Self::guards`] of the own-property stores the region
-    /// commits after its leaf returns, in execution order. The value written is
-    /// the leaf's result and the slot is that guard's resolved cache entry. A
-    /// store's guard is evaluated at region entry — its site `pc` is
-    /// [`Self::start_pc`] with no safepoint slots — because the write itself is
-    /// deferred, so a failing or forced deopt re-executes the whole region in
-    /// Tier 0 with nothing to undo.
+    /// Indices in [`Self::guards`] of the deferred writes the region commits
+    /// after its leaf returns, in execution order: own-property stores,
+    /// whose value written is the leaf's result and whose slot is that
+    /// guard's resolved cache entry, and binding declarations
+    /// ([`Guard::DeclareBinding`]), whose leaf result initializes the new
+    /// binding. A store's guard is evaluated at region entry — its site
+    /// `pc` is [`Self::start_pc`] with no safepoint slots — because the
+    /// write itself is deferred, so a failing or forced deopt re-executes
+    /// the whole region in Tier 0 with nothing to undo.
     pub stores: Vec<StoreSite>,
 }
 
-/// One own-property store a region defers until after its leaf returns.
+/// One deferred write a region commits after its leaf returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreSite {
-    /// Index in [`Tier1Region::guards`] of the store's writability guard.
+    /// Index in [`Tier1Region::guards`] of the write's guard.
     pub guard: u32,
-    /// Bytecode `pc` of the `SetProp` this store replaces. The guard resumes at
-    /// [`Tier1Region::start_pc`], never here, but the deopt test lever
-    /// ([`Tier1Options::force_deopt_at`]) compares against it.
+    /// Bytecode `pc` of the deferred write (`SetProp` or `InitName`) this
+    /// store replaces. The guard resumes at [`Tier1Region::start_pc`], never
+    /// here, but the deopt test lever ([`Tier1Options::force_deopt_at`])
+    /// compares against it.
     pub pc: u32,
 }
 
@@ -452,6 +475,15 @@ pub enum BailoutReason {
         /// Identifier text.
         name: String,
     },
+    /// A binding-declaration guard found the name already declared in the
+    /// current environment, or — at the root lexical environment — a
+    /// non-configurable own global property of the same name. Tier 0
+    /// performs the real declaration, including its `SyntaxError`, exactly
+    /// once.
+    BindingAlreadyDeclared {
+        /// Identifier text.
+        name: String,
+    },
     /// A test forced the safepoint (see [`Tier1Options::force_deopt_at`]).
     Forced,
 }
@@ -499,6 +531,9 @@ impl fmt::Display for BailoutReason {
             }
             Self::BindingUnavailable { name } => {
                 write!(formatter, "binding {name:?} unavailable")
+            }
+            Self::BindingAlreadyDeclared { name } => {
+                write!(formatter, "binding {name:?} already declared")
             }
             Self::Forced => write!(formatter, "forced safepoint bailout"),
         }
@@ -1096,8 +1131,8 @@ impl Tier1Region {
     /// Rebases the program-local indices this plan carries into the linked
     /// program `eval_tier1` installs it in: the function index, the callee
     /// index of every [`Guard::Function`], and the constant-pool index of every
-    /// [`ValueSource::Name`]. `pc` and register indices are function-local and
-    /// need no rebasing.
+    /// [`ValueSource::Name`] and [`Guard::DeclareBinding`] name. `pc` and
+    /// register indices are function-local and need no rebasing.
     fn rebase(&mut self, function_base: u32, constant_base: u32) -> Result<(), VmError> {
         self.function = self
             .function
@@ -1105,6 +1140,12 @@ impl Tier1Region {
             .ok_or_else(|| VmError::Host("tier-1 function index overflows".to_owned()))?;
         for site in &mut self.guards {
             let source = match &mut site.guard {
+                Guard::DeclareBinding { name, .. } => {
+                    *name = name.checked_add(constant_base).ok_or_else(|| {
+                        VmError::Host("tier-1 binding name index overflows".to_owned())
+                    })?;
+                    continue;
+                }
                 Guard::Int32 { source, .. }
                 | Guard::OwnInt32Property { source, .. }
                 | Guard::Function { source, .. }
@@ -1284,7 +1325,29 @@ impl<'gc> Interp<'gc> {
             LeafResult::Undefined => Val::undef(),
         };
         for site in &plan.stores {
-            self.commit_store(plan, site.guard, result, caches)?;
+            let index = usize::try_from(site.guard).unwrap_or(usize::MAX);
+            let binding_declared = matches!(
+                plan.guards.get(index).map(|site| &site.guard),
+                Some(Guard::DeclareBinding { .. })
+            );
+            if binding_declared {
+                // A declaration that stopped being provable between the
+                // guard and the commit (nothing ran in between, but the
+                // commit re-derives the environment rather than trusting
+                // the guard's word) replays the whole region in Tier 0 at
+                // the entry, frame registers untouched by the leaf, so the
+                // real declaration — and any `SyntaxError` — happens
+                // exactly once there. It is never a script-visible failure
+                // from this path.
+                match self.commit_binding_store(plan, site.guard, result)? {
+                    Ok(()) => {}
+                    Err(reason) => {
+                        return self.bail_region(plan.start_pc, reason, &[], &results);
+                    }
+                }
+            } else {
+                self.commit_store(plan, site.guard, result, caches)?;
+            }
         }
         let frame = self
             .frames
@@ -1358,6 +1421,42 @@ impl<'gc> Interp<'gc> {
             return Err(host("tier-1 store site no longer matches its guard"));
         }
         Ok(())
+    }
+
+    /// Commits one deferred binding declaration.
+    ///
+    /// Spec: ECMA-262 §14.2.3 (`BlockDeclarationInstantiation`) creates the
+    /// binding in the current declarative environment record (§9.1.1.1),
+    /// and §6.2.5.8 (`InitializeReferencedBinding`) initializes it
+    /// (§9.1.1.1.4 `InitializeBinding`). The environment is re-derived from
+    /// the live frame and every guard condition re-validated here, after
+    /// the leaf: the leaf is arithmetic with no allocation and no call, so
+    /// nothing can have changed, and any disagreement is a typed bailout
+    /// that replays the whole region in Tier 0 — never a script-visible
+    /// failure. Only then are `declare` and `init_name` each performed
+    /// exactly once, so a `const` binding is born immutable exactly as
+    /// Tier 0 would create it.
+    fn commit_binding_store(
+        &mut self,
+        plan: &Tier1Region,
+        site: u32,
+        value: Val<'gc>,
+    ) -> Result<Result<(), BailoutReason>, Fail<'gc>> {
+        let index = usize::try_from(site).map_err(|_| host("tier-1 store site overflows"))?;
+        let Some(guard) = plan.guards.get(index) else {
+            return Err(host("tier-1 store site is not a guard"));
+        };
+        let Guard::DeclareBinding { name, kind } = guard.guard else {
+            return Err(host("tier-1 store site is not a binding-declaration guard"));
+        };
+        match self.declare_binding_ready(name, kind)? {
+            Ok(()) => {}
+            Err(reason) => return Ok(Err(reason)),
+        }
+        let text = self.const_str(name)?;
+        self.declare(&text, kind)?;
+        self.init_name(&text, value)?;
+        Ok(Ok(()))
     }
 
     /// Consumes the frame at region entry, rebuilds it from the safepoint
@@ -1554,6 +1653,12 @@ impl<'gc> Interp<'gc> {
                     return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
                 }
                 Ok(Ok((value, GuardArgs::None)))
+            }
+            Guard::DeclareBinding { name, kind } => {
+                match self.declare_binding_ready(*name, *kind)? {
+                    Ok(()) => Ok(Ok((Val::undef(), GuardArgs::None))),
+                    Err(reason) => Ok(Err(reason)),
+                }
             }
         }
     }
@@ -2023,6 +2128,44 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// Spec: ECMA-262 §14.2.3 (`BlockDeclarationInstantiation`) over
+    /// §9.1.1.1 (declarative environment records): the binding a
+    /// `let`/`const` declaration will create must not exist yet in the
+    /// current environment, the current environment must not be a `with`
+    /// object environment (its `HasBinding` can run script), and at the
+    /// root lexical environment no non-configurable own global property
+    /// may carry the name (§16.1.7) — exactly the conditions under which
+    /// the interpreter's `declare` creates the binding without a
+    /// `SyntaxError`. Proved with scope reads only; any other state is a
+    /// typed bailout, and Tier 0 performs the real declaration once.
+    fn declare_binding_ready(
+        &self,
+        name: u32,
+        kind: u8,
+    ) -> Result<Result<(), BailoutReason>, Fail<'gc>> {
+        if kind != ae_js_bytecode::DECL_LET && kind != ae_js_bytecode::DECL_CONST {
+            return Ok(Err(BailoutReason::SourceUnavailable));
+        }
+        let text = self.const_str(name)?;
+        let Some(env) = self.envs.last().copied() else {
+            return Ok(Err(BailoutReason::SourceUnavailable));
+        };
+        let view = self.scope.get(env).map_err(fail_gc)?;
+        if view.with_obj {
+            return Ok(Err(BailoutReason::ObjectEnvironment { name: text }));
+        }
+        if view.bindings.iter().any(|binding| binding.name == text) {
+            return Ok(Err(BailoutReason::BindingAlreadyDeclared { name: text }));
+        }
+        if view.parent.is_null()
+            && let Some(prop) = self.prop_at(self.global, &PKey::Str(text.clone()))?
+            && !prop.configurable
+        {
+            return Ok(Err(BailoutReason::BindingAlreadyDeclared { name: text }));
+        }
+        Ok(Ok(()))
+    }
+
     /// Spec: ECMA-262 §9.1.2.1 (`GetIdentifierReference`) and §9.1.1.4
     /// (global environment records). Follow lexical parents, never the caller's
     /// dynamic stack. Stop before any lookup that could execute JavaScript.
@@ -2059,6 +2202,7 @@ fn property_site(guard: &Guard) -> Option<(PropertySiteKind, Option<&str>)> {
         | Guard::StrictEquality { .. }
         | Guard::Function { .. }
         | Guard::ToBoolean { .. }
+        | Guard::DeclareBinding { .. }
         | Guard::OrdinaryHasInstance { .. } => None,
     }
 }
@@ -2073,5 +2217,868 @@ fn property_bailout(miss: CacheMiss, key: &str) -> BailoutReason {
         CacheMiss::StoreUnsupported => BailoutReason::StoreUnsupported { key },
         CacheMiss::NotPlainObject => BailoutReason::NotPlainObject { key },
         CacheMiss::Megamorphic => BailoutReason::MegamorphicProperty { key },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! `DeclareBinding` region execution over hand-built bytecode.
+    //!
+    //! The compiler never emits an admissible pair slice (every return
+    //! operand is produced by a fresh op after the `InitName`, and
+    //! `return x` reads `x` through a same-name `GetName`), so the planner
+    //! tests in `ae-jit` prove admission on synthetic bytecode while these
+    //! tests splice synthetic ops into a compiled skeleton function and run
+    //! the real guard/commit/bailout machinery against a Tier 0 evaluation
+    //! of the same spliced program.
+    use super::*;
+    use ae_js_bytecode::{BIN_ADD, ByteFunc, Constant, DECL_CONST, DECL_LET, Op, Program};
+
+    type Test = Result<(), Box<dyn std::error::Error>>;
+
+    fn hand_func(ops: Vec<Op>, registers: u32, strict: bool) -> ByteFunc {
+        ByteFunc {
+            name: None,
+            source: None,
+            new_target: false,
+            length: 0,
+            ops,
+            registers,
+            strict,
+            arrow: false,
+            is_async: false,
+            is_generator: false,
+            derived: false,
+            class_ctor: false,
+            construct: false,
+            script: false,
+            field_inits: Vec::new(),
+            no_arguments: false,
+            private_names: Vec::new(),
+            mapped_params: Vec::new(),
+            non_simple_params: false,
+        }
+    }
+
+    struct ConstLeaf(u64);
+
+    impl Tier1Executor for ConstLeaf {
+        fn execute(&mut self, _args: &[u64]) -> Result<u64, String> {
+            Ok(self.0)
+        }
+    }
+
+    struct AddOneLeaf;
+
+    impl Tier1Executor for AddOneLeaf {
+        fn execute(&mut self, args: &[u64]) -> Result<u64, String> {
+            let first = args.first().copied().unwrap_or(0);
+            Ok(first.cast_signed().wrapping_add(1).cast_unsigned())
+        }
+    }
+
+    struct HandSplice {
+        ops: Vec<Op>,
+        registers: u32,
+        strict: bool,
+        region: Option<(Tier1Region, Box<dyn Tier1Executor>)>,
+    }
+
+    fn err_text(err: impl std::fmt::Debug) -> String {
+        format!("{err:?}")
+    }
+
+    /// Links `skeleton` into a fresh realm, links `extra_funcs`, appends
+    /// `hand_consts`, replaces the target function's ops (the named
+    /// function, or the script entry when `target` is `None`) with the
+    /// splice the closure builds from the linked-pool bases, and evaluates
+    /// with the splice's region installed (or bare Tier 0 when it is
+    /// `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn hand_eval(
+        skeleton: &str,
+        hand_consts: Vec<Constant>,
+        extra_consts: Vec<Constant>,
+        extra_funcs: Vec<ByteFunc>,
+        target: Option<&str>,
+        splice: impl FnOnce(u32, u32, u32) -> HandSplice,
+        options: Tier1Options,
+    ) -> Result<Tier1Execution<Result<EvalOutcome, VmError>>, String> {
+        let mut realm = Realm::new().map_err(err_text)?;
+        let script = parse_script(skeleton).map_err(err_text)?;
+        let compiled = compile_script(&script).map_err(err_text)?;
+        let entry = link(&mut realm.program, compiled).map_err(err_text)?;
+        let extra_base = u32::try_from(realm.program.functions.len()).map_err(err_text)?;
+        if !extra_funcs.is_empty() {
+            link(
+                &mut realm.program,
+                Program {
+                    constants: extra_consts,
+                    functions: extra_funcs,
+                    main: 0,
+                },
+            )
+            .map_err(err_text)?;
+        }
+        let const_base = u32::try_from(realm.program.constants.len()).map_err(err_text)?;
+        realm.program.constants.extend(hand_consts);
+        let target_idx = match target {
+            Some(name) => realm
+                .program
+                .functions
+                .iter()
+                .position(|func| func.name.as_deref() == Some(name))
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or_else(|| format!("skeleton function {name} missing"))?,
+            None => entry,
+        };
+        let built = splice(const_base, extra_base, target_idx);
+        {
+            let func = realm
+                .program
+                .functions
+                .get_mut(usize::try_from(target_idx).map_err(err_text)?)
+                .ok_or_else(|| "splice target outside the program".to_owned())?;
+            func.ops = built.ops;
+            func.registers = built.registers;
+            func.strict = built.strict;
+        }
+        let outcome = realm.with_interp(|vm| {
+            if let Some((plan, executor)) = built.region {
+                vm.jit
+                    .install_regions(vec![(target_idx, None, plan, executor)], options);
+            }
+            vm.run(entry)
+        });
+        Ok(realm.jit.take_region_report(outcome))
+    }
+
+    fn outcome_key(outcome: &Result<EvalOutcome, VmError>) -> String {
+        format!("{outcome:?}")
+    }
+
+    fn completed(report: &Tier1Execution<Result<EvalOutcome, VmError>>) -> u32 {
+        report.completed
+    }
+
+    /// The closure-observe splice shared by the completion tests: `f`
+    /// stores a closure reading `x` into `holder.h` in Tier 0, then the
+    /// hand region replaces `Declare`/`InitName`/`Return`. The closure
+    /// call after `f` returns observes exactly the binding the commit
+    /// created.
+    fn closure_splice(
+        const_base: u32,
+        extra_base: u32,
+        target_idx: u32,
+        kind: u8,
+        strict: bool,
+        region: bool,
+    ) -> HandSplice {
+        let holder = const_base;
+        let h = const_base + 1;
+        let x = const_base + 2;
+        let n20 = const_base + 3;
+        let n22 = const_base + 4;
+        let ops = vec![
+            Op::EnterEnv,
+            Op::Closure {
+                dst: 0,
+                func: extra_base,
+            },
+            Op::GetName {
+                dst: 1,
+                name: holder,
+            },
+            Op::LoadConst { dst: 2, idx: h },
+            Op::SetProp {
+                obj: 1,
+                key: 2,
+                src: 0,
+            },
+            Op::Declare { name: x, kind },
+            Op::LoadConst { dst: 1, idx: n20 },
+            Op::LoadConst { dst: 2, idx: n22 },
+            Op::Bin {
+                dst: 3,
+                op: BIN_ADD,
+                left: 1,
+                right: 2,
+            },
+            Op::InitName { name: x, src: 3 },
+            Op::Return { src: 3 },
+        ];
+        let region = region.then(|| {
+            (
+                Tier1Region {
+                    function: target_idx,
+                    start_pc: 5,
+                    return_pc: 10,
+                    return_register: 3,
+                    result: LeafResult::Integer,
+                    args: 0,
+                    guards: vec![GuardSite {
+                        pc: 5,
+                        guard: Guard::DeclareBinding { name: x, kind },
+                        slots: Vec::new(),
+                    }],
+                    stores: vec![StoreSite { guard: 0, pc: 9 }],
+                },
+                Box::new(ConstLeaf(42)) as Box<dyn Tier1Executor>,
+            )
+        });
+        HandSplice {
+            ops,
+            registers: 4,
+            strict,
+            region,
+        }
+    }
+
+    fn closure_consts() -> Vec<Constant> {
+        vec![
+            Constant::String("holder".to_owned()),
+            Constant::String("h".to_owned()),
+            Constant::String("x".to_owned()),
+            Constant::Number(20.0),
+            Constant::Number(22.0),
+        ]
+    }
+
+    #[test]
+    fn let_pair_completes_and_the_commit_is_observable() -> Test {
+        let skeleton = "var holder = {}; function f() { return 0; } f(); holder.h();";
+        let read_x = hand_func(
+            vec![
+                Op::EnterEnv,
+                Op::GetName { dst: 0, name: 0 },
+                Op::Return { src: 0 },
+            ],
+            1,
+            false,
+        );
+        for strict in [false, true] {
+            let tier0 = hand_eval(
+                skeleton,
+                closure_consts(),
+                vec![Constant::String("x".to_owned())],
+                vec![read_x.clone()],
+                Some("f"),
+                |base, extra, target| closure_splice(base, extra, target, DECL_LET, strict, false),
+                Tier1Options::default(),
+            )?;
+            let run = hand_eval(
+                skeleton,
+                closure_consts(),
+                vec![Constant::String("x".to_owned())],
+                vec![read_x.clone()],
+                Some("f"),
+                |base, extra, target| closure_splice(base, extra, target, DECL_LET, strict, true),
+                Tier1Options::default(),
+            )?;
+            assert_eq!(completed(&run), 1, "strict={strict}: {run:?}");
+            assert!(
+                run.bailouts.is_empty(),
+                "strict={strict}: {:?}",
+                run.bailouts
+            );
+            assert_eq!(
+                outcome_key(&run.outcome),
+                outcome_key(&tier0.outcome),
+                "strict={strict}"
+            );
+            match &run.outcome {
+                Ok(outcome) => assert_eq!(outcome.value, "42", "strict={strict}"),
+                Err(err) => return Err(format!("strict={strict}: tier1 failed: {err:?}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn const_pair_commits_an_immutable_binding() -> Test {
+        let skeleton = "var holder = {}; function f() { return 0; } f(); holder.h();";
+        let assign_x = hand_func(
+            vec![
+                Op::EnterEnv,
+                Op::LoadConst { dst: 0, idx: 0 },
+                Op::SetName { name: 1, src: 0 },
+                Op::GetName { dst: 1, name: 1 },
+                Op::Return { src: 1 },
+            ],
+            2,
+            false,
+        );
+        let extra_consts = || vec![Constant::Number(1.0), Constant::String("x".to_owned())];
+        let tier0 = hand_eval(
+            skeleton,
+            closure_consts(),
+            extra_consts(),
+            vec![assign_x.clone()],
+            Some("f"),
+            |base, extra, target| closure_splice(base, extra, target, DECL_CONST, false, false),
+            Tier1Options::default(),
+        )?;
+        let run = hand_eval(
+            skeleton,
+            closure_consts(),
+            extra_consts(),
+            vec![assign_x.clone()],
+            Some("f"),
+            |base, extra, target| closure_splice(base, extra, target, DECL_CONST, false, true),
+            Tier1Options::default(),
+        )?;
+        assert_eq!(completed(&run), 1, "{run:?}");
+        assert!(run.bailouts.is_empty(), "{:?}", run.bailouts);
+        assert_eq!(outcome_key(&run.outcome), outcome_key(&tier0.outcome));
+        match &run.outcome {
+            Ok(outcome) => {
+                return Err(format!(
+                    "const assignment must throw, completed with {}",
+                    outcome.value
+                )
+                .into());
+            }
+            Err(err) => assert!(format!("{err:?}").contains("TypeError"), "{err:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn already_declared_bails_out_and_tier0_reraises() -> Test {
+        let skeleton = "function f() { return 0; } f();";
+        let splice = |with_region: bool| {
+            move |const_base: u32, _extra: u32, target_idx: u32| {
+                let x = const_base;
+                let one = const_base + 1;
+                let ops = vec![
+                    Op::EnterEnv,
+                    Op::Declare {
+                        name: x,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: one },
+                    Op::InitName { name: x, src: 0 },
+                    Op::Declare {
+                        name: x,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: one },
+                    Op::InitName { name: x, src: 0 },
+                    Op::Return { src: 0 },
+                ];
+                let region = with_region.then(|| {
+                    (
+                        Tier1Region {
+                            function: target_idx,
+                            start_pc: 4,
+                            return_pc: 7,
+                            return_register: 0,
+                            result: LeafResult::Integer,
+                            args: 0,
+                            guards: vec![GuardSite {
+                                pc: 4,
+                                guard: Guard::DeclareBinding {
+                                    name: x,
+                                    kind: DECL_LET,
+                                },
+                                slots: Vec::new(),
+                            }],
+                            stores: vec![StoreSite { guard: 0, pc: 6 }],
+                        },
+                        Box::new(ConstLeaf(1)) as Box<dyn Tier1Executor>,
+                    )
+                });
+                HandSplice {
+                    ops,
+                    registers: 1,
+                    strict: false,
+                    region,
+                }
+            }
+        };
+        let consts = || vec![Constant::String("x".to_owned()), Constant::Number(1.0)];
+        let tier0 = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            Some("f"),
+            splice(false),
+            Tier1Options::default(),
+        )?;
+        let run = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            Some("f"),
+            splice(true),
+            Tier1Options::default(),
+        )?;
+        assert_eq!(completed(&run), 0, "{run:?}");
+        assert_eq!(run.bailouts.len(), 1, "{:?}", run.bailouts);
+        assert_eq!(run.bailouts[0].pc, 4);
+        assert_eq!(
+            run.bailouts[0].reason,
+            BailoutReason::BindingAlreadyDeclared {
+                name: "x".to_owned()
+            }
+        );
+        assert_eq!(outcome_key(&run.outcome), outcome_key(&tier0.outcome));
+        match &run.outcome {
+            Ok(outcome) => {
+                return Err(format!("duplicate declare must throw, got {}", outcome.value).into());
+            }
+            Err(err) => assert!(format!("{err:?}").contains("Syntax"), "{err:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn root_lexical_conflict_bails_out_and_configurable_shadowing_completes() -> Test {
+        // The splice itself defines the global `x` property first (in Tier
+        // 0, before the region entry), then declares the root lexical `x`:
+        // ECMA-262 §16.1.7 conflicts only with a non-configurable own
+        // global property, so the restricted property bails out to a Tier 0
+        // `SyntaxError` while the configurable one is shadowed and the
+        // region completes.
+        let splice = |configurable: bool, with_region: bool| {
+            move |const_base: u32, _extra: u32, target_idx: u32| {
+                let obj = const_base;
+                let define = const_base + 1;
+                let global_this = const_base + 2;
+                let x = const_base + 3;
+                let value_key = const_base + 4;
+                let one = const_base + 5;
+                let writable_key = const_base + 6;
+                let configurable_key = const_base + 7;
+                let n42 = const_base + 8;
+                let ops = vec![
+                    Op::LoadConst {
+                        dst: 2,
+                        idx: define,
+                    },
+                    Op::GetName { dst: 0, name: obj },
+                    Op::GetProp {
+                        dst: 0,
+                        obj: 0,
+                        key: 2,
+                    },
+                    Op::GetName {
+                        dst: 1,
+                        name: global_this,
+                    },
+                    Op::LoadConst { dst: 2, idx: x },
+                    Op::Object { dst: 3 },
+                    Op::LoadConst { dst: 4, idx: one },
+                    Op::LoadConst {
+                        dst: 5,
+                        idx: value_key,
+                    },
+                    Op::SetProp {
+                        obj: 3,
+                        key: 5,
+                        src: 4,
+                    },
+                    Op::LoadBool {
+                        dst: 4,
+                        value: true,
+                    },
+                    Op::LoadConst {
+                        dst: 5,
+                        idx: writable_key,
+                    },
+                    Op::SetProp {
+                        obj: 3,
+                        key: 5,
+                        src: 4,
+                    },
+                    Op::LoadBool {
+                        dst: 4,
+                        value: configurable,
+                    },
+                    Op::LoadConst {
+                        dst: 5,
+                        idx: configurable_key,
+                    },
+                    Op::SetProp {
+                        obj: 3,
+                        key: 5,
+                        src: 4,
+                    },
+                    Op::ArgMark,
+                    Op::Arg { src: 1 },
+                    Op::Arg { src: 2 },
+                    Op::Arg { src: 3 },
+                    Op::Call {
+                        dst: 0,
+                        callee: 0,
+                        this_reg: 1,
+                        mode: 0,
+                    },
+                    Op::Declare {
+                        name: x,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 0, idx: n42 },
+                    Op::InitName { name: x, src: 0 },
+                    Op::Return { src: 0 },
+                ];
+                let region = with_region.then(|| {
+                    (
+                        Tier1Region {
+                            function: target_idx,
+                            start_pc: 20,
+                            return_pc: 23,
+                            return_register: 0,
+                            result: LeafResult::Integer,
+                            args: 0,
+                            guards: vec![GuardSite {
+                                pc: 20,
+                                guard: Guard::DeclareBinding {
+                                    name: x,
+                                    kind: DECL_LET,
+                                },
+                                slots: Vec::new(),
+                            }],
+                            stores: vec![StoreSite { guard: 0, pc: 22 }],
+                        },
+                        Box::new(ConstLeaf(42)) as Box<dyn Tier1Executor>,
+                    )
+                });
+                HandSplice {
+                    ops,
+                    registers: 6,
+                    strict: false,
+                    region,
+                }
+            }
+        };
+        let consts = || {
+            vec![
+                Constant::String("Object".to_owned()),
+                Constant::String("defineProperty".to_owned()),
+                Constant::String("globalThis".to_owned()),
+                Constant::String("x".to_owned()),
+                Constant::String("value".to_owned()),
+                Constant::Number(1.0),
+                Constant::String("writable".to_owned()),
+                Constant::String("configurable".to_owned()),
+                Constant::Number(42.0),
+            ]
+        };
+        let skeleton = "0;";
+        let tier0 = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            splice(false, false),
+            Tier1Options::default(),
+        )?;
+        let run = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            splice(false, true),
+            Tier1Options::default(),
+        )?;
+        assert_eq!(completed(&run), 0, "{run:?}");
+        assert_eq!(run.bailouts.len(), 1, "{:?}", run.bailouts);
+        assert_eq!(run.bailouts[0].pc, 20);
+        assert_eq!(
+            run.bailouts[0].reason,
+            BailoutReason::BindingAlreadyDeclared {
+                name: "x".to_owned()
+            }
+        );
+        assert_eq!(outcome_key(&run.outcome), outcome_key(&tier0.outcome));
+        match &run.outcome {
+            Ok(outcome) => {
+                return Err(format!("root conflict must throw, got {}", outcome.value).into());
+            }
+            Err(err) => assert!(format!("{err:?}").contains("Syntax"), "{err:?}"),
+        }
+
+        let tier0 = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            splice(true, false),
+            Tier1Options::default(),
+        )?;
+        let run = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            splice(true, true),
+            Tier1Options::default(),
+        )?;
+        assert_eq!(completed(&run), 1, "{run:?}");
+        assert!(run.bailouts.is_empty(), "{:?}", run.bailouts);
+        assert_eq!(outcome_key(&run.outcome), outcome_key(&tier0.outcome));
+        match &run.outcome {
+            Ok(outcome) => assert_eq!(outcome.value, "42"),
+            Err(err) => return Err(format!("configurable shadow must complete: {err:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_object_environment_bails_out_to_tier0() -> Test {
+        let skeleton = "var holder = {}; function f() { return 0; } f();";
+        let splice = |with_region: bool| {
+            move |const_base: u32, _extra: u32, target_idx: u32| {
+                let holder = const_base;
+                let x = const_base + 1;
+                let n20 = const_base + 2;
+                let n22 = const_base + 3;
+                let ops = vec![
+                    Op::EnterEnv,
+                    Op::GetName {
+                        dst: 0,
+                        name: holder,
+                    },
+                    Op::EnterWith { obj: 0 },
+                    Op::Declare {
+                        name: x,
+                        kind: DECL_LET,
+                    },
+                    Op::LoadConst { dst: 1, idx: n20 },
+                    Op::LoadConst { dst: 2, idx: n22 },
+                    Op::Bin {
+                        dst: 3,
+                        op: BIN_ADD,
+                        left: 1,
+                        right: 2,
+                    },
+                    Op::InitName { name: x, src: 3 },
+                    Op::Return { src: 3 },
+                ];
+                let region = with_region.then(|| {
+                    (
+                        Tier1Region {
+                            function: target_idx,
+                            start_pc: 3,
+                            return_pc: 8,
+                            return_register: 3,
+                            result: LeafResult::Integer,
+                            args: 0,
+                            guards: vec![GuardSite {
+                                pc: 3,
+                                guard: Guard::DeclareBinding {
+                                    name: x,
+                                    kind: DECL_LET,
+                                },
+                                slots: Vec::new(),
+                            }],
+                            stores: vec![StoreSite { guard: 0, pc: 7 }],
+                        },
+                        Box::new(ConstLeaf(42)) as Box<dyn Tier1Executor>,
+                    )
+                });
+                HandSplice {
+                    ops,
+                    registers: 4,
+                    strict: false,
+                    region,
+                }
+            }
+        };
+        let consts = || {
+            vec![
+                Constant::String("holder".to_owned()),
+                Constant::String("x".to_owned()),
+                Constant::Number(20.0),
+                Constant::Number(22.0),
+            ]
+        };
+        let tier0 = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            Some("f"),
+            splice(false),
+            Tier1Options::default(),
+        )?;
+        let run = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            Some("f"),
+            splice(true),
+            Tier1Options::default(),
+        )?;
+        assert_eq!(completed(&run), 0, "{run:?}");
+        assert_eq!(run.bailouts.len(), 1, "{:?}", run.bailouts);
+        assert_eq!(run.bailouts[0].pc, 3);
+        assert_eq!(
+            run.bailouts[0].reason,
+            BailoutReason::ObjectEnvironment {
+                name: "x".to_owned()
+            }
+        );
+        assert_eq!(outcome_key(&run.outcome), outcome_key(&tier0.outcome));
+        match &run.outcome {
+            Ok(outcome) => assert_eq!(outcome.value, "42"),
+            Err(err) => return Err(format!("with replay must complete: {err:?}").into()),
+        }
+        Ok(())
+    }
+
+    // A later guard failure replays the whole region at its entry: the
+    // initializer's call runs in Tier 0 exactly once per replayed entry
+    // (the leaf never ran it), so the counter matches the bare Tier 0 run.
+    #[test]
+    fn anchored_bailout_replays_the_initializer_exactly_once() -> Test {
+        let skeleton = "var count = 0; function tick() { count = count + 1; return 1; } function f(a) { return 0; } f(\"a\"); f(\"b\"); count;";
+        let splice = |with_region: bool| {
+            move |const_base: u32, _extra: u32, target_idx: u32| {
+                let x = const_base;
+                let tick = const_base + 1;
+                let ops = vec![
+                    Op::EnterEnv,
+                    Op::Declare {
+                        name: x,
+                        kind: DECL_LET,
+                    },
+                    Op::ArgMark,
+                    Op::CallName { dst: 0, name: tick },
+                    Op::LoadArg { dst: 1, index: 0 },
+                    Op::Bin {
+                        dst: 2,
+                        op: BIN_ADD,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::InitName { name: x, src: 2 },
+                    Op::Return { src: 2 },
+                ];
+                let region = with_region.then(|| {
+                    (
+                        Tier1Region {
+                            function: target_idx,
+                            start_pc: 1,
+                            return_pc: 7,
+                            return_register: 2,
+                            result: LeafResult::Integer,
+                            args: 1,
+                            guards: vec![
+                                GuardSite {
+                                    pc: 1,
+                                    guard: Guard::DeclareBinding {
+                                        name: x,
+                                        kind: DECL_LET,
+                                    },
+                                    slots: Vec::new(),
+                                },
+                                GuardSite {
+                                    pc: 1,
+                                    guard: Guard::Int32 {
+                                        source: ValueSource::Argument(0),
+                                        arg: 0,
+                                    },
+                                    slots: Vec::new(),
+                                },
+                            ],
+                            stores: vec![StoreSite { guard: 0, pc: 6 }],
+                        },
+                        Box::new(AddOneLeaf) as Box<dyn Tier1Executor>,
+                    )
+                });
+                HandSplice {
+                    ops,
+                    registers: 3,
+                    strict: false,
+                    region,
+                }
+            }
+        };
+        let consts = || {
+            vec![
+                Constant::String("x".to_owned()),
+                Constant::String("tick".to_owned()),
+            ]
+        };
+        let tier0 = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            Some("f"),
+            splice(false),
+            Tier1Options::default(),
+        )?;
+        let run = hand_eval(
+            skeleton,
+            consts(),
+            Vec::new(),
+            Vec::new(),
+            Some("f"),
+            splice(true),
+            Tier1Options::default(),
+        )?;
+        assert_eq!(completed(&run), 0, "{run:?}");
+        assert_eq!(run.bailouts.len(), 1, "{:?}", run.bailouts);
+        assert_eq!(run.bailouts[0].pc, 1);
+        assert_eq!(
+            run.bailouts[0].reason,
+            BailoutReason::ArgumentNotInt32 { index: 0 }
+        );
+        assert_eq!(outcome_key(&run.outcome), outcome_key(&tier0.outcome));
+        match &run.outcome {
+            Ok(outcome) => assert_eq!(outcome.value, "2"),
+            Err(err) => return Err(format!("anchored replay must complete: {err:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gc_pressure_around_the_region_keeps_the_environment_stable() -> Test {
+        let skeleton = "var junk = []; for (var i = 0; i < 5000; i++) { junk.push({a: i}); } var holder = {}; function f() { return 0; } f(); holder.h();";
+        let read_x = hand_func(
+            vec![
+                Op::EnterEnv,
+                Op::GetName { dst: 0, name: 0 },
+                Op::Return { src: 0 },
+            ],
+            1,
+            false,
+        );
+        let tier0 = hand_eval(
+            skeleton,
+            closure_consts(),
+            vec![Constant::String("x".to_owned())],
+            vec![read_x.clone()],
+            Some("f"),
+            |base, extra, target| closure_splice(base, extra, target, DECL_LET, false, false),
+            Tier1Options::default(),
+        )?;
+        let run = hand_eval(
+            skeleton,
+            closure_consts(),
+            vec![Constant::String("x".to_owned())],
+            vec![read_x.clone()],
+            Some("f"),
+            |base, extra, target| closure_splice(base, extra, target, DECL_LET, false, true),
+            Tier1Options::default(),
+        )?;
+        assert_eq!(completed(&run), 1, "{run:?}");
+        assert!(run.bailouts.is_empty(), "{:?}", run.bailouts);
+        assert_eq!(outcome_key(&run.outcome), outcome_key(&tier0.outcome));
+        match &run.outcome {
+            Ok(outcome) => assert_eq!(outcome.value, "42"),
+            Err(err) => return Err(format!("gc-pressure run must complete: {err:?}").into()),
+        }
+        Ok(())
     }
 }

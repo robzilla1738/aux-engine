@@ -1454,7 +1454,7 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -1478,7 +1478,7 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -1799,11 +1799,11 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 4,
@@ -1827,11 +1827,11 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 4,
@@ -2179,7 +2179,7 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -2193,7 +2193,7 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -2220,11 +2220,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -2238,11 +2238,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -2269,11 +2269,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -2287,11 +2287,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -2516,7 +2516,7 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -2530,7 +2530,7 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -2557,11 +2557,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -2575,11 +2575,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -2606,7 +2606,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3141,7 +3141,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3152,7 +3152,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3180,7 +3180,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3195,7 +3195,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3223,7 +3223,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3238,7 +3238,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3266,7 +3266,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -3285,7 +3285,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -3316,7 +3316,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -3391,11 +3391,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3410,11 +3410,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3442,11 +3442,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3461,11 +3461,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3493,11 +3493,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3512,11 +3512,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3544,11 +3544,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3563,11 +3563,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3596,7 +3596,7 @@
               {
                 "function": 2,
                 "function_name": "func",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3612,7 +3612,7 @@
               {
                 "function": 2,
                 "function_name": "func",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3641,7 +3641,7 @@
               {
                 "function": 2,
                 "function_name": "func",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -3657,7 +3657,7 @@
               {
                 "function": 2,
                 "function_name": "func",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -3685,7 +3685,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -3704,7 +3704,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -3736,7 +3736,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -3755,7 +3755,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -4176,7 +4176,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4187,7 +4187,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4211,7 +4211,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4222,7 +4222,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4246,7 +4246,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4257,7 +4257,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4336,7 +4336,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4347,7 +4347,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4371,7 +4371,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4382,7 +4382,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4406,7 +4406,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4417,7 +4417,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4441,7 +4441,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -4456,7 +4456,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -4484,7 +4484,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4495,7 +4495,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4519,7 +4519,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4530,7 +4530,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4554,7 +4554,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4565,7 +4565,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4589,7 +4589,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4600,7 +4600,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4624,7 +4624,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4635,7 +4635,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4659,7 +4659,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4670,7 +4670,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4694,7 +4694,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4705,7 +4705,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4729,7 +4729,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4740,7 +4740,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4764,7 +4764,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4775,7 +4775,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4799,7 +4799,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4810,7 +4810,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4834,7 +4834,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4845,7 +4845,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4869,7 +4869,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4880,7 +4880,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4904,7 +4904,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4915,7 +4915,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4939,7 +4939,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4950,7 +4950,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -4974,7 +4974,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -4985,7 +4985,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5009,7 +5009,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5020,7 +5020,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5044,7 +5044,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5055,7 +5055,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5159,7 +5159,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5170,7 +5170,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5194,7 +5194,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5205,7 +5205,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5229,7 +5229,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5240,7 +5240,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5453,7 +5453,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5473,7 +5473,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5506,7 +5506,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5526,7 +5526,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5803,7 +5803,7 @@
               {
                 "function": 1,
                 "function_name": "ResizeMidIteration",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5814,7 +5814,7 @@
               {
                 "function": 1,
                 "function_name": "ResizeMidIteration",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -5852,7 +5852,7 @@
               {
                 "function": 1,
                 "function_name": "ResizeMidIteration",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -5863,7 +5863,7 @@
               {
                 "function": 1,
                 "function_name": "ResizeMidIteration",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": true
@@ -6053,7 +6053,7 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -6102,7 +6102,7 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -6515,11 +6515,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -6558,11 +6558,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -6853,7 +6853,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -6880,7 +6880,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
@@ -6915,11 +6915,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -6942,11 +6942,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -7253,7 +7253,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -7276,7 +7276,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -7307,11 +7307,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -7334,11 +7334,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -7671,7 +7671,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -7689,7 +7689,7 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -7734,7 +7734,7 @@
             "refusals": [
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -7791,7 +7791,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -7904,7 +7904,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -7949,7 +7949,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -8002,7 +8002,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -8047,7 +8047,7 @@
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -8303,7 +8303,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8326,7 +8326,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8349,7 +8349,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8464,7 +8464,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8487,7 +8487,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8510,7 +8510,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8533,7 +8533,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -8557,7 +8557,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -8681,7 +8681,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8704,7 +8704,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8773,7 +8773,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8819,7 +8819,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8842,7 +8842,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8888,7 +8888,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8911,7 +8911,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8934,7 +8934,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -8957,7 +8957,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -9028,7 +9028,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -9047,7 +9047,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -9130,7 +9130,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -9225,7 +9225,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -9747,7 +9747,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -9786,7 +9786,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10215,11 +10215,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10258,11 +10258,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10843,7 +10843,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10866,7 +10866,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10902,11 +10902,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10929,11 +10929,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10969,11 +10969,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -10996,11 +10996,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -11342,7 +11342,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -11365,7 +11365,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -11401,11 +11401,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -11428,11 +11428,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -11468,7 +11468,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -11808,7 +11808,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -11835,7 +11835,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -11870,7 +11870,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -11917,7 +11917,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
@@ -12040,11 +12040,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12075,11 +12075,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12123,11 +12123,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12158,11 +12158,11 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12275,7 +12275,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12303,7 +12303,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12344,7 +12344,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12372,7 +12372,7 @@
               },
               {
                 "function": 2,
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -12763,7 +12763,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -12790,7 +12790,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -12817,7 +12817,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -12941,7 +12941,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -12968,7 +12968,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -12995,7 +12995,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13023,7 +13023,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -13047,7 +13047,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -13191,7 +13191,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13218,7 +13218,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13299,7 +13299,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13353,7 +13353,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13380,7 +13380,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13434,7 +13434,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13461,7 +13461,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13488,7 +13488,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13515,7 +13515,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13595,7 +13595,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13622,7 +13622,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13649,7 +13649,7 @@
               {
                 "function": 1,
                 "function_name": "callbackfn",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13879,7 +13879,7 @@
               {
                 "function": 1,
                 "function_name": "ResizeMidIteration",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -13913,7 +13913,7 @@
               {
                 "function": 1,
                 "function_name": "ResizeMidIteration",
-                "reason": "opcode Declare at pc 2 is not lowered"
+                "reason": "opcode EnterEnv at pc 0 is not lowered"
               }
             ],
             "strict": false
@@ -14208,7 +14208,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -14228,7 +14228,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -14544,7 +14544,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -14577,7 +14577,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -14654,7 +14654,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -14678,7 +14678,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -15106,7 +15106,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -15139,7 +15139,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -15234,7 +15234,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15262,7 +15262,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15297,7 +15297,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15330,7 +15330,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15360,7 +15360,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -15369,7 +15369,7 @@
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15397,7 +15397,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -15406,7 +15406,7 @@
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15832,7 +15832,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15860,7 +15860,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15936,7 +15936,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15964,7 +15964,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -15994,11 +15994,11 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -16026,11 +16026,11 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -16060,11 +16060,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -16088,11 +16088,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -16118,7 +16118,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -16127,7 +16127,7 @@
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -16155,7 +16155,7 @@
           "refusals": [
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -16164,7 +16164,7 @@
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -16626,7 +16626,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -16640,7 +16640,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -16656,11 +16656,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -16674,11 +16674,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -16724,11 +16724,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -16742,11 +16742,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -16894,7 +16894,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -16908,7 +16908,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -16924,11 +16924,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -16942,11 +16942,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -16963,7 +16963,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -17885,7 +17885,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -17896,7 +17896,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -17908,7 +17908,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -17928,7 +17928,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -17950,7 +17950,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -17970,7 +17970,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -17997,7 +17997,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -18012,7 +18012,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -18029,7 +18029,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -18044,7 +18044,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -18103,7 +18103,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -18122,7 +18122,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -18143,7 +18143,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -18191,7 +18191,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18211,7 +18211,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18238,11 +18238,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -18257,11 +18257,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -18278,11 +18278,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -18297,11 +18297,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -18318,11 +18318,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -18337,11 +18337,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -18358,11 +18358,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -18377,11 +18377,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -18393,11 +18393,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18417,11 +18417,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18443,11 +18443,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18467,11 +18467,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18523,7 +18523,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18543,7 +18543,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18570,7 +18570,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18595,7 +18595,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18617,7 +18617,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18637,7 +18637,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18659,7 +18659,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -18668,7 +18668,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18688,7 +18688,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -18697,7 +18697,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18719,11 +18719,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18743,11 +18743,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18769,7 +18769,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -18794,7 +18794,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -18821,7 +18821,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -18841,7 +18841,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -19156,7 +19156,7 @@
             {
               "function": 2,
               "function_name": "func",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -19177,7 +19177,7 @@
             {
               "function": 2,
               "function_name": "func",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -19205,7 +19205,7 @@
             {
               "function": 2,
               "function_name": "func",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -19221,7 +19221,7 @@
             {
               "function": 2,
               "function_name": "func",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -19239,7 +19239,7 @@
             {
               "function": 2,
               "function_name": "func",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -19255,7 +19255,7 @@
             {
               "function": 2,
               "function_name": "func",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -19267,7 +19267,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19295,7 +19295,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19325,7 +19325,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19353,7 +19353,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19432,7 +19432,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19451,7 +19451,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19472,7 +19472,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19491,7 +19491,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19537,7 +19537,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19562,7 +19562,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -19589,7 +19589,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -19609,7 +19609,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -19705,7 +19705,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -19725,7 +19725,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -20290,7 +20290,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20301,7 +20301,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20314,7 +20314,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20325,7 +20325,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20338,7 +20338,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20349,7 +20349,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20406,7 +20406,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20417,7 +20417,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20430,7 +20430,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20441,7 +20441,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20454,7 +20454,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20465,7 +20465,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20478,7 +20478,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -20493,7 +20493,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -20510,7 +20510,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20521,7 +20521,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20534,7 +20534,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20545,7 +20545,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20558,7 +20558,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20569,7 +20569,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20582,7 +20582,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20593,7 +20593,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20606,7 +20606,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20617,7 +20617,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20630,7 +20630,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20641,7 +20641,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20654,7 +20654,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20665,7 +20665,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20678,7 +20678,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20689,7 +20689,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20702,7 +20702,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20713,7 +20713,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20726,7 +20726,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20737,7 +20737,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20750,7 +20750,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20761,7 +20761,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20774,7 +20774,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20785,7 +20785,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20797,15 +20797,15 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -20825,15 +20825,15 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -20856,7 +20856,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20867,7 +20867,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20880,7 +20880,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20891,7 +20891,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20904,7 +20904,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20915,7 +20915,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -20928,7 +20928,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -20939,7 +20939,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21012,7 +21012,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21023,7 +21023,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21124,7 +21124,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21135,7 +21135,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21148,7 +21148,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21159,7 +21159,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21172,7 +21172,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21183,7 +21183,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21341,7 +21341,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21361,7 +21361,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21383,7 +21383,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21403,7 +21403,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21578,7 +21578,7 @@
             {
               "function": 1,
               "function_name": "ResizeMidIteration",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21589,7 +21589,7 @@
             {
               "function": 1,
               "function_name": "ResizeMidIteration",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21602,7 +21602,7 @@
             {
               "function": 1,
               "function_name": "ResizeMidIteration",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -21613,7 +21613,7 @@
             {
               "function": 1,
               "function_name": "ResizeMidIteration",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": true
@@ -21927,7 +21927,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -21951,7 +21951,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -22435,7 +22435,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -22491,7 +22491,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -22617,7 +22617,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -22666,7 +22666,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23501,7 +23501,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23557,7 +23557,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23721,7 +23721,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23769,7 +23769,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23819,7 +23819,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23875,7 +23875,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23933,11 +23933,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -23993,11 +23993,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -24827,7 +24827,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -24875,7 +24875,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25015,7 +25015,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25063,7 +25063,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25113,11 +25113,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25165,11 +25165,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25219,11 +25219,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25262,11 +25262,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25307,11 +25307,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -25367,11 +25367,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -26339,7 +26339,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -26366,7 +26366,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
@@ -26453,11 +26453,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -26480,11 +26480,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -26749,7 +26749,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -26772,7 +26772,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -26797,11 +26797,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -26824,11 +26824,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28387,7 +28387,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -28403,7 +28403,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28427,7 +28427,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28453,7 +28453,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28477,7 +28477,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28503,7 +28503,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28527,7 +28527,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28553,7 +28553,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28577,7 +28577,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28649,7 +28649,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -28694,7 +28694,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -28745,7 +28745,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -28846,7 +28846,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28870,7 +28870,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28900,7 +28900,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28928,7 +28928,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28958,7 +28958,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -28986,7 +28986,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29012,7 +29012,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29057,7 +29057,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29104,7 +29104,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29149,7 +29149,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29196,11 +29196,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29224,11 +29224,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29254,11 +29254,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29282,11 +29282,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29370,7 +29370,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29402,7 +29402,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29436,7 +29436,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29476,7 +29476,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29518,7 +29518,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29550,7 +29550,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29584,11 +29584,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29628,11 +29628,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29670,11 +29670,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29716,11 +29716,11 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29768,7 +29768,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29808,7 +29808,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29846,7 +29846,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -29888,7 +29888,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -30662,7 +30662,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -30705,7 +30705,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -30750,7 +30750,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -30793,7 +30793,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -31098,7 +31098,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -31138,7 +31138,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -31176,7 +31176,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -31218,7 +31218,7 @@
           "refusals": [
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -31398,7 +31398,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -31430,7 +31430,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -32587,7 +32587,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32604,7 +32604,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32621,7 +32621,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32724,7 +32724,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32741,7 +32741,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32758,7 +32758,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32775,7 +32775,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -32799,7 +32799,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -32893,7 +32893,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32910,7 +32910,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32961,7 +32961,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -32995,7 +32995,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33012,7 +33012,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33028,15 +33028,15 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -33068,15 +33068,15 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -33128,7 +33128,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33145,7 +33145,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33162,7 +33162,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33295,7 +33295,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33470,7 +33470,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33483,7 +33483,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -33566,7 +33566,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -33655,7 +33655,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -33903,7 +33903,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -33935,7 +33935,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -33969,7 +33969,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -34001,7 +34001,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -36255,7 +36255,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -36279,7 +36279,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -36761,7 +36761,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -36817,7 +36817,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -36947,7 +36947,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -36986,7 +36986,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -37791,7 +37791,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -37847,7 +37847,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -38011,7 +38011,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -38059,7 +38059,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -38109,7 +38109,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -38165,7 +38165,7 @@
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -38223,11 +38223,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -38283,11 +38283,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39117,7 +39117,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39165,7 +39165,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39305,7 +39305,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39353,7 +39353,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39403,11 +39403,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39455,11 +39455,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39509,11 +39509,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39552,11 +39552,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39597,11 +39597,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -39657,11 +39657,11 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -40557,7 +40557,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -40580,7 +40580,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -40605,11 +40605,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -40632,11 +40632,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -40719,11 +40719,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -40746,11 +40746,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -41015,7 +41015,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -41038,7 +41038,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -41063,11 +41063,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -41090,11 +41090,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -41120,7 +41120,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -42593,7 +42593,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -42609,7 +42609,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42633,7 +42633,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42659,7 +42659,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42683,7 +42683,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42709,7 +42709,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42733,7 +42733,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42759,7 +42759,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42783,7 +42783,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -42859,7 +42859,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -42894,7 +42894,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -42931,7 +42931,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
@@ -43032,7 +43032,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43056,7 +43056,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43082,11 +43082,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43110,11 +43110,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43140,11 +43140,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43168,11 +43168,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43198,11 +43198,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43233,11 +43233,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43270,11 +43270,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43305,11 +43305,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43342,11 +43342,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43370,11 +43370,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43400,11 +43400,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43428,11 +43428,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43516,7 +43516,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43548,7 +43548,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43582,7 +43582,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43622,7 +43622,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43664,7 +43664,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43696,7 +43696,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43730,11 +43730,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43774,11 +43774,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43820,11 +43820,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43856,11 +43856,11 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43894,7 +43894,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43934,7 +43934,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -43976,7 +43976,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -44008,7 +44008,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -44564,7 +44564,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -44607,7 +44607,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -44652,7 +44652,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -44695,7 +44695,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
@@ -44819,7 +44819,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -44847,7 +44847,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -44877,7 +44877,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -44905,7 +44905,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -44988,7 +44988,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -45028,7 +45028,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -45070,7 +45070,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -45102,7 +45102,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -45268,7 +45268,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -45300,7 +45300,7 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -46193,7 +46193,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46210,7 +46210,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46227,7 +46227,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46330,7 +46330,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46347,7 +46347,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46364,7 +46364,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46381,7 +46381,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -46405,7 +46405,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -46499,7 +46499,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46516,7 +46516,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46567,7 +46567,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46601,7 +46601,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46618,7 +46618,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46634,15 +46634,15 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -46674,15 +46674,15 @@
             },
             {
               "function": 2,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -46734,7 +46734,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46751,7 +46751,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46768,7 +46768,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -46901,7 +46901,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -47076,7 +47076,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -47093,7 +47093,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -47110,7 +47110,7 @@
             {
               "function": 1,
               "function_name": "callbackfn",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -47358,7 +47358,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -47390,7 +47390,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -47424,7 +47424,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -47456,7 +47456,7 @@
             },
             {
               "function": 3,
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "regions": [
@@ -47749,7 +47749,7 @@
             {
               "function": 1,
               "function_name": "ResizeMidIteration",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false
@@ -47766,7 +47766,7 @@
             {
               "function": 1,
               "function_name": "ResizeMidIteration",
-              "reason": "opcode Declare at pc 2 is not lowered"
+              "reason": "opcode EnterEnv at pc 0 is not lowered"
             }
           ],
           "strict": false

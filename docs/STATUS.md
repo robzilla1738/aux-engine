@@ -20,6 +20,26 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-13 [`249ad23b3`](https://github.com/robzilla1738/aux-engine/commit/249ad23b39852fca2f45b382f0903579667768b9)
+— the merge head landing Tier 2 `Declare`+`InitName` pair lowering
+(`14de89af1`) — passed `cargo xtask verify` on macOS arm64 with Rust 1.99.0:
+3,914 passed, 0 failed and 7 ignored across 205 test suites, all gates green
+including real oxlint in the main tree. The nine-directory Test262 slice is
+again unchanged in counts (Tier 0 1,328/1,328; distinct native 877/1,328);
+its evidence traces were regenerated (see the Test262 section). Linux x86_64
+status is the native sandbox proof recorded in the next paragraph.
+
+Session wrap-up: work is paused at the owner's request after this push. Four
+slices were in flight and are preserved only as uncommitted worktree state
+(none is in this tree and none is landed): transitionend (opacity transition
+completion events), window-input (AppKit v2 input; its owner-delegated ledger
+exception, `ae-appkit` 25 → 29, is approved and already written into that
+paused worktree's uncommitted ledger entry — not landed here), inline-drop
+(the inline-layout atomic drop behind the missing demo button), and gradient
+(square-box linear-gradient backgrounds). Resume points are those worktrees;
+Linux arm64 native verification, full-corpus denominators beyond the measured
+slices, and the pinned-performance lab remain open.
+
 On 2026-12-14 [`3720a1664`](https://github.com/robzilla1738/aux-engine/commit/3720a16640acaf140db365e7ba79433f25f8ecc0)
 — identical code to [`51665178f`], plus STATUS/Test262-evidence regeneration
 — passed a cold native `cargo xtask verify` (EXIT 0, 868s) on Linux x86_64 in
@@ -44,7 +64,13 @@ verification remains open (every Boat sandbox is x86_64; QEMU emulation was
 not run and is not claimed as native); the upstream parse-audit corpus rows
 were skipped (AUX_* corpus env unset; the Test262 corpus is unprovisioned in
 the sandbox), so those rows are open, not passed; pinned-performance-lab,
-72-hour fuzz, and energy runs remain open as listed below.
+72-hour fuzz, and energy runs remain open as listed below. Reproduced from
+scratch on a second fresh Boat VM (`bx_wccxkjse`, no prior state; corpora,
+toolchain, and dependencies all provisioned by the run) at `41403f97`: cold
+verify EXIT 0 in 507s with identical 3,875 passed / 0 failed / 7 ignored
+counts across 205 suites (log sha256
+`fbcc699030d696e716c26af80389fe1a66799f8e07fd376b11ad7e335c9db1d6` in sandbox
+`~/aux-engine-repro2-verify.log`).
 
 On 2026-12-13 [`51665178f`](https://github.com/robzilla1738/aux-engine/commit/51665178f1f90d87727159aeb98dc0861678421a)
 — the merge head landing Tier 2 `GetName` lowering (`dd1295cc4`) and the
@@ -474,7 +500,24 @@ the rest remain blocked by binding writes, not-inlinable calls, method
 definitions, or pure-load regions. Its measurable effect is in the traces:
 the 198 `opcode GetName at pc N is not lowered` Tier 2 refusal entries in
 the previous evidence are 0 in the regenerated traces, with the new planner
-and differential tests proving the guard path directly. A compiled helper
+and differential tests proving the guard path directly. Tier 2
+`Declare`+`InitName` pair lowering (a `DeclareBinding` guard anchored at the
+region start with empty slots proving the binding does not yet exist;
+commit-time revalidation, then exactly-once `declare`+`init_name`;
+ECMA-262 §9.1.1.1/§9.1.1.1.4, §6.2.5.8, §14.2.3, §16.1.7) likewise changed
+no counts — 877/1,328 with Tier 0 at 1,328/1,328 — because compiled sources
+never emit an admissible pair slice today: `InitName` is never the last kept
+op with its source as the return register (the deferred-store gate), and
+`return x` compiles to a same-name `GetName` after the initializer, which
+the pair rules refuse. The reachable-from-compiled-sources ceiling is
+therefore currently 0 of the previous 73 sole-`Declare` cases; the admission
+is proven correct for hand-built/foreign bytecode by planner and
+hand-bytecode differential tests (let/const completion in both strict modes,
+TDZ, duplicate declaration, const immutability, with-object bailout, and
+exactly-once initializer replay under bailout). In the regenerated traces
+the 957 Tier 2 `opcode Declare ... is not lowered` entries are 0; Tier 3's
+separate planner still records `Declare` refusals, and no case changed
+native status. A compiled helper
 or callback counts even when the
 enclosing script runs in the interpreter.
 

@@ -95,7 +95,12 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
 
     let input = input.ok_or_else(|| USAGE.to_owned())?;
     let output = output.ok_or_else(|| USAGE.to_owned())?;
-    let mut options = RenderOptions::default();
+    // A CLI snapshot must stay bounded even when the page's rAF callbacks are
+    // expensive; conformance renders keep the deterministic full pump.
+    let mut options = RenderOptions {
+        animation_pump_budget: Some(std::time::Duration::from_secs(2)),
+        ..RenderOptions::default()
+    };
     if let Some(width) = width {
         options.viewport_width = width;
     }

@@ -217,6 +217,18 @@ pub struct RenderOptions {
     /// prefetch workers. Filesystem renders ignore it. An expired budget records
     /// [`ResourceFailureReason::Deadline`] and the page still renders.
     pub network: NetworkPolicy,
+    /// Wall-clock budget for the animation-frame pump, after the document's
+    /// scripts and `load`.
+    ///
+    /// `None` (the default) runs the full [`RENDER_ANIMATION_STEPS`] frames, so
+    /// conformance renders (reftests, WPT) stay deterministic: the virtual
+    /// clock advances by exactly 32 frame intervals whatever the machine does.
+    /// `Some(budget)` stops early once the wall clock passes the budget; the
+    /// virtual clock then stands at the frame it reached, and a page whose
+    /// `requestAnimationFrame` loops are expensive still produces a bounded
+    /// snapshot. The CLI render sets 2 s; the interactive window does not (it
+    /// re-renders on input anyway).
+    pub animation_pump_budget: Option<std::time::Duration>,
 }
 
 impl RenderOptions {
@@ -234,6 +246,7 @@ impl RenderOptions {
             canvas_covers_viewport: false,
             scroll: None,
             network: NetworkPolicy::default(),
+            animation_pump_budget: None,
         }
     }
 
@@ -255,6 +268,7 @@ impl RenderOptions {
             canvas_covers_viewport: false,
             scroll: None,
             network: NetworkPolicy::default(),
+            animation_pump_budget: None,
         }
     }
 }
@@ -1150,9 +1164,7 @@ fn drive_document_loop(
     // an entry animation would still paint at its first keyframe; one `pump(1)`
     // per budgeted frame advances the shared clock exactly that far while
     // timers and queued tasks still run in order.
-    for _ in 0..RENDER_ANIMATION_STEPS {
-        event_loop.pump(1).map_err(RenderError::Script)?;
-    }
+    pump_animation_frames(&mut event_loop, base.animation_pump_budget)?;
     let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
     // Timer and animation-frame callbacks can connect scripts too; prepare them
@@ -1160,6 +1172,28 @@ fn drive_document_loop(
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
     Ok((event_loop, scripts))
+}
+
+/// Pumps up to [`RENDER_ANIMATION_STEPS`] animation frames, or until
+/// `budget` expires.
+///
+/// The virtual clock advances one frame interval per pump, so an unbudgeted
+/// run is deterministic. A budgeted run stops between frames; it never splits
+/// a frame, and the document stays in the state the page's own callbacks left.
+fn pump_animation_frames(
+    event_loop: &mut ae_runtime::EventLoop,
+    budget: Option<std::time::Duration>,
+) -> Result<usize, RenderError> {
+    let started = std::time::Instant::now();
+    let mut pumped = 0;
+    for _ in 0..RENDER_ANIMATION_STEPS {
+        if budget.is_some_and(|budget| started.elapsed() >= budget) {
+            break;
+        }
+        event_loop.pump(1).map_err(RenderError::Script)?;
+        pumped += 1;
+    }
+    Ok(pumped)
 }
 
 /// Prepares classic scripts that `load` handlers, timers, or frame callbacks

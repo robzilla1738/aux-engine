@@ -205,7 +205,7 @@ fn blur_layer(
     Ok(())
 }
 
-/// One horizontal box pass with a transparent border.
+/// One horizontal box pass with a transparent border, using a sliding window.
 fn box_pass_horizontal(
     source: &[PremulLinearColor],
     destination: &mut [PremulLinearColor],
@@ -213,31 +213,39 @@ fn box_pass_horizontal(
     height: usize,
     radius: usize,
 ) {
+    if width == 0 {
+        return;
+    }
     let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
     for y in 0..height {
         let row = y.saturating_mul(width);
+        let mut sum = transparent();
+        // Prime the window with the pixels left of the first center, which is
+        // [0, radius] because negative columns are transparent.
+        for sample in 0..=radius.min(width.saturating_sub(1)) {
+            accumulate(&mut sum, source[row.saturating_add(sample)]);
+        }
         for x in 0..width {
-            let mut sum = transparent();
-            let start = x.saturating_sub(radius);
-            let end = (x.saturating_add(radius)).min(width.saturating_sub(1));
-            for sample in start..=end {
-                let pixel = source[row.saturating_add(sample)];
-                sum.r += pixel.r;
-                sum.g += pixel.g;
-                sum.b += pixel.b;
-                sum.a += pixel.a;
-            }
             destination[row.saturating_add(x)] = PremulLinearColor {
                 r: sum.r / window,
                 g: sum.g / window,
                 b: sum.b / window,
                 a: sum.a / window,
             };
+            // Advance: add x + radius + 1, drop x - radius.
+            if let Some(added) = x.checked_add(radius).and_then(|v| v.checked_add(1))
+                && added < width
+            {
+                accumulate(&mut sum, source[row.saturating_add(added)]);
+            }
+            if let Some(removed) = x.checked_sub(radius) {
+                subtract(&mut sum, source[row.saturating_add(removed)]);
+            }
         }
     }
 }
 
-/// One vertical box pass with a transparent border.
+/// One vertical box pass with a transparent border, using a sliding window.
 fn box_pass_vertical(
     source: &[PremulLinearColor],
     destination: &mut [PremulLinearColor],
@@ -245,27 +253,55 @@ fn box_pass_vertical(
     height: usize,
     radius: usize,
 ) {
+    if height == 0 || width == 0 {
+        return;
+    }
     let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
-    for y in 0..height {
-        let start = y.saturating_sub(radius);
-        let end = (y.saturating_add(radius)).min(height.saturating_sub(1));
-        for x in 0..width {
-            let mut sum = transparent();
-            for sample in start..=end {
-                let pixel = source[sample.saturating_mul(width).saturating_add(x)];
-                sum.r += pixel.r;
-                sum.g += pixel.g;
-                sum.b += pixel.b;
-                sum.a += pixel.a;
-            }
+    for x in 0..width {
+        let mut sum = transparent();
+        for sample in 0..=radius.min(height.saturating_sub(1)) {
+            accumulate(
+                &mut sum,
+                source[sample.saturating_mul(width).saturating_add(x)],
+            );
+        }
+        for y in 0..height {
             destination[y.saturating_mul(width).saturating_add(x)] = PremulLinearColor {
                 r: sum.r / window,
                 g: sum.g / window,
                 b: sum.b / window,
                 a: sum.a / window,
             };
+            if let Some(added) = y.checked_add(radius).and_then(|v| v.checked_add(1))
+                && added < height
+            {
+                accumulate(
+                    &mut sum,
+                    source[added.saturating_mul(width).saturating_add(x)],
+                );
+            }
+            if let Some(removed) = y.checked_sub(radius) {
+                subtract(
+                    &mut sum,
+                    source[removed.saturating_mul(width).saturating_add(x)],
+                );
+            }
         }
     }
+}
+
+fn accumulate(sum: &mut PremulLinearColor, pixel: PremulLinearColor) {
+    sum.r += pixel.r;
+    sum.g += pixel.g;
+    sum.b += pixel.b;
+    sum.a += pixel.a;
+}
+
+fn subtract(sum: &mut PremulLinearColor, pixel: PremulLinearColor) {
+    sum.r -= pixel.r;
+    sum.g -= pixel.g;
+    sum.b -= pixel.b;
+    sum.a -= pixel.a;
 }
 
 /// `invert()` is a component transfer on straight gamma-encoded sRGB. Alpha is
@@ -368,10 +404,43 @@ fn rasterize_path(
         return Ok(());
     };
 
+    // Per-scanline edge filtering: a segment can only contribute to pixels on
+    // the sub-scanlines it crosses, so each sub-scanline evaluates the winding
+    // over its active edges instead of every segment in the path. The
+    // predicates are the exact half-open rules the per-sample functions use,
+    // so coverage is bit-identical to the unfiltered evaluation.
+    let samples = usize::try_from(REFERENCE_SAMPLES_PER_AXIS)
+        .unwrap_or(1)
+        .max(1);
+    let mut active: Vec<Vec<&LineSegment>> = vec![Vec::new(); samples];
+    let sample_count = REFERENCE_SAMPLES_PER_AXIS.saturating_mul(REFERENCE_SAMPLES_PER_AXIS);
     for y in y0..y1 {
+        for (sample_y, bucket) in active.iter_mut().enumerate() {
+            let sample_y = u32::try_from(sample_y).unwrap_or(0);
+            let py = exact_u32_to_f32(y)
+                + ((exact_u32_to_f32(sample_y) + 0.5)
+                    / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS));
+            bucket.clear();
+            for segment in segments {
+                let crosses = match fill_rule {
+                    FillRule::NonZero => {
+                        let (edge_y0, edge_y1) = (segment.from.y, segment.to.y);
+                        (edge_y0 <= py && edge_y1 > py) || (edge_y1 <= py && edge_y0 > py)
+                    }
+                    FillRule::EvenOdd => (segment.from.y <= py) != (segment.to.y <= py),
+                };
+                if crosses {
+                    bucket.push(segment);
+                }
+            }
+        }
         for x in x0..x1 {
             let mut covered = 0_u32;
-            for sample_y in 0..REFERENCE_SAMPLES_PER_AXIS {
+            for (sample_y, bucket) in active.iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let sample_y = u32::try_from(sample_y).unwrap_or(0);
                 let py = exact_u32_to_f32(y)
                     + ((exact_u32_to_f32(sample_y) + 0.5)
                         / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS));
@@ -382,16 +451,12 @@ fn rasterize_path(
                     let in_clip = clip.is_none_or(|clip| {
                         px >= clip.x0 && px < clip.x1 && py >= clip.y0 && py < clip.y1
                     });
-                    if in_clip && sample_is_filled(px, py, segments, fill_rule) {
+                    if in_clip && sample_is_filled_refs(px, py, bucket, fill_rule) {
                         covered += 1;
                     }
                 }
             }
-            let sample_count = REFERENCE_SAMPLES_PER_AXIS * REFERENCE_SAMPLES_PER_AXIS;
             let coverage = exact_u32_to_f32(covered) / exact_u32_to_f32(sample_count);
-            if coverage == 0.0 {
-                continue;
-            }
             if coverage == 0.0 {
                 continue;
             }
@@ -1007,12 +1072,21 @@ pub fn gradient_color(
 #[must_use]
 pub fn sample_is_filled(x: f32, y: f32, segments: &[LineSegment], fill_rule: FillRule) -> bool {
     match fill_rule {
-        FillRule::NonZero => winding_number(x, y, segments) != 0,
-        FillRule::EvenOdd => crossing_parity(x, y, segments),
+        FillRule::NonZero => winding_number(x, y, segments.iter()) != 0,
+        FillRule::EvenOdd => crossing_parity(x, y, segments.iter()),
     }
 }
 
-fn winding_number(x: f32, y: f32, segments: &[LineSegment]) -> i32 {
+/// [`sample_is_filled`] over references, so a filtered scanline bucket needs no
+/// copy.
+fn sample_is_filled_refs(x: f32, y: f32, segments: &[&LineSegment], fill_rule: FillRule) -> bool {
+    match fill_rule {
+        FillRule::NonZero => winding_number(x, y, segments.iter().copied()) != 0,
+        FillRule::EvenOdd => crossing_parity(x, y, segments.iter().copied()),
+    }
+}
+
+fn winding_number<'a>(x: f32, y: f32, segments: impl Iterator<Item = &'a LineSegment>) -> i32 {
     let mut winding = 0_i32;
     for segment in segments {
         let x0 = segment.from.x;
@@ -1031,7 +1105,7 @@ fn winding_number(x: f32, y: f32, segments: &[LineSegment]) -> i32 {
     winding
 }
 
-fn crossing_parity(x: f32, y: f32, segments: &[LineSegment]) -> bool {
+fn crossing_parity<'a>(x: f32, y: f32, segments: impl Iterator<Item = &'a LineSegment>) -> bool {
     let mut inside = false;
     for segment in segments {
         let x0 = segment.from.x;

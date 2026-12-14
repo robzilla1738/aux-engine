@@ -20,15 +20,36 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-14 [`12e3c9b9c`](https://github.com/robzilla1738/aux-engine/commit/12e3c9b9c447c0cc7dde96f4290fc3939c5e436a)
+passed a native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
+`bx_x357aax3` (8 vCPU AMD EPYC, 15.6 GiB, Ubuntu 24.04.4, Linux 6.8.0-117,
+rustc/cargo 1.99.0, cargo-deny 0.20.2, Node 22.24.0, pnpm 11.28.12): EXIT 0 in
+638 s (10m38s), **4,092 passed, 0 failed and 7 ignored across 216 suites**,
+every gate green (fmt, build, clippy `-D warnings` with zero warnings, tests,
+specgen emit+check, four corpus smokes, three parse audits, oracle pixel
+smoke, fuzz compile, cargo-deny, unsafe ledge 0 violations, oxlint 0/0, WPT
+exclusions). The verified tree was `git archive HEAD`, not the live worktree:
+`boat push` copied a tree that was being edited concurrently, so the runner
+discarded that snapshot and pushed the archive; a sha256 manifest of 1,053
+files matched the commit byte for byte (0 differing, 0 missing, 0 extra).
+Corpora pins were `wpt 791182be1d23` and `html5lib c5495c539ca8` at the pinned
+revisions. Log sha256
+`f2f5d6117d29f650f5b7cbde7d48b1537930679b9584898b20700190edf4196d`. The
+macOS-to-Linux delta of −26 passed tests is macOS-cfg-only test code (same
+suite and ignored counts). Linux arm64 remains externally blocked: every Boat
+machine is x86-64 and no emulation is claimed.
+
 On 2026-12-14 the final tree of the same batch, after three more fatal-refusal
 removals (outline-less glyphs paint blank, frames without bitmaps occupy their
 UA box, `blur()` is a real layer filter, variable faces fall back to their
-default instance with a counter) and the paint-test corrections those forced,
-passed `cargo xtask verify` on macOS arm64 with Rust 1.99.0: EXIT 0 in 4m30s,
+default instance with a counter), the paint-test corrections those forced, and
+the rasterizer/pump follow-up (scanline edge filtering, sliding-window blur,
+CLI animation-pump budget), passed `cargo xtask verify` on macOS arm64 with
+Rust 1.99.0: EXIT 0 in 7m42s under concurrent load,
 **4,118 passed, 0 failed and 7 ignored across 216 test suites**, clippy
 `-D warnings` clean, cargo-deny clean, oxlint 0/0, ledger 0 violations. Log
 sha256
-`a7cfea49caa0e646c9cc91bf203e2f27359a57e23152ec840bb3610ef4ef293b`. The four
+`83db964e8288510608bf971f9a4c79eb8184fd408ada0c0f8683eddf09cd7c5f`. The four
 reftest lanes on this tree remain css-color 313/321, css-display 224/226,
 css-nesting 17/17, css-shadow 114/114 (668/678, 667 pixel-identical).
 
@@ -1173,6 +1194,16 @@ author override replaces it.
   fresh-budget-after-slow-script test cover it. This does **not** by itself fix
   the remaining timeouts: their time is in scripts, style, layout, and raster,
   not the network (measured breakdown in the report).
+- **Rasterizer and pump costs came down again after the sweep.** The CPU path
+  fill now builds per-sub-scanline active-edge buckets instead of evaluating
+  every segment at every sample (bit-identical output, verified by the GPU
+  comparison tests); `blur()` uses sliding-window box passes (O(1) per pixel,
+  was O(radius) per pixel); and the CLI sets a 2 s animation-pump budget so a
+  page with expensive `requestAnimationFrame` callbacks produces a bounded
+  snapshot while conformance renders keep the deterministic full 32 frames.
+  youtube.com, previously a 120 s timeout, now renders 1024x15096
+  (548,789 bytes) in 108.7 s under a 180 s cap.
+
 - **No paint-side refusal aborts a page either.** Three gaps that
   previously failed the whole render now degrade with a stated behaviour: a
   glyph the face maps but has no outline for (a space, or an inkless face

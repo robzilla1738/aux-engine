@@ -2,8 +2,8 @@
 //! has one paint owner and participates in the root compositing group.
 
 use super::{
-    BackgroundColor, BoxRect, BuildDiagnostics, ComputedStyle, Corners, DisplayItem, Fragment,
-    NodeSlot, PropertyValue, background_color, emit_background, emit_background_image,
+    BackgroundColor, BoxRect, BuildDiagnostics, ComputedStyle, Corners, DisplayItem, Edges,
+    Fragment, NodeSlot, PropertyValue, background_color, emit_background, emit_background_image,
 };
 use crate::display::ImagePaintStore;
 
@@ -90,9 +90,29 @@ impl<'a> Canvas<'a> {
         );
         // The painting area covers the canvas, while the positioning area
         // remains the root's padding box, even for a body-supplied image.
+        // A propagated gradient therefore paints over the root padding box;
+        // tiling it over the rest of the canvas is not implemented yet.
+        let padding_box = BoxRect::from_physical(root.rect).map_or(
+            BoxRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.0,
+                y1: 0.0,
+            },
+            |rect| {
+                rect.inset(Edges {
+                    top: root.border.top,
+                    right: root.border.right,
+                    bottom: root.border.bottom,
+                    left: root.border.left,
+                })
+            },
+        );
         emit_background_image(
             self.bounds,
             root.padding_origin(),
+            Corners::default(),
+            padding_box,
             self.style,
             self.source,
             images,

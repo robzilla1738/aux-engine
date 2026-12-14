@@ -77,6 +77,7 @@
 )]
 
 pub(super) mod canvas;
+mod gradient;
 mod marker;
 mod svg;
 
@@ -234,9 +235,17 @@ pub(super) fn emit_box(
         } else {
             diagnostics.unresolved_backgrounds += 1;
         }
+        let padding_box = rect.inset(Edges {
+            top: fragment.border.top,
+            right: fragment.border.right,
+            bottom: fragment.border.bottom,
+            left: fragment.border.left,
+        });
         emit_background_image(
             rect,
             fragment.padding_origin(),
+            corners,
+            padding_box,
             computed,
             slot,
             images,
@@ -1476,19 +1485,27 @@ fn emit_frame_bitmap(
 /// is implemented; `background-size`, `background-position`, and
 /// `no-repeat`/`round`/`space` report `unresolved_images` instead of
 /// painting a wrong tile. A missing image never blocks the color.
+///
+/// When no `url()` wins in either property, a two-stop `linear-gradient()`
+/// is emitted over the padding box instead (see [`gradient`]); every other
+/// image form reports `unresolved_images`. The URL path below is unchanged.
+#[allow(clippy::too_many_arguments)]
 fn emit_background_image(
     rect: BoxRect,
     origin: (f64, f64),
+    corners: Corners,
+    padding_box: BoxRect,
     computed: &ComputedStyle,
     slot: NodeSlot,
     images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
-    let Some(store) = images else {
+    let Some(url) = background_image_url(computed) else {
+        emit_gradient_background(corners, padding_box, computed, slot, diagnostics, items);
         return;
     };
-    let Some(url) = background_image_url(computed) else {
+    let Some(store) = images else {
         return;
     };
     if has_non_repeat_background(computed) {
@@ -1546,6 +1563,73 @@ fn emit_background_image(
         effect: EffectNodeId::ROOT,
         scroll: ScrollNodeId::ROOT,
     });
+}
+
+/// Emits a two-stop `linear-gradient()` background over the padding box, or
+/// counts it unresolved. Gradients need no image store, so this runs whether
+/// or not decoded images were supplied.
+///
+/// Spec: CSS Backgrounds 3 §3.2 (the image paints over the background color,
+/// which `emit_background` already emitted), §3.9 (a gradient has no
+/// intrinsic size and fills the padding-box positioning area), and CSS
+/// Images 3 §3.1.1 (gradient line geometry, owned by [`gradient`]). A
+/// rounded box, a non-default clip or origin, or a non-default
+/// repeat/size/position asks for geometry this slice does not compute, so
+/// it is counted in `unresolved_images` instead of being approximated.
+fn emit_gradient_background(
+    corners: Corners,
+    padding_box: BoxRect,
+    computed: &ComputedStyle,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    if padding_box.is_empty() {
+        return;
+    }
+    match gradient::resolve_background_gradient(computed, padding_box) {
+        gradient::BackgroundGradient::None => {}
+        gradient::BackgroundGradient::Unsupported => {
+            diagnostics.unresolved_images += 1;
+        }
+        gradient::BackgroundGradient::Gradient(linear) => {
+            if !corners.is_zero()
+                || !clips_to_border_box(computed)
+                || !gradient_origin_is_padding_box(computed)
+                || has_non_repeat_background(computed)
+            {
+                diagnostics.unresolved_images += 1;
+                return;
+            }
+            let Some(area) = padding_box.raster() else {
+                diagnostics.invalid_rects += 1;
+                return;
+            };
+            diagnostics.image_items += 1;
+            items.push(DisplayItem {
+                node: slot,
+                kind: DisplayItemKind::LinearGradientRect {
+                    rect: area,
+                    gradient: linear,
+                },
+                transform: TransformNodeId::ROOT,
+                clip: None,
+                effect: EffectNodeId::ROOT,
+                scroll: ScrollNodeId::ROOT,
+            });
+        }
+    }
+}
+
+/// Whether `background-origin` leaves the positioning area at its initial
+/// value, the padding box (CSS Backgrounds 3 §3.7). Any other origin sizes
+/// the gradient against a different box, which this slice does not do.
+fn gradient_origin_is_padding_box(computed: &ComputedStyle) -> bool {
+    match computed.get("background-origin") {
+        None => true,
+        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("padding-box"),
+        Some(_) => false,
+    }
 }
 
 /// First `url()` reference in `background-image`, else in `background`.

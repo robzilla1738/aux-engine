@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use crate::RasterError;
-use crate::color::LinearColor;
+use crate::color::{ColorSpace, LinearColor};
 use crate::geometry::Rect;
 use crate::glyph::GlyphMask;
 use crate::path::{FillRule, Path};
@@ -92,10 +92,26 @@ pub struct LinearGradient {
     pub x1: f32,
     /// Gradient line end point y.
     pub y1: f32,
-    /// Color at position 0.
+    /// Color at `start_pos`.
     pub start_color: LinearColor,
-    /// Color at position 1.
+    /// Color at `end_pos`.
     pub end_color: LinearColor,
+    /// First stop position as a fraction of the gradient line (CSS Images 3 §3.2).
+    ///
+    /// May lie outside `[0, 1]`; pixels before it take `start_color`. Equal to
+    /// `end_pos` for a hard stop, where the end color takes over at the position.
+    pub start_pos: f32,
+    /// Second stop position as a fraction of the gradient line; never before
+    /// `start_pos` after stop fixing (CSS Images 3 §3.2).
+    pub end_pos: f32,
+    /// Space the two colors interpolate in, premultiplied by alpha.
+    ///
+    /// Spec: CSS Color 4 §12.2 and CSS Images 4 §3.5. Only gamma-encoded sRGB
+    /// (`Srgb`, the legacy default) and linear-light sRGB (`LinearSrgb`, the
+    /// explicit `in srgb-linear` method) are representable; every other
+    /// interpolation space is rejected by [`Self::validate`] instead of being
+    /// approximated.
+    pub interpolation: ColorSpace,
 }
 
 impl LinearGradient {
@@ -115,6 +131,24 @@ impl LinearGradient {
         if (self.x0 - self.x1).abs() <= f32::EPSILON && (self.y0 - self.y1).abs() <= f32::EPSILON {
             return Err(RasterError::Validation(
                 "gradient line must not be degenerate".into(),
+            ));
+        }
+        if !self.start_pos.is_finite() || !self.end_pos.is_finite() {
+            return Err(RasterError::Validation(
+                "gradient stop positions must be finite".into(),
+            ));
+        }
+        if self.end_pos < self.start_pos {
+            return Err(RasterError::Validation(
+                "gradient stop positions must be non-decreasing".into(),
+            ));
+        }
+        if !matches!(
+            self.interpolation,
+            ColorSpace::Srgb | ColorSpace::LinearSrgb
+        ) {
+            return Err(RasterError::Validation(
+                "gradient interpolation space must be sRGB or sRGB-linear".into(),
             ));
         }
         Ok(())

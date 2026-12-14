@@ -1,13 +1,13 @@
 # Current integration status
 
 Aux Engine is experimental. This report covers the engine through
-[the December 14, 2026 rendering fixes](https://github.com/robzilla1738/aux-engine/commit/7b3da206f0fe5e25f6e996c1135a4e63d4b934b4).
+[the December 14, 2026 JavaScript runtime fixes](https://github.com/robzilla1738/aux-engine/commit/b6b5d628b07aeb468447dde1bce94adf2eff2316).
 Each result describes a particular build and workload. Only the foundation
 node (N00) has passed its acceptance review.
 
 | Area | Latest recorded result | Limits |
 | --- | --- | --- |
-| [Workspace](#checkout-and-verification) | 4,129 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
+| [Workspace](#checkout-and-verification) | 4,139 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
 | [CSS rendering](#measured-rendering) | 668 of 678 reference pairs passed, including 667 exact matches | Four CSS directories from Web Platform Tests (WPT). |
 | [JavaScript interpreter](#full-test262-run) | 52,336 of 52,336 runnable Test262 cases passed | Tier 0 only. Excludes staging and fixtures. |
 | [JavaScript compilers](#javascript-call-optimization) | 877 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
@@ -32,6 +32,17 @@ live in `.corpora/` by default.
 
 The runs below reflect the tools, hardware and corpus availability at the
 time of each measurement. The summary above lists the latest run per host.
+
+On 2026-12-14 at `b6b5d628b`, the macOS arm64 workspace run recorded
+**4,139 passed, 0 failed and 8 ignored across 217 suites**. Ten new
+regression tests cover live module exports across snapshots, arrow functions
+that capture `this` before `super()`, Proxy traps and array operations
+on sparse or very large array-like objects.
+
+The integration also passed **13,774 of 13,774** targeted Tier 0 Test262
+cases across the Proxy, Array prototype, class declaration and expression,
+arrow, async arrow, `super`, module code, dynamic import and `import.meta`
+directories. The [full corpus result](#full-test262-run) predates these changes.
 
 On 2026-12-14 the working tree carrying the shell batch (Aux-style chrome
 tokens, system fonts on user-facing surfaces, the idle tick with coalesced

@@ -20,6 +20,18 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-13 [`15276d3ad`](https://github.com/robzilla1738/aux-engine/commit/15276d3addc3f02f89b592da45e93d7ab8a717bd)
+— the merge head landing the Linux clippy fixes (`8e85becb` ae-text/ae-raster,
+`5930127c` ae-shell), the ae-jit/ae-testing x86_64 test-cfg fixes (`6a01eb1a`),
+and the native AppKit window slice (`27335dc25`) — passed `cargo xtask verify`
+on macOS arm64 with Rust 1.99.0: 3,885 passed, 0 failed and 7 ignored across
+205 test suites, with the dependency, unsafe-ledger/anti-slop, and oxlint
+gates green in the main tree. The workspace now has 54 crates; the new Tier 1
+`ae-appkit` crate carries its own unsafe-ledger entry (25/25 blocks) with
+every pre-existing budget unchanged. The css-color reftest lane is unchanged
+at 312/321. Linux x86_64 full verification on this revision is pending a
+native sandbox rerun and is not claimed here.
+
 On 2026-12-13 [`da6cbbf47`](https://github.com/robzilla1738/aux-engine/commit/da6cbbf47d1a04a0dbb78f481a68f13c2daeab62)
 — the merge head landing opacity computed-value clamping (`551a6c5b`), legacy
 sRGB resolve quantization (`032350841`), Tier 2 `LoadUndef` lowering
@@ -602,10 +614,42 @@ cross-site out-of-process child frame (`OOPIF`) attachment and storage-partition
 isolation, hit testing, keyboard focus and form editing, selection highlight and
 document clipboard copy, live accessibility-node-to-`NodeSlot` geometry bounds
 ([`Embed::accessibility_tree_with_slots`](../crates/ae-embed/src/lib.rs)),
-`BFCache` back/forward restoration, and clean renderer crash recovery (`12/12`
-`ae-shell` tests including CLI subprocess verification, `17/17` `ae-embed`
-tests, and `9/9` `ae-kernel` tests). Native OS AppKit/Wayland window event loops
-and Linux host CI runs remain open.
+`BFCache` back/forward restoration, and clean renderer crash recovery (`13`
+passed and 1 ignored `ae-shell` tests including CLI subprocess verification
+and window argument parsing, `17/17` `ae-embed` tests, and `9/9` `ae-kernel`
+tests). Native Wayland window event loops and Linux host CI runs remain open.
+
+Native macOS window (display-only v1, 2026-12-13): the new Tier 1
+[`ae-appkit`](../crates/ae-appkit/src/lib.rs) crate (workspace crate 54; its
+own ledger entry, 25/25 unsafe blocks, all in its FFI module with per-block
+safety proofs; existing budgets unchanged) backs
+`ae-shell window <file.html> [--timeout-ms N]` on macOS/aarch64. It renders
+the page through the existing headless pipeline, presents the pixels in a
+real titled NSWindow (CALayer/CGImage upload), pumps events with a deadline
+instead of `[NSApplication run]`, and exits cleanly on timeout or window
+close, printing a receipt (`frames_presented`, `close_reason`). Input beyond
+closing the window is not wired in v1, and resize re-presents the same frame
+without re-rendering. Other platforms return a typed unsupported error (exit
+nonzero) rather than pretending to open a window. Measured on this Mac
+(macOS arm64): a real GUI run created a 1024x768 window titled with the page
+name, presented 1 frame, and exited 0 on timeout; comparison of the window
+capture against the headless golden matched in the interior (0 differing
+pixels away from the 1px block boundaries). The GUI smoke test is
+`#[ignore]`d because headless CI has no guaranteed WindowServer: it is a
+manual gate, not a CI pass.
+
+Linux clippy/test fixes landed with this batch: the `ae-sandbox`
+`manual_is_variant_and` rewrite (in code macOS clippy never lints), cfg gates
+for Apple-only `ae-text` helpers and an `ae-raster` test import, a cfg-scoped
+`unnecessary_wraps` allow in `ae-shell`, and x86_64 cfg fixes for
+`ae-jit`/`ae-testing` tests (AArch64 byte-pattern assertions gated to
+aarch64; W^X expectations now follow the production `host_can_publish_wx`
+predicate). On this Mac, cross-target clippy for `ae-text`, `ae-raster`, and
+`ae-appkit` (`x86_64-unknown-linux-gnu`, `-D warnings`) is clean; the
+`ae-shell` cross run is blocked here by the missing `x86_64-linux-gnu-gcc`
+for `aws-lc-sys` before lints are reachable. Linux x86_64 full
+`cargo xtask verify` on this revision remains pending a native sandbox
+rerun — no Linux green claim is made.
 
 ## Agent-native engine primitives
 

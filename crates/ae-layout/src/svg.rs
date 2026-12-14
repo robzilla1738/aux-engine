@@ -29,9 +29,11 @@
 //! `title`, `desc`, `script`, paint servers, `symbol`, `clipPath`, `mask`,
 //! `marker`, `filter`, animation elements — are skipped. Every other graphics
 //! element, a `transform` attribute (`transform` is a CSS property that this
-//! layout does not parse), and a font- or viewport-relative length in an
-//! attribute return [`LayoutError::Unsupported`] instead of producing a box with
-//! the wrong geometry.
+//! layout does not parse), and a viewport-relative length in an attribute
+//! return [`LayoutError::Unsupported`] instead of producing a box with the
+//! wrong geometry. Font-relative lengths (`em`, `rem`, `ex`, `ch`, `cap`,
+//! `ic`, `lh`, `rlh`) resolve against the element's font metrics
+//! (CSS Values 4 §5.1.1).
 //!
 //! Percentages resolve as SVG 2 §8.9 specifies: an `x`/`width` percentage is a
 //! fraction of the `viewBox` width (the viewport width without a `viewBox`) and a
@@ -42,6 +44,7 @@
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
+use ae_css::values::{LengthUnit, ValueContext};
 
 mod text;
 pub use text::SvgTextRun;
@@ -114,22 +117,35 @@ pub enum SvgLength {
     Absolute(f64),
     /// A fraction of the reference dimension; `50%` is `0.5`.
     Percent(f64),
+    /// A font-relative CSS length that needs the element's font metrics.
+    ///
+    /// Spec: CSS Values 4 §5.1.1. `em` is relative to the computed `font-size`,
+    /// `rem` to the root font size, and `ex`/`ch`/`cap`/`ic`/`lh`/`rlh` to the
+    /// corresponding font metric.
+    FontRelative {
+        /// Numeric part of the length.
+        value: f64,
+        /// The CSS unit.
+        unit: LengthUnit,
+    },
 }
 
 impl SvgLength {
     /// Spec: SVG 2 §8.9, §10.2. Coordinates can lie before the origin.
-    fn resolve_coordinate(self, basis: f64) -> Option<f64> {
+    fn resolve_coordinate(self, basis: f64, font: &ValueContext) -> Option<f64> {
         let value = match self {
             Self::Auto => return None,
             Self::Absolute(value) => value,
             Self::Percent(fraction) => fraction * basis,
+            Self::FontRelative { value, unit } => unit.resolve_px(value, font),
         };
         value.is_finite().then_some(value)
     }
 
     /// Dimensions and corner radii, unlike positions, cannot be negative.
-    fn resolve_size(self, basis: f64) -> Option<f64> {
-        self.resolve_coordinate(basis).filter(|&value| value >= 0.0)
+    fn resolve_size(self, basis: f64, font: &ValueContext) -> Option<f64> {
+        self.resolve_coordinate(basis, font)
+            .filter(|&value| value >= 0.0)
     }
 }
 
@@ -156,8 +172,10 @@ impl SvgSizing {
     /// A missing or invalid value leaves the dimension `auto` (SVG 2 §5.1).
     ///
     /// # Errors
-    /// Returns [`LayoutError::Unsupported`] for a font- or viewport-relative unit,
-    /// which this layout cannot resolve from an attribute.
+    /// Returns [`LayoutError::Unsupported`] for a viewport-relative unit, which
+    /// this layout cannot resolve from an attribute. Font-relative units are
+    /// kept as [`SvgLength::FontRelative`] and resolved by the sizing method
+    /// that receives the element's font metrics (CSS Values 4 §5.1.1).
     pub fn from_attributes(attributes: &[(&str, &str)]) -> Result<Self, LayoutError> {
         let mut sizing = Self::AUTO;
         for (name, value) in attributes {
@@ -180,15 +198,51 @@ impl SvgSizing {
     /// of 300×150 (CSS Images 3 §4.3.1). With both dimensions `auto` and an
     /// intrinsic ratio, `auto` is `100%` of the containing block (SVG 2 §5.1) and
     /// the block size follows the ratio.
+    ///
+    /// Font-relative lengths resolve against the initial 16px font. A caller
+    /// that knows the element's computed font uses
+    /// [`Self::used_size_with_font`] instead (CSS Values 4 §5.1.1).
     #[must_use]
     pub fn used_size(self, constraint: &ConstraintSpace, ratio: Option<f64>) -> SvgUsedSize {
-        let width = self.width.resolve_size(constraint.available_inline);
+        self.used_size_in(
+            constraint,
+            ratio,
+            &crate::used::value_context(16.0, 16.0, None),
+        )
+    }
+
+    /// Resolves the concrete object size with the element's font metrics.
+    ///
+    /// Spec: CSS Values 4 §5.1.1 — `em` is the computed `font-size`, `rem` the
+    /// root font size, and `ex`/`ch` the corresponding font metrics.
+    #[must_use]
+    pub fn used_size_with_font(
+        self,
+        constraint: &ConstraintSpace,
+        ratio: Option<f64>,
+        font_size: f64,
+        root_font_size: f64,
+    ) -> SvgUsedSize {
+        self.used_size_in(
+            constraint,
+            ratio,
+            &crate::used::value_context(font_size, root_font_size, None),
+        )
+    }
+
+    fn used_size_in(
+        self,
+        constraint: &ConstraintSpace,
+        ratio: Option<f64>,
+        font: &ValueContext,
+    ) -> SvgUsedSize {
+        let width = self.width.resolve_size(constraint.available_inline, font);
         let height = match self.height {
             SvgLength::Percent(fraction) => constraint
                 .available_block
                 .map(|basis| fraction * basis)
                 .filter(|value| *value >= 0.0),
-            length => length.resolve_size(0.0),
+            length => length.resolve_size(0.0, font),
         };
         let (width, height) = match (width, height) {
             (Some(width), Some(height)) => (width, height),
@@ -626,6 +680,8 @@ struct Context {
     user_height: f64,
     /// Current user-space to CSS-pixel mapping.
     transform: ViewportTransform,
+    /// Font metrics for font-relative lengths in geometry attributes.
+    font: ValueContext,
 }
 
 /// Lays out one inline `<svg>` element in `constraint`.
@@ -651,7 +707,9 @@ pub fn layout_svg(
 /// Lays out one inline `<svg>` element with `sizing` from the style layer.
 ///
 /// Use this entry point when `width`/`height` come from computed style rather than
-/// from the presentation attributes.
+/// from the presentation attributes. Font-relative geometry attributes resolve
+/// against the initial 16px font; pass the element's computed font through
+/// [`layout_svg_with_sizing_and_font`] when it is known.
 ///
 /// # Errors
 /// Same failures as [`layout_svg`].
@@ -660,13 +718,32 @@ pub fn layout_svg_with_sizing(
     sizing: SvgSizing,
     constraint: &ConstraintSpace,
 ) -> Result<SvgLayout, LayoutError> {
+    layout_svg_with_sizing_and_font(root, sizing, constraint, 16.0, 16.0)
+}
+
+/// Lays out one inline `<svg>` element with the element's font metrics.
+///
+/// Spec: CSS Values 4 §5.1.1 — `em`, `rem`, `ex`, `ch`, `cap`, `ic`, `lh`,
+/// and `rlh` in a geometry attribute resolve against the element's computed
+/// font, exactly like a CSS length in a property value.
+///
+/// # Errors
+/// Same failures as [`layout_svg`].
+pub fn layout_svg_with_sizing_and_font(
+    root: &SvgNode<'_>,
+    sizing: SvgSizing,
+    constraint: &ConstraintSpace,
+    font_size: f64,
+    root_font_size: f64,
+) -> Result<SvgLayout, LayoutError> {
     reject_transform(root)?;
+    let font = crate::used::value_context(font_size, root_font_size, None);
     let view_box = root.attribute("viewBox").and_then(ViewBox::parse);
     let preserve = root
         .attribute("preserveAspectRatio")
         .and_then(SvgPreserveAspectRatio::parse)
         .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
-    let used = sizing.used_size(constraint, view_box.and_then(ViewBox::ratio));
+    let used = sizing.used_size_in(constraint, view_box.and_then(ViewBox::ratio), &font);
     let disabled = used.width <= 0.0
         || used.height <= 0.0
         || view_box.is_some_and(|view_box| view_box.width <= 0.0 || view_box.height <= 0.0);
@@ -684,6 +761,7 @@ pub fn layout_svg_with_sizing(
             user_width: view_box.map_or(used.width, |view_box| view_box.width),
             user_height: view_box.map_or(used.height, |view_box| view_box.height),
             transform,
+            font,
         };
         layout_children(root, &context, &mut rects)?;
     }
@@ -769,18 +847,18 @@ fn layout_nested_viewport(
     rects: &mut Vec<SvgRect>,
 ) -> Result<(), LayoutError> {
     let x = length(node, "x")?
-        .and_then(|length| length.resolve_coordinate(context.user_width))
+        .and_then(|length| length.resolve_coordinate(context.user_width, &context.font))
         .unwrap_or(0.0);
     let y = length(node, "y")?
-        .and_then(|length| length.resolve_coordinate(context.user_height))
+        .and_then(|length| length.resolve_coordinate(context.user_height, &context.font))
         .unwrap_or(0.0);
     // A nested viewport with `auto` width or height is 100% of the parent
     // viewport (SVG 2 §8.8 and §5.1).
     let width = length(node, "width")?
-        .and_then(|length| length.resolve_size(context.user_width))
+        .and_then(|length| length.resolve_size(context.user_width, &context.font))
         .unwrap_or(context.user_width);
     let height = length(node, "height")?
-        .and_then(|length| length.resolve_size(context.user_height))
+        .and_then(|length| length.resolve_size(context.user_height, &context.font))
         .unwrap_or(context.user_height);
     if width <= 0.0 || height <= 0.0 {
         return Ok(());
@@ -809,6 +887,7 @@ fn layout_nested_viewport(
         user_width: view_box.map_or(width, |view_box| view_box.width),
         user_height: view_box.map_or(height, |view_box| view_box.height),
         transform: context.transform.compose(inner),
+        font: context.font,
     };
     layout_children(node, &child, rects)
 }
@@ -819,23 +898,23 @@ fn layout_rect(
     rects: &mut Vec<SvgRect>,
 ) -> Result<(), LayoutError> {
     let x = length(node, "x")?
-        .and_then(|length| length.resolve_coordinate(context.user_width))
+        .and_then(|length| length.resolve_coordinate(context.user_width, &context.font))
         .unwrap_or(0.0);
     let y = length(node, "y")?
-        .and_then(|length| length.resolve_coordinate(context.user_height))
+        .and_then(|length| length.resolve_coordinate(context.user_height, &context.font))
         .unwrap_or(0.0);
     // `auto` is 0 for the shape's width and height, and a zero or negative size
     // disables rendering (SVG 2 §10.2).
     let width = length(node, "width")?
-        .and_then(|length| length.resolve_size(context.user_width))
+        .and_then(|length| length.resolve_size(context.user_width, &context.font))
         .unwrap_or(0.0);
     let height = length(node, "height")?
-        .and_then(|length| length.resolve_size(context.user_height))
+        .and_then(|length| length.resolve_size(context.user_height, &context.font))
         .unwrap_or(0.0);
     if width <= 0.0 || height <= 0.0 {
         return Ok(());
     }
-    let (rx, ry) = corner_radii(node, width, height)?;
+    let (rx, ry) = corner_radii(node, width, height, &context.font)?;
     rects.push(SvgRect {
         rect: context
             .transform
@@ -848,9 +927,14 @@ fn layout_rect(
 
 /// Used `rx`/`ry` for a `<rect>` (SVG 2 §10.2): mirror `auto`, then clamp to half
 /// the used width or height so the straight segments never invert.
-fn corner_radii(node: &SvgNode<'_>, width: f64, height: f64) -> Result<(f64, f64), LayoutError> {
-    let rx = length(node, "rx")?.and_then(|length| length.resolve_size(width));
-    let ry = length(node, "ry")?.and_then(|length| length.resolve_size(height));
+fn corner_radii(
+    node: &SvgNode<'_>,
+    width: f64,
+    height: f64,
+    font: &ValueContext,
+) -> Result<(f64, f64), LayoutError> {
+    let rx = length(node, "rx")?.and_then(|length| length.resolve_size(width, font));
+    let ry = length(node, "ry")?.and_then(|length| length.resolve_size(height, font));
     let (rx, ry) = match (rx, ry) {
         (None, None) => (0.0, 0.0),
         (Some(rx), None) => (rx, rx),
@@ -893,10 +977,47 @@ fn parse_length(raw: &str) -> Result<Option<SvgLength>, LayoutError> {
         "q" => SvgLength::Absolute(value * PX_PER_INCH / 101.6),
         "pt" => SvgLength::Absolute(value * PX_PER_INCH / 72.0),
         "pc" => SvgLength::Absolute(value * PX_PER_INCH / 6.0),
-        // Font- and viewport-relative units need a context this layout does not
-        // have; report them instead of sizing the box wrong.
-        "em" | "ex" | "ch" | "cap" | "ic" | "lh" | "rlh" | "rem" | "vw" | "vh" | "vi" | "vb"
-        | "vmin" | "vmax" => return Err(LayoutError::unsupported("svg length", raw)),
+        // Spec: CSS Values 4 §5.1.1 and SVG 2 §8.9 — a font-relative length is
+        // a CSS `<length>`, so it resolves against the element's font metrics
+        // instead of being refused.
+        "em" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Em,
+        },
+        "rem" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Rem,
+        },
+        "ex" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Ex,
+        },
+        "ch" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Ch,
+        },
+        "cap" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Cap,
+        },
+        "ic" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Ic,
+        },
+        "lh" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Lh,
+        },
+        "rlh" => SvgLength::FontRelative {
+            value,
+            unit: LengthUnit::Rlh,
+        },
+        // Viewport units need the document viewport, which this layout does
+        // not have; report them instead of sizing the box wrong.
+        "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" | "svw" | "svh" | "lvw" | "lvh" | "dvw"
+        | "dvh" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" => {
+            return Err(LayoutError::unsupported("svg length", raw));
+        }
         // Not a CSS unit at all: the declaration is invalid and ignored.
         _ => return Ok(None),
     };
@@ -1088,16 +1209,55 @@ mod tests {
     }
 
     #[test]
-    fn relative_units_are_reported() -> Result<(), String> {
+    fn font_relative_units_resolve_against_font_metrics() -> Result<(), String> {
+        // Spec: CSS Values 4 §5.1.1 — `em` is the element's computed font
+        // size, `rem` the root font size, and `ex`/`ch` are font metrics.
+        // The default context is 16px / 16px.
+        let layout = render(&[("width", "2em")], &[], 800.0)?;
+        near("em width", layout.width, 32.0)?;
+        near("em height", layout.height, 150.0)?;
+        let root = render(&[("height", "2rem"), ("width", "40")], &[], 800.0)?;
+        near("rem height", root.height, 32.0)?;
+        let ex = render(&[("width", "4ex")], &[], 800.0)?;
+        near("ex width", ex.width, 32.0)?;
+        let ch = render(&[("width", "8ch")], &[], 800.0)?;
+        near("ch width", ch.width, 64.0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn font_relative_shape_attributes_use_the_element_font() -> Result<(), String> {
+        // Spec: CSS Values 4 §5.1.1 and SVG 2 §8.9. A geometry attribute is
+        // a CSS length, so `1em` resolves against the element's font size.
+        let child = rect(&[
+            ("x", "1em"),
+            ("y", "2ex"),
+            ("width", "4em"),
+            ("height", "100"),
+        ]);
+        let children = [child];
+        let root = svg(&[("width", "200"), ("viewBox", "0 0 200 100")], &children);
+        let constraint = ConstraintSpace::horizontal(200.0);
+        let layout = layout_svg(&root, &constraint).map_err(|err| err.to_string())?;
+        near_rect(
+            "rect",
+            layout.rects[0].rect,
+            PhysicalRect::new(16.0, 16.0, 64.0, 100.0),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_font_context_overrides_the_default() -> Result<(), String> {
+        // A caller that knows the element's computed font passes it through
+        // instead of accepting the 16px initial font size.
         let root = svg(&[("width", "2em")], &[]);
-        match layout_svg(&root, &ConstraintSpace::horizontal(800.0)) {
-            Err(LayoutError::Unsupported { property, value }) => {
-                assert_eq!(property, "svg length");
-                assert_eq!(value, "2em");
-                Ok(())
-            }
-            other => Err(format!("{other:?}")),
-        }
+        let sizing = SvgSizing::from_attributes(root.attributes).map_err(|err| err.to_string())?;
+        let used =
+            sizing.used_size_with_font(&ConstraintSpace::horizontal(800.0), None, 10.0, 20.0);
+        near("em width", used.width, 20.0)?;
+        near("em height", used.height, 150.0)?;
+        Ok(())
     }
 
     #[test]

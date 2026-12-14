@@ -161,6 +161,12 @@ writeable = "0.6"
 # SPEC §14 / §25: Temporal semantics are carried by temporal_rs (the engine
 # shipped in V8 and Boa); ae-js-vm owns only the ECMAScript object bridging.
 temporal_rs = { version = "0.2.6", default-features = false, features = ["compiled_data"] }
+# ae-codec image containers: pure-Rust JPEG, GIF, and WebP decoders. All three
+# produce the same straight RGBA8 `Image` as the PNG path. Default features are
+# trimmed to drop the optional rayon pool and the GIF color quantizer.
+jpeg-decoder = { version = "0.3.2", default-features = false }
+gif = { version = "0.14.2", default-features = false, features = ["std", "raii_no_panic"] }
+image-webp = "0.2.5"
 
 
 [workspace.lints.rust]

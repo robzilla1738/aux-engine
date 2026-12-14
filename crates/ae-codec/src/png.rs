@@ -9,9 +9,14 @@ use crate::inflate::inflate_zlib;
 pub const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest accepted decoded RGBA image, in bytes.
-pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+///
+/// 64 MiB allows one 4096x4096 RGBA image (67,108,864 bytes is just over, so
+/// 4096x4095 fits) or several large hero images per page while still bounding
+/// a decompression bomb: every decoder checks this before allocating, and the
+/// JPEG/GIF/WebP decoders also cap their own working memory at the same value.
+pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
-const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+pub(crate) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Decoded 8-bit image in non-premultiplied RGBA byte order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +43,32 @@ impl Image {
     #[must_use]
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
+    }
+
+    /// Byte length of a straight RGBA8 image, rejecting zero or oversized frames.
+    pub(crate) fn checked_rgba_len(width: u32, height: u32) -> Result<usize, CodecError> {
+        if width == 0 || height == 0 {
+            return Err(CodecError::Invalid("dimensions"));
+        }
+        let width = usize::try_from(width).map_err(|_| CodecError::OversizedImage)?;
+        let height = usize::try_from(height).map_err(|_| CodecError::OversizedImage)?;
+        width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|bytes| *bytes <= MAX_IMAGE_BYTES)
+            .ok_or(CodecError::OversizedImage)
+    }
+
+    /// Wraps straight RGBA8 pixels after checking them against the frame size.
+    pub(crate) fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, CodecError> {
+        if rgba.len() != Self::checked_rgba_len(width, height)? {
+            return Err(CodecError::Invalid("image data length"));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
     }
 }
 
@@ -714,7 +745,8 @@ mod tests {
     #[test]
     fn packed_indices_preserve_image_and_inflation_limits() -> Result<(), CodecError> {
         let palette = Some([0, 0, 0].as_slice());
-        let oversized = png(1, 3, 4096, 1025, &[0, 0], palette, None)?;
+        // 8192x2049 RGBA is 67,141,632 bytes, past the 64 MiB cap.
+        let oversized = png(1, 3, 8192, 2049, &[0, 0], palette, None)?;
         assert_eq!(decode_png(&oversized), Err(CodecError::OversizedImage));
         let extra = png(1, 3, 2, 1, &[0, 0, 0], palette, None)?;
         assert_eq!(decode_png(&extra), Err(CodecError::OversizedOutput));

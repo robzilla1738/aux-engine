@@ -142,40 +142,50 @@ impl<'gc> Interp<'gc> {
         if !self.is_callable(callback)? {
             return Err(self.type_error("parameter 1 is not of type 'Function'"));
         }
-        let number = self.to_number(delay)?;
-        let requested = delay_ms(number);
-        let registry = self.timer_registry()?;
-        let now = ms(self.timer_number(registry, "now")?);
-        let next = self.timer_number(registry, "next")?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let id = if next.is_finite() && next >= 1.0 {
-            next as u64
-        } else {
-            1
-        };
-        let deadline = now.saturating_add(requested);
-        // A repeating timer's interval never drops below 1 ms: a zero-delay
-        // interval would otherwise be due again inside the same pump.
-        let interval = if repeat { requested.max(1) } else { 0 };
-        let args = self.new_array()?;
-        for (index, value) in extra.iter().enumerate() {
-            self.set_str(args, &index.to_string(), *value, true)?;
-        }
-        let record = self.new_object()?;
-        #[allow(clippy::cast_precision_loss)]
-        self.timer_set_number(record, "id", id as f64)?;
-        self.set_str(record, "callback", callback, true)?;
-        self.set_str(record, "args", args, true)?;
-        #[allow(clippy::cast_precision_loss)]
-        self.timer_set_number(record, "deadline", deadline as f64)?;
-        #[allow(clippy::cast_precision_loss)]
-        self.timer_set_number(record, "interval", interval as f64)?;
-        let index = self.timer_len(registry)?;
-        self.set_str(registry, &index.to_string(), record, true)?;
-        #[allow(clippy::cast_precision_loss)]
-        self.timer_set_number(registry, "next", (id + 1) as f64)?;
-        #[allow(clippy::cast_precision_loss)]
-        Ok(Val::number(id as f64))
+        // `ToNumber(delay)` runs page script when `delay` is an object with a
+        // `valueOf`/`toString`, and a safepoint inside it relocates the nursery.
+        // The native argument slice the dispatcher handed us is a copy, so every
+        // value still needed after the conversion is published as a native root
+        // first and read back through the pin.
+        self.with_native_roots(|vm| {
+            let callback = vm.root_native(callback);
+            let extra: Vec<_> = extra.iter().map(|value| vm.root_native(*value)).collect();
+            let number = vm.to_number(delay)?;
+            let requested = delay_ms(number);
+            let registry = vm.timer_registry()?;
+            let registry = vm.root_native(registry);
+            let now = ms(vm.timer_number(registry.get(vm), "now")?);
+            let next = vm.timer_number(registry.get(vm), "next")?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let id = if next.is_finite() && next >= 1.0 {
+                next as u64
+            } else {
+                1
+            };
+            let deadline = now.saturating_add(requested);
+            // A repeating timer's interval never drops below 1 ms: a zero-delay
+            // interval would otherwise be due again inside the same pump.
+            let interval = if repeat { requested.max(1) } else { 0 };
+            let args = vm.new_array()?;
+            for (index, value) in extra.iter().enumerate() {
+                vm.set_str(args, &index.to_string(), value.get(vm), true)?;
+            }
+            let record = vm.new_object()?;
+            #[allow(clippy::cast_precision_loss)]
+            vm.timer_set_number(record, "id", id as f64)?;
+            vm.set_str(record, "callback", callback.get(vm), true)?;
+            vm.set_str(record, "args", args, true)?;
+            #[allow(clippy::cast_precision_loss)]
+            vm.timer_set_number(record, "deadline", deadline as f64)?;
+            #[allow(clippy::cast_precision_loss)]
+            vm.timer_set_number(record, "interval", interval as f64)?;
+            let index = vm.timer_len(registry.get(vm))?;
+            vm.set_str(registry.get(vm), &index.to_string(), record, true)?;
+            #[allow(clippy::cast_precision_loss)]
+            vm.timer_set_number(registry.get(vm), "next", (id + 1) as f64)?;
+            #[allow(clippy::cast_precision_loss)]
+            Ok(Val::number(id as f64))
+        })
     }
 
     /// `clearTimeout(id)` / `clearInterval(id)`.
@@ -238,66 +248,78 @@ impl<'gc> Interp<'gc> {
     /// followed by a microtask checkpoint, as one turn of the event loop
     /// requires, and timers that a callback schedules at a deadline the pump
     /// already passed run in the same pump.
+    ///
+    /// The queue and the record being fired are native locals, and a callback (or
+    /// a microtask it queues) can reach a safepoint that relocates the nursery
+    /// while the queue is still young. Both are therefore published as native
+    /// roots for the whole pump and re-read through the pin after every call.
     pub(crate) fn timer_pump(&mut self, now_ms: i64) -> Result<TimerOutcome, Fail<'gc>> {
-        let registry = self.timer_registry()?;
-        let now = now_ms.max(ms(self.timer_number(registry, "now")?));
-        #[allow(clippy::cast_precision_loss)]
-        self.timer_set_number(registry, "now", now as f64)?;
-        let mut outcome = TimerOutcome::default();
-        while outcome.fired < TIMER_PUMP_LIMIT {
-            let Some(index) = self.timer_due_index(registry, now)? else {
-                break;
-            };
-            let record = self.get_str(registry, &index.to_string())?;
-            if record.cell.is_none() {
-                // Defensive: a slot removed between the scan and the read.
-                continue;
-            }
-            let interval = self.timer_number(record, "interval")?;
-            let callback = self.get_str(record, "callback")?;
-            let args = self.get_str(record, "args")?;
-            let repeating = interval >= 1.0;
-            if !repeating {
-                // Spec §8.6.1: a one-shot timer is removed before its steps run.
-                self.set_str(registry, &index.to_string(), Val::undef(), true)?;
-            }
-            let mut call_args = Vec::new();
-            let arg_len = self.timer_len(args)?;
-            for arg_index in 0..arg_len {
-                call_args.push(self.get_str(args, &arg_index.to_string())?);
-            }
-            let this = Val::from_cell(self.global);
-            match self.call_value(callback, this, &call_args, CallMode::Call) {
-                Ok(_) => {}
-                Err(Fail::Throw(reason)) => {
-                    let reported = self.fail_to_vm(Fail::Throw(reason));
-                    outcome.errors.push(reported.to_string());
+        self.with_native_roots(|vm| {
+            let registry = vm.timer_registry()?;
+            let registry = vm.root_native(registry);
+            // One mutable pin for the record under fire: a fresh pin per
+            // iteration would leak a resume slot per timer.
+            let mut record = vm.native_slot(Val::undef());
+            let now = now_ms.max(ms(vm.timer_number(registry.get(vm), "now")?));
+            #[allow(clippy::cast_precision_loss)]
+            vm.timer_set_number(registry.get(vm), "now", now as f64)?;
+            let mut outcome = TimerOutcome::default();
+            while outcome.fired < TIMER_PUMP_LIMIT {
+                let Some(index) = vm.timer_due_index(registry.get(vm), now)? else {
+                    break;
+                };
+                let current = vm.get_str(registry.get(vm), &index.to_string())?;
+                if current.cell.is_none() {
+                    // Defensive: a slot removed between the scan and the read.
+                    continue;
                 }
-                Err(fail @ Fail::Host(_)) => return Err(fail),
-            }
-            if repeating {
-                // The callback may have cleared its own timer; only reschedule
-                // while the same record still occupies the slot.
-                let current = self.get_str(registry, &index.to_string())?;
-                if current.same_object(record) {
-                    #[allow(clippy::cast_precision_loss)]
-                    self.timer_set_number(
-                        record,
-                        "deadline",
-                        now.saturating_add(ms(interval)) as f64,
-                    )?;
+                record.set(vm, current);
+                let interval = vm.timer_number(record.get(vm), "interval")?;
+                let callback = vm.get_str(record.get(vm), "callback")?;
+                let args = vm.get_str(record.get(vm), "args")?;
+                let repeating = interval >= 1.0;
+                if !repeating {
+                    // Spec §8.6.1: a one-shot timer is removed before its steps run.
+                    vm.set_str(registry.get(vm), &index.to_string(), Val::undef(), true)?;
                 }
+                let mut call_args = Vec::new();
+                let arg_len = vm.timer_len(args)?;
+                for arg_index in 0..arg_len {
+                    call_args.push(vm.get_str(args, &arg_index.to_string())?);
+                }
+                let this = Val::from_cell(vm.global);
+                match vm.call_value(callback, this, &call_args, CallMode::Call) {
+                    Ok(_) => {}
+                    Err(Fail::Throw(reason)) => {
+                        let reported = vm.fail_to_vm(Fail::Throw(reason));
+                        outcome.errors.push(reported.to_string());
+                    }
+                    Err(fail @ Fail::Host(_)) => return Err(fail),
+                }
+                if repeating {
+                    // The callback may have cleared its own timer; only reschedule
+                    // while the same record still occupies the slot.
+                    let current = vm.get_str(registry.get(vm), &index.to_string())?;
+                    if current.same_object(record.get(vm)) {
+                        #[allow(clippy::cast_precision_loss)]
+                        vm.timer_set_number(
+                            record.get(vm),
+                            "deadline",
+                            now.saturating_add(ms(interval)) as f64,
+                        )?;
+                    }
+                }
+                outcome.fired += 1;
+                // One task, one microtask checkpoint (WHATWG HTML §8.4).
+                vm.drain_microtasks()?;
             }
-            outcome.fired += 1;
-            // One task, one microtask checkpoint (WHATWG HTML §8.4).
-            self.drain_microtasks()?;
-        }
-        if outcome.fired >= TIMER_PUMP_LIMIT {
-            outcome.errors.push(format!(
-                "timer queue exceeded {TIMER_PUMP_LIMIT} callbacks in one pump and the rest were dropped"
-            ));
-        }
-        Ok(outcome)
+            if outcome.fired >= TIMER_PUMP_LIMIT {
+                outcome.errors.push(format!(
+                    "timer queue exceeded {TIMER_PUMP_LIMIT} callbacks in one pump and the rest were dropped"
+                ));
+            }
+            Ok(outcome)
+        })
     }
 
     /// Index of the due record with the smallest `(deadline, id)` pair.

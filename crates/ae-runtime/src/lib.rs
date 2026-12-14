@@ -143,6 +143,19 @@ pub struct WindowProxy {
     /// Spec: WHATWG HTML §4.12.1, the script element's "already started" and
     /// preparation-time semantics.
     classic_scripts_prepared: HashSet<ae_base::NodeSlot>,
+    /// `true` while the window is draining dynamic script elements. The host
+    /// queues during a mutation, so the drain is the only re-entry point; the
+    /// flag keeps a nested evaluation from starting a second drain.
+    draining_scripts: bool,
+    /// `true` once `document.currentScript` has been installed for the
+    /// installed document.
+    current_script_bridge: bool,
+    /// Evaluations performed by an implicit drain (after `eval`, a `load`
+    /// handler, a timer, or a frame) that no explicit report has seen yet.
+    ///
+    /// The next report-producing script call absorbs this so a page's
+    /// diagnostics count every classic script exactly once.
+    implicit_scripts: ClassicScriptReport,
     /// The virtual rendering clock in milliseconds since the time origin.
     ///
     /// Spec: WHATWG HTML, "Animation frames". The host owns the clock, so a
@@ -277,6 +290,9 @@ impl WindowProxy {
             dom_view: None,
             console,
             classic_scripts_prepared: HashSet::new(),
+            draining_scripts: false,
+            current_script_bridge: false,
+            implicit_scripts: ClassicScriptReport::default(),
             animation_clock_ms: 0.0,
         };
         // Every window captures its own console output; nothing is printed.
@@ -384,15 +400,26 @@ impl WindowProxy {
             }
             more_work |= still_active;
         }
+        // A transition listener or any earlier callback can have connected a
+        // script element; prepare the inline ones now, at this rendering
+        // boundary.
+        self.drain_inline_pending_scripts()?;
         Ok((frames, more_work))
     }
 
     /// Evaluates `source` in this realm.
     ///
+    /// Script elements the evaluation connected through the host are prepared
+    /// after it returns. Inline elements run; an external source waits for a
+    /// caller with a loader ([`WindowProxy::run_pending_scripts_with`]).
+    ///
     /// # Errors
-    /// Returns the VM error for a syntax error, exception, or host failure.
+    /// Returns the VM error for a syntax error, exception, or host failure. A
+    /// dynamic-script preparation failure is reported as
+    /// [`VmError::Host`] only when the evaluated source itself succeeded.
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
-        self.realm.eval(source)
+        let outcome = self.realm.eval(source);
+        reconcile_script_drain(outcome, self.drain_inline_pending_scripts())
     }
 
     /// Runs every `setTimeout`/`setInterval` callback due at or before
@@ -405,10 +432,14 @@ impl WindowProxy {
     /// forward. Callback exceptions are reported in [`TimerOutcome::errors`]
     /// and do not stop the pump.
     ///
+    /// Script elements a callback connected are prepared at the end of this
+    /// call.
+    ///
     /// # Errors
     /// Returns the VM error for a host failure while the interpreter runs.
     pub fn run_due_timers(&mut self, now_ms: i64) -> Result<TimerOutcome, VmError> {
-        self.realm.run_due_timers(now_ms)
+        let outcome = self.realm.run_due_timers(now_ms);
+        reconcile_script_drain(outcome, self.drain_inline_pending_scripts())
     }
 
     /// The earliest pending timer deadline, or `None` when no timer is queued.
@@ -504,6 +535,15 @@ impl WindowProxy {
         self.dom = Some(document);
         self.shared_dom = Some(shared);
         self.classic_scripts_prepared.clear();
+        self.draining_scripts = false;
+        self.implicit_scripts = ClassicScriptReport::default();
+        // The reflection members must exist before the first page script runs:
+        // `script.src = url` has to produce a real `src` attribute for the
+        // dynamic-script preparer.
+        self.realm
+            .eval(scripts::SCRIPT_BRIDGE)
+            .map_err(RuntimeError::Realm)?;
+        self.current_script_bridge = true;
         Ok(())
     }
 
@@ -532,6 +572,7 @@ impl WindowProxy {
             table.clear_primary_nested();
         }
         self.classic_scripts_prepared.clear();
+        self.implicit_scripts = ClassicScriptReport::default();
         Ok(())
     }
 
@@ -573,10 +614,15 @@ impl WindowProxy {
 
     /// Fires a non-bubbling `load` event on `slot` in the primary document.
     ///
+    /// Script elements the handler connected are prepared after it returns.
+    ///
     /// # Errors
-    /// Returns [`VmError`] when an `onload` handler or listener throws.
+    /// Returns [`VmError`] when an `onload` handler or listener throws. A
+    /// dynamic-script preparation failure is reported as [`VmError::Host`] only
+    /// when the handler itself succeeded.
     pub fn fire_element_load(&mut self, slot: ae_base::NodeSlot) -> Result<(), VmError> {
-        self.realm.fire_dom_load(dom::pack_primary(slot))
+        let outcome = self.realm.fire_dom_load(dom::pack_primary(slot));
+        reconcile_script_drain(outcome, self.drain_inline_pending_scripts())
     }
 
     /// The installed document, for embedder assertions.
@@ -608,6 +654,37 @@ impl WindowProxy {
     /// the realm cannot store it.
     pub fn set_url_base(&mut self, base: &str) -> Result<(), RuntimeError> {
         self.realm.set_url_base(base).map_err(RuntimeError::Realm)
+    }
+
+    /// Prepares queued script elements with the inert loader.
+    ///
+    /// Inline scripts run; external elements stay queued until a caller passes
+    /// a loader. The drain is skipped while another drain is running, so a
+    /// script evaluation reached from inside it cannot recurse. Counts are
+    /// retained for the next explicit [`ClassicScriptReport`].
+    fn drain_inline_pending_scripts(&mut self) -> Result<(), RuntimeError> {
+        if self.shared_dom.is_none() || self.draining_scripts {
+            return Ok(());
+        }
+        let mut inert = |_: &str| ClassicScriptLoad::Inert;
+        let report = self.drain_pending_scripts(&mut inert)?;
+        self.implicit_scripts.absorb(report);
+        Ok(())
+    }
+}
+
+/// Preserves the evaluated source's own result while reporting a drain failure.
+///
+/// A script that threw keeps its exception; the drain failure would otherwise
+/// hide the script error the caller asked about.
+fn reconcile_script_drain<T>(
+    outcome: Result<T, VmError>,
+    drain: Result<(), RuntimeError>,
+) -> Result<T, VmError> {
+    match (outcome, drain) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(VmError::Host(error.to_string())),
+        (Err(error), _) => Err(error),
     }
 }
 

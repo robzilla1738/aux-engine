@@ -777,6 +777,10 @@ fn border_width(
                 .unwrap_or(3.0)
                 .max(0.0))
         }
+        // Spec: CSS Values 4 §5.1 — a unitless zero border width is `0px`.
+        // The style layer computes it as a length; this arm keeps a direct
+        // caller that stored a bare number from aborting the page.
+        Some(PropertyValue::Number(number)) if number.abs() <= f64::EPSILON => Ok(0.0),
         Some(other) => Err(LayoutError::unsupported(&width_name, &other.serialize())),
     }
 }
@@ -937,22 +941,84 @@ fn position_of(style: &ComputedStyle) -> Result<Position, LayoutError> {
 }
 
 fn float_of(style: &ComputedStyle) -> Result<Option<FloatSide>, LayoutError> {
-    let value = one_keyword(style, "float", "none", &["none", "left", "right"])?;
+    let value = one_keyword(
+        style,
+        "float",
+        "none",
+        &["none", "left", "right", "inline-start", "inline-end"],
+    )?;
+    let ltr = inline_direction_is_ltr(style);
     Ok(match value.as_str() {
         "left" => Some(FloatSide::Left),
         "right" => Some(FloatSide::Right),
+        // Spec: CSS Logical Properties 1 §3.2 and CSS Writing Modes 4 §6.2 —
+        // the inline-start and inline-end sides follow the inline base
+        // direction. This float formatter is horizontal: an element in a
+        // vertical writing mode still resolves the logical side to the
+        // direction-selected physical side rather than refusing the page.
+        "inline-start" => Some(if ltr {
+            FloatSide::Left
+        } else {
+            FloatSide::Right
+        }),
+        "inline-end" => Some(if ltr {
+            FloatSide::Right
+        } else {
+            FloatSide::Left
+        }),
         _ => None,
     })
 }
 
 fn clear_of(style: &ComputedStyle) -> Result<Clear, LayoutError> {
-    let value = one_keyword(style, "clear", "none", &["none", "left", "right", "both"])?;
+    let value = one_keyword(
+        style,
+        "clear",
+        "none",
+        &[
+            "none",
+            "left",
+            "right",
+            "both",
+            "inline-start",
+            "inline-end",
+        ],
+    )?;
+    let ltr = inline_direction_is_ltr(style);
     Ok(match value.as_str() {
         "left" => Clear::Left,
         "right" => Clear::Right,
         "both" => Clear::Both,
+        // Spec: CSS Logical Properties 1 §3.2 — `clear`'s logical values map
+        // to the same physical sides as `float`'s.
+        "inline-start" => {
+            if ltr {
+                Clear::Left
+            } else {
+                Clear::Right
+            }
+        }
+        "inline-end" => {
+            if ltr {
+                Clear::Right
+            } else {
+                Clear::Left
+            }
+        }
         _ => Clear::None,
     })
+}
+
+/// Whether the element's computed `direction` is `ltr` (the initial value).
+///
+/// Spec: CSS Writing Modes 4 §5.1. Logical inline sides resolve against this
+/// direction; a non-keyword value falls back to `ltr` for the projection
+/// rather than aborting the layout.
+fn inline_direction_is_ltr(style: &ComputedStyle) -> bool {
+    !matches!(
+        style.get("direction"),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "rtl"
+    )
 }
 
 fn direction(style: &ComputedStyle) -> Result<BaseDirection, LayoutError> {
@@ -1033,7 +1099,10 @@ fn white_space_of(style: &ComputedStyle) -> Result<WhiteSpace, LayoutError> {
             return Err(LayoutError::unsupported("text-wrap", &value.serialize()));
         };
         mode = match keyword.as_str() {
-            "wrap" | "auto" => mode,
+            // Spec: CSS Text 4 §5.2 — `balance`, `pretty`, and `stable` are
+            // wrapping preferences. Without a balancing pass the text still
+            // wraps normally; that is a permitted result, not an error.
+            "wrap" | "auto" | "balance" | "pretty" | "stable" => mode,
             "nowrap" => match mode {
                 WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => WhiteSpace::Pre,
                 WhiteSpace::PreLine | WhiteSpace::Normal | WhiteSpace::Nowrap => WhiteSpace::Nowrap,
@@ -1045,11 +1114,15 @@ fn white_space_of(style: &ComputedStyle) -> Result<WhiteSpace, LayoutError> {
 }
 
 fn word_break_of(style: &ComputedStyle) -> Result<WordBreak, LayoutError> {
+    // Spec: CSS Text 3 §5.2 — `break-word` is the legacy spelling of
+    // `word-break: normal` plus `overflow-wrap: anywhere`; it is not a
+    // separate word-breaking mode. `overflow_wrap_of` applies the
+    // `anywhere` half.
     let value = one_keyword(
         style,
         "word-break",
         "normal",
-        &["normal", "break-all", "keep-all"],
+        &["normal", "break-all", "keep-all", "break-word"],
     )?;
     Ok(match value.as_str() {
         "break-all" => WordBreak::BreakAll,
@@ -1059,6 +1132,14 @@ fn word_break_of(style: &ComputedStyle) -> Result<WordBreak, LayoutError> {
 }
 
 fn overflow_wrap_of(style: &ComputedStyle) -> Result<OverflowWrap, LayoutError> {
+    // Spec: CSS Text 3 §5.2 — `word-break: break-word` behaves as
+    // `overflow-wrap: anywhere` regardless of the declared `overflow-wrap`.
+    if matches!(
+        style.get("word-break"),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "break-word"
+    ) {
+        return Ok(OverflowWrap::Anywhere);
+    }
     let name = if style.get("overflow-wrap").is_some() {
         "overflow-wrap"
     } else {
@@ -1327,7 +1408,10 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ),
         ("font-variant-numeric", &["normal"]),
         ("font-variant-east-asian", &["normal"]),
-        ("hyphens", &["manual", "none"]),
+        // Spec: CSS Text 3 §5.4 — `auto` hyphenation points are chosen by the
+        // UA. This engine has no hyphenation dictionary and never inserts
+        // automatic breaks, which is a permitted `auto` result, not an error.
+        ("hyphens", &["auto", "manual", "none"]),
         ("text-justify", &["auto"]),
         ("line-break", &["auto"]),
     ];

@@ -36,6 +36,73 @@ use crate::security::HstsStore;
 use crate::tls::{self, ALPN_H2, ALPN_HTTP11};
 use crate::ua::UserAgent;
 
+/// `Accept` value for document-like retrievals, matching a Chromium top-level
+/// navigation.
+///
+/// A bare `*/*` loses content negotiation: on 2026-12-14 `https://crates.io/`
+/// answered it with `404` and a zero-byte body, while this browser-shaped range
+/// list returned the `5714`-byte HTML document. Advertising the navigation
+/// range list keeps HTML preferred while still accepting images and arbitrary
+/// types.
+///
+/// Spec: RFC 9110 §12.5.1 (`Accept`).
+const DOCUMENT_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+
+/// `Accept-Language` value sent with document-like requests. It is the
+/// Chromium default and the only language preference this client currently
+/// expresses.
+///
+/// Spec: RFC 9110 §12.5.4 (`Accept-Language`).
+const DOCUMENT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+
+/// Whether `method` names a document-like retrieval (`GET` or `HEAD`).
+///
+/// These are the methods the shell uses to load documents and their
+/// subresources, so they receive the browser navigation `Accept` range list.
+fn is_document_like(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
+/// Content-negotiation defaults not already chosen by the caller.
+///
+/// An explicit [`FetchRequest::headers`] entry always wins: the default for a
+/// field is withheld when the request already carries it, so exactly one value
+/// reaches the wire.
+///
+/// No `Accept-Encoding` field is produced. `ae-net` has no content-coding
+/// decoder, so advertising gzip, deflate, or br would hand the caller bytes it
+/// cannot decode; omitting the field leaves the response identity-coded.
+fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static str)> {
+    let document_like = is_document_like(&request.method);
+    let mut defaults = Vec::new();
+    if !request.headers.contains("accept") {
+        let accept = if document_like {
+            DOCUMENT_ACCEPT
+        } else {
+            "*/*"
+        };
+        defaults.push(("accept", accept));
+    }
+    if document_like && !request.headers.contains("accept-language") {
+        defaults.push(("accept-language", DOCUMENT_ACCEPT_LANGUAGE));
+    }
+    defaults
+}
+
+/// Fields HTTP/2 forbids on the wire because they are connection-specific.
+///
+/// A caller-supplied field that is legal in HTTP/1.1 must not be forwarded
+/// verbatim when the connection negotiates HTTP/2.
+///
+/// Spec: RFC 9113 §8.2.2 (connection-specific header fields).
+fn is_h2_forbidden_field(name: &str) -> bool {
+    matches!(
+        name,
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+    )
+}
+
 /// Errors surfaced by the client API.
 #[derive(Debug)]
 pub enum ClientError {
@@ -910,7 +977,9 @@ impl HttpClient {
         // includes a non-default port.
         drop(headers.append_str("host", authority));
         drop(headers.append_str("user-agent", &self.user_agent.ua_string));
-        drop(headers.append_str("accept", "*/*"));
+        for (name, value) in negotiation_defaults(request) {
+            drop(headers.append_str(name, value));
+        }
         drop(headers.append_str("connection", "keep-alive"));
         if let Some(cookie) = cookie_header {
             drop(headers.append_str("cookie", cookie));
@@ -1059,11 +1128,37 @@ impl HttpClient {
             b"user-agent".to_vec(),
             self.user_agent.ua_string.as_bytes().to_vec(),
         ));
+        for (name, value) in negotiation_defaults(request) {
+            fields.push(HpackField::new(
+                name.as_bytes().to_vec(),
+                value.as_bytes().to_vec(),
+            ));
+        }
         if let Some(cookie) = cookie_header {
             fields.push(HpackField::new(
                 b"cookie".to_vec(),
                 cookie.as_bytes().to_vec(),
             ));
+        }
+        for (name, value) in request.headers.iter() {
+            // Caller fields override the defaults above, mirroring the HTTP/1.1
+            // path. Fetch credentials flag unset: Cookie is generated only by
+            // the jar, so a caller-supplied Cookie header is not forwarded
+            // either.
+            if !request.include_credentials && name.as_str() == "cookie" {
+                continue;
+            }
+            // RFC 9113 §8.2.2: connection-specific HTTP/1.1 fields are illegal
+            // in HTTP/2.
+            if is_h2_forbidden_field(name.as_str()) {
+                continue;
+            }
+            if let Some(value) = value.as_str() {
+                fields.push(HpackField::new(
+                    name.as_str().as_bytes().to_vec(),
+                    value.as_bytes().to_vec(),
+                ));
+            }
         }
         let end_stream = request.body.is_empty();
         let stream_id = connection
@@ -1510,7 +1605,10 @@ mod fetch_client_tests {
 
     use std::time::Duration;
 
-    use super::{ClientError, FetchRequest, HttpClient, TimeoutStage, Timeouts};
+    use super::{
+        ClientError, DOCUMENT_ACCEPT, DOCUMENT_ACCEPT_LANGUAGE, FetchRequest, HttpClient,
+        TimeoutStage, Timeouts,
+    };
     use crate::partition::NetworkPartitionKey;
     use crate::test_http_server::{ScriptedResponse, ScriptedServer};
     use crate::ua::{Platform, UserAgent};
@@ -1572,6 +1670,85 @@ mod fetch_client_tests {
             "configured User-Agent must be sent"
         );
         assert!(!request.has_header("content-length"));
+        Ok(())
+    }
+
+    #[test]
+    fn get_sends_browser_document_negotiation_defaults() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![ScriptedResponse::ok(b"doc".to_vec())])?;
+        let mut http = client()?;
+
+        let response = http.fetch(&FetchRequest::get(&server.url("/"), partition()?))?;
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"doc");
+        let recorded = server.requests();
+        let request = recorded.first().ok_or("no recorded request")?;
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/");
+        // RFC 9110 §12.5.1: document-like GETs advertise the navigation range
+        // list instead of a bare `*/*`, which loses server content negotiation.
+        assert_eq!(request.header("accept"), Some(DOCUMENT_ACCEPT));
+        // RFC 9110 §12.5.4: the browser default language range list.
+        assert_eq!(
+            request.header("accept-language"),
+            Some(DOCUMENT_ACCEPT_LANGUAGE)
+        );
+        // The configured Chromium-compatible User-Agent and brand are unchanged.
+        let user_agent = request.header("user-agent").ok_or("missing user-agent")?;
+        assert!(user_agent.contains("Chrome/131."), "{user_agent}");
+        assert!(user_agent.contains("AuxEngine/"), "{user_agent}");
+        // A GET carries no body, and the default header set must not invent one.
+        assert_eq!(request.body, Vec::<u8>::new());
+        assert!(!request.has_header("content-length"));
+        assert!(!request.has_header("transfer-encoding"));
+        // ae-net has no content-coding decoder, so it must not advertise one.
+        assert!(!request.has_header("accept-encoding"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_negotiation_headers_override_the_defaults() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![ScriptedResponse::ok(b"{}".to_vec())])?;
+        let mut http = client()?;
+        let mut request = FetchRequest::get(&server.url("/api"), partition()?);
+        request.headers.append_str("accept", "application/json")?;
+        request
+            .headers
+            .append_str("accept-language", "fr-FR,fr;q=0.9")?;
+
+        let _ = http.fetch(&request)?;
+
+        let recorded = server.requests();
+        let seen = recorded.first().ok_or("no recorded request")?;
+        // An explicitly set field wins and is sent exactly once, not merged
+        // with the default value.
+        assert_eq!(seen.headers.get_all("accept").len(), 1);
+        assert_eq!(seen.header("accept"), Some("application/json"));
+        assert_eq!(seen.headers.get_all("accept-language").len(), 1);
+        assert_eq!(seen.header("accept-language"), Some("fr-FR,fr;q=0.9"));
+        Ok(())
+    }
+
+    #[test]
+    fn non_document_methods_keep_the_wildcard_accept_without_language() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![ScriptedResponse::with_status(
+            201,
+            b"created".to_vec(),
+        )])?;
+        let mut http = client()?;
+        let mut request = FetchRequest::get(&server.url("/items"), partition()?);
+        "POST".clone_into(&mut request.method);
+        request.body = b"payload".to_vec();
+
+        let _ = http.fetch(&request)?;
+
+        let recorded = server.requests();
+        let seen = recorded.first().ok_or("no recorded request")?;
+        assert_eq!(seen.method, "POST");
+        assert_eq!(seen.header("accept"), Some("*/*"));
+        assert!(!seen.has_header("accept-language"));
+        assert_eq!(seen.header("content-length"), Some("7"));
         Ok(())
     }
 

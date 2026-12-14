@@ -485,9 +485,9 @@ fn collect<'a>(
                 if used.display == Display::None || used.position.is_out_of_flow() {
                     continue;
                 }
-                if used.float_side.is_some() {
-                    return Err(LayoutError::unsupported("float", "flex-item"));
-                }
+                // Spec: CSS Flexbox 1 §4 — `float` does not apply to a flex
+                // item and does not take it out-of-flow. A float inherited
+                // from a float-based layout is ignored, not refused.
                 items.push(flex_item(index, child, &used, ctx)?);
             }
         }
@@ -848,9 +848,7 @@ pub(crate) fn inline_intrinsic(
                 if child_used.display == Display::None || child_used.position.is_out_of_flow() {
                     continue;
                 }
-                if child_used.float_side.is_some() {
-                    return Err(LayoutError::unsupported("float", "flex-item"));
-                }
+                // Spec: CSS Flexbox 1 §4 — a flex item's `float` has no effect.
                 block::margin_box_intrinsic(child, &child_used, fonts, &next)?
             }
         };

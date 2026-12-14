@@ -36,10 +36,14 @@ use super::window_event::WINDOW_TARGET_KEY;
 use super::{CallMode, Fail, Interp, NativeRoot, PKey, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT};
 use crate::native::{
-    DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DOCUMENT_ROOT, DOM_EVENT_PROTO_ROOT, DOM_LAST_ERROR_ROOT,
-    DOM_LISTENERS_ROOT, DOM_TRANSITION_EVENT_PROTO_ROOT, apply_new_target,
+    DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DOCUMENT_ROOT, DOM_EVENT_HANDLER_ROOT, DOM_EVENT_PROTO_ROOT,
+    DOM_LAST_ERROR_ROOT, DOM_LISTENERS_ROOT, DOM_TRANSITION_EVENT_PROTO_ROOT, apply_new_target,
 };
 use crate::value;
+
+/// `Node.nodeType` of an element (WHATWG DOM §4.4). Only an element owns
+/// content attributes, so only an element can carry an `on<type>` source.
+const NODE_TYPE_ELEMENT: u16 = 1;
 
 /// `EventInit.bubbles`: bubble past the target when the path allows it.
 const FLAG_BUBBLES: u32 = 1 << 0;
@@ -1046,6 +1050,23 @@ impl<'gc> Interp<'gc> {
             let current = vm.root_native(current);
             vm.dom_event_set_target_key(event_cell, 1, Some(key))?;
             vm.dom_event_set_phase(event_cell, phase)?;
+            // Spec: WHATWG HTML §8.1.8.1 (event handler content attributes) and
+            // the event handler processing model: a target's `on<type>` handler
+            // takes part in the bubble pass only (never capture), runs before
+            // the listener registrations on that target, and receives `this` =
+            // the target with the event as its only argument. A window target is
+            // skipped: its `on*` slots are the six window-linked attributes,
+            // which the load path and the embedder's load script drive.
+            if mode == ListenerPhase::Bubbling {
+                vm.dom_event_invoke_handler(event.get(vm), key, current.get(vm), type_name)?;
+                // `stopImmediatePropagation` from the handler suppresses the
+                // listener registrations on the same target; `stopPropagation`
+                // alone still lets them run (WHATWG DOM §2.9).
+                let event_cell = vm.dom_event_argument(event.get(vm))?;
+                if vm.dom_event_flag(event_cell, FLAG_STOP_IMMEDIATE)? {
+                    return Ok(());
+                }
+            }
             let records = vm.dom_listener_snapshot(key, type_name)?;
             let records: Vec<NativeRoot<'gc>> = records
                 .iter()
@@ -1135,6 +1156,195 @@ impl<'gc> Interp<'gc> {
             .handle_from_named_root::<JsCell>(DOM_LAST_ERROR_ROOT)
             .map_err(fail_gc)?;
         self.set_str(Val::from_cell(root), "0", value, true)
+    }
+
+    /// The hidden map of compiled `on<type>` content attributes.
+    ///
+    /// Spec: WHATWG HTML §8.1.8.1. The map belongs to the realm and roots every
+    /// compiled handler, exactly as the listener registry roots every callback,
+    /// because an event handler lives as long as the document does.
+    fn dom_event_handler_cache(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let root = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_EVENT_HANDLER_ROOT)
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(root))
+    }
+
+    /// The cache key for one `(element, event type)` handler.
+    ///
+    /// Handles are host identities that already carry a generation (`ae-dom`
+    /// packs a node slot's generation into the handle), so a re-parsed document
+    /// addresses fresh entries instead of reusing a stale one. The entry also
+    /// keeps its source text and is revalidated against the attribute on every
+    /// dispatch, so a host that recycles a handle still recompiles rather than
+    /// running a function compiled from another value.
+    fn dom_event_handler_key(handle: u64, type_name: &str) -> String {
+        format!("h{handle}:{type_name}")
+    }
+
+    /// Whether `type_name` can appear in an attribute name.
+    ///
+    /// An attribute lookup with a name the host rejects would make a dispatch
+    /// throw, so a custom event type that cannot name an attribute simply has no
+    /// content attribute handler. Event types are case-sensitive
+    /// (WHATWG DOM §2.2), and every standard type is ASCII alphanumeric.
+    fn dom_event_handler_type_is_attributable(type_name: &str) -> bool {
+        !type_name.is_empty()
+            && type_name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    }
+
+    /// Drops the compiled handler for the content attribute `attr_name` on
+    /// `handle`.
+    ///
+    /// Spec: WHATWG HTML §8.1.8.1. Called by every attribute write that can
+    /// replace an `on<type>` value (`setAttribute`, `removeAttribute`, and their
+    /// namespace-aware forms); `attr_name` is already ASCII-lowercased for an
+    /// HTML element. The lazy source check in
+    /// [`Self::dom_event_handler_content`] is the backstop for writes that do
+    /// not route through those natives (an `Attr.value` write, `setAttributeNode`,
+    /// or a host mutation).
+    pub(crate) fn dom_event_handler_invalidate(
+        &mut self,
+        handle: u64,
+        attr_name: &str,
+    ) -> Result<(), Fail<'gc>> {
+        let Some(type_name) = attr_name.strip_prefix("on") else {
+            return Ok(());
+        };
+        if !Self::dom_event_handler_type_is_attributable(type_name) {
+            return Ok(());
+        }
+        let cache = self.dom_event_handler_cache()?;
+        let key = Self::dom_event_handler_key(handle, type_name);
+        self.set_str(cache, &key, Val::undef(), true)
+    }
+
+    /// The `on<type>` content attribute handler for one path step, if any.
+    ///
+    /// Spec: WHATWG HTML §8.1.8.1. Only an element owns content attributes, and
+    /// only a content attribute is compiled here: the IDL `on<type>` slot keeps
+    /// its existing host-fire paths (`fire_element_load`,
+    /// `fire_transition_end_event`) rather than being compiled a second time at
+    /// dispatch. The function is cached in [`DOM_EVENT_HANDLER_ROOT`] keyed by
+    /// handle and type, and compiled once per source text.
+    fn dom_event_invoke_handler(
+        &mut self,
+        event: Val<'gc>,
+        key: &str,
+        current: Val<'gc>,
+        type_name: &str,
+    ) -> Result<(), Fail<'gc>> {
+        if key == WINDOW_TARGET_KEY || super::dom_events_target::dom_key_is_event_target(key) {
+            return Ok(());
+        }
+        let Ok(handle) = key.parse::<u64>() else {
+            return Ok(());
+        };
+        if !Self::dom_event_handler_type_is_attributable(type_name) {
+            return Ok(());
+        }
+        if self.dom_host_call_raw(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Ok(());
+        }
+        let attr_name = format!("on{type_name}");
+        let Some(handler) = self.dom_event_handler_content(handle, type_name, &attr_name)? else {
+            return Ok(());
+        };
+        let handler = self.root_native(handler);
+        let event_root = self.root_native(event);
+        let this = self.root_native(current);
+        let result = self.call_value(
+            handler.get(self),
+            this.get(self),
+            &[event_root.get(self)],
+            CallMode::Call,
+        );
+        match result {
+            Ok(value) => {
+                // Spec: WHATWG HTML §8.1.8.1, event handler processing: a
+                // handler that returns the boolean `false` cancels the event.
+                // This is the legacy `return false` behavior; a non-boolean
+                // completion has no effect.
+                if self.as_bool(value) == Some(false) {
+                    let cell = self.dom_event_argument(event)?;
+                    if self.dom_event_flag(cell, FLAG_CANCELABLE)? {
+                        self.dom_event_set_flag(cell, FLAG_DEFAULT_PREVENTED, true)?;
+                    }
+                }
+            }
+            // A handler exception is recorded as data and dispatch continues,
+            // exactly like a listener exception.
+            Err(Fail::Throw(value)) => self.dom_record_listener_error(value)?,
+            Err(fail) => return Err(fail),
+        }
+        Ok(())
+    }
+
+    /// Whether the element at `handle` carries the content attribute
+    /// `attr_name`.
+    ///
+    /// The host fire paths use this to let a content attribute own the handler:
+    /// [`Self::fire_element_load`] and [`Self::fire_transition_end_event`] invoke
+    /// the IDL property only when the attribute is absent, because a body or
+    /// frameset attribute forwards to the same window slot and the attribute is
+    /// otherwise compiled and run by the dispatch's AT_TARGET bubble step.
+    pub(crate) fn dom_event_handler_attribute_present(
+        &mut self,
+        handle: u64,
+        attr_name: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        let node_type = self.dom_host_call_raw(|host| host.node_type(handle))?;
+        if node_type != NODE_TYPE_ELEMENT {
+            return Ok(false);
+        }
+        Ok(self
+            .dom_host_call_raw(|host| host.get_attribute(handle, attr_name))?
+            .is_some())
+    }
+
+    /// Compiles (or reuses) the handler in one element's `on<type>` content
+    /// attribute.
+    ///
+    /// Spec: WHATWG HTML §8.1.8.1: the attribute value is compiled as a function
+    /// body in global scope, with `event` as the argument and `this` bound by the
+    /// caller. A body that does not compile leaves the handler null, and the
+    /// failure is cached with its source so the same broken body is not compiled
+    /// again on every dispatch.
+    fn dom_event_handler_content(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        attr_name: &str,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let Some(source) = self.dom_host_call_raw(|host| host.get_attribute(handle, attr_name))?
+        else {
+            return Ok(None);
+        };
+        let cache = self.dom_event_handler_cache()?;
+        let key = Self::dom_event_handler_key(handle, type_name);
+        let entry = self.get_str(cache, &key)?;
+        if entry.cell.is_some() {
+            let cached = self.get_str(entry, "source")?;
+            if self.primitive_string(cached)?.as_deref() == Some(source.as_str()) {
+                let handler = self.get_str(entry, "handler")?;
+                return if self.is_callable(handler)? {
+                    Ok(Some(handler))
+                } else {
+                    Ok(None)
+                };
+            }
+        }
+        let compiled = self.dom_compile_handler(&source)?;
+        let entry = self.new_object()?;
+        let source_value = self.new_string(&source)?;
+        let handler_value = compiled.unwrap_or(Val::null());
+        self.set_str(entry, "source", source_value, true)?;
+        self.set_str(entry, "handler", handler_value, true)?;
+        self.set_str(cache, &key, entry, true)?;
+        Ok(compiled)
     }
 
     fn dom_listener_registry(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
@@ -2581,7 +2791,6 @@ impl<'gc> Interp<'gc> {
     /// Fires a non-bubbling, non-cancelable `load` event on the DOM element at `handle`
     /// (WHATWG HTML §4.8.5 and §4.8.7).
     pub(crate) fn fire_element_load(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
-        let target = self.dom_wrap(handle)?;
         let proto = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
@@ -2597,15 +2806,23 @@ impl<'gc> Interp<'gc> {
         })?;
         let event = Val::from_cell(cell);
         self.dom_event_attach_own_is_trusted(event)?;
-        let onload = self.get_str(target, "onload")?;
-        if self.is_callable(onload)? {
-            self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
-            self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
-            self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
-            let call_res = self.call_value(onload, target, &[event], CallMode::Call);
-            self.dom_event_set_target_key(cell, 1, None)?;
-            self.dom_event_set_phase(cell, 0)?;
-            call_res?;
+        // The IDL `onload` slot runs here unless the element carries an `onload`
+        // content attribute: that attribute is compiled and invoked by the
+        // dispatch's AT_TARGET bubble step below, and a body/frameset attribute
+        // forwards to the same window slot, so running both would invoke one
+        // handler twice.
+        if !self.dom_event_handler_attribute_present(handle, "onload")? {
+            let target = self.dom_wrap(handle)?;
+            let onload = self.get_str(target, "onload")?;
+            if self.is_callable(onload)? {
+                self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
+                self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
+                self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
+                let call_res = self.call_value(onload, target, &[event], CallMode::Call);
+                self.dom_event_set_target_key(cell, 1, None)?;
+                self.dom_event_set_phase(cell, 0)?;
+                call_res?;
+            }
         }
         let path = vec![handle.to_string()];
         self.dom_dispatch_path_host_trusted(event, &path)?;
@@ -2616,8 +2833,9 @@ impl<'gc> Interp<'gc> {
     /// Fires a trusted `transitionend` event at the DOM node identified by
     /// `handle` (CSS Transitions Level 2 §4). The event bubbles and is
     /// composed but not cancelable, as the transition event kinds are; the
-    /// `ontransitionend` property handler runs at the target before the
-    /// listener path, mirroring `fire_element_load`.
+    /// `ontransitionend` IDL property runs at the target before the listener
+    /// path unless the element carries an `ontransitionend` content attribute,
+    /// which the dispatch's AT_TARGET bubble step compiles and runs instead.
     pub(crate) fn fire_transition_end_event(
         &mut self,
         handle: u64,
@@ -2625,7 +2843,6 @@ impl<'gc> Interp<'gc> {
         elapsed_s: f64,
         pseudo_element: &str,
     ) -> Result<(), Fail<'gc>> {
-        let target = self.dom_wrap(handle)?;
         let proto = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_TRANSITION_EVENT_PROTO_ROOT)
@@ -2651,15 +2868,20 @@ impl<'gc> Interp<'gc> {
         };
         self.dom_ui_store(cell, H_TRANS_ELAPSED, Val::number(elapsed))?;
         self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_value)?;
-        let on_transitionend = self.get_str(target, "ontransitionend")?;
-        if self.is_callable(on_transitionend)? {
-            self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
-            self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
-            self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
-            let call_res = self.call_value(on_transitionend, target, &[event], CallMode::Call);
-            self.dom_event_set_target_key(cell, 1, None)?;
-            self.dom_event_set_phase(cell, 0)?;
-            call_res?;
+        // See `fire_element_load`: a content attribute, when present, owns the
+        // handler and the dispatch step runs it.
+        if !self.dom_event_handler_attribute_present(handle, "ontransitionend")? {
+            let target = self.dom_wrap(handle)?;
+            let on_transitionend = self.get_str(target, "ontransitionend")?;
+            if self.is_callable(on_transitionend)? {
+                self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
+                self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
+                self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
+                let call_res = self.call_value(on_transitionend, target, &[event], CallMode::Call);
+                self.dom_event_set_target_key(cell, 1, None)?;
+                self.dom_event_set_phase(cell, 0)?;
+                call_res?;
+            }
         }
         let path = self.dom_event_dispatch_keys(&handle.to_string(), "transitionend")?;
         self.dom_dispatch_path_host_trusted(event, &path)?;
@@ -2718,6 +2940,27 @@ impl HostMouseEvent {
 }
 
 impl crate::Realm {
+    /// Whether the hidden `web.dom.lastError` slot holds a recorded handler or
+    /// listener exception.
+    ///
+    /// Test-only: no web-facing API exposes the realm's exception slot, so the
+    /// VM's integration tests use this to prove that a throwing
+    /// `on<type>` handler was recorded as data instead of aborting dispatch.
+    #[cfg(test)]
+    pub(crate) fn dom_last_error_present(&mut self) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            let root = vm
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_LAST_ERROR_ROOT)
+                .map_err(fail_gc)
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            let value = vm
+                .get_str(Val::from_cell(root), "0")
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            Ok(!vm.is_undefined(value))
+        })
+    }
+
     /// Fires a `load` event at the DOM node identified by `handle` (WHATWG HTML §4.8.5, §4.8.7).
     ///
     /// # Errors

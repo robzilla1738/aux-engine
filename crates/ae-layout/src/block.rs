@@ -3844,7 +3844,6 @@ fn layout_absolute(
     let used = resolve(element.style, inherited)?;
     let intrinsic = absolute_inline_content(element, &used, ctx.fonts, inherited)?;
     let block_intrinsic = absolute_block_content(element, &used, ctx.fonts, inherited)?;
-    let solved = solve_absolute(&used, *cb, static_pos, intrinsic, block_intrinsic)?;
     let constraint = ConstraintSpace {
         available_inline: cb.width,
         available_block: Some(cb.height),
@@ -3856,17 +3855,68 @@ fn layout_absolute(
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let mut abs_ctx = BlockContext::new(ctx.fonts, &constraint, Role::InFlow, None, *inherited);
-    abs_ctx.forced_content_width = Some(solved.content_width);
-    abs_ctx.forced_content_height = Some(solved.content_height);
-    let mut exclusions = ExclusionSpace::new();
-    let mut laid = layout_block(element, &abs_ctx, &mut exclusions)?;
+    let (solved, mut laid) =
+        match solve_absolute(&used, *cb, static_pos, intrinsic, block_intrinsic) {
+            Ok(solved) => {
+                let mut abs_ctx =
+                    BlockContext::new(ctx.fonts, &constraint, Role::InFlow, None, *inherited);
+                abs_ctx.forced_content_width = Some(solved.content_width);
+                abs_ctx.forced_content_height = Some(solved.content_height);
+                let mut exclusions = ExclusionSpace::new();
+                let laid = layout_block(element, &abs_ctx, &mut exclusions)?;
+                (solved, laid)
+            }
+            // Spec: CSS 2.2 §10.6.4 — an `auto` block size is the content
+            // height. Flex, grid, table, and replaced boxes have no block
+            // intrinsic before layout, so measure the laid-out content once
+            // and solve the block axis from it instead of refusing the page.
+            Err(err) if auto_height_needs_content(&err) => {
+                let provisional = solve_absolute(&used, *cb, static_pos, intrinsic, Some(0.0))?;
+                let mut abs_ctx =
+                    BlockContext::new(ctx.fonts, &constraint, Role::InFlow, None, *inherited);
+                abs_ctx.forced_content_width = Some(provisional.content_width);
+                let mut exclusions = ExclusionSpace::new();
+                let laid = layout_block(element, &abs_ctx, &mut exclusions)?;
+                let content =
+                    (laid.fragment.rect.height - absolute_extra_y(&used, cb.width)).max(0.0);
+                let solved = solve_absolute(&used, *cb, static_pos, intrinsic, Some(content))?;
+                (solved, laid)
+            }
+            Err(err) => return Err(err),
+        };
     shift_fragment(
         &mut laid.fragment,
         origin.0 + solved.border_x,
         origin.1 + solved.border_y,
     );
     Ok(laid)
+}
+
+/// Whether the solver stopped on an `auto` block size that needs the
+/// laid-out content (CSS 2.2 §10.6.4).
+fn auto_height_needs_content(err: &LayoutError) -> bool {
+    matches!(
+        err,
+        LayoutError::Unsupported { property, value } if property == "height" && value == "auto"
+    )
+}
+
+/// Border and padding on the block axis, resolving percentage padding against
+/// the containing block inline size (CSS 2.2 §8.4).
+fn absolute_extra_y(used: &UsedStyle, basis: f64) -> f64 {
+    used.border.vertical()
+        + padding_px(
+            &used.padding.top,
+            used.font_size,
+            used.root_font_size,
+            basis,
+        )
+        + padding_px(
+            &used.padding.bottom,
+            used.font_size,
+            used.root_font_size,
+            basis,
+        )
 }
 
 /// Min-content and max-content of an absolute's inline content.

@@ -12,11 +12,12 @@
 //! Linux Wayland, and headless targets.
 
 pub mod interactive;
+pub mod window_chrome;
 
 pub use interactive::{
-    A11yBounds, A11yLandmarkSummary, CrashRecoveryReceipt, DomHit, FrameRenderReceipt,
-    HitTargetSummary, InteractionDigest, InteractionError, InteractionStep, InteractionTelemetry,
-    InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
+    A11yBounds, A11yLandmarkSummary, ClickNavigation, ClickOutcome, CrashRecoveryReceipt, DomHit,
+    FrameRenderReceipt, HitTargetSummary, InteractionDigest, InteractionError, InteractionStep,
+    InteractionTelemetry, InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
     PartitionIsolationReceipt, ProcessLauncher, SelectionOutcome, StitchedA11yNode,
     locate_renderer_binary, printable_key_text, replay_canonical_journey,
 };

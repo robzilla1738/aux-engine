@@ -3,7 +3,8 @@
 //! [`render_html`] runs the full render pipeline on a standalone HTML string:
 //!
 //! 1. Parse into [`ae_dom::Document`] (`set_document_html`).
-//! 2. Evaluate classic inline scripts in the production heap, then pump at most
+//! 2. Evaluate classic scripts (parser-inserted and dynamically connected) in
+//!    the production heap, then pump at most
 //!    32 animation frames so a `requestAnimationFrame` callback can change the
 //!    document before style and layout. A script exception is counted and does
 //!    not fail the page. Synchronous CSSOM queries rebuild style or layout
@@ -45,20 +46,38 @@
 //!   non-interlaced 8-bit RGBA PNG using one fixed-Huffman DEFLATE block: valid
 //!   for every decoder and an order of magnitude smaller than stored blocks on
 //!   flat reftest images.
-//! - Classic inline scripts run in tree order before style and layout. A
-//!   classic `src` is read from [`RenderOptions::document_dir`] or
+//! - Classic scripts run in tree order before style and layout. A classic
+//!   `src` is read from [`RenderOptions::document_dir`] or
 //!   [`RenderOptions::server_root`] when that path stays inside the root.
 //!   URL documents resolve external scripts against the final page URL.
 //!   Without a loader, `src` stays inert. `type=module` and a non-JavaScript MIME
-//!   type are skipped. A script inside `<template>` does not run. Before those
-//!   scripts, again before the load event, and again before animation frames,
-//!   each element `id` is copied onto `window` when that property is still free
-//!   (WHATWG HTML §7.3.3, named access on the `Window` object). After the
-//!   scripts, `window.onload` or a `<body onload>` attribute runs, then a
-//!   `load` event is dispatched. `document.write` during these scripts is not
-//!   implemented. A script inserted by an earlier script is not re-scanned.
+//!   type are skipped and counted, never run as classic. A script inside
+//!   `<template>` does not run. A script element connected by a script
+//!   (`document.createElement('script')` plus `src`/text and `appendChild`) is
+//!   prepared at the next safe point of the same driver: after the mutating
+//!   evaluation, after a `load` handler, or after a timer or animation frame.
+//!   External dynamic sources use the same loader seam as parser-inserted
+//!   scripts. At most once per element: the "already started" flag is set
+//!   before evaluation, so moving an element does not run it again. A script
+//!   removed before it is prepared does not run.
+//! - `defer` on an external script postpones it to the post-parse walk, so
+//!   deferred scripts run in document order before `window.onload` and the
+//!   `load` event. An inline `defer` script runs immediately. `async` runs as
+//!   soon as its source is available; because this offline loader is
+//!   synchronous, async scripts execute in registration order rather than
+//!   through an out-of-order ready queue.
+//! - `document.currentScript` is the executing element during classic script
+//!   evaluation (parser-inserted or dynamic) and `null` afterwards. A completed
+//!   load fires `load` on the element; an unreadable source fires `error`.
+//! - Before those scripts, again before the load event, and again before
+//!   animation frames, each element `id` is copied onto `window` when that
+//!   property is still free (WHATWG HTML §7.3.3, named access on the `Window`
+//!   object). After the scripts, `window.onload` or a `<body onload>` attribute
+//!   runs, then a `load` event is dispatched. `document.write` during these
+//!   scripts is not implemented. Module graphs, import maps, and an
+//!   out-of-order `async` ready queue are not implemented.
 //!   XHTML documents use the same post-parse script lifecycle; incremental
-//!   parser-blocking execution is not implemented.
+//!   parser-blocking execution is not implemented for text/html.
 //! - Linked stylesheets use the file or network loader. Without a loader,
 //!   [`RenderDiagnostics::inert_stylesheets`] counts inert links.
 //! - `@font-face` `url()` sources load through the same loader and are
@@ -501,8 +520,12 @@ fn collect_canvas_bitmaps(
 }
 
 /// Decodes PNG bytes to straight RGBA8, applying an embedded ICC profile.
+/// Decodes one image resource in any container the codec supports.
+///
+/// The loader passes raw bytes; `ae_codec::decode_image` sniffs PNG, JPEG, GIF,
+/// and WebP so a real page's `<img>` sources decode without a per-suffix guess.
 fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let image = ae_codec::decode_png(bytes).ok()?;
+    let image = ae_codec::decode_image(bytes).ok()?;
     let mut rgba = image.rgba().to_vec();
     if let Ok(Some(profile)) = ae_codec::extract_icc_profile(bytes)
         && let Ok(matrix) = ae_codec::parse_icc_profile(&profile)
@@ -510,6 +533,27 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         matrix.apply_rgba(&mut rgba);
     }
     Some((image.width(), image.height(), rgba))
+}
+
+/// The first image URL in a `srcset` attribute.
+///
+/// Spec: WHATWG HTML §4.8.4.3.3 (parse a `srcset` attribute) selects a
+/// candidate by descriptor; this loader takes the first candidate's URL as the
+/// source and lets the intrinsic size come from the decoded image. A `srcset`
+/// whose first candidate is malformed yields `None` rather than a guess.
+fn srcset_first_candidate(value: &str) -> Option<String> {
+    for candidate in value.split(',') {
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(url) = candidate.split_ascii_whitespace().next()
+            && !url.is_empty()
+        {
+            return Some(url.to_owned());
+        }
+    }
+    None
 }
 
 /// First `url()` reference in a token stream.
@@ -551,15 +595,26 @@ fn collect_img_urls(
         {
             return Ok(());
         }
-        let source = if let Some(url) = style.and_then(|s| s.replacement_url()) {
-            Some(url)
+        let source: Option<String> = if let Some(url) = style.and_then(|s| s.replacement_url()) {
+            Some(url.to_owned())
         } else if document.element_local_name(node)? == "img" {
-            document.attribute(node, "src")?
+            // WHATWG HTML §4.8.4.3.3: `srcset` selects the source; `src` is the
+            // one-candidate fallback. This tier takes the first `srcset`
+            // candidate rather than choosing by descriptor.
+            let src = document
+                .attribute(node, "src")?
+                .filter(|src| !src.trim().is_empty());
+            match src {
+                Some(src) => Some(src.to_owned()),
+                None => document
+                    .attribute(node, "srcset")?
+                    .and_then(srcset_first_candidate),
+            }
         } else {
             None
         };
         if let Some(src) = source.filter(|src| !src.is_empty())
-            && let Some(key) = load_url(src)
+            && let Some(key) = load_url(&src)
         {
             by_slot.insert(node, key);
         }
@@ -600,6 +655,33 @@ pub fn render_live_document(
     document: &Document,
     base: &RenderOptions,
 ) -> Result<ae_raster::Image, RenderError> {
+    Ok(render_live_document_view(document, base)?.image)
+}
+
+/// One live-document viewport render plus the geometry a scrollbar needs.
+#[derive(Debug, Clone)]
+pub struct LiveFrame {
+    /// The presented viewport image.
+    pub image: ae_raster::Image,
+    /// The laid-out document height in CSS pixels (the scrollable extent).
+    pub content_height: f64,
+    /// The scroll offset this render used, already clamped to the content.
+    pub scroll: (i32, i32),
+}
+
+/// Rasterizes a live [`Document`] and reports its scrollable extent.
+///
+/// The image is the scrolled viewport (`RenderOptions::scroll` is set from the
+/// document), and `content_height` is the laid-out root border-box height in
+/// CSS pixels, so a host can draw a proportional scrollbar without a second
+/// layout pass.
+///
+/// # Errors
+/// Returns the same errors as [`render_live_document`].
+pub fn render_live_document_view(
+    document: &Document,
+    base: &RenderOptions,
+) -> Result<LiveFrame, RenderError> {
     let mut loader = open_loader(base)?;
     let frames = HashMap::new();
     // The live document owns its scroll state, so it is the source of truth
@@ -608,9 +690,21 @@ pub fn render_live_document(
     // step that could drift.
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
-    let (image, _layout_root, _diagnostics) =
+    let (image, layout_root, _diagnostics) =
         rasterize_document_image(document, &options, loader.as_page(), &frames)?;
-    Ok(image)
+    // `layout_root` was translated by the scroll offset; its height is the
+    // scrollable extent and its origin is the negative scroll. Layout produced
+    // that origin from an `i32` scroll offset, so the narrowing cast is exact.
+    #[allow(clippy::cast_possible_truncation)]
+    let scroll = (
+        (-layout_root.x).round() as i32,
+        (-layout_root.y).round() as i32,
+    );
+    Ok(LiveFrame {
+        image,
+        content_height: layout_root.height,
+        scroll,
+    })
 }
 
 /// Fetches `url` and renders it.
@@ -811,6 +905,7 @@ fn import_xhtml_incrementally(
     let mut source_cursor = 0usize;
     let mut report = ae_runtime::ClassicScriptReport {
         executed: 0,
+        skipped: 0,
         errors: Vec::new(),
     };
     while let Some(event) = parser
@@ -889,6 +984,7 @@ fn import_xhtml_incrementally(
                         })
                         .map_err(RenderError::Script)?;
                     report.executed += item.executed;
+                    report.skipped += item.skipped;
                     report.errors.extend(item.errors);
                 }
             }
@@ -982,17 +1078,44 @@ fn drive_document_loop(
     let post_load_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, post_load_frames, &mut scripts.errors);
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
+    // Frame `load` handlers may have connected scripts. They run before the
+    // document `load` phase, so they are still post-parse dynamic scripts.
+    run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     if let Err(error) = event_loop.window().eval(ae_runtime::WINDOW_LOAD_SCRIPT) {
         scripts.errors.push(error.to_string());
     }
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
+    // A `window.onload` handler can connect scripts as well.
+    run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     event_loop
         .pump(RENDER_ANIMATION_STEPS)
         .map_err(RenderError::Script)?;
     let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
+    // Timer and animation-frame callbacks can connect scripts too; prepare them
+    // before style, layout, and paint observe the final tree.
+    run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
     Ok((event_loop, scripts))
+}
+
+/// Prepares classic scripts that `load` handlers, timers, or frame callbacks
+/// connected, using the same page loader as parser-inserted scripts.
+fn run_dynamic_scripts(
+    event_loop: &mut ae_runtime::EventLoop,
+    opened: &RefCell<OpenedLoader>,
+    scripts: &mut ae_runtime::ClassicScriptReport,
+) -> Result<(), RenderError> {
+    let dynamic = event_loop
+        .window()
+        .run_pending_scripts_with(|src| {
+            load_classic_script(opened.borrow_mut().as_page().as_deref(), src)
+        })
+        .map_err(RenderError::Script)?;
+    scripts.executed += dynamic.executed;
+    scripts.skipped += dynamic.skipped;
+    scripts.errors.extend(dynamic.errors);
+    Ok(())
 }
 
 fn fire_frame_loads(
@@ -1386,6 +1509,49 @@ fn layout_with_clamped_scroll(
     Ok((layout, clamped))
 }
 
+/// Re-anchors `position: fixed` fragments after the viewport-scroll translate.
+///
+/// Spec: CSS Position 3 §3.5. Layout places a fixed box against the viewport in
+/// root border-box coordinates; the scroll translate moves the whole tree, so
+/// each fixed subtree shifts back by the same offset. Descendants of a fixed
+/// box move with it and are not visited.
+fn restore_fixed_fragments(
+    fragment: &mut Fragment,
+    styles: &ae_render_tree::StyleMap,
+    dx: f64,
+    dy: f64,
+) {
+    let fixed = fragment
+        .node
+        .and_then(|node| styles.style(node))
+        .is_some_and(|style| {
+            matches!(
+                style.get("position"),
+                Some(PropertyValue::Keyword(keyword)) if keyword == "fixed"
+            )
+        });
+    if fixed {
+        shift_fragment(fragment, dx, dy);
+        return;
+    }
+    for child in &mut fragment.children {
+        restore_fixed_fragments(child, styles, dx, dy);
+    }
+}
+
+/// Shifts one fragment subtree by `(dx, dy)` in CSS pixels.
+fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
+    fragment.rect.x += dx;
+    fragment.rect.y += dy;
+    for glyph in &mut fragment.glyphs {
+        glyph.x += dx;
+        glyph.y += dy;
+    }
+    for child in &mut fragment.children {
+        shift_fragment(child, dx, dy);
+    }
+}
+
 fn canvas_size(
     root: PhysicalRect,
     base: &RenderOptions,
@@ -1704,13 +1870,6 @@ fn rasterize_document_image(
         mut image_store,
         mut laid,
     } = layout;
-    // Paint in viewport coordinates: the whole tree moves by the negative
-    // scroll offset. Sticky fragments were already resolved against the scroll
-    // by layout, so this one shift puts them at their viewport position.
-    if let Some((scroll_x, scroll_y)) = scroll {
-        laid.fragment_tree
-            .translate(-f64::from(scroll_x), -f64::from(scroll_y));
-    }
     let Cascade {
         styles,
         sheet_count,
@@ -1718,6 +1877,16 @@ fn rasterize_document_image(
         inline_styles,
         ..
     } = cascade;
+    // Paint in viewport coordinates: the whole tree moves by the negative
+    // scroll offset. Sticky fragments were already resolved against the scroll
+    // by layout, so this one shift puts them at their viewport position; fixed
+    // fragments are re-anchored because they do not move with the document
+    // (CSS Position 3 §3.5).
+    if let Some((scroll_x, scroll_y)) = scroll {
+        let (scroll_x, scroll_y) = (f64::from(scroll_x), f64::from(scroll_y));
+        laid.fragment_tree.translate(-scroll_x, -scroll_y);
+        restore_fixed_fragments(&mut laid.fragment_tree.root, &styles, scroll_x, scroll_y);
+    }
     let svg =
         ae_runtime::dom::svg::layout_viewports(document, &styles, &laid.fragment_tree, &fonts)
             .map_err(RenderError::Layout)?;
@@ -2902,6 +3071,56 @@ mod tests {
             "a clamped scroll still shows the bottom of the document"
         );
         Ok(())
+    }
+
+    #[test]
+    fn live_document_scroll_keeps_fixed_fragments_anchored() -> TestResult {
+        let mut document = ae_dom::Document::new()?;
+        document.set_document_html(
+            "<!doctype html><html><body style=\"margin:0\">\
+             <div style=\"position:fixed;left:0;top:0;width:200px;height:20px;\
+             background:#ff0000\"></div>\
+             <div style=\"height:900px;background:#ffffff\"></div>\
+             </body></html>",
+        )?;
+        let mut scrolled = options(200.0);
+        scrolled.viewport_height = 100.0;
+        scrolled.scroll = Some((0, 0));
+        document.set_scroll_offset(0, 300);
+        let image = render_live_document(&document, &scrolled)?;
+        assert_eq!((image.width, image.height), (200, 100));
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let index = usize::try_from(y).unwrap_or(0) * 200 + usize::try_from(x).unwrap_or(0);
+            let start = index.saturating_mul(4);
+            image
+                .pixels
+                .get(start..start.saturating_add(4))
+                .map_or([0, 0, 0, 0], |chunk| {
+                    [chunk[0], chunk[1], chunk[2], chunk[3]]
+                })
+        };
+        assert_eq!(
+            pixel(10, 5),
+            [255, 0, 0, 255],
+            "fixed header stays at the top"
+        );
+        assert_eq!(pixel(10, 50), [255, 255, 255, 255]);
+        assert_eq!(pixel(10, 95), [255, 255, 255, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn srcset_candidates_parse_first_url() {
+        assert_eq!(
+            super::srcset_first_candidate("a.png 1x, b.png 2x"),
+            Some("a.png".to_owned())
+        );
+        assert_eq!(
+            super::srcset_first_candidate("  c.png   400w "),
+            Some("c.png".to_owned())
+        );
+        assert_eq!(super::srcset_first_candidate(""), None);
+        assert_eq!(super::srcset_first_candidate(" , ,"), None);
     }
 
     fn temp_png(name: &str) -> PathBuf {

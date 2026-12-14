@@ -494,15 +494,16 @@ pub(crate) struct AbsStatic {
 /// from `block_content` (CSS 2.2 §10.6.4). `block_content` is the max-content
 /// block size, or `None` for a box kind with no block intrinsic; that kind
 /// stays unsupported rather than sized at `0`. A missing static position
-/// does not place at `0`. After the tentative size, a definite `min-*` /
-/// `max-*` constrains it (CSS 2.2 §10.4 and §10.7). `min` wins when it is
-/// greater than `max`. The stored margin `0` is not solved again as an
+/// leaves the axis with no inset (CSS Position 3 §3.1): the box starts at the
+/// containing block's start edge. After the tentative size, a definite
+/// `min-*` / `max-*` constrains it (CSS 2.2 §10.4 and §10.7). `min` wins when
+/// it is greater than `max`. The stored margin `0` is not solved again as an
 /// equal-margin split.
 ///
 /// # Errors
-/// Returns [`LayoutError::Unsupported`] for a missing static position, an
-/// auto block size with no block intrinsic that is not a stretch, or a
-/// percentage size or limit that has no basis.
+/// Returns [`LayoutError::Unsupported`] for an auto block size with no block
+/// intrinsic that is not a stretch, or a percentage size or limit that has no
+/// basis.
 pub(crate) fn solve_absolute(
     style: &UsedStyle,
     cb: AbsContaining,
@@ -687,6 +688,18 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
             content,
         );
     }
+    // Spec: CSS Position 3 §3.1. `auto` is the initial value of every inset
+    // and means no inset. A definite size with both insets `auto` uses the
+    // recorded static position; when none was recorded (a grid or table
+    // container does not record one) the box takes the containing block's
+    // start edge instead of aborting the render.
+    if start.is_none() && end.is_none() {
+        if spec.static_start {
+            start = Some(0.0);
+        } else {
+            end = Some(0.0);
+        }
+    }
     let axis = AbsAxis {
         start,
         size,
@@ -797,9 +810,13 @@ fn shrink_auto_axis(
     let used_margin_start = margin_start.unwrap_or(0.0);
     let used_margin_end = margin_end.unwrap_or(0.0);
     if start.is_none() && end.is_none() {
-        let Some(inset) = spec.static_inset else {
-            return;
-        };
+        // Spec: CSS 2.2 §10.3.7 and §10.6.4 use the hypothetical static
+        // position when one was recorded. CSS Position 3 §3.1 makes `auto`
+        // the initial inset value, meaning no inset: without a recorded
+        // static position the box starts at the containing block's
+        // inline-start (or block-start) edge. Grid and table containers do
+        // not record one.
+        let inset = spec.static_inset.unwrap_or(0.0);
         if spec.static_start {
             *start = Some(inset);
         } else {

@@ -128,9 +128,25 @@ struct ItemAxes {
     block: ItemAlign,
 }
 
+/// Content distribution of the tracks on one axis.
+///
+/// Spec: CSS Box Alignment 3 §5.2 (`justify-content`, `align-content`) and
+/// §5.3. `stretch` grows `auto`-sized tracks to fill the content box; the other
+/// values place the natural track band inside it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentAlign {
+    Stretch,
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
 struct StretchAxes {
-    inline: bool,
-    block: bool,
+    inline: ContentAlign,
+    block: ContentAlign,
 }
 
 impl<'a> GridCtx<'a> {
@@ -223,8 +239,8 @@ impl<'a> GridCtx<'a> {
                 block: axis_alignment(element.style, "align-items")?,
             },
             tracks: StretchAxes {
-                inline: content_stretch(element.style, "justify-content")?,
-                block: content_stretch(element.style, "align-content")?,
+                inline: content_align(element.style, "justify-content")?,
+                block: content_align(element.style, "align-content")?,
             },
             content_width,
             content_height,
@@ -747,7 +763,7 @@ fn column_sizes(
     let budget = AxisBudget {
         limit: Some(ctx.content_width),
         gap: ctx.col_gap,
-        stretch: ctx.tracks.inline,
+        stretch: ctx.tracks.inline == ContentAlign::Stretch,
     };
     if tracks.iter().any(|track| track.is_content()) {
         let spans = inline_spans(placed, ctx)?;
@@ -1029,7 +1045,7 @@ fn row_sizes_content(ctx: &GridCtx<'_>, tracks: &[Track], measured: &Measured) -
         &AxisBudget {
             limit: ctx.content_height,
             gap: ctx.row_gap,
-            stretch: ctx.tracks.block,
+            stretch: ctx.tracks.block == ContentAlign::Stretch,
         },
         &spans,
     )
@@ -1674,9 +1690,7 @@ fn place_children<'a>(
                 if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
                     continue;
                 }
-                if used.float_side.is_some() {
-                    return Err(LayoutError::unsupported("float", "grid-item"));
-                }
+                // Spec: CSS Grid 1 §6 — `float` has no effect on a grid item.
                 let (start, end) = bind_lines(
                     axis_lines(
                         child.style,
@@ -2406,9 +2420,7 @@ fn collect<'a>(
                 if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
                     continue;
                 }
-                if used.float_side.is_some() {
-                    return Err(LayoutError::unsupported("float", "grid-item"));
-                }
+                // Spec: CSS Grid 1 §6 — `float` has no effect on a grid item.
                 let (col_start, col_end) = bind_lines(
                     axis_lines(
                         child.style,
@@ -2527,13 +2539,24 @@ fn measure(
     columns: &[f64],
     col_collapsed: &[bool],
 ) -> Result<Measured, LayoutError> {
+    // Content distribution changes the gap between tracks, so a spanning
+    // item's area grows with it (CSS Box Alignment 3 §5.2).
+    let inline_place = axis_placement(
+        ctx.tracks.inline,
+        columns,
+        ctx.col_gap,
+        col_collapsed,
+        Some(ctx.content_width),
+        ctx.column_sub.lock,
+    );
+    let col_gap = ctx.col_gap + inline_place.gap;
     let mut blocks = Vec::with_capacity(items.len());
     for item in items {
         if subgrid_axis(&item.source, "grid-template-rows") {
             blocks.extend(subgrid_row_blocks(item, ctx, columns, col_collapsed)?);
             continue;
         }
-        let area = span_size(columns, item.col, item.col_end, ctx.col_gap, col_collapsed);
+        let area = span_size(columns, item.col, item.col_end, col_gap, col_collapsed);
         let (laid, margins, align_h) = match &item.source {
             GridSource::Element(element) => {
                 let used = resolve(element.style, &ctx.inherited)?;
@@ -2656,15 +2679,43 @@ fn put_items(
     fragments: &mut Vec<Fragment>,
     containers: &mut Vec<LaidQueryContainer>,
 ) -> Result<(), LayoutError> {
+    let inline_place = axis_placement(
+        ctx.tracks.inline,
+        tracks.columns,
+        ctx.col_gap,
+        tracks.col_collapsed,
+        Some(ctx.content_width),
+        ctx.column_sub.lock,
+    );
+    let block_place = axis_placement(
+        ctx.tracks.block,
+        tracks.rows,
+        ctx.row_gap,
+        tracks.row_collapsed,
+        ctx.content_height,
+        ctx.row_sub.lock,
+    );
     let origin_x = if ctx.column_sub.lock {
         0.0
     } else {
-        ctx.env.style.border.left + ctx.env.metrics.padding.left
+        ctx.env.style.border.left + ctx.env.metrics.padding.left + inline_place.offset
     };
-    let origin_y = if ctx.row_sub.lock { 0.0 } else { origin_y };
+    let origin_y = if ctx.row_sub.lock {
+        0.0
+    } else {
+        origin_y + block_place.offset
+    };
     let mut pending = Vec::with_capacity(items.len());
     for item in items {
-        pending.push(prepare_item(item, ctx, tracks, origin_x, origin_y)?);
+        pending.push(prepare_item(
+            item,
+            ctx,
+            tracks,
+            origin_x,
+            origin_y,
+            inline_place,
+            block_place,
+        )?);
     }
     // Spec: CSS Grid 1 §10.4 and CSS Box Alignment 3 §9.3. Items that share a
     // row and a baseline preference form a group; a first-baseline group sits
@@ -2703,12 +2754,16 @@ fn prepare_item(
     tracks: &Tracks<'_>,
     origin_x: f64,
     origin_y: f64,
+    inline_place: AxisPlacement,
+    block_place: AxisPlacement,
 ) -> Result<PendingItem, LayoutError> {
+    let col_gap = ctx.col_gap + inline_place.gap;
+    let row_gap = ctx.row_gap + block_place.gap;
     let span_w = span_size(
         tracks.columns,
         item.col,
         item.col_end,
-        ctx.col_gap,
+        col_gap,
         tracks.col_collapsed,
     );
     let (lead_x, tail_x) = axis_insets(
@@ -2722,7 +2777,7 @@ fn prepare_item(
         tracks.rows,
         item.row,
         item.row_end,
-        ctx.row_gap,
+        row_gap,
         tracks.row_collapsed,
     );
     let (lead_y, tail_y) = axis_insets(&ctx.row_sub, item.row, item.row_end, tracks.rows.len());
@@ -2755,11 +2810,10 @@ fn prepare_item(
             (laid, margins, align_w, align_h)
         }
     };
-    let area_x = origin_x
-        + track_offset(tracks.columns, item.col, ctx.col_gap, tracks.col_collapsed)
-        + lead_x;
+    let area_x =
+        origin_x + track_offset(tracks.columns, item.col, col_gap, tracks.col_collapsed) + lead_x;
     let area_y =
-        origin_y + track_offset(tracks.rows, item.row, ctx.row_gap, tracks.row_collapsed) + lead_y;
+        origin_y + track_offset(tracks.rows, item.row, row_gap, tracks.row_collapsed) + lead_y;
     let baseline = row_baseline(item, align_h, &laid.fragment, &margins);
     Ok(PendingItem {
         index: item.index,
@@ -2998,6 +3052,73 @@ fn fill_content(
     (area - margin - edge_sum(used, vertical, basis)).max(0.0)
 }
 
+/// Offset and extra between-track gap produced by content distribution.
+#[derive(Clone, Copy)]
+struct AxisPlacement {
+    offset: f64,
+    gap: f64,
+}
+
+impl AxisPlacement {
+    const NONE: Self = Self {
+        offset: 0.0,
+        gap: 0.0,
+    };
+}
+
+/// Places a track band of `tracks` inside `content` according to `align`.
+///
+/// Spec: CSS Box Alignment 3 §5.2 and §5.3. `stretch` is handled while track
+/// sizes are resolved; every other value leaves the tracks at their natural
+/// size and distributes the remaining space here. A locked subgrid axis is
+/// placed by its parent grid, so it never adds its own offset.
+fn axis_placement(
+    align: ContentAlign,
+    tracks: &[f64],
+    gap: f64,
+    collapsed: &[bool],
+    content: Option<f64>,
+    locked: bool,
+) -> AxisPlacement {
+    if locked {
+        return AxisPlacement::NONE;
+    }
+    let Some(content) = content else {
+        return AxisPlacement::NONE;
+    };
+    let free = (content - span_size(tracks, 0, tracks.len(), gap, collapsed)).max(0.0);
+    if free <= flow::EPS {
+        return AxisPlacement::NONE;
+    }
+    let count = tracks
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| collapsed.get(*index) != Some(&true))
+        .count();
+    let (offset, extra) = match align {
+        ContentAlign::End => (free, 0.0),
+        ContentAlign::SpaceBetween if count > 1 => (0.0, free / unit_px(count - 1)),
+        ContentAlign::SpaceAround if count > 0 => {
+            let step = free / unit_px(count);
+            (step / 2.0, step)
+        }
+        ContentAlign::SpaceEvenly if count > 0 => {
+            let step = free / unit_px(count + 1);
+            (step, step)
+        }
+        // `center` always centers the band; `space-around` and `space-evenly`
+        // behave as `center` when there is only one track (CSS Box Alignment 3
+        // §5.2).
+        ContentAlign::Center | ContentAlign::SpaceAround | ContentAlign::SpaceEvenly => {
+            (free / 2.0, 0.0)
+        }
+        // `stretch` and `start` keep the band at the start edge; `space-between`
+        // with a single track behaves as `start`.
+        ContentAlign::Stretch | ContentAlign::Start | ContentAlign::SpaceBetween => (0.0, 0.0),
+    };
+    AxisPlacement { offset, gap: extra }
+}
+
 fn span_size(tracks: &[f64], start: usize, end: usize, gap: f64, collapsed: &[bool]) -> f64 {
     if end <= start {
         return 0.0;
@@ -3145,12 +3266,30 @@ fn item_align_keyword(
     }
 }
 
-fn content_stretch(style: &ComputedStyle, name: &str) -> Result<bool, LayoutError> {
-    match used::keyword_of(style, name, "normal")?.as_str() {
-        "normal" | "stretch" => Ok(true),
-        "start" | "flex-start" => Ok(false),
-        other => Err(LayoutError::unsupported(name, other)),
-    }
+fn content_align(style: &ComputedStyle, name: &str) -> Result<ContentAlign, LayoutError> {
+    let value = flex::align_value(style, name)?;
+    // `safe` / `unsafe` only choose an overflow fallback; the distribution
+    // itself is unchanged.
+    let value = value
+        .strip_prefix("safe ")
+        .or_else(|| value.strip_prefix("unsafe "))
+        .unwrap_or(&value);
+    Ok(match value {
+        "normal" | "stretch" => ContentAlign::Stretch,
+        // `safe` / `unsafe` overflow fallbacks do not change the distribution;
+        // baseline content distribution is not implemented, so it keeps the
+        // band at its start edge instead of aborting the page (CSS Box
+        // Alignment 3 §5.2 and §5.3).
+        "start" | "flex-start" | "left" | "baseline" | "first baseline" | "last baseline" => {
+            ContentAlign::Start
+        }
+        "center" => ContentAlign::Center,
+        "end" | "flex-end" | "right" => ContentAlign::End,
+        "space-between" => ContentAlign::SpaceBetween,
+        "space-around" => ContentAlign::SpaceAround,
+        "space-evenly" => ContentAlign::SpaceEvenly,
+        other => return Err(LayoutError::unsupported(name, other)),
+    })
 }
 
 /// Resolves `justify-self` or `align-self` against the container default.
@@ -3570,7 +3709,10 @@ fn resolve_axis(
 ) -> Result<AxisPos, LayoutError> {
     match (start, end) {
         (GridLine::Auto, GridLine::Auto) => Ok(AxisPos::Auto(1)),
-        (GridLine::Span(span), GridLine::Auto) | (GridLine::Auto, GridLine::Span(span)) => {
+        // Spec: CSS Grid 1 §8.3.1 — if the placement contains two spans, the
+        // end span is discarded, so `span 2 / span 2` places as `span 2`.
+        (GridLine::Span(span), GridLine::Auto | GridLine::Span(_))
+        | (GridLine::Auto, GridLine::Span(span)) => {
             if span == 0 {
                 return Err(LayoutError::unsupported("grid-line", "span"));
             }
@@ -3580,9 +3722,6 @@ fn resolve_axis(
                 span
             };
             Ok(AxisPos::Auto(span))
-        }
-        (GridLine::Span(_), GridLine::Span(_)) => {
-            Err(LayoutError::unsupported("grid-line", "span"))
         }
         (start, end) => {
             let (start, end) = definite_span(start, end, explicit, grow, clamp, count)?;
@@ -3614,23 +3753,18 @@ fn definite_span(
         }
         (GridLine::Span(span), GridLine::Index(end)) => {
             let end = line_index(end, lines)?;
-            (
-                end.checked_sub(span)
-                    .ok_or_else(|| LayoutError::unsupported("grid-line", "span"))?,
-                end,
-            )
+            // Spec: CSS Grid 1 §8.3.1 — a span that reaches before line 1
+            // grows into the implicit grid. This formatter does not model
+            // lines before the first explicit line, so it clamps there.
+            (end.saturating_sub(span), end)
         }
         (GridLine::Auto, GridLine::Index(end)) => {
             let end = line_index(end, lines)?;
-            (
-                end.checked_sub(1)
-                    .ok_or_else(|| LayoutError::unsupported("grid-line", "span"))?,
-                end,
-            )
+            (end.saturating_sub(1), end)
         }
         _ => return Err(LayoutError::unsupported("grid-line", "span")),
     };
-    let (start, end) = ordered(start, end)?;
+    let (start, end) = ordered(start, end);
     if end > *count {
         if clamp {
             if *count == 0 {
@@ -3648,14 +3782,17 @@ fn definite_span(
     Ok((start, end))
 }
 
-fn ordered(start: usize, end: usize) -> Result<(usize, usize), LayoutError> {
+fn ordered(start: usize, end: usize) -> (usize, usize) {
     if start == end {
-        return Err(LayoutError::unsupported("grid-line", "span"));
+        // Spec: CSS Grid 1 §8.3.1 — a placement that names the same line
+        // twice is invalid. Keep a one-track footprint at that line instead
+        // of refusing the whole page.
+        return (start, start.saturating_add(1));
     }
     if start < end {
-        Ok((start, end))
+        (start, end)
     } else {
-        Ok((end, start))
+        (end, start)
     }
 }
 
@@ -3826,6 +3963,20 @@ fn push_track(
         }
         ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("fit-content") => {
             tracks.push(parse_fit_content(value, parse)?);
+            Ok(())
+        }
+        ComponentValue::Function { name, .. } if is_math_function(name) => {
+            // Spec: CSS Values 4 §10.6 — `min()`, `max()`, `clamp()`, and
+            // `calc()` are `<length-percentage>` values, so they are valid
+            // track breadths (CSS Grid 1 §7.2.1).
+            let length = LengthPercentage::parse(std::slice::from_ref(value))
+                .map_err(|_| LayoutError::unsupported(parse.name, name))?;
+            tracks.push(Track::Px(length_px(
+                &length,
+                parse.font,
+                parse.root,
+                parse.basis,
+            )));
             Ok(())
         }
         ComponentValue::Function { name, .. } => Err(LayoutError::unsupported(parse.name, name)),
@@ -4193,6 +4344,18 @@ fn track_sizing(
             let name = ident.to_ascii_lowercase();
             named_sizing(&name).ok_or_else(|| LayoutError::unsupported(parse.name, &name))
         }
+        ComponentValue::Function { name, .. } if is_math_function(name) => {
+            // Spec: CSS Values 4 §10.6 and CSS Grid 1 §7.2.1 — a math
+            // function is a `<length-percentage>` track breadth.
+            let length = LengthPercentage::parse(std::slice::from_ref(value))
+                .map_err(|_| LayoutError::unsupported(parse.name, name))?;
+            Ok(TrackSizing::Fixed(length_px(
+                &length,
+                parse.font,
+                parse.root,
+                parse.basis,
+            )))
+        }
         ComponentValue::PreservedToken(Token::Dimension { unit, .. })
             if unit.eq_ignore_ascii_case("fr") =>
         {
@@ -4221,6 +4384,14 @@ fn track_sizing(
         }
         _ => Err(bad(parse.name, std::slice::from_ref(value))),
     }
+}
+
+/// Whether `name` is one of the CSS math functions (CSS Values 4 §10.6).
+fn is_math_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "calc" | "min" | "max" | "clamp"
+    )
 }
 
 fn named_sizing(keyword: &str) -> Option<TrackSizing> {

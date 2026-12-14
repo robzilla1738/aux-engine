@@ -33,7 +33,9 @@ use ae_net::cache::{CacheDecision, CacheEntry};
 use ae_net::cookies::{CookieRequest, parse_set_cookie};
 use ae_url::Url;
 
-pub use geometry::{A11yBounds, ClickOutcome, DomHit, FrameRenderReceipt, StitchedA11yNode};
+pub use geometry::{
+    A11yBounds, ClickNavigation, ClickOutcome, DomHit, FrameRenderReceipt, StitchedA11yNode,
+};
 pub use replay::{
     A11yLandmarkSummary, HitTargetSummary, InteractionDigest, InteractionStep,
     InteractionTelemetry, InteractionTrace, IsolationVerdicts, MemorySnapshot,
@@ -404,6 +406,12 @@ impl InteractiveBrowser {
         self.kernel.root_frame()
     }
 
+    /// The active history entry's URL.
+    #[must_use]
+    pub fn current_url(&self) -> String {
+        self.history.current().url
+    }
+
     /// Process id currently owning `frame_id`.
     ///
     /// # Errors
@@ -636,47 +644,87 @@ impl InteractiveBrowser {
     }
 
     /// Runs the activation behavior for a completed click at `element` and
-    /// returns a link's resolved navigation URL, if any.
+    /// returns the navigation it requests, if any.
     ///
     /// Spec: WHATWG HTML §6.5 (activation behavior), §4.5.1 (`a`/`area` with an
-    /// `href`), and §4.10.5.1.4 (checkbox/radio checkedness toggling).
+    /// `href`), §4.10.22.2 (`implicit submission`), §4.10.22.3 (the form
+    /// submission algorithm), and §4.10.5.1.4 (checkbox/radio checkedness
+    /// toggling). A submit button wins over an enclosing link, which is the
+    /// order the activation behavior list runs.
     fn activation_target(
         &mut self,
         frame_id: FrameId,
         element: NodeSlot,
-    ) -> Result<Option<String>, InteractionError> {
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
         let frame = self.frame_mut(frame_id)?;
         let frame_url = frame.url.clone();
-        let href = frame.view.embed_mut().with_document_mut(|document| {
+        let submission = frame.view.embed_mut().with_document_mut(|document| {
             activate_control(document, element)?;
-            link_href_at(document, element)
+            if document.is_submitter(element)? {
+                return document.form_submission(element);
+            }
+            Ok(None)
         })?;
+        if let Some(submission) = submission {
+            return Ok(Some(submission_navigation(submission)?));
+        }
+        let href = frame
+            .view
+            .embed_mut()
+            .with_document_mut(|document| link_href_at(document, element))?;
         let Some(href) = href else {
             return Ok(None);
         };
-        let trimmed = href.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
+        Ok(resolve_link(&frame_url, &href).map(ClickNavigation::Load))
+    }
+
+    /// Runs the implicit submission algorithm for the focused field
+    /// (`Enter` in a text control) and returns the navigation it requests.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.2. The default button is the first submit
+    /// button owned by the form; a form without one submits the form itself.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when no control is focused or the DOM read
+    /// fails.
+    pub fn submit_focused_form(&mut self) -> Result<Option<ClickNavigation>, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame = self.frame_mut(focused.frame_id)?;
+        let submission = frame.view.embed_mut().with_document_mut(|document| {
+            let Some(focused) = document.focused_element() else {
+                return Err(DomError::InvalidState);
+            };
+            let Some(form) = document.form_owner(focused)? else {
+                return Ok(None);
+            };
+            let submitter = document.implicit_submission(form)?;
+            document.form_submission_for(form, submitter)
+        })?;
+        submission.map(submission_navigation).transpose()
+    }
+
+    /// Performs one [`ClickNavigation`] and returns the navigation receipt.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] for an unsupported or unloadable target or
+    /// a navigation/history failure.
+    pub fn navigate(
+        &mut self,
+        navigation: ClickNavigation,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        match navigation {
+            ClickNavigation::Load(url) => self.navigate_to_url(&url),
+            ClickNavigation::Post {
+                url,
+                body,
+                content_type,
+            } => {
+                let fetched =
+                    ae_shell_headless::net_loader::fetch_document_post(&url, &body, &content_type)
+                        .map_err(|error| InteractionError::Network(error.to_string()))?;
+                self.navigate_root(&fetched.final_url, &fetched.html)
+            }
         }
-        let Ok(base) = Url::parse(&frame_url) else {
-            return Ok(None);
-        };
-        let Ok(target) = base.join(trimmed) else {
-            return Ok(None);
-        };
-        if !matches!(target.protocol().as_str(), "http:" | "https:" | "file:") {
-            // `javascript:`, `mailto:`, `tel:`, and unknown schemes are not
-            // executed by this shell; the click still happened.
-            return Ok(None);
-        }
-        // A same-document fragment change is a scroll, not a load; scrolling
-        // to fragments is not implemented yet.
-        if target.href().split('#').next() == frame_url.split('#').next()
-            && !target.hash().is_empty()
-        {
-            return Ok(None);
-        }
-        Ok(Some(target.href()))
     }
 
     /// Navigates the root frame to `url`, fetching `http`/`https` documents
@@ -885,6 +933,28 @@ impl InteractiveBrowser {
             Ok(())
         })?;
         Ok(hit.frame_id)
+    }
+
+    /// Sets the root frame's viewport scroll offset directly.
+    ///
+    /// A scrollbar jump is an absolute position, not a wheel delta; negative
+    /// values clamp to zero here and the paint clamps the upper bound to the
+    /// scrollable extent.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the root frame has no live document
+    /// or re-compositing fails.
+    pub fn scroll_to(&mut self, x: i32, y: i32) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        {
+            let frame = self.frame_mut(root)?;
+            frame.view.embed_mut().with_document_mut(|document| {
+                document.set_scroll_offset(x.max(0), y.max(0));
+                Ok(())
+            })?;
+        }
+        let _ = self.composite_frame(root)?;
+        Ok(())
     }
 
     /// Resizes the root frame's viewport to `(width, height)` CSS pixels
@@ -1812,6 +1882,61 @@ fn load_script_source(
         }
         _ => base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok()),
     }
+}
+
+/// Converts a form submission into a click navigation.
+///
+/// A `GET` is a plain load (the query is already in `action`). A `POST` keeps
+/// its encoded body; an unsupported encoding is a typed refusal rather than an
+/// empty body (WHATWG HTML §4.10.22.3 step 26).
+fn submission_navigation(
+    submission: ae_dom::FormSubmission,
+) -> Result<ClickNavigation, InteractionError> {
+    match submission.encoding {
+        ae_dom::SubmitEncoding::MultipartUnsupported => Err(InteractionError::InvalidState(
+            "multipart/form-data submission is not implemented".to_owned(),
+        )),
+        encoding => match submission.method {
+            ae_dom::SubmitMethod::Get => Ok(ClickNavigation::Load(submission.action)),
+            ae_dom::SubmitMethod::Post => {
+                let body = submission.body.ok_or_else(|| {
+                    InteractionError::InvalidState("post submission has no encoded body".to_owned())
+                })?;
+                let content_type = match encoding {
+                    ae_dom::SubmitEncoding::UrlEncoded => "application/x-www-form-urlencoded",
+                    ae_dom::SubmitEncoding::TextPlain => "text/plain",
+                    ae_dom::SubmitEncoding::MultipartUnsupported => {
+                        return Err(InteractionError::InvalidState(
+                            "multipart/form-data submission is not implemented".to_owned(),
+                        ));
+                    }
+                };
+                Ok(ClickNavigation::Post {
+                    url: submission.action,
+                    body,
+                    content_type: content_type.to_owned(),
+                })
+            }
+        },
+    }
+}
+
+/// Resolves a link `href` against the frame URL, refused for schemes this
+/// shell does not follow and for same-document fragments (not scrolled yet).
+fn resolve_link(frame_url: &str, href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = Url::parse(frame_url).ok()?;
+    let target = base.join(trimmed).ok()?;
+    if !matches!(target.protocol().as_str(), "http:" | "https:" | "file:") {
+        return None;
+    }
+    if target.href().split('#').next() == frame_url.split('#').next() && !target.hash().is_empty() {
+        return None;
+    }
+    Some(target.href())
 }
 
 /// Runs the click activation behavior for form controls at `element`.

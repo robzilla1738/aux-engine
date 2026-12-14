@@ -339,6 +339,15 @@ impl WebView {
             return Ok(decision);
         }
         self.embed.load_html(html)?;
+        // The document URL is the base for relative form actions and URL
+        // resolution (WHATWG HTML §2.1.3), so a view that navigates by URL
+        // installs it on the fresh document.
+        if let Ok(parsed) = ae_url::Url::parse(url) {
+            self.embed.with_document_mut(|document| {
+                document.set_document_url(parsed);
+                Ok(())
+            })?;
+        }
         url.clone_into(&mut self.url);
         Ok(decision)
     }

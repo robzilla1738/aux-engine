@@ -1071,23 +1071,91 @@ fn widget_inputs_project_atomic_boxes() -> TestResult {
     Ok(())
 }
 
+/// An `<img>` whose bytes are absent renders its alternative presentation.
+///
+/// Spec: WHATWG HTML §4.8.4.3.4 (broken image state), §4.8.4.4 (`alt`), and
+/// §15.5.1.1 (UA alternative presentation). Before this change a missing or
+/// undecodable image aborted the whole page with
+/// `unsupported layout input element: img`.
+#[test]
+fn unloaded_images_project_alternative_presentation() -> TestResult {
+    // Explicit dimensions win over the placeholder size.
+    let (document, laid_arena) =
+        arena("<html><body><img src=gone.png width=40 height=24></body></html>")?;
+    let laid = laid_arena.layout(&ConstraintSpace::horizontal(600.0))?;
+    let mut all = Vec::new();
+    fragments(&laid.fragment_tree.root, &mut all);
+    let image = all
+        .iter()
+        .find(|fragment| {
+            fragment.node.is_some_and(|slot| {
+                document
+                    .element_local_name(slot)
+                    .is_ok_and(|name| name == "img")
+            })
+        })
+        .ok_or_else(|| missing("no img fragment"))?;
+    assert!(matches!(image.kind, FragmentKind::InlineBlock));
+    assert!(near(image.rect.width, 40.0), "width {}", image.rect.width);
+    assert!(
+        near(image.rect.height, 24.0),
+        "height {}",
+        image.rect.height
+    );
+
+    // Alt text becomes a text run inside the image box.
+    let (document, laid_arena) =
+        arena("<html><body><img src=gone.png alt=\"Logo\"></body></html>")?;
+    let laid = laid_arena.layout(&ConstraintSpace::horizontal(600.0))?;
+    let mut all = Vec::new();
+    fragments(&laid.fragment_tree.root, &mut all);
+    let image = all
+        .iter()
+        .find(|fragment| {
+            fragment.node.is_some_and(|slot| {
+                document
+                    .element_local_name(slot)
+                    .is_ok_and(|name| name == "img")
+            })
+        })
+        .ok_or_else(|| missing("no img fragment"))?;
+    let mut inside = Vec::new();
+    fragments(image, &mut inside);
+    let texts = inside
+        .iter()
+        .filter(|child| matches!(child.kind, FragmentKind::Text))
+        .count();
+    assert_eq!(texts, 1, "alt text paints inside the replaced box");
+
+    // No source and no alt stays the zero-size spacer.
+    let (document, laid_arena) = arena("<html><body><img></body></html>")?;
+    let laid = laid_arena.layout(&ConstraintSpace::horizontal(600.0))?;
+    let mut all = Vec::new();
+    fragments(&laid.fragment_tree.root, &mut all);
+    let image = all
+        .iter()
+        .find(|fragment| {
+            fragment.node.is_some_and(|slot| {
+                document
+                    .element_local_name(slot)
+                    .is_ok_and(|name| name == "img")
+            })
+        })
+        .ok_or_else(|| missing("no img fragment"))?;
+    assert!(near(image.rect.width, 0.0));
+    Ok(())
+}
+
 /// Replaced elements, soft wrap opportunities, and generated content are typed gaps.
 #[test]
 fn unsupported_boxes_are_reported() -> TestResult {
-    for (markup, expected) in [
-        ("<html><body><img src=x></body></html>", "img"),
-        ("<html><body><p>a<wbr>b</p></body></html>", "wbr"),
-    ] {
-        match arena(markup) {
-            Err(LayoutTreeError::Unsupported { property, value }) => {
-                assert_eq!(property, "element");
-                assert_eq!(value, expected);
-            }
-            other => {
-                return Err(
-                    missing(&format!("expected Unsupported for {expected}: {other:?}")).into(),
-                );
-            }
+    match arena("<html><body><p>a<wbr>b</p></body></html>") {
+        Err(LayoutTreeError::Unsupported { property, value }) => {
+            assert_eq!(property, "element");
+            assert_eq!(value, "wbr");
+        }
+        other => {
+            return Err(missing(&format!("expected Unsupported for wbr: {other:?}")).into());
         }
     }
 

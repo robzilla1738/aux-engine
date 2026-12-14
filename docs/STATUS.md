@@ -20,6 +20,21 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-14 the working tree carrying the live-site breadth batch (JS inline
+handlers, form submission, dynamic/defer scripts, PNG+JPEG+GIF+WebP decoding,
+browser request headers, the image fallback projection, the timer GC fix, the
+CSS value fixes, window chrome, and the scrollbar, on top of
+[`65a0e3589`](https://github.com/robzilla1738/aux-engine/commit/65a0e3589f58dc38d088835e5d358276ef04c428))
+passed `cargo xtask verify` on macOS arm64 with Rust 1.99.0: EXIT 0 in 3m57s
+(307.83s user, 34.02s system), **4,080 passed, 0 failed and 7 ignored across
+211 test suites**, real oxlint 0/0, cargo-deny clean with the new pure-Rust
+image decoder dependencies (`jpeg-decoder` 0.3.2, `gif` 0.14.2,
+`image-webp` 0.2.5) accepted by the unchanged license allowlist, and the
+unsafe-ledger audit at 0 violations with no new `unsafe` block. Log sha256
+`81b4d39a6c40a1e6a541c6d7fd732f4af9f7c604b69f67aac9d2a8b375747446`. The six
+additional suites over the previous 205 are the new codec, dynamic-script,
+live-input, chrome-render, and widget-control binaries.
+
 On 2026-12-14 the working tree carrying this batch (live native-window input,
 page-script execution, visual scroll, and widget form controls, on top of
 [`9e3d85958`](https://github.com/robzilla1738/aux-engine/commit/9e3d859587e63da2347d7342803f23331561dfbd))
@@ -153,7 +168,7 @@ The recursive rendering lanes measure 663/678 pairs with every case of the
 former 482-pair baselines still passing and byte-identical artifact hashes on
 repeated runs. The `display` animation lanes pass 67/67 subtests; the recursive
 `testharness.js` scans measure css-display 712/714, css-nesting 126/126 and
-css-shadow 403/407; the top-level lanes measure 645/648.
+css-shadow 403/409; the top-level lanes measure 645/650.
 
 On 2026-12-12 [`2a568cc7f`](https://github.com/robzilla1738/aux-engine/commit/2a568cc7f9d36b9413409202a754fd8c18dfc343) passed `cargo xtask verify` on macOS
 arm64 with Rust 1.99.0. The workspace reported 3,812 passed (including
@@ -281,7 +296,7 @@ regressions:
   Any `font-size` in `rem` currently paints no text; the fix is planned
   cascade work, not a threshold change.
 
-Outside the reftest pairs, [`wpt_dom_runner`](../crates/ae-testing/src/bin/wpt_dom_runner.rs) executes the `testharness.js` HTML files across the four CSS directories. The top-level lanes pass **645/648** subtests (**99.5%**):
+Outside the reftest pairs, [`wpt_dom_runner`](../crates/ae-testing/src/bin/wpt_dom_runner.rs) executes the `testharness.js` HTML files across the four CSS directories. The top-level lanes pass **645/650** subtests (**99.2%**):
 
 | Suite (`testharness.js`) | Files | Passed | Failed / errors / unsupported |
 | --- | ---: | ---: | ---: |
@@ -300,12 +315,35 @@ files — the two failures are the `<dc-listbox>` custom-element rows of
 (`display-interpolation.html` + `display-interpolation-none.html`) passes
 **67/67** covering Web Animations, CSS Animations, and CSS Transitions rows
 of discrete `display` interpolation. `css-nesting` passes **126/126** and
-`css-shadow` passes **403/407** recursively (the same four upstream tentative
+`css-shadow` passes **403/409** recursively (the same four upstream tentative
 `has-slotted` rows). The recursive `css-color` scan reaches 74 files and
 12,469 subtests with 8,790 passing (up from 8,733 before opacity
 computed-value clamping; the HSL resolve quantization does not change this
 lane); the bulk failures remain the nested serialization, `color-mix()`,
 relative-color, and animation rows already tracked as reduction targets.
+
+The four reftest lanes and both `testharness.js` lanes were re-measured on
+2026-12-14 against the tree that became
+[`65a0e3589`](https://github.com/robzilla1738/aux-engine/commit/65a0e3589f58dc38d088835e5d358276ef04c428)
+(the widget-control, live-scroll, and click-dispatch batch) with
+`--corpus-root .corpora/wpt` at pin `791182be1d23`:
+**css-color 313/321 (312 pixel-identical), css-display 224/226, css-nesting
+17/17, css-shadow 114/114 — 668/678 pairs, 667 identical — and zero cases
+changed status against `evidence/reftests/*.json`.** The top-level
+`testharness.js` lanes measured 645/650 (css-color 246/246, css-display 55/55,
+css-nesting 126/126, css-shadow 218/223) with an empty row-level diff against
+the receipts; the recursive lanes measured css-color 8,790/12,469,
+css-display 712/714, css-nesting 126/126, and css-shadow 403/409. That run also
+corrected two documentation denominators: the top-level lane is 650 subtests,
+not 648 (the receipts' own rows sum to 650), and the recursive `css-shadow`
+denominator is 409, not 407. The second recursive error is
+`part/interaction-with-nested-pseudo-class.html`, which calls the WPT
+`test_driver.bless()` helper this harness prelude never implemented; it is a
+harness API gap, not a rendering change. Seven `css-display` pairs keep
+matching at zero delta while both sides' paint changed (the widget/form-control
+batch adds visible control boxes to `display-contents-*-inline-flex-001`,
+`display-table-cell-on-button`, and the `part`/`slotted` placeholder cases);
+`css-color` and `css-nesting` receipts are byte-identical.
 
 Every passing pair outside the one documented vacuous case has visible non-blank
 content, including all 482 formerly top-level baseline cases. `display-contents-details-001.html`
@@ -720,8 +758,170 @@ the callback methods (`map`, `filter`, `every`, `some`, `flatMap`, `forEach`,
 lookup and reduce families), the copy methods, `join`/`toString`, `splice`,
 `concat`, `sort` and `toLocaleString` under moving collection.
 
-## Offline and network rendering
+## Live-site rendering breadth
 
+On 2026-12-14 a 30-URL sweep of real sites through
+`ae-shell-headless render <url> <out.png>` measured the starting point
+honestly: **2 of 30 produced a PNG and 0 of 30 produced non-blank content.**
+The sweep used a 90 s per-URL cap and recorded every stderr verbatim. The
+failure classes were:
+
+| Count | Signature | Cause |
+| ---: | --- | --- |
+| 12 | `layout failed: unsupported layout input element: img` | any `<img>` without decoded pixels (SVG, JPEG/GIF/WebP, missing, or `srcset`-only) aborted the whole page |
+| 5 | killed at 90 s (mostly subresource latency) | synchronous one-at-a-time fetches |
+| 4 + 1 + 1 | `HTTP 403/401/404` | server verdicts (403/401) and one request-header gap (`crates.io` 404 on `Accept: */*`) |
+| 2 | `unsupported layout value svg length: 1em` | SVG font-relative length |
+| 4 | `border-*-width: 0`, `left: auto`, `float: flex-item`, `justify-content: center`, `word-break: break-word` | valid CSS the formatter refused |
+
+Both "successful" PNGs were effectively blank: `amazon.com` answered `202`
+with a zero-byte body, and `reddit.com` painted a single loading spinner.
+
+The first repair batch (this change) addresses the fatal classes:
+
+- **An `<img>` never aborts the page.** A source-less, alt-less image stays a
+  0x0 spacer (unchanged); an image with `width`/`height` attributes uses
+  them; alt text lays out inside the replaced box (WHATWG HTML §4.8.4.3.4,
+  §4.8.4.4, §15.5.1.1); an image with neither keeps a 16x16 placeholder.
+  `srcset` supplies the source when `src` is absent (first candidate; see the
+  gap note).
+- **HTTP request defaults** are browser-shaped for document-like GET/HEAD
+  requests (`Accept:
+  text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8`,
+  `Accept-Language: en-US,en;q=0.9`, RFC 9110 §12.5.1/§12.5.4); explicit
+  caller headers still win, and no `Accept-Encoding` is advertised because no
+  response coding is decoded yet. `crates.io` now returns 200/5,714 bytes and
+  renders 1024x720 instead of 404/0.
+- **Fixed-position boxes stay viewport-anchored while scrolling** (CSS
+  Position 3 §3.5): after the scroll translate, fixed subtrees shift back by
+  the offset.
+- Widget controls are no longer fatal (previous section), which also removes
+  the `input` class from the sweep.
+
+- **Image decoding now covers the real web.** [`ae_codec::decode_image`](../crates/ae-codec/src/image.rs)
+  sniffs PNG, JPEG, GIF, and WebP: baseline and progressive JPEG with EXIF
+  orientation 1–8 (and a typed refusal for CMYK/16-bit), the first GIF frame
+  composited on a transparent canvas with palette transparency, and static
+  lossy/lossless WebP with alpha. The codec dependencies are pure Rust
+  (`jpeg-decoder` 0.3.2, `gif` 0.14.2, `image-webp` 0.2.5; all MIT OR
+  Apache-2.0) and pass the existing `deny.toml` allowlist unchanged. A 16 MiB
+  RGBA cap and per-decoder memory limits reject declared-but-huge frames
+  before allocation (`OversizedImage`). Ten fixture tests assert exact pixels,
+  including a JPEG ICC APP2 profile and an Exif-6 rotated image whose
+  dimensions swap to 4x8. SVG rasterization is still open; an `<img>` whose
+  source is SVG renders its alternative presentation.
+- **The page script lifecycle is real.** Dynamically inserted `<script>`
+  elements run once at the next safe boundary (the realm cannot re-enter
+  itself from a DOM mutation callback), `defer` scripts run in document order
+  before `load`, `async` runs at its end tag, inline `defer` runs immediately,
+  `document.currentScript` is the executing element and `null` outside, and
+  `load`/`error` events fire on the element. Module scripts and non-JavaScript
+  types are counted as skipped, never run as classic. Five integration tests
+  cover dynamic inline/external, once-only across moves, defer order, async,
+  module skipping, and currentScript. Gaps: no module graph, no
+  `document.write`, async has no out-of-order ready queue (loaders are
+  synchronous), and a script inserted inside a shadow root evaluates with
+  `currentScript === null` and no `error` event.
+- **Inline event handler content attributes run.** `onclick`, `oninput`,
+  `onsubmit`, `onload`, `onerror`, `onkeydown`, and the rest of the 30-type
+  set compile from the attribute to a global-scope function at dispatch time,
+  run in the bubble/AT_TARGET phase with `this` and `event`, honor a `false`
+  return as `preventDefault`, and keep going after a throw (the throw is
+  recorded). Setting or removing the attribute replaces or clears the cached
+  function, and a per-dispatch source check catches `Attr.value` writes. Gaps:
+  IDL `element.onclick = fn` is not dispatched (only content attributes), the
+  handler scope has no `with(document)` element chain, and window-target
+  handler slots keep their existing load-path behavior.
+- **Forms submit.** [`ae_dom`](../crates/ae-dom/src/forms/submission.rs)
+  builds the entry list (WHATWG HTML §4.10.22.3/§4.10.22.4) for text, number,
+  date/time, checkbox, radio, select, textarea, hidden, file, and image
+  submitters, with `formaction`/`formmethod`/`formenctype`/`formtarget`
+  overrides, GET query replacement, urlencoded and `text/plain` bodies, and a
+  typed `MultipartUnsupported` refusal that never sends an empty body.
+  `InteractiveBrowser::click_at` turns a submit button into a navigation and
+  `submit_focused_form` runs implicit submission for Enter; POST navigations
+  fetch through `net_loader::fetch_document_post`. Three `ae-shell` tests
+  prove a GET query, Enter in a text field, and a POST that a real local HTTP
+  server receives as `q=abc` before the response document loads. Gaps:
+  constraint validation, multipart, `dirname`, image-button pointer
+  coordinates (always `(0,0)`), and `mailto:` composition are not implemented.
+- **Request defaults match a browser** (see the HTTP bullet above), which is
+  what let `crates.io` render.
+
+- **Typed CSS refusals no longer abort real pages.** Every value below was
+  reproduced from a live top-100 site and is now handled with a spec citation
+  and a unit test: unitless zero lengths compute to `0px` (CSS Values 4 §5.1);
+  `left/right/top/bottom: auto` resolves as no inset without a static position
+  (CSS Position 3 §3.1); `float` is ignored on flex and grid items (CSS
+  Flexbox 1 §4, CSS Grid 1 §6); `float`/`clear: inline-start|inline-end` map
+  through the inline direction (CSS Logical Properties 1 §3.2); font-relative
+  SVG lengths (`em`, `rem`, `ex`, `ch`, …) resolve against font metrics
+  (CSS Values 4 §5.1.1); grid `justify-content`/`align-content`
+  `center|end|space-between|space-around|space-evenly` distribute tracks (CSS
+  Box Alignment 3 §5.2); `span` on both grid placement lines uses the start
+  span (CSS Grid 1 §8.3.1); `min()/max()/clamp()/calc()` are valid grid track
+  breadths; `word-break: break-word` is the `overflow-wrap: anywhere` alias
+  (CSS Text 3 §5.2); `hyphens: auto` without a dictionary inserts no breaks
+  (CSS Text 3 §5.4); `text-wrap: balance` falls back to normal wrapping (CSS
+  Text 4 §5.2); and an absolutely positioned auto-height flex/grid box is laid
+  out once to measure its content and re-solved (CSS 2.2 §10.6.4). The
+  acceptance set — apple.com, linkedin.com, figma.com, bbc.com/news,
+  developer.mozilla.org, vercel.com, python.org, microsoft.com,
+  en.wikipedia.org, x.com — now has **no remaining CSS-value refusal**.
+- **Timer bookkeeping no longer holds stale garbage-collected pointers.** A
+  live site crashed the script host with `invalid, freed, or pending-sweep GC
+  pointer`; the reduced repro is one `setInterval` callback allocating past
+  the nursery capacity. The timer pump kept its queue as a bare `Val` (a
+  compressed pointer) across `call_value`/microtask drains, which can scavenge
+  and relocate the queue, and `timer_schedule` stored a handler pointer
+  captured before `ToNumber(delay)` could run page `valueOf`. Both now pin
+  through `with_native_roots`/`NativeSlot` and reload after every safepoint
+  ([`timers.rs`](../crates/ae-js-vm/src/exec/timers.rs)). Two regression tests
+  reproduce the original pointer fault on the pre-fix code; microsoft.com now
+  renders 1024x899.
+
+The same 30-URL sweep re-run on the batch above (same URLs, 120 s cap,
+2026-12-14) measured **16 of 30 URLs producing a PNG, 13 of them with more
+than 2% non-white content** (previously 2 and 0):
+
+| URL | Size | Non-white | Note |
+| --- | --- | ---: | --- |
+| crates.io | 1024x720 | 99.97% | request-header fix |
+| apple.com | 1024x8481 | 98.05% | CSS wave 2/4 |
+| microsoft.com | 1024x899 | 83.75% | timer GC fix |
+| python.org | 1024x3242 | 73.62% | auto inset fix |
+| rust-lang.org | 1024x6288 | 61.96% | image fallback |
+| linkedin.com | 1024x11272 | 49.79% | CSS wave 3 |
+| bbc.com/news | 1024x9912 | 47.22% | SVG font lengths + img fallback |
+| developer.mozilla.org | 1024x3208 | 46.30% | unitless zero |
+| en.wikipedia.org | 1024x10443 | 27.16% | flex-item float + img fallback |
+| amazon.com | 1024x48 | 19.33% | short consent/redirect shell |
+| vercel.com | 1024x13241 | 15.08% | `text-wrap` fallback |
+| news.ycombinator.com | 1024x1038 | 11.81% | image fallback |
+| x.com | 1024x857 | 8.59% | SVG font lengths |
+| reddit.com | 1024x736 | 1.73% | renders a loading shell |
+| lobste.rs | 1024x2581 | 0.22% | paints almost blank |
+| figma.com | 1024x29790 | 0.00% | full layout, blank paint |
+
+The remaining 14 are one of four classes, none of them a CSS-value refusal:
+five 403/401/404 server walls (`stackoverflow.com`, `nytimes.com`, `npr.org`,
+`reuters.com`, `ebay.com`), five 120 s timeouts dominated by synchronous
+subresource fetching (`github.com`, `cloudflare.com`, `notion.so`,
+`discord.com`, `youtube.com`), one out-of-flow placement refusal
+(`stripe.com`: `unsupported layout value position: absolute` when the box's
+parent generates no box), and three generated-content refusals
+(`slack.com` `content: ""`, `netflix.com` `content: "2"`, and the
+`theguardian.com` run timing out after 92 s inside the harness). figma's blank
+paint is tracked separately from layout: the document lays out to 29,790 px but
+nothing paints, which points at hydration/paint, not the box tree.
+
+Remaining gaps this section records rather than hides: SVG image
+rasterization, descriptor-based `srcset` selection, out-of-flow placement under
+box-less parents (needs a counted degradation, not a page abort), generated
+`content` on elements, figma's blank paint, subresource fetch latency, and the
+native-window startup cost.
+
+## Offline and network rendering
 The [offline resource loader](../crates/ae-runtime/src/dom/stylesheets.rs)
 resolves relative URLs from the document directory. A document under
 an explicit server root can reference sibling directories inside it.
@@ -867,6 +1067,49 @@ scroll offset is clamped at paint time, so CSSOM `scrollY` can exceed the
 scrollable extent; a window navigation blocks the pump while it fetches; a
 navigation keeps the same JavaScript realm globals (`Embed::load_html`
 semantics) instead of creating a fresh window.
+
+Startup and first-frame latency (measured on this Mac, macOS arm64, release
+build, 2026-12-14): `ae-shell-headless render` of a small local document is
+**10–20 ms** wall in steady state (five runs: 0.02, 0.02, 0.02, 0.01 s; 0.44 s
+on the first cold run) and 110 ms in the debug build. The native window's
+cold path is **~0.3 s to first frame** in release (total process wall
+0.48–0.52 s with a 200 ms pump; 1.09 s on the first cold run) and ~1.4 s in
+debug. The headless startup target (<150 ms) is met by the renderer path; the
+window path is not yet, and the cost is the sandboxed `ae-renderer` process
+spawn plus `NSWindow`/layer setup, not parsing or layout. A pre-warmed spare
+renderer shared across the first window is the next reduction.
+
+Native browser chrome (2026-12-14): the window now has a tab strip, back,
+forward, reload, and an editable address bar. The chrome is engine-rendered
+HTML (`ae_shell::window_chrome::chrome_html`) rasterized with the same
+pipeline as the page and composited above it, not an AppKit control set:
+[`window_chrome.rs`](../crates/ae-shell/src/window_chrome.rs) owns the layout,
+hit regions, HTML escaping, and address parsing as pure functions with unit
+tests; [`window_ui.rs`](../crates/ae-shell/src/window_ui.rs) owns the session
+(one `InteractiveBrowser` per tab, each with its own partition and
+site-isolated renderer), input routing, and compositing. Address input resolves
+`http`/`https`/`file` URLs and host-like names with an `https://` prefix,
+refuses `javascript:`/`data:`/`mailto:` and unknown schemes, and refuses to
+invent a search provider. Back/forward traverse the tab's `SessionHistory`
+(restoring from `BFCache` when persisted); reload re-navigates the current URL;
+`+` opens a blank tab with the address bar focused; `x` closes a tab (never the
+last one). Measured on this Mac (macOS arm64, backing scale 2): a run with two
+file tabs created a 1024x768 window (68 px chrome, 700 px page), presented one
+frame, ran the page script once with zero script errors, and a per-window
+capture showed the active tab white and the inactive tab grey, the address bar
+white across its width, three toolbar buttons, and the page's orange link and
+blue banner below the chrome ([capture](../evidence/native-window/chrome-two-tabs.png)).
+The live-document capture and a script-mutation capture (a `<script>` restyles
+a block and rewrites its text, visible as "SCRIPT RAN" on green) are in the
+same directory; the earlier proof run's receipts reported
+`frames_presented=1`, `scripts_executed=1`, `script_errors=0`, and
+`backing_scale=2`. Honest limits: this environment denies synthetic
+`CGEvent` input (macOS accessibility permission), so chrome clicks and keyboard
+editing are proven by the hit-test/address unit tests and the live-document
+integration tests, not by a GUI input recording; there is no IME, no caret
+movement in the address bar, no tab reordering or drag, no favicons, no
+keyboard shortcuts (`Cmd+L`, `Cmd+T` need modifier flags the pump does not
+carry yet), and the address bar truncates rather than scrolls.
 
 Linux clippy/test fixes landed with this batch: the `ae-sandbox`
 `manual_is_variant_and` rewrite (in code macOS clippy never lints), cfg gates

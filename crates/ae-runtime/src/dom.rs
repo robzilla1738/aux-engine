@@ -137,6 +137,13 @@ pub(crate) struct SharedDocuments {
         (usize, Option<NodeSlot>),
         Vec<std::sync::Arc<ae_css::stylesheet::Stylesheet>>,
     >,
+    /// Connected HTML `<script>` elements the realm inserted through the host
+    /// and that still await classic-script preparation, in insertion order.
+    ///
+    /// Spec: WHATWG HTML §4.12.1. The host cannot re-enter the realm from a
+    /// mutation callback, so it records the element here and the window
+    /// prepares the batch at its next safe point.
+    pending_scripts: Vec<NodeSlot>,
 }
 
 pub(crate) type SharedDocumentsRef = Rc<RefCell<SharedDocuments>>;
@@ -193,6 +200,7 @@ impl RuntimeDomHost {
             nested: std::collections::HashMap::new(),
             cssom_sheet_overrides: std::collections::HashMap::new(),
             adopted_sheets: std::collections::HashMap::new(),
+            pending_scripts: Vec::new(),
         }));
         Ok((
             Self {
@@ -226,6 +234,7 @@ impl RuntimeDomHost {
             nested: std::collections::HashMap::new(),
             cssom_sheet_overrides: std::collections::HashMap::new(),
             adopted_sheets: std::collections::HashMap::new(),
+            pending_scripts: Vec::new(),
         }));
         Ok((
             Self {
@@ -254,6 +263,21 @@ impl SharedDocuments {
         self.cssom_sheet_overrides
             .retain(|&(doc_idx, _), _| doc_idx != 0);
         self.adopted_sheets.retain(|&(doc_idx, _), _| doc_idx != 0);
+        // The queued elements belong to the replaced tree; their slots are
+        // stale once the new document body is installed.
+        self.pending_scripts.clear();
+    }
+
+    /// Records `slot` for classic-script preparation unless it is already queued.
+    pub(crate) fn queue_pending_script(&mut self, slot: NodeSlot) {
+        if !self.pending_scripts.contains(&slot) {
+            self.pending_scripts.push(slot);
+        }
+    }
+
+    /// Removes every queued script element, in insertion order.
+    pub(crate) fn take_pending_scripts(&mut self) -> Vec<NodeSlot> {
+        std::mem::take(&mut self.pending_scripts)
     }
 
     pub(crate) fn has_nested_source(&self, host_slot: NodeSlot, source: &str) -> bool {
@@ -309,6 +333,49 @@ impl RuntimeDomHost {
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
             shared.cssom_sheet_overrides.remove(&(index, slot));
         }
+    }
+
+    /// Queues the HTML `script` elements of a host insertion that just landed
+    /// in the primary document.
+    ///
+    /// Spec: WHATWG HTML §4.12.1, "when a script element becomes connected".
+    /// The realm cannot re-enter itself from inside `appendChild`, so the
+    /// element is recorded here and prepared by
+    /// [`crate::WindowProxy::run_pending_scripts_with`] or the next evaluation.
+    /// A queue failure is a host error, never a silent skip: the page would
+    /// otherwise lose the script without a report.
+    fn note_inserted_scripts(
+        &self,
+        index: usize,
+        candidates: &[NodeSlot],
+    ) -> Result<(), DomHostError> {
+        if index != 0 || candidates.is_empty() {
+            return Ok(());
+        }
+        let document = self.document_at(index)?;
+        let connected = {
+            let document = document
+                .try_borrow()
+                .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+            let mut connected = Vec::new();
+            for slot in candidates {
+                if document.is_connected(*slot).map_err(dom_host_error)? {
+                    connected.push(*slot);
+                }
+            }
+            connected
+        };
+        if connected.is_empty() {
+            return Ok(());
+        }
+        let mut shared = self
+            .shared
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        for slot in connected {
+            shared.queue_pending_script(slot);
+        }
+        Ok(())
     }
 
     fn cssom_state_for_doc(
@@ -604,6 +671,25 @@ fn is_listed_form_associated(document: &Document, node: NodeSlot) -> Result<bool
         return Ok(false);
     }
     Ok(LISTED_FORM_ASSOCIATED.contains(&document.element_local_name(node)?))
+}
+
+/// HTML `script` elements in `node`'s subtree, following the child tree.
+///
+/// A document fragment contributes the children it is about to move, so the
+/// caller must collect before the insertion detaches them.
+fn script_candidates(document: &Document, node: NodeSlot) -> Result<Vec<NodeSlot>, DomError> {
+    let mut descendants = Vec::new();
+    collect_preorder(document, node, &mut descendants)?;
+    let mut scripts = Vec::new();
+    if is_html_element(document, node, "script")? {
+        scripts.push(node);
+    }
+    for slot in descendants {
+        if is_html_element(document, slot, "script")? {
+            scripts.push(slot);
+        }
+    }
+    Ok(scripts)
 }
 
 /// Host report for a tree move that would need document adoption.
@@ -950,10 +1036,14 @@ impl DomHost for RuntimeDomHost {
         if child_document != index {
             return Err(cross_document());
         }
+        // Collected before the insertion: a fragment detaches its children as
+        // it moves them, so the subtree is only readable now.
+        let scripts = self.read_at(index, |document| script_candidates(document, child_slot))?;
         self.with_at(index, |document| {
             document.append_child(parent_slot, child_slot).map(|_| ())
         })?;
         self.clear_sheet_override(index, parent_slot);
+        self.note_inserted_scripts(index, &scripts)?;
         Ok(())
     }
 
@@ -978,11 +1068,13 @@ impl DomHost for RuntimeDomHost {
             }
             None => None,
         };
+        let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
         let inserted = self.with_at(index, |document| match child_slot {
             Some(child) => document.insert_before(parent_slot, node_slot, child),
             None => document.append_child(parent_slot, node_slot),
         })?;
         self.clear_sheet_override(index, parent_slot);
+        self.note_inserted_scripts(index, &scripts)?;
         Ok(pack_in(index, inserted))
     }
 
@@ -993,10 +1085,12 @@ impl DomHost for RuntimeDomHost {
         if node_document != index || child_document != index {
             return Err(cross_document());
         }
+        let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
         let replaced = self.with_at(index, |document| {
             document.replace_child(parent_slot, node_slot, child_slot)
         })?;
         self.clear_sheet_override(index, parent_slot);
+        self.note_inserted_scripts(index, &scripts)?;
         Ok(pack_in(index, replaced))
     }
 

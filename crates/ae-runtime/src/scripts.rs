@@ -1,13 +1,79 @@
-//! Classic inline scripts for one already-parsed document.
+//! Classic script preparation for one parsed document.
 //!
-//! Spec: WHATWG HTML §4.12.1 (prepare a script) and the JavaScript MIME type
-//! list. The walk runs after the parse, which is when a parser-inserted
-//! classic script without `async` or `defer`, and every `defer` script, would
-//! execute. A classic `src` loads only when the caller supplies a fetch.
-//! Module scripts and non-JavaScript
-//! types are skipped. A script inside an HTML `<template>` does not run.
-//! `document.write` from these scripts is not implemented, and a script
-//! inserted by an earlier script is not picked up by this single walk.
+//! Spec: WHATWG HTML §4.12.1 (prepare the script element), §4.12.2 (create a
+//! classic script), §8.1.7.3 (load ordering), and the JavaScript MIME type list.
+//!
+//! # Execution points
+//!
+//! A script element becomes executable in one of three ways:
+//!
+//! - A streaming parser calls [`WindowProxy::run_classic_script_element_with`]
+//!   at the element's end tag. This is the parser-inserted, parser-blocking
+//!   case.
+//! - The post-parse walk ([`WindowProxy::run_classic_scripts_with`]) runs every
+//!   remaining classic script in tree order. In the batch HTML path all
+//!   parser-inserted scripts execute here, because parsing completes before
+//!   the walk; in the streaming XHTML path it is where `defer` scripts and
+//!   scripts the parser could not prepare execute.
+//! - A script element that a script connects through the host DOM is queued by
+//!   `ae-runtime`'s host (`appendChild`, `insertBefore`, `replaceChild`) and
+//!   prepared at the window's next safe point: after the mutating evaluation,
+//!   after a timer or animation-frame callback, or explicitly through
+//!   [`WindowProxy::run_pending_scripts_with`]. The realm cannot re-enter
+//!   itself from a mutation callback, so the actual evaluation is deferred to
+//!   that boundary rather than running inside `appendChild`.
+//!
+//! Every evaluated element is marked in the realm's "already started" set, so
+//! it never executes twice, even after it is moved through the tree.
+//!
+//! # Attributes
+//!
+//! - `defer` on an external parser-inserted script postpones it to the
+//!   post-parse walk, which runs the deferred scripts in document order. An
+//!   inline `defer` script runs immediately: the attribute has no effect
+//!   without an external source. `async` takes precedence when both attributes
+//!   are present. A dynamically inserted script is always prepared "as soon as
+//!   possible", so `defer` does not move it to the post-parse walk.
+//! - `async` runs the script as soon as its source is available. The loaders
+//!   this runtime exposes are synchronous (a file or an in-memory callback),
+//!   so async scripts execute in registration order: the order the ready
+//!   queue received them. There is no out-of-order ready queue yet.
+//! - `type="module"` and non-JavaScript MIME types are skipped and counted in
+//!   [`ClassicScriptReport::skipped`]. A module is never run as a classic
+//!   script.
+//!
+//! This runtime has no `DOMContentLoaded` dispatch: the post-parse walk is that
+//! boundary, and it completes before the caller's `load` phase.
+//!
+//! # `document.currentScript`
+//!
+//! While a classic script evaluates, its element is the top of a stack the
+//! realm exposes through an accessor installed on `document`. Evaluation of
+//! both parser-inserted and dynamic scripts pushes and pops that stack, so
+//! `document.currentScript` is the executing element during evaluation and
+//! `null` afterwards. The accessor is installed once per document and the
+//! stack is keyed to the realm's global object.
+//!
+//! # Events
+//!
+//! A successful load and execution fires `load` on the script element; a
+//! source that cannot be read fires `error` and records a report error. The
+//! realm's host event API exposes only `load`, so the failure path invokes the
+//! `onerror` property handler and then dispatches to `addEventListener('error',
+//! ...)` listeners with the realm's own `dispatchEvent`.
+//!
+//! # Stated gaps
+//!
+//! - Module graphs (`import`/`export`) are not implemented; module scripts are
+//!   counted as skipped.
+//! - The offline loader is synchronous, so there is no asynchronous ready
+//!   queue and no out-of-order `async` completion.
+//! - `document.write` from a classic script is not implemented.
+//! - A script connected inside a shadow root is not resolved to a wrapper for
+//!   `document.currentScript` or the `error` event, because the document-level
+//!   `script` collection does not cross shadow boundaries.
+//! - Inline script text changed after the element is prepared does not run
+//!   again: the "already started" flag is set at preparation time.
 
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
@@ -18,8 +84,14 @@ use crate::{RuntimeError, WindowProxy};
 /// animation-frame pump on the same realm.
 ///
 /// A runaway script becomes a host error instead of hanging the renderer. The
-/// budget is reset at the start of every evaluation from the realm's fuel.
+/// budget is reset at the start of every script evaluation from the realm's
+/// fuel.
 const CLASSIC_SCRIPT_INSTRUCTION_FUEL: u64 = 10_000_000;
+
+/// Highest number of dynamic-script drain rounds before the chain is reported
+/// and stopped. A script that appends another script forever would otherwise
+/// keep this synchronous loop alive.
+const MAX_DYNAMIC_SCRIPT_ROUNDS: usize = 128;
 
 /// HTML namespace, WHATWG Infra §6.
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
@@ -44,11 +116,89 @@ const JAVASCRIPT_MIME_TYPES: [&str; 16] = [
     "text/x-javascript",
 ];
 
+/// Installs the script-element members and the `document.currentScript`
+/// accessor this runtime tier's host does not provide.
+///
+/// The realm owns the `Document` and element wrappers, and this tier has no
+/// host API for defining a document member or an IDL attribute. Both are
+/// therefore JavaScript descriptors:
+///
+/// - `HTMLScriptElement.prototype.src`, `.type`, `.defer`, `.async`, and
+///   `.text` reflect onto the content attributes, so the common dynamic
+///   pattern `script.src = url; head.appendChild(script)` produces a real
+///   `src` attribute the preparer can read.
+/// - `document.currentScript` is backed by an evaluation stack on the global
+///   object.
+///
+/// The bridge is idempotent and never replaces an existing own descriptor: a
+/// realm (or a page) that already defined one of these members keeps it.
+pub(crate) const SCRIPT_BRIDGE: &str = "\
+(function () {\
+  if (!window.__aeClassicScriptStack) {\
+    try {\
+      Object.defineProperty(window, '__aeClassicScriptStack', {\
+        configurable: true, enumerable: false, writable: true, value: []\
+      });\
+    } catch (error) { window.__aeClassicScriptStack = []; }\
+  }\
+  if (typeof HTMLScriptElement === 'function' && HTMLScriptElement.prototype) {\
+    var proto = HTMLScriptElement.prototype;\
+    var reflect = function (name) {\
+      if (Object.getOwnPropertyDescriptor(proto, name)) { return; }\
+      Object.defineProperty(proto, name, {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () {\
+          var value = this.getAttribute(name);\
+          return value === null ? '' : value;\
+        },\
+        set: function (value) { this.setAttribute(name, String(value)); }\
+      });\
+    };\
+    var reflectBoolean = function (name) {\
+      if (Object.getOwnPropertyDescriptor(proto, name)) { return; }\
+      Object.defineProperty(proto, name, {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.hasAttribute(name); },\
+        set: function (value) {\
+          if (value) { this.setAttribute(name, ''); } else { this.removeAttribute(name); }\
+        }\
+      });\
+    };\
+    reflect('src');\
+    reflect('type');\
+    reflectBoolean('defer');\
+    reflectBoolean('async');\
+    if (!Object.getOwnPropertyDescriptor(proto, 'text')) {\
+      Object.defineProperty(proto, 'text', {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.textContent; },\
+        set: function (value) { this.textContent = String(value); }\
+      });\
+    }\
+  }\
+  if (Object.getOwnPropertyDescriptor(document, 'currentScript')) { return; }\
+  Object.defineProperty(document, 'currentScript', {\
+    configurable: true,\
+    enumerable: false,\
+    get: function () {\
+      var stack = window.__aeClassicScriptStack;\
+      if (!stack || stack.length === 0) { return null; }\
+      return stack[stack.length - 1];\
+    }\
+  });\
+})()";
+
 /// Classic scripts evaluated for one document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassicScriptReport {
     /// Scripts whose source was evaluated, including those that threw.
     pub executed: usize,
+    /// Script elements not executed because their `type` is not classic
+    /// JavaScript (`module`, or another MIME type).
+    pub skipped: usize,
     /// Display text of each evaluation that failed, in document order.
     pub errors: Vec<String>,
 }
@@ -64,9 +214,19 @@ pub enum ClassicScriptLoad {
     Source(String),
 }
 
+/// One classic script element ready for preparation.
 struct ClassicItem {
     slot: NodeSlot,
     kind: ClassicKind,
+    /// `defer` on an external parser-inserted script; inline scripts clear it.
+    deferred: bool,
+}
+
+impl ClassicItem {
+    /// Whether the script fetches an external source.
+    const fn is_external(&self) -> bool {
+        matches!(self.kind, ClassicKind::External(_))
+    }
 }
 
 enum ClassicKind {
@@ -74,12 +234,29 @@ enum ClassicKind {
     External(String),
 }
 
+/// The preparation decision for one `<script>` element.
+enum PreparedScript {
+    /// A classic script with a source to evaluate.
+    Classic(ClassicItem),
+    /// The element is a script, but its `type` is not classic JavaScript.
+    Skipped,
+    /// No `src` and no non-empty inline text: nothing to prepare.
+    Empty,
+}
+
+/// The scripts and skips found by one tree walk.
+#[derive(Default)]
+struct CollectedScripts {
+    items: Vec<ClassicItem>,
+    skipped: Vec<NodeSlot>,
+}
+
 impl WindowProxy {
-    /// Evaluates the document's classic inline scripts in tree order.
+    /// Evaluates the document's classic scripts in tree order.
     ///
     /// A syntax error, exception, or host failure is recorded in
     /// [`ClassicScriptReport::errors`] and the walk continues. The realm's
-    /// instruction fuel is set to [`CLASSIC_SCRIPT_INSTRUCTION_FUEL`] and left
+    /// instruction fuel is set to `CLASSIC_SCRIPT_INSTRUCTION_FUEL` and left
     /// there, so a following animation-frame pump has the same bound.
     ///
     /// # Errors
@@ -92,8 +269,15 @@ impl WindowProxy {
     /// Like [`Self::run_classic_scripts`], but `load` may supply a classic `src`.
     ///
     /// [`ClassicScriptLoad::Inert`] leaves that script unexecuted and uncounted.
-    /// [`ClassicScriptLoad::Missing`] records an error and does not run the
-    /// element's inline text. A fetched source is evaluated like an inline script.
+    /// [`ClassicScriptLoad::Missing`] records an error and fires the element's
+    /// `error` event. A fetched source is evaluated like an inline script.
+    ///
+    /// The walk runs every parser-inserted classic script in tree order, which
+    /// for the batch HTML path is the post-parse execution point: deferred
+    /// scripts therefore run in document order after parsing and before the
+    /// caller's `load` phase. A script that connects further script elements
+    /// leaves them queued; the trailing dynamic-script drain prepares them with
+    /// the same `load` closure.
     ///
     /// # Errors
     /// Returns [`RuntimeError::Dom`] when no document is installed or a node
@@ -103,22 +287,63 @@ impl WindowProxy {
         &mut self,
         mut load: impl FnMut(&str) -> ClassicScriptLoad,
     ) -> Result<ClassicScriptReport, RuntimeError> {
-        let items = {
+        let collected = {
             let document = self
                 .document()
                 .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
             collect_classic_scripts(&document)?
         };
         self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
-        let mut report = ClassicScriptReport {
-            executed: 0,
-            errors: Vec::new(),
-        };
-        for item in items {
-            let item_report = self.run_classic_item(item, &mut load);
-            report.executed += item_report.executed;
-            report.errors.extend(item_report.errors);
+        let mut report = ClassicScriptReport::default();
+        for slot in collected.skipped {
+            if self.classic_scripts_prepared.insert(slot) {
+                report.skipped += 1;
+            }
         }
+        for item in collected.items {
+            report.absorb(self.run_classic_item(item, &mut load));
+        }
+        // Dynamic scripts a parser-inserted script connected are prepared here,
+        // with the same loader the walk used.
+        report.absorb(self.drain_pending_scripts(&mut load)?);
+        report.absorb(self.take_implicit_scripts());
+        Ok(report)
+    }
+
+    /// Prepares the classic scripts that scripts connected through the host DOM.
+    ///
+    /// This is the explicit drain for an embedder that has finished a driver
+    /// turn (a task, a timer, or an animation frame). External sources stay
+    /// unstarted without a loader; pass [`Self::run_pending_scripts_with`] when
+    /// one is available. Inline scripts need no loader and always run.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Dom`] when no document is installed or a queued
+    /// node cannot be read.
+    pub fn run_pending_scripts(&mut self) -> Result<ClassicScriptReport, RuntimeError> {
+        self.run_pending_scripts_with(|_| ClassicScriptLoad::Inert)
+    }
+
+    /// Like [`Self::run_pending_scripts`], but `load` may supply a classic `src`.
+    ///
+    /// Queued elements are prepared in connection order. Each element is
+    /// prepared at most once: the "already started" mark is set before its
+    /// source is evaluated, and re-connecting a prepared element does not run
+    /// it again. An element removed before this drain runs is dropped.
+    ///
+    /// The report also folds in classic scripts prepared implicitly since the
+    /// last report (after an evaluation, a `load` handler, a timer, or a
+    /// frame), so an embedder that only drains at turn boundaries still counts
+    /// every execution once.
+    ///
+    /// # Errors
+    /// See [`Self::run_pending_scripts`].
+    pub fn run_pending_scripts_with(
+        &mut self,
+        mut load: impl FnMut(&str) -> ClassicScriptLoad,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
+        let mut report = self.drain_pending_scripts(&mut load)?;
+        report.absorb(self.take_implicit_scripts());
         Ok(report)
     }
 
@@ -129,6 +354,11 @@ impl WindowProxy {
     /// element is marked prepared even when its external source is missing: a
     /// failed parser-inserted script does not become executable again later.
     ///
+    /// An external `defer` script is not executed here; it waits for the
+    /// post-parse walk. An inline `defer` script runs immediately, because the
+    /// attribute only affects a fetching script. An `async` external script
+    /// runs here: the loader is synchronous, so its source is already available.
+    ///
     /// # Errors
     /// Returns [`RuntimeError::Dom`] when no document is installed, `script` is
     /// unreadable, or the node is not a script in the document being prepared.
@@ -138,7 +368,7 @@ impl WindowProxy {
         script: NodeSlot,
         mut load: impl FnMut(&str) -> ClassicScriptLoad,
     ) -> Result<ClassicScriptReport, RuntimeError> {
-        let item = {
+        let prepared = {
             let document = self
                 .document()
                 .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
@@ -147,85 +377,349 @@ impl WindowProxy {
             }
             classic_source(&document, script)?
         };
-        self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
-        match item {
-            Some(item) => Ok(self.run_classic_item(item, &mut load)),
-            None => Ok(ClassicScriptReport {
-                executed: 0,
-                errors: Vec::new(),
-            }),
+        let mut report = ClassicScriptReport::default();
+        match prepared {
+            PreparedScript::Empty => {}
+            PreparedScript::Skipped => {
+                if self.classic_scripts_prepared.insert(script) {
+                    report.skipped = 1;
+                }
+            }
+            PreparedScript::Classic(item) => {
+                // WHATWG HTML §4.12.1: a parser-inserted external `defer`
+                // script executes after parsing, not at its end tag.
+                if item.deferred && item.is_external() {
+                    return Ok(report);
+                }
+                self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
+                report.absorb(self.run_classic_item(item, &mut load));
+            }
         }
+        report.absorb(self.take_implicit_scripts());
+        Ok(report)
     }
 
+    /// Evaluates one prepared item, loading its source when it has one.
     fn run_classic_item(
         &mut self,
         item: ClassicItem,
-        load: &mut impl FnMut(&str) -> ClassicScriptLoad,
+        load: &mut dyn FnMut(&str) -> ClassicScriptLoad,
     ) -> ClassicScriptReport {
         if self.classic_scripts_prepared.contains(&item.slot) {
-            return ClassicScriptReport {
-                executed: 0,
-                errors: Vec::new(),
-            };
+            return ClassicScriptReport::default();
         }
-        let mut errors = Vec::new();
+        let mut report = ClassicScriptReport::default();
         let source = match item.kind {
             ClassicKind::Inline(source) => source,
             ClassicKind::External(src) => match load(&src) {
                 // `Inert` means the embedder did not attempt this fetch. That is
                 // not the script's terminal preparation state, so a later caller
                 // with a loader may still prepare it.
-                ClassicScriptLoad::Inert => {
-                    return ClassicScriptReport {
-                        executed: 0,
-                        errors,
-                    };
-                }
+                ClassicScriptLoad::Inert => return report,
                 ClassicScriptLoad::Missing => {
                     self.classic_scripts_prepared.insert(item.slot);
-                    errors.push(format!("missing classic script {src}"));
-                    return ClassicScriptReport {
-                        executed: 0,
-                        errors,
-                    };
+                    report.errors.push(format!("missing classic script {src}"));
+                    // Spec: WHATWG HTML §4.12.1 step 9, a fetch failure fires
+                    // `error` at the element.
+                    if let Err(error) = self.fire_script_error(item.slot) {
+                        report.errors.push(error.to_string());
+                    }
+                    return report;
                 }
                 ClassicScriptLoad::Source(source) => source,
             },
         };
         self.classic_scripts_prepared.insert(item.slot);
-        let executed = 1;
-        if let Err(error) = self.eval(&source) {
-            errors.push(error.to_string());
+        self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
+        let marked = match self.push_current_script(item.slot) {
+            Ok(()) => true,
+            Err(error) => {
+                report.errors.push(error.to_string());
+                false
+            }
+        };
+        let outcome = self.eval(&source);
+        if marked && let Err(error) = self.pop_current_script() {
+            report.errors.push(error.to_string());
         }
-        ClassicScriptReport { executed, errors }
+        report.executed = 1;
+        if let Err(error) = outcome {
+            report.errors.push(error.to_string());
+        }
+        // Spec: WHATWG HTML §4.12.1, "execute the script block" fires `load`
+        // after evaluation, whether or not the script threw.
+        if let Err(error) = self.fire_element_load(item.slot) {
+            report.errors.push(error.to_string());
+        }
+        report
+    }
+
+    /// Drains the host's connection queue until no further script can run.
+    pub(crate) fn drain_pending_scripts(
+        &mut self,
+        load: &mut dyn FnMut(&str) -> ClassicScriptLoad,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
+        if self.draining_scripts {
+            return Ok(ClassicScriptReport::default());
+        }
+        self.draining_scripts = true;
+        let result = self.drain_pending_scripts_inner(load);
+        self.draining_scripts = false;
+        result
+    }
+
+    fn drain_pending_scripts_inner(
+        &mut self,
+        load: &mut dyn FnMut(&str) -> ClassicScriptLoad,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
+        let mut report = ClassicScriptReport::default();
+        let mut rounds = 0usize;
+        loop {
+            let batch = self.take_pending_scripts()?;
+            if batch.is_empty() {
+                break;
+            }
+            let mut retained = Vec::new();
+            let mut progressed = false;
+            for slot in batch {
+                let prepared = {
+                    let document = self
+                        .document()
+                        .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
+                    if !document.is_connected(slot)? || !is_html(&document, slot, "script")? {
+                        // Removed or retargeted before the drain: never started.
+                        continue;
+                    }
+                    classic_source(&document, slot)?
+                };
+                match prepared {
+                    PreparedScript::Empty => {
+                        // A connected script with no source is still prepared:
+                        // later text changes must not start it.
+                        self.classic_scripts_prepared.insert(slot);
+                    }
+                    PreparedScript::Skipped => {
+                        if self.classic_scripts_prepared.insert(slot) {
+                            report.skipped += 1;
+                        }
+                    }
+                    PreparedScript::Classic(item) => {
+                        let item_report = self.run_classic_item(item, load);
+                        let started = item_report.executed > 0
+                            || self.classic_scripts_prepared.contains(&slot);
+                        report.absorb(item_report);
+                        if started {
+                            progressed = true;
+                        } else {
+                            // No loader attempted the fetch; keep the element
+                            // ready for the next caller that has one.
+                            retained.push(slot);
+                        }
+                    }
+                }
+            }
+            if !retained.is_empty() {
+                self.requeue_pending_scripts(retained)?;
+            }
+            if !progressed {
+                break;
+            }
+            rounds += 1;
+            if rounds >= MAX_DYNAMIC_SCRIPT_ROUNDS {
+                report.errors.push(format!(
+                    "dynamic classic script chain exceeded {MAX_DYNAMIC_SCRIPT_ROUNDS} rounds"
+                ));
+                break;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Removes the implicit-drain counts for the next explicit report.
+    fn take_implicit_scripts(&mut self) -> ClassicScriptReport {
+        std::mem::take(&mut self.implicit_scripts)
+    }
+
+    /// Removes and returns the queued script elements.
+    fn take_pending_scripts(&self) -> Result<Vec<NodeSlot>, RuntimeError> {
+        let Some(shared) = &self.shared_dom else {
+            return Ok(Vec::new());
+        };
+        let mut shared = shared
+            .try_borrow_mut()
+            .map_err(|_| RuntimeError::Dom(DomError::InvalidState))?;
+        Ok(shared.take_pending_scripts())
+    }
+
+    /// Puts elements that still need a loader back at the end of the queue.
+    fn requeue_pending_scripts(&self, slots: Vec<NodeSlot>) -> Result<(), RuntimeError> {
+        let Some(shared) = &self.shared_dom else {
+            return Ok(());
+        };
+        let mut shared = shared
+            .try_borrow_mut()
+            .map_err(|_| RuntimeError::Dom(DomError::InvalidState))?;
+        for slot in slots {
+            shared.queue_pending_script(slot);
+        }
+        Ok(())
+    }
+
+    /// Installs the script-element bridge once per document.
+    fn ensure_current_script_bridge(&mut self) -> Result<(), RuntimeError> {
+        if self.current_script_bridge {
+            return Ok(());
+        }
+        self.realm
+            .eval(SCRIPT_BRIDGE)
+            .map_err(RuntimeError::Realm)?;
+        self.current_script_bridge = true;
+        Ok(())
+    }
+
+    /// Makes `slot` the value of `document.currentScript` during evaluation.
+    ///
+    /// The element is resolved to its realm wrapper once, so later tree edits
+    /// during the script cannot change what `document.currentScript` reports.
+    fn push_current_script(&mut self, slot: NodeSlot) -> Result<(), RuntimeError> {
+        self.ensure_current_script_bridge()?;
+        let ordinal = {
+            let document = self
+                .document()
+                .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
+            script_element_ordinal(&document, slot)?
+        };
+        let source = match ordinal {
+            Some(index) => format!(
+                "window.__aeClassicScriptStack.push(\
+                 document.getElementsByTagName('script')[{index}] || null)"
+            ),
+            // The document-level collection does not cross a shadow boundary,
+            // so a shadow tree script evaluates with `currentScript === null`.
+            None => "window.__aeClassicScriptStack.push(null)".to_owned(),
+        };
+        self.realm
+            .eval(&source)
+            .map(|_| ())
+            .map_err(RuntimeError::Realm)
+    }
+
+    /// Clears the element installed by [`Self::push_current_script`].
+    fn pop_current_script(&mut self) -> Result<(), RuntimeError> {
+        self.realm
+            .eval("window.__aeClassicScriptStack.pop()")
+            .map(|_| ())
+            .map_err(RuntimeError::Realm)
+    }
+
+    /// Fires the `error` event at a script element whose fetch failed.
+    ///
+    /// The realm's host event API exposes `load` only and its script-level
+    /// `dispatchEvent` runs listeners but not the `on<type>` property handler,
+    /// so the handler is invoked first and the listener path dispatched after,
+    /// which is the observable order of a host-fired event. The event's
+    /// `isTrusted` bit is `false` because a script-level dispatch clears it.
+    fn fire_script_error(&mut self, slot: NodeSlot) -> Result<(), RuntimeError> {
+        let ordinal = {
+            let document = self
+                .document()
+                .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
+            script_element_ordinal(&document, slot)?
+        };
+        let Some(index) = ordinal else {
+            return Ok(());
+        };
+        let source = format!(
+            "(function () {{\
+               var element = document.getElementsByTagName('script')[{index}];\
+               if (!element) {{ return; }}\
+               var event = new Event('error');\
+               if (typeof element.onerror === 'function') {{\
+                 element.onerror.call(element, event);\
+               }}\
+               element.dispatchEvent(event);\
+             }})()"
+        );
+        self.realm
+            .eval(&source)
+            .map(|_| ())
+            .map_err(RuntimeError::Realm)
     }
 }
 
-fn collect_classic_scripts(document: &Document) -> Result<Vec<ClassicItem>, DomError> {
-    let mut sources = Vec::new();
-    walk_classic_scripts(document, document.root(), &mut sources)?;
-    Ok(sources)
+impl ClassicScriptReport {
+    /// Folds `other` into this report, preserving evaluation order.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        self.executed += other.executed;
+        self.skipped += other.skipped;
+        self.errors.extend(other.errors);
+    }
+}
+
+fn collect_classic_scripts(document: &Document) -> Result<CollectedScripts, DomError> {
+    let mut collected = CollectedScripts::default();
+    walk_classic_scripts(document, document.root(), &mut collected)?;
+    Ok(collected)
 }
 
 fn walk_classic_scripts(
     document: &Document,
     node: NodeSlot,
-    sources: &mut Vec<ClassicItem>,
+    collected: &mut CollectedScripts,
 ) -> Result<(), DomError> {
     let mut child = document.first_child(node)?;
     while let Some(current) = child {
         // An HTML `<template>` element's contents run only when it is cloned.
         if document.node_type(current)? == 1 && !is_html(document, current, "template")? {
-            if is_html(document, current, "script")?
-                && let Some(item) = classic_source(document, current)?
-            {
-                sources.push(item);
+            if is_html(document, current, "script")? {
+                match classic_source(document, current)? {
+                    PreparedScript::Classic(item) => collected.items.push(item),
+                    PreparedScript::Skipped => collected.skipped.push(current),
+                    PreparedScript::Empty => {}
+                }
             }
-            walk_classic_scripts(document, current, sources)?;
+            walk_classic_scripts(document, current, collected)?;
         }
         child = document.next_sibling(current)?;
     }
     Ok(())
+}
+
+/// Visits every HTML `script` element in the document in tree order.
+///
+/// The traversal matches `document.getElementsByTagName('script')`: template
+/// contents and shadow trees are separate roots and are not visited.
+fn walk_script_elements(
+    document: &Document,
+    node: NodeSlot,
+    visit: &mut impl FnMut(NodeSlot),
+) -> Result<(), DomError> {
+    let mut child = document.first_child(node)?;
+    while let Some(current) = child {
+        if document.node_type(current)? == 1 && !is_html(document, current, "template")? {
+            if is_html(document, current, "script")? {
+                visit(current);
+            }
+            walk_script_elements(document, current, visit)?;
+        }
+        child = document.next_sibling(current)?;
+    }
+    Ok(())
+}
+
+/// The tree-order index of `slot` among the document's HTML `script` elements.
+fn script_element_ordinal(document: &Document, slot: NodeSlot) -> Result<Option<usize>, DomError> {
+    let mut index = 0usize;
+    let mut found = None;
+    walk_script_elements(document, document.root(), &mut |current| {
+        if found.is_none() {
+            if current == slot {
+                found = Some(index);
+            }
+            index += 1;
+        }
+    })?;
+    Ok(found)
 }
 
 fn is_html(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomError> {
@@ -233,24 +727,32 @@ fn is_html(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomE
         && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE))
 }
 
-fn classic_source(document: &Document, node: NodeSlot) -> Result<Option<ClassicItem>, DomError> {
+fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript, DomError> {
     let type_attr = document.attribute(node, "type")?.map(str::to_owned);
     if !is_classic_type(type_attr.as_deref()) {
-        return Ok(None);
+        return Ok(PreparedScript::Skipped);
     }
     if let Some(src) = document.attribute(node, "src")? {
-        return Ok(Some(ClassicItem {
+        // Spec: WHATWG HTML §4.12.1, `async` takes precedence when both
+        // attributes are present, so only a non-async script is deferred.
+        let is_async = document.attribute(node, "async")?.is_some();
+        let deferred = !is_async && document.attribute(node, "defer")?.is_some();
+        return Ok(PreparedScript::Classic(ClassicItem {
             slot: node,
             kind: ClassicKind::External(src.to_string()),
+            deferred,
         }));
     }
+    // Spec: WHATWG HTML §4.12.1, `defer` applies only to a script with a
+    // source; an inline script with the attribute still runs immediately.
     let text = document.text_content(node)?;
     if text.trim().is_empty() {
-        Ok(None)
+        Ok(PreparedScript::Empty)
     } else {
-        Ok(Some(ClassicItem {
+        Ok(PreparedScript::Classic(ClassicItem {
             slot: node,
             kind: ClassicKind::Inline(text),
+            deferred: false,
         }))
     }
 }
@@ -275,9 +777,42 @@ fn is_classic_type(type_attr: Option<&str>) -> bool {
 mod tests {
     use std::error::Error;
 
+    use ae_base::NodeSlot;
+    use ae_dom::{Document, DomError};
+
+    use super::ClassicScriptLoad;
     use crate::{EventLoop, WindowProxy};
 
     type TestResult = Result<(), Box<dyn Error>>;
+
+    /// HTML `script` elements of the installed document, in tree order.
+    fn script_slots(window: &WindowProxy) -> Result<Vec<NodeSlot>, DomError> {
+        let Some(document) = window.document() else {
+            return Ok(Vec::new());
+        };
+        let mut slots = Vec::new();
+        collect_scripts(&document, document.root(), &mut slots)?;
+        Ok(slots)
+    }
+
+    fn collect_scripts(
+        document: &Document,
+        node: NodeSlot,
+        slots: &mut Vec<NodeSlot>,
+    ) -> Result<(), DomError> {
+        let mut child = document.first_child(node)?;
+        while let Some(current) = child {
+            if document.node_type(current)? == 1
+                && document.element_local_name(current)? == "script"
+                && document.element_namespace_uri(current)? == Some("http://www.w3.org/1999/xhtml")
+            {
+                slots.push(current);
+            }
+            collect_scripts(document, current, slots)?;
+            child = document.next_sibling(current)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn element_style_merges_declarations_and_css_float() -> TestResult {
@@ -343,6 +878,7 @@ mod tests {
         )?;
         let report = event_loop.window().run_classic_scripts()?;
         assert_eq!(report.executed, 5);
+        assert_eq!(report.skipped, 2);
         assert_eq!(report.errors.len(), 1);
         assert!(report.errors[0].contains("stop"), "{}", report.errors[0]);
         let mut attr = |name: &str| {
@@ -367,6 +903,246 @@ mod tests {
                 .value,
             "color: green"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_inline_script_runs_once_even_when_moved() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            "window.runs = 0;\
+             var dynamic = document.createElement('script');\
+             dynamic.textContent = 'window.runs += 1';\
+             document.body.appendChild(dynamic);",
+        )?;
+        assert_eq!(window.eval("window.runs")?.value, "1");
+        // Re-connecting an already started element must not evaluate it again.
+        window.eval("document.documentElement.appendChild(dynamic)")?;
+        assert_eq!(window.eval("window.runs")?.value, "1");
+        window.eval("document.body.appendChild(dynamic)")?;
+        assert_eq!(window.eval("window.runs")?.value, "1");
+
+        // An empty script is prepared when it connects; later text does not
+        // start it.
+        window.eval(
+            "window.emptyRuns = 0;\
+             var empty = document.createElement('script');\
+             document.body.appendChild(empty);",
+        )?;
+        window.eval("empty.textContent = 'window.emptyRuns += 1'")?;
+        assert_eq!(window.eval("window.emptyRuns")?.value, "0");
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_external_script_runs_once_even_when_moved() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            "window.runs = 0;\
+             var external = document.createElement('script');\
+             external.src = 'once.js';\
+             document.body.appendChild(external);",
+        )?;
+        // No loader has been supplied: the element stays ready, not started.
+        assert_eq!(window.run_pending_scripts()?.executed, 0);
+        let first = window.run_pending_scripts_with(|src| {
+            assert_eq!(src, "once.js");
+            ClassicScriptLoad::Source("window.runs += 1".to_owned())
+        })?;
+        assert_eq!(first.executed, 1);
+        assert_eq!(window.eval("window.runs")?.value, "1");
+        window.eval("document.documentElement.appendChild(external)")?;
+        let second = window.run_pending_scripts_with(|_| {
+            ClassicScriptLoad::Source("window.runs += 10".to_owned())
+        })?;
+        assert_eq!(second.executed, 0);
+        assert_eq!(window.eval("window.runs")?.value, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn current_script_is_the_element_during_evaluation_and_null_after() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            r#"
+            window.dynamicSelf = false;
+            window.dynamicCurrent = null;
+            var element = document.createElement('script');
+            element.textContent = "window.dynamicCurrent = document.currentScript; window.dynamicSelf = document.currentScript === element;";
+            document.body.appendChild(element);
+            "#,
+        )?;
+        assert_eq!(window.eval("window.dynamicSelf")?.value, "true");
+        assert_eq!(
+            window.eval("window.dynamicCurrent === element")?.value,
+            "true"
+        );
+        assert_eq!(
+            window.eval("document.currentScript === null")?.value,
+            "true"
+        );
+
+        window.set_document_html(
+            "<!doctype html><body><script>\
+             window.parserSelf = document.currentScript === document.getElementsByTagName('script')[0];\
+             </script></body>",
+        )?;
+        let report = window.run_classic_scripts()?;
+        assert_eq!(report.executed, 1);
+        assert_eq!(window.eval("window.parserSelf")?.value, "true");
+        assert_eq!(
+            window.eval("document.currentScript === null")?.value,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_external_scripts_wait_then_run_in_document_order() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.set_document_html(
+            "<!doctype html><body>\
+             <script>window.order = []</script>\
+             <script defer src=\"one.js\"></script>\
+             <script defer src=\"two.js\"></script>\
+             </body>",
+        )?;
+        let slots = script_slots(&window)?;
+        // At the streaming end tag a deferred external script is not run; the
+        // post-parse walk owns it.
+        let at_end_tag = window.run_classic_script_element_with(slots[1], |_| {
+            ClassicScriptLoad::Source("window.order.push('one.js')".to_owned())
+        })?;
+        assert_eq!(at_end_tag.executed, 0);
+        let report = window.run_classic_scripts_with(|src| {
+            ClassicScriptLoad::Source(format!("window.order.push('{src}')"))
+        })?;
+        assert_eq!(report.executed, 3);
+        assert_eq!(
+            window.eval("window.order.join(',')")?.value,
+            "one.js,two.js"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_defer_runs_at_its_end_tag() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.set_document_html(
+            "<!doctype html><body><script defer>window.inlineDefer = 'ran'</script></body>",
+        )?;
+        let slots = script_slots(&window)?;
+        let report =
+            window.run_classic_script_element_with(slots[0], |_| ClassicScriptLoad::Inert)?;
+        assert_eq!(report.executed, 1);
+        assert_eq!(window.eval("window.inlineDefer")?.value, "ran");
+        Ok(())
+    }
+
+    #[test]
+    fn async_external_script_runs_at_its_end_tag() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.set_document_html(
+            "<!doctype html><body><script async src=\"async.js\"></script></body>",
+        )?;
+        let slots = script_slots(&window)?;
+        let report = window.run_classic_script_element_with(slots[0], |_| {
+            ClassicScriptLoad::Source("window.asyncRan = true".to_owned())
+        })?;
+        assert_eq!(report.executed, 1);
+        assert_eq!(window.eval("window.asyncRan")?.value, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn module_scripts_are_counted_as_skipped() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.set_document_html(
+            "<!doctype html><body>\
+             <script type=\"module\">window.moduleRan = true</script>\
+             <script>window.classicRan = true</script>\
+             </body>",
+        )?;
+        let report = window.run_classic_scripts()?;
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(window.eval("typeof window.moduleRan")?.value, "undefined");
+        assert_eq!(window.eval("window.classicRan")?.value, "true");
+
+        // A dynamically inserted module is skipped too, never run as classic.
+        window.eval(
+            "var moduleElement = document.createElement('script');\
+             moduleElement.type = 'module';\
+             moduleElement.textContent = 'window.dynamicModuleRan = true';\
+             document.body.appendChild(moduleElement);",
+        )?;
+        assert_eq!(
+            window.eval("typeof window.dynamicModuleRan")?.value,
+            "undefined"
+        );
+        let pending = window.run_pending_scripts()?;
+        assert_eq!(pending.executed, 0);
+        assert_eq!(pending.skipped, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn load_fires_after_execution_and_error_fires_for_a_missing_source() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            "window.loads = 0;\
+             window.failures = 0;\
+             window.failureType = '';\
+             window.listenerFailures = 0;\
+             var ok = document.createElement('script');\
+             ok.src = 'ok.js';\
+             ok.onload = function () { window.loads += 1; };\
+             document.body.appendChild(ok);\
+             var missing = document.createElement('script');\
+             missing.src = 'missing.js';\
+             missing.onerror = function (event) { window.failures += 1; window.failureType = event.type; };\
+             missing.addEventListener('error', function () { window.listenerFailures += 1; });\
+             document.body.appendChild(missing);",
+        )?;
+        let report = window.run_pending_scripts_with(|src| {
+            if src == "ok.js" {
+                ClassicScriptLoad::Source("window.okRan = true".to_owned())
+            } else {
+                ClassicScriptLoad::Missing
+            }
+        })?;
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(window.eval("window.okRan")?.value, "true");
+        assert_eq!(window.eval("window.loads")?.value, "1");
+        assert_eq!(window.eval("window.failures")?.value, "1");
+        assert_eq!(window.eval("window.failureType")?.value, "error");
+        assert_eq!(window.eval("window.listenerFailures")?.value, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn a_script_removed_before_the_drain_does_not_run() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            "window.removedRuns = 0;\
+             var removed = document.createElement('script');\
+             removed.textContent = 'window.removedRuns += 1';\
+             document.body.appendChild(removed);\
+             document.body.removeChild(removed);",
+        )?;
+        assert_eq!(window.eval("window.removedRuns")?.value, "0");
+        assert_eq!(window.run_pending_scripts()?.executed, 0);
+        assert_eq!(window.eval("window.removedRuns")?.value, "0");
         Ok(())
     }
 }

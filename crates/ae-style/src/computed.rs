@@ -1003,6 +1003,16 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
                 return PropertyValue::Keyword(ident.to_ascii_lowercase());
             }
             ComponentValue::PreservedToken(Token::Number { value, .. }) => {
+                // Spec: CSS Values 4 §5.1 — a zero length may omit its unit.
+                // A longhand whose grammar has no `<number>` form accepts a
+                // bare `0` as `0px`, so layout never sees a bare number where
+                // it requires a length.
+                if value.abs() <= f64::EPSILON && is_unitless_zero_length(name) {
+                    return PropertyValue::LengthPercentage(LengthPercentage::Length(
+                        0.0,
+                        ae_css::values::LengthUnit::Px,
+                    ));
+                }
                 return PropertyValue::Number(*value);
             }
             ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
@@ -1052,6 +1062,16 @@ pub(crate) fn is_color_property(name: &str) -> bool {
             | "lighting-color"
             | "stop-color"
     )
+}
+
+/// Whether a bare `0` is a zero length for this longhand.
+///
+/// Spec: CSS Values 4 §5.1. Every longhand that only accepts `<length>` or
+/// `<length-percentage>` also accepts the unitless zero. `line-height` and
+/// `stroke-width` include a `<number>` form, so their unitless zero keeps the
+/// numeric computed value (CSS Fonts 4 §2.2, SVG 2 §13.6).
+fn is_unitless_zero_length(name: &str) -> bool {
+    is_length_property(name) && !matches!(name, "line-height" | "stroke-width")
 }
 
 fn is_length_property(name: &str) -> bool {
@@ -1324,6 +1344,47 @@ mod tests {
         let cyclic = cyclic_custom_properties(&own);
         assert!(cyclic.contains("--a"));
         assert!(!cyclic.contains("--c"));
+    }
+
+    #[test]
+    fn unitless_zero_computes_to_a_zero_length() {
+        // Spec: CSS Values 4 §5.1 — a zero length may omit its unit. None of
+        // these longhands has a `<number>` form, so `0` is `0px` and layout
+        // must see a length rather than a bare number.
+        for name in [
+            "border-right-width",
+            "border-top-width",
+            "margin-left",
+            "padding-top",
+            "width",
+            "height",
+            "left",
+            "inset-inline-start",
+            "letter-spacing",
+            "row-gap",
+            "outline-width",
+            "column-rule-width",
+            "flex-basis",
+        ] {
+            assert_eq!(
+                compute_value(name, &parse_component_values_str("0")),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(
+                    0.0,
+                    ae_css::values::LengthUnit::Px
+                )),
+                "{name}: 0"
+            );
+        }
+        // `line-height` and `tab-size` accept `<number>`, so a unitless zero
+        // keeps its numeric computed value (CSS Fonts 4 §2.2, CSS Text 3 §7.3).
+        assert_eq!(
+            compute_value("line-height", &parse_component_values_str("0")),
+            PropertyValue::Number(0.0)
+        );
+        assert_eq!(
+            compute_value("tab-size", &parse_component_values_str("0")),
+            PropertyValue::Number(0.0)
+        );
     }
 
     #[test]

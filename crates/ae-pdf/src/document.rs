@@ -93,7 +93,12 @@ fn map_inflate(error: CodecError) -> PdfError {
         }
         CodecError::BadChecksum => PdfError::Invalid("flate checksum"),
         CodecError::Unsupported(_) => PdfError::Unsupported("flate"),
-        CodecError::Invalid(_) => PdfError::Invalid("flate"),
+        // The inflate path never sniffs a container, so the format-agnostic
+        // variants cannot arise from a PDF stream; reporting them as invalid
+        // input keeps the mapping total without inventing a fallback.
+        CodecError::Invalid(_) | CodecError::UnknownFormat | CodecError::Malformed(_) => {
+            PdfError::Invalid("flate")
+        }
     }
 }
 

@@ -6,7 +6,7 @@
 //! DOM, realm) without a window server.
 
 use ae_embed::sdk::HostSurface;
-use ae_shell::{InteractiveBrowser, ProcessLauncher};
+use ae_shell::{ClickNavigation, InteractiveBrowser, ProcessLauncher};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -78,9 +78,11 @@ fn click_dispatches_trusted_events_and_follows_a_link() -> TestResult {
     let outcome = browser.click_at(10.0, 10.0)?;
     assert_eq!(outcome.hit.element_id.as_deref(), Some("link"));
     assert!(outcome.activated, "nothing canceled the click");
+    let Some(ClickNavigation::Load(target)) = outcome.navigation else {
+        return Err(failure("link activation produced no load navigation"));
+    };
     assert_eq!(
-        outcome.navigation.as_deref(),
-        Some("https://click.test/next?q=1"),
+        target, "https://click.test/next?q=1",
         "relative href resolves against the frame URL"
     );
     // The realm listener saw one trusted click at the viewport position.
@@ -204,9 +206,9 @@ fn file_link_navigates_the_root_frame_and_commits_history() -> TestResult {
         &std::fs::read_to_string(&first)?,
     )?;
     let outcome = browser.click_at(10.0, 10.0)?;
-    let target = outcome
-        .navigation
-        .ok_or_else(|| failure("link activation produced no navigation"))?;
+    let Some(ClickNavigation::Load(target)) = outcome.navigation else {
+        return Err(failure("link activation produced no load navigation"));
+    };
     assert!(target.ends_with("second.html"), "resolved target {target}");
     let before = browser.history().entries().len();
     browser.navigate_to_url(&target)?;
@@ -225,6 +227,177 @@ fn file_link_navigates_the_root_frame_and_commits_history() -> TestResult {
     assert!(found.is_some(), "the second document is live");
     // A same-document fragment href never becomes a navigation request.
     let _ = std::fs::remove_dir_all(&dir);
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn submit_button_navigates_with_a_get_query() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("ae-form-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join("target.html");
+    std::fs::write(
+        &target,
+        "<!doctype html><html><body><h1 id=target>Result</h1></body></html>",
+    )?;
+    let page = dir.join("form.html");
+    std::fs::write(
+        &page,
+        "<!doctype html><html><body style=\"margin:0\">\
+         <form action=\"target.html\" method=\"get\">\
+         <button id=go type=submit style=\"display:block;width:160px;height:30px\">Go</button>\
+         <input name=q value=\"abc\">\
+         </form></body></html>",
+    )?;
+    let url = format!("file://{}", page.display());
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 400,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        &url,
+        &std::fs::read_to_string(&page)?,
+    )?;
+    let outcome = browser.click_at(10.0, 10.0)?;
+    assert_eq!(outcome.hit.element_id.as_deref(), Some("go"));
+    let Some(ClickNavigation::Load(target_url)) = outcome.navigation else {
+        return Err(failure("submit button produced no navigation"));
+    };
+    assert!(
+        target_url.ends_with("target.html?q=abc"),
+        "GET query in {target_url}"
+    );
+    browser.navigate(ClickNavigation::Load(target_url))?;
+    let found = browser
+        .with_root_document(|document| {
+            document
+                .get_element_by_id("target")
+                .map_err(|error| error.to_string())
+        })
+        .map_err(failure)?
+        .map_err(failure)?;
+    assert!(found.is_some(), "the submitted target document is live");
+    let _ = std::fs::remove_dir_all(&dir);
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn enter_in_a_text_field_runs_implicit_submission() -> TestResult {
+    let page = "<!doctype html><html><body style=\"margin:0\">\
+                <form action=\"https://submit.test/result\" method=\"get\">\
+                <input id=field name=\"q\" value=\"abc\" style=\"display:block;width:200px;height:26px\">\
+                </form></body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 400,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://submit.test/form",
+        page,
+    )?;
+    let outcome = browser.click_at(10.0, 10.0)?;
+    assert_eq!(outcome.hit.element_id.as_deref(), Some("field"));
+    let navigation = browser
+        .submit_focused_form()?
+        .ok_or_else(|| failure("Enter produced no submission"))?;
+    let ClickNavigation::Load(url) = navigation else {
+        return Err(failure("implicit submission was not a GET"));
+    };
+    assert_eq!(url, "https://submit.test/result?q=abc");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn post_submission_sends_the_encoded_entry_list() -> TestResult {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let server = std::thread::spawn(move || -> Result<String, String> {
+        let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = stream
+                .read(&mut buffer)
+                .map_err(|error| error.to_string())?;
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_text = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+                let length = head_text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= head + 4 + length {
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&request).into_owned();
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                        Content-Length: 62\r\nConnection: close\r\n\r\n\
+                        <!doctype html><html><body><h1 id=posted>Posted</h1></body></html>";
+        stream
+            .write_all(response.as_bytes())
+            .map_err(|error| error.to_string())?;
+        Ok(text)
+    });
+    let page = format!(
+        "<!doctype html><html><body style=\"margin:0\">\
+         <form action=\"http://127.0.0.1:{port}/submit\" method=\"post\">\
+         <button id=go type=submit style=\"display:block;width:160px;height:30px\">Send</button>\
+         <input name=q value=\"abc\">\
+         </form></body></html>"
+    );
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 400,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://submit.test/form",
+        &page,
+    )?;
+    let outcome = browser.click_at(10.0, 10.0)?;
+    let Some(ClickNavigation::Post {
+        url,
+        body,
+        content_type,
+    }) = outcome.navigation
+    else {
+        return Err(failure("submit button produced no POST navigation"));
+    };
+    assert_eq!(url, format!("http://127.0.0.1:{port}/submit"));
+    assert_eq!(content_type, "application/x-www-form-urlencoded");
+    assert_eq!(body, b"q=abc".to_vec());
+    browser.navigate(ClickNavigation::Post {
+        url,
+        body,
+        content_type,
+    })?;
+    let request = server
+        .join()
+        .map_err(|_| failure("server thread panicked"))??;
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.starts_with("post /submit "), "{request}");
+    assert!(lower.contains("content-type: application/x-www-form-urlencoded"));
+    assert!(request.ends_with("q=abc"), "{request}");
+    let found = browser
+        .with_root_document(|document| {
+            document
+                .get_element_by_id("posted")
+                .map_err(|error| error.to_string())
+        })
+        .map_err(failure)?
+        .map_err(failure)?;
+    assert!(found.is_some(), "the POST response document is live");
     browser.shutdown()?;
     Ok(())
 }

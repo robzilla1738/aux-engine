@@ -437,17 +437,33 @@ fn multiply_3x3_vector(matrix: [[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Extracts and inflates the `iCCP` profile of a PNG file, if it has one.
+/// Extracts the embedded color profile of an image, if it has one.
 ///
-/// Returns `Ok(None)` for untagged images. The profile bytes are the raw ICC
-/// profile (suitable for [`parse_icc_profile`]).
+/// PNG profiles come from `iCCP`; JPEG profiles are reassembled from the APP2
+/// `ICC_PROFILE` chunks that precede the first scan. GIF has no profile
+/// container. WebP `ICCP` chunks are not extracted yet, so a tagged WebP also
+/// returns `Ok(None)`. Untagged PNG and JPEG files return `Ok(None)`.
+///
+/// The profile bytes are the raw ICC profile (suitable for
+/// [`parse_icc_profile`]).
 ///
 /// # Errors
-/// Returns [`CodecError`] for truncated input or an undecodable profile.
-pub fn extract_icc_profile(png: &[u8]) -> Result<Option<Vec<u8>>, CodecError> {
-    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+/// Returns [`CodecError::UnknownFormat`] when the input is not a supported
+/// container, [`CodecError::Truncated`] when a profile container is cut off,
+/// and [`CodecError::Malformed`] when JPEG `ICC_PROFILE` chunks disagree.
+pub fn extract_icc_profile(bytes: &[u8]) -> Result<Option<Vec<u8>>, CodecError> {
+    match crate::image::sniff(bytes) {
+        Some(crate::image::Container::Png) => extract_png_profile(bytes),
+        Some(crate::image::Container::Jpeg) => crate::jpeg::extract_icc_profile(bytes),
+        Some(crate::image::Container::Gif | crate::image::Container::Webp) => Ok(None),
+        None => Err(CodecError::UnknownFormat),
+    }
+}
+
+/// Extracts and inflates the `iCCP` profile of a PNG file, if it has one.
+fn extract_png_profile(png: &[u8]) -> Result<Option<Vec<u8>>, CodecError> {
     let rest = png
-        .strip_prefix(&SIGNATURE)
+        .strip_prefix(&crate::png::SIGNATURE)
         .ok_or(CodecError::Invalid("signature"))?;
     let mut pos = 0usize;
     while pos < rest.len() {

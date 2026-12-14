@@ -1188,6 +1188,7 @@ impl<'gc> Interp<'gc> {
         // WHATWG HTML §7.4.1: body/frameset event-handler content attributes
         // forward to the window slot.
         let lowered = name.to_ascii_lowercase();
+        self.dom_event_handler_invalidate(handle, &lowered)?;
         self.dom_forward_body_handler(handle, &lowered, Some(&value))?;
         Ok(Val::undef())
     }
@@ -1226,6 +1227,7 @@ impl<'gc> Interp<'gc> {
         // WHATWG HTML §7.4.1: only a null-namespace content attribute
         // forwards to the window slot.
         if namespace.is_none() {
+            self.dom_event_handler_invalidate(element, &name)?;
             self.dom_forward_body_handler(element, &name, Some(&value))?;
         }
         Ok(Val::undef())
@@ -1284,6 +1286,7 @@ impl<'gc> Interp<'gc> {
         let local_name = self.to_string(local_name)?;
         self.dom_remove_attribute_ns_with_wrappers(element, namespace.as_deref(), &local_name)?;
         if namespace.is_none() {
+            self.dom_event_handler_invalidate(element, &local_name)?;
             self.dom_forward_body_handler(element, &local_name, None)?;
         }
         Ok(Val::undef())
@@ -1499,6 +1502,7 @@ impl<'gc> Interp<'gc> {
         let name = self.to_string(name)?;
         self.dom_remove_attribute_with_wrappers(element, &name)?;
         let lowered = name.to_ascii_lowercase();
+        self.dom_event_handler_invalidate(element, &lowered)?;
         self.dom_forward_body_handler(element, &lowered, None)?;
         Ok(Val::undef())
     }
@@ -2667,19 +2671,31 @@ impl<'gc> Interp<'gc> {
     /// Compiles an event-handler body to `function(event){ body }` in global
     /// scope, or `None` when it does not parse (a body that never compiles
     /// leaves the handler `null`).
-    fn dom_compile_handler(&mut self, body: &str) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        let window = self.window_object()?;
-        let eval_fn = self.get_str(window, "eval")?;
-        let source = format!("(function(event){{{body}}})");
-        let source = self.new_string(&source)?;
-        match self.call_eval(eval_fn, source, false) {
-            Ok(value) => {
-                if self.is_callable(value)? {
-                    Ok(Some(value))
-                } else {
-                    Ok(None)
-                }
-            }
+    ///
+    /// Spec: WHATWG HTML §8.1.8.1. [`super::dom_event`] uses this for an
+    /// element's `on<type>` content attribute; [`Self::dom_forward_body_handler`]
+    /// uses it for the window-linked `body`/`frameset` attributes. The body goes
+    /// through the `Function`-constructor machinery, whose Dynamic Function
+    /// compilation closes over the realm global and needs no calling frame — a
+    /// host-fired dispatch compiles a handler before any frame exists, where
+    /// `eval` would have nothing to evaluate against.
+    pub(crate) fn dom_compile_handler(
+        &mut self,
+        body: &str,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let parameter = self.new_string("event")?;
+        let source = self.new_string(body)?;
+        match self.create_dynamic_function(
+            &[parameter, source],
+            false,
+            false,
+            Val::undef(),
+            Val::undef(),
+            false,
+        ) {
+            Ok(function) => Ok(Some(function)),
+            // A parse or compile failure is not an event: the spec reports it
+            // to the global error handler and leaves the handler null.
             Err(Fail::Throw(_)) => Ok(None),
             Err(fail) => Err(fail),
         }

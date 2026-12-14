@@ -462,20 +462,11 @@ impl Builder<'_> {
             if let Some(replaced) = self.replaced_image(slot, &style) {
                 return Ok(replaced);
             }
-            // WHATWG HTML §4.8.4. With no image request and no alternative
-            // text, there is no intrinsic ink. Explicit CSS sizes still apply.
-            if self
-                .document
-                .attribute(slot, "src")?
-                .is_none_or(str::is_empty)
-                && self.document.attribute(slot, "srcset")?.is_none()
-                && self
-                    .document
-                    .attribute(slot, "alt")?
-                    .is_none_or(str::is_empty)
-            {
-                return Ok(atomic_replaced("img", slot, &style, 0.0, 0.0));
-            }
+            // An image whose bytes are absent (not loaded yet, undecodable, or
+            // no source at all) never aborts the page: it projects the
+            // alternative presentation instead (WHATWG HTML §4.8.4.3.4 and
+            // §15.5.1.1). Explicit CSS sizes still apply.
+            return self.unloaded_image(slot, &style);
         }
         if name == "svg"
             && self.document.element_namespace_uri(slot)? == Some(super::SVG_NAMESPACE_URI)
@@ -663,6 +654,89 @@ impl Builder<'_> {
             f64::from(width),
             f64::from(height),
         ))
+    }
+
+    /// Projects an `img` with no decoded bitmap.
+    ///
+    /// Spec: WHATWG HTML §4.8.4.3.4 ("updating the image data": the broken
+    /// image state), §4.8.4.4 (`alt` is the alternative text), and §15.5.1.1
+    /// (a UA paints alternative text in the image's box). The box uses the
+    /// element's `width`/`height` attributes when present; otherwise alt text
+    /// sizes it, and an image with neither alt nor dimensions keeps a small
+    /// placeholder box. A source-less, alt-less `img` stays 0x0, the spacer
+    /// case the previous projection handled.
+    fn unloaded_image(
+        &self,
+        slot: NodeSlot,
+        style: &Arc<ComputedStyle>,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        let has_source = self
+            .document
+            .attribute(slot, "src")?
+            .is_some_and(|src| !src.trim().is_empty())
+            || self.document.attribute(slot, "srcset")?.is_some();
+        let alt = self
+            .document
+            .attribute(slot, "alt")?
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if !has_source && alt.is_empty() {
+            return Ok(atomic_replaced("img", slot, style, 0.0, 0.0));
+        }
+        let width = self
+            .document
+            .attribute(slot, "width")?
+            .and_then(super::replaced::parse_dimension_attribute);
+        let height = self
+            .document
+            .attribute(slot, "height")?
+            .and_then(super::replaced::parse_dimension_attribute);
+        let mut owned = (**style).clone();
+        adjust_atomic_display(&mut owned);
+        for (axis, attribute) in [("width", width), ("height", height)] {
+            if let Some(extent) = attribute
+                && is_auto_size(owned.properties.get(axis))
+            {
+                owned.properties.insert(
+                    axis.to_owned(),
+                    PropertyValue::LengthPercentage(LengthPercentage::Length(
+                        extent,
+                        LengthUnit::Px,
+                    )),
+                );
+            }
+        }
+        if width.is_none() && alt.is_empty() && is_auto_size(owned.properties.get("width")) {
+            owned.properties.insert(
+                "width".to_owned(),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(16.0, LengthUnit::Px)),
+            );
+        }
+        if height.is_none() && alt.is_empty() && is_auto_size(owned.properties.get("height")) {
+            owned.properties.insert(
+                "height".to_owned(),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(16.0, LengthUnit::Px)),
+            );
+        }
+        let children = if alt.is_empty() {
+            Vec::new()
+        } else {
+            vec![OwnedNode::Text(OwnedText {
+                node: slot,
+                data: alt,
+                inline: None,
+            })]
+        };
+        Ok(OwnedElement {
+            name: "img".to_owned(),
+            node: slot,
+            style: Arc::new(owned),
+            first_line: None,
+            marker: None,
+            ran_in: false,
+            children,
+        })
     }
 
     /// Projects an HTML `canvas` as an atomic replaced box at its bitmap size.

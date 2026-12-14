@@ -108,15 +108,31 @@ pub struct DomHit {
     pub frame_content_y: f32,
 }
 
+/// A navigation requested by an activation (click or implicit submission).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickNavigation {
+    /// Load this URL: a followed link, or a form `GET` whose query the
+    /// submission already wrote into the URL.
+    Load(String),
+    /// Submit a form entity body: a form `POST`.
+    Post {
+        /// Resolved action URL, with any query it already had.
+        url: String,
+        /// Encoded entry list.
+        body: Vec<u8>,
+        /// `application/x-www-form-urlencoded` or `text/plain`.
+        content_type: String,
+    },
+}
+
 /// Result of clicking a root-viewport coordinate on a live document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClickOutcome {
     /// The element the click hit, with its frame and process.
     pub hit: DomHit,
-    /// URL a link activation requests, resolved against the frame URL and
-    /// limited to `http`, `https`, and `file`. `None` when no element
-    /// activated or activation was canceled.
-    pub navigation: Option<String>,
+    /// The navigation an activation requests. `None` when no element activated
+    /// or a listener canceled the click.
+    pub navigation: Option<ClickNavigation>,
     /// Whether the click's default action ran (no listener canceled it).
     pub activated: bool,
 }

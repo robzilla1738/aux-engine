@@ -1,13 +1,15 @@
-//! HTML form control state, ownership, reset behavior, and constraint validation.
+//! HTML form control state, ownership, reset behavior, constraint validation,
+//! and submission.
 //!
 //! This module keeps the IDL value/checkedness state separate from content
 //! attributes and stores the HTML form owner rather than recomputing it.
 //! Spec: WHATWG HTML §4.10.18–§4.10.23.
 //!
-//! Spec: WHATWG HTML "construct the entry list". Controls are `input`,
-//! `textarea`, `button`, and `select`. Shadow-tree association and datalist
-//! integration are outside this module's DOM-tree representation. An image submitter is
-//! [`crate::DomError::NotSupported`] rather than a fabricated coordinate pair.
+//! Spec: WHATWG HTML §4.10.22.4 ("constructing the entry list"). Controls are
+//! `input`, `textarea`, `button`, and `select`; shadow-tree association and
+//! form-associated custom elements are outside this module's DOM-tree
+//! representation. [`submission`] resolves the entry list into the method,
+//! action, encoding, body, and target of one navigation request.
 //! A customizable select uses this popup state machine. Its `appearance` comes
 //! from style, which this lane does not own.
 
@@ -15,7 +17,11 @@ use std::collections::{HashMap, HashSet};
 
 use ae_base::NodeSlot;
 use ae_html::Namespace;
-use ae_html::forms::InputType;
+use ae_html::forms::{
+    InputType, is_valid_date_string, is_valid_floating_point_number, is_valid_month_string,
+    is_valid_time_string, is_valid_week_string, normalize_local_date_time_string,
+    sanitize_email_list_value, sanitize_single_line_value, sanitize_trimmed_line_value,
+};
 
 use crate::DomError;
 use crate::document::{Document, NodeKind};
@@ -142,9 +148,11 @@ enum HighlightDir {
 
 mod display;
 mod ownership;
+mod submission;
 mod validation;
 
 pub use display::ControlDisplay;
+pub use submission::{FormSubmission, SubmitEncoding, SubmitMethod};
 pub use validation::{ValidationReport, ValidityState};
 
 impl Document {
@@ -375,16 +383,23 @@ impl Document {
         })
     }
 
-    /// Builds the form data set for `form`.
+    /// Builds the entry list for `form`.
     ///
-    /// `submitter` must be a submit button or submit input owned by `form`.
-    /// An image input fails before the owner check.
+    /// `submitter` must be a submit button or submit input owned by `form`; an
+    /// image submitter contributes its `x` and `y` coordinate entries.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.4 (constructing the entry list). Values are
+    /// the controls' values after the input type's value sanitization
+    /// algorithm. A file input with no selected file contributes the
+    /// empty-name `File` the spec creates in that case (step 5.8.1), which
+    /// serializes as an empty value. A `dirname` entry, the `formdata` event,
+    /// and form-associated custom elements are not implemented.
     ///
     /// # Errors
     /// Returns [`DomError::TypeMismatch`] when `form` is not a form or the
-    /// submitter cannot submit, [`DomError::NotFound`] when the submitter belongs
-    /// to another form, and [`DomError::NotSupported`] for an image submitter or
-    /// a barred submitter.
+    /// submitter cannot submit, [`DomError::NotFound`] when the submitter
+    /// belongs to another form, and [`DomError::NotSupported`] for a disabled
+    /// submitter.
     pub fn submit_form(
         &mut self,
         form: NodeSlot,
@@ -396,28 +411,7 @@ impl Document {
         if let Some(submitter) = submitter {
             self.reject_submitter(form, submitter)?;
         }
-        let winners = self.radio_winners(form)?;
-        let nodes = preorder(self, self.root())?;
-        let mut entries = Vec::new();
-        for node in nodes {
-            if !self.is_control(node)? || self.form_owner(node)? != Some(form) {
-                continue;
-            }
-            self.ensure(node)?;
-            if !self.is_successful(node, submitter, &winners)? {
-                continue;
-            }
-            let Some(name) = self.owned_name(node)? else {
-                continue;
-            };
-            for value in self.entry_values(node)? {
-                entries.push(FormEntry {
-                    name: name.clone(),
-                    value,
-                });
-            }
-        }
-        Ok(entries)
+        self.construct_entry_list(form, submitter)
     }
 }
 
@@ -581,20 +575,10 @@ impl Document {
 
     fn reject_submitter(&mut self, form: NodeSlot, submitter: NodeSlot) -> Result<(), DomError> {
         self.ensure(submitter)?;
-        if matches!(
-            self.control_kind(submitter)?,
-            ControlKind::Input(InputKind::Image)
-        ) {
-            return Err(DomError::NotSupported);
-        }
         if self.form_owner(submitter)? != Some(form) {
             return Err(DomError::NotFound);
         }
-        let submits = matches!(
-            self.control_kind(submitter)?,
-            ControlKind::Button(ButtonKind::Submit) | ControlKind::Input(InputKind::Submit)
-        );
-        if !submits {
+        if !self.is_submit_button(submitter)? {
             return Err(DomError::TypeMismatch);
         }
         if self.effectively_disabled(submitter)? {
@@ -603,9 +587,24 @@ impl Document {
         Ok(())
     }
 
+    /// Whether `node` is a submit button: a `button` element in the submit
+    /// state, or an `input` element in the submit or image button state.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.2 (the "submit button" definition).
+    fn is_submit_button(&self, node: NodeSlot) -> Result<bool, DomError> {
+        if !self.is_control(node)? {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.control_kind(node)?,
+            ControlKind::Button(ButtonKind::Submit)
+                | ControlKind::Input(InputKind::Submit | InputKind::Image)
+        ))
+    }
+
     fn radio_winners(&mut self, form: NodeSlot) -> Result<HashSet<NodeSlot>, DomError> {
         let mut last = HashMap::<String, NodeSlot>::new();
-        for node in preorder(self, self.root())? {
+        for node in preorder(self, self.tree_root(form)?)? {
             if !self.is_html(node, "input")? {
                 continue;
             }
@@ -628,45 +627,200 @@ impl Document {
         Ok(last.into_values().collect())
     }
 
-    fn is_successful(
+    /// Builds the entry list for `form`.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.4. `radio_winners` stands in for the
+    /// checkedness fixup a radio group receives when one of its members becomes
+    /// checked: this DOM stores each control's checked flag without running
+    /// that fixup on insertion, so the last checked member of a group is the
+    /// one the group reports.
+    fn construct_entry_list(
+        &mut self,
+        form: NodeSlot,
+        submitter: Option<NodeSlot>,
+    ) -> Result<Vec<FormEntry>, DomError> {
+        let winners = self.radio_winners(form)?;
+        let mut entries = Vec::new();
+        for node in preorder(self, self.tree_root(form)?)? {
+            if !self.is_control(node)? || self.form_owner(node)? != Some(form) {
+                continue;
+            }
+            self.ensure(node)?;
+            if self.barred_entry(node, submitter, &winners)? {
+                continue;
+            }
+            self.push_field_entries(&mut entries, node)?;
+        }
+        Ok(entries)
+    }
+
+    /// Whether the field is skipped before it can contribute an entry.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.4 step 5.1 (datalist ancestor, disabled,
+    /// non-submitter button, unchecked checkbox or radio button) and step 5.2.1
+    /// (a non-submitter image button).
+    fn barred_entry(
         &self,
-        node: NodeSlot,
+        field: NodeSlot,
         submitter: Option<NodeSlot>,
         winners: &HashSet<NodeSlot>,
     ) -> Result<bool, DomError> {
-        if self.effectively_disabled(node)? || self.owned_name(node)?.is_none() {
-            return Ok(false);
+        if self.has_datalist_ancestor(field)? || self.effectively_disabled(field)? {
+            return Ok(true);
         }
-        match self.control_kind(node)? {
-            ControlKind::TextArea
-            | ControlKind::Select
-            | ControlKind::Input(InputKind::Value | InputKind::File) => Ok(true),
-            ControlKind::Button(ButtonKind::Submit)
-            | ControlKind::Input(InputKind::Submit | InputKind::Image) => {
-                Ok(Some(node) == submitter)
+        Ok(match self.control_kind(field)? {
+            ControlKind::Button(_) | ControlKind::Input(InputKind::Submit | InputKind::Image) => {
+                Some(field) != submitter
             }
-            ControlKind::Button(_) | ControlKind::Input(InputKind::Ignored) => Ok(false),
-            ControlKind::Input(InputKind::Checkable { radio: false }) => self.stored_checked(node),
-            ControlKind::Input(InputKind::Checkable { radio: true }) => Ok(winners.contains(&node)),
-        }
+            ControlKind::Input(InputKind::Ignored) => true,
+            ControlKind::Input(InputKind::Checkable { radio: false }) => {
+                !self.stored_checked(field)?
+            }
+            ControlKind::Input(InputKind::Checkable { radio: true }) => !winners.contains(&field),
+            ControlKind::Input(InputKind::File | InputKind::Value)
+            | ControlKind::Select
+            | ControlKind::TextArea => false,
+        })
     }
 
-    fn entry_values(&self, node: NodeSlot) -> Result<Vec<String>, DomError> {
-        if self.is_html(node, "select")? {
-            let selected = self.selected_options(node)?;
-            let mut values = Vec::with_capacity(selected.len());
-            for option in selected {
-                values.push(self.option_value(option)?);
+    /// Appends the entries one successful control contributes.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.4 steps 5.2 and 5.6–5.10. The image button's
+    /// coordinate pair is `(0, 0)`: the spec's selected coordinate is `(0, 0)`
+    /// for keyboard activation and this engine does not record a pointer point.
+    fn push_field_entries(
+        &self,
+        entries: &mut Vec<FormEntry>,
+        field: NodeSlot,
+    ) -> Result<(), DomError> {
+        let kind = self.control_kind(field)?;
+        if matches!(kind, ControlKind::Input(InputKind::Image)) {
+            let name = self.attribute(field, "name")?.unwrap_or("");
+            let prefix = if name.is_empty() {
+                String::new()
+            } else {
+                format!("{name}.")
+            };
+            for axis in ["x", "y"] {
+                entries.push(FormEntry {
+                    name: format!("{prefix}{axis}"),
+                    value: String::from("0"),
+                });
             }
-            return Ok(values);
+            return Ok(());
         }
-        if matches!(
-            self.control_kind(node)?,
-            ControlKind::Input(InputKind::File)
-        ) {
-            return Ok(vec![String::new()]);
+        let Some(name) = self.owned_name(field)? else {
+            return Ok(());
+        };
+        if self.is_charset_placeholder(field, &name)? {
+            entries.push(FormEntry {
+                name,
+                value: String::from("UTF-8"),
+            });
+            return Ok(());
         }
-        Ok(vec![self.stored_value(node)?])
+        match kind {
+            ControlKind::Select => {
+                for option in self.selected_options(field)? {
+                    entries.push(FormEntry {
+                        name: name.clone(),
+                        value: self.option_value(option)?,
+                    });
+                }
+            }
+            ControlKind::Input(InputKind::Checkable { .. }) => {
+                let value = self.attribute(field, "value")?.unwrap_or("on");
+                entries.push(FormEntry {
+                    name,
+                    value: value.to_owned(),
+                });
+            }
+            ControlKind::TextArea
+            | ControlKind::Button(_)
+            | ControlKind::Input(InputKind::File) => {
+                entries.push(FormEntry {
+                    name,
+                    value: self.stored_value(field)?,
+                });
+            }
+            ControlKind::Input(InputKind::Value | InputKind::Submit) => {
+                entries.push(FormEntry {
+                    name,
+                    value: self.sanitized_input_value(field)?,
+                });
+            }
+            // Barred before this point: `type=image` returned above, a submit
+            // button that is not the submitter, and `type=button`/`type=reset`.
+            ControlKind::Input(InputKind::Image | InputKind::Ignored) => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the control is a hidden `_charset_` input.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.4 step 5.9 and §4.10.19.1. The picked
+    /// submission encoding is always UTF-8 here, because this engine has one
+    /// document encoding, so the entry's value is the encoding's name.
+    fn is_charset_placeholder(&self, field: NodeSlot, name: &str) -> Result<bool, DomError> {
+        Ok(self.input_type(field)? == InputType::Hidden && name.eq_ignore_ascii_case("_charset_"))
+    }
+
+    /// The control's value after its input type's value sanitization algorithm.
+    ///
+    /// Spec: WHATWG HTML §4.10.5.1.2–§4.10.5.1.14. `range` clamping and `color`
+    /// normalization are not implemented; `number`, `date`, `month`, `week`,
+    /// `time`, and `datetime-local` drop or normalize a value that does not
+    /// parse, as the spec says.
+    fn sanitized_input_value(&self, field: NodeSlot) -> Result<String, DomError> {
+        let value = self.stored_value(field)?;
+        let multiple = self.attribute(field, "multiple")?.is_some();
+        Ok(match self.input_type(field)? {
+            InputType::Text | InputType::Search | InputType::Tel | InputType::Password => {
+                sanitize_single_line_value(&value)
+            }
+            InputType::Email if multiple => sanitize_email_list_value(&value),
+            InputType::Url | InputType::Email => sanitize_trimmed_line_value(&value),
+            InputType::Number => valid_or_empty(is_valid_floating_point_number(&value), value),
+            InputType::Date => valid_or_empty(is_valid_date_string(&value), value),
+            InputType::Month => valid_or_empty(is_valid_month_string(&value), value),
+            InputType::Week => valid_or_empty(is_valid_week_string(&value), value),
+            InputType::Time => valid_or_empty(is_valid_time_string(&value), value),
+            InputType::LocalDateTime => {
+                normalize_local_date_time_string(&value).unwrap_or_default()
+            }
+            // These states either submit their value unchanged or contribute
+            // through another branch: `hidden` has no sanitization algorithm,
+            // `range` and `color` need clamping and normalization that is not
+            // implemented, and the rest are handled before this function.
+            InputType::Hidden
+            | InputType::Range
+            | InputType::Color
+            | InputType::Checkbox
+            | InputType::Radio
+            | InputType::File
+            | InputType::Submit
+            | InputType::Image
+            | InputType::Reset
+            | InputType::Button => value,
+        })
+    }
+
+    /// Whether a field has a `datalist` element ancestor.
+    ///
+    /// Spec: WHATWG HTML §4.10.22.4 step 5.1.
+    fn has_datalist_ancestor(&self, field: NodeSlot) -> Result<bool, DomError> {
+        let mut current = self.parent(field)?;
+        let limit = self.columns.kind.len().saturating_add(1);
+        for _ in 0..limit {
+            let Some(ancestor) = current else {
+                return Ok(false);
+            };
+            if self.is_html(ancestor, "datalist")? {
+                return Ok(true);
+            }
+            current = self.parent(ancestor)?;
+        }
+        Err(DomError::InvalidNode)
     }
 
     fn selected_options(&self, select: NodeSlot) -> Result<Vec<NodeSlot>, DomError> {
@@ -1059,6 +1213,15 @@ fn trim_ascii_ws(value: &str) -> &str {
     value.trim_matches(|character: char| matches!(character, ' ' | '\t' | '\n' | '\r' | '\u{000c}'))
 }
 
+/// Returns `value` when it parses, else the empty string.
+///
+/// Spec: WHATWG HTML §4.10.5.1.7 (`date`), §4.10.5.1.8 (`month`),
+/// §4.10.5.1.9 (`week`), §4.10.5.1.10 (`time`), and §4.10.5.1.12 (`number`)
+/// value sanitization: an unconvertible value becomes the empty string.
+fn valid_or_empty(valid: bool, value: String) -> String {
+    if valid { value } else { String::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,12 +1345,6 @@ mod tests {
         assert_eq!(
             document.submit_form(form, Some(reset)),
             Err(DomError::TypeMismatch)
-        );
-        let image = document.create_element("input")?;
-        document.set_attribute(image, "type", "image")?;
-        assert_eq!(
-            document.submit_form(form, Some(image)),
-            Err(DomError::NotSupported)
         );
         document.set_disabled(button, true)?;
         assert_eq!(

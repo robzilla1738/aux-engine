@@ -142,6 +142,30 @@ fn margin_collapse_places_blocks() -> Result<(), String> {
 }
 
 #[test]
+fn unitless_zero_lengths_lay_out_as_zero() -> Result<(), String> {
+    // Spec: CSS Values 4 §5.1 — a zero length may omit its unit. A bare `0`
+    // from the cascade is `0px`, not an unsupported numeric value.
+    let pairs = [
+        ("display", "block"),
+        ("margin", "0"),
+        ("padding", "0"),
+        ("width", "100px"),
+        ("height", "20px"),
+        ("border-right-width", "0"),
+        ("border-right-style", "solid"),
+        ("border-bottom-width", "0"),
+        ("border-bottom-style", "solid"),
+    ];
+    let style = styles(&pairs);
+    let root = element(&style, vec![Node::Text("AB")]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("root width", tree.fragment_tree.root.rect.width, 100.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
 fn parent_child_margins_collapse_through() -> Result<(), String> {
     let root_style = styles(&[("display", "block")]);
     let parent_style = styles(&[("display", "block")]);
@@ -543,6 +567,136 @@ fn flex_row_grows_by_factor() -> Result<(), String> {
     near("c x", kids[2].rect.x, 100.0)?;
     near("c width", kids[2].rect.width, 100.0)?;
     near("a height", kids[0].rect.height, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn float_on_a_flex_item_is_ignored() -> Result<(), String> {
+    // Spec: CSS Flexbox 1 §4 — `float` and `clear` do not apply to flex
+    // items and do not take them out-of-flow. An inherited float from a
+    // float-based layout must not abort the page.
+    let root_style = styles(&[("display", "flex"), ("width", "200px")]);
+    let item = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "50px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a x", kids[0].rect.x, 0.0)?;
+    near("b x", kids[1].rect.x, 50.0)?;
+    near("a y", kids[0].rect.y, 0.0)?;
+    near("b y", kids[1].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn float_on_a_grid_item_is_ignored() -> Result<(), String> {
+    // Spec: CSS Grid 1 §6 — `float` and `clear` have no effect on a grid
+    // item. Only the item's grid area controls its position.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "50px 50px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("float", "right"),
+        ("width", "50px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a x", kids[0].rect.x, 0.0)?;
+    near("b x", kids[1].rect.x, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn float_inline_start_and_end_follow_the_inline_direction() -> Result<(), String> {
+    // Spec: CSS Logical Properties 1 §3.2 — `inline-start`/`inline-end` map to
+    // the physical line side selected by the inline base direction.
+    let root_style = styles(&[("display", "block"), ("width", "100px"), ("height", "40px")]);
+    let start = styles(&[
+        ("float", "inline-start"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let ltr = element(
+        &root_style,
+        vec![Node::Element(element(&start, Vec::new()))],
+    );
+    let laid = layout(&ltr, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("ltr x", laid.fragment_tree.root.children[0].rect.x, 0.0)?;
+
+    let rtl_root = styles(&[
+        ("display", "block"),
+        ("direction", "rtl"),
+        ("width", "100px"),
+        ("height", "40px"),
+    ]);
+    let end = styles(&[
+        ("direction", "rtl"),
+        ("float", "inline-end"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let rtl = element(&rtl_root, vec![Node::Element(element(&end, Vec::new()))]);
+    let laid = layout(&rtl, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("rtl x", laid.fragment_tree.root.children[0].rect.x, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn clear_inline_start_and_end_follow_the_inline_direction() -> Result<(), String> {
+    // Spec: CSS Logical Properties 1 §3.2 — the same mapping applies to
+    // `clear`'s logical values.
+    let root_style = styles(&[("display", "block"), ("width", "100px")]);
+    let float_style = styles(&[("float", "left"), ("width", "10px"), ("height", "10px")]);
+    let cleared = styles(&[
+        ("display", "block"),
+        ("clear", "inline-start"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("AB"),
+            Node::Element(element(&cleared, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    // The block moves below both the 10px float and the text line before it.
+    let cleared = laid
+        .fragment_tree
+        .root
+        .children
+        .iter()
+        .find(|fragment| (fragment.rect.height - 10.0).abs() <= 0.01)
+        .ok_or("missing cleared block")?;
+    near("cleared y", cleared.rect.y, 16.0)?;
     Ok(())
 }
 
@@ -3652,7 +3806,7 @@ fn absolute_static_uses_nested_block_offsets_and_parent_direction() -> Result<()
 }
 
 #[test]
-fn absolute_static_after_float_is_unsupported() -> Result<(), String> {
+fn absolute_after_float_without_static_position_uses_no_inset() -> Result<(), String> {
     let root_style = styles(&[("display", "block")]);
     let float_style = styles(&[("float", "left"), ("width", "30px"), ("height", "20px")]);
     let abs_style = definite_absolute(&[]);
@@ -3663,11 +3817,14 @@ fn absolute_static_after_float_is_unsupported() -> Result<(), String> {
             Node::Element(element(&abs_style, Vec::new())),
         ],
     );
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "left",
-        "auto",
-    )
+    // Spec: CSS Position 3 §3.1 — a float in the preceding run leaves the
+    // hypothetical static position unrecorded, which is no inset, not a
+    // reason to refuse the page.
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)
 }
 
 fn padded_static_root() -> ComputedStyle {
@@ -3890,7 +4047,40 @@ fn absolute_flex_static_position_uses_container_origin() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_grid_and_table_static_position_is_unsupported() -> Result<(), String> {
+fn absolute_flex_auto_height_with_text_uses_its_content() -> Result<(), String> {
+    // Spec: CSS 2.2 §10.6.4 — `height: auto` on an absolutely positioned box
+    // is its content height. A flex container has no block intrinsic before
+    // layout, so the solver measures the laid-out content instead of refusing.
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "flex"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "50px"),
+    ]);
+    let root_style = styles(&[("display", "block"), ("width", "100px"), ("height", "40px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, vec![Node::Text("AB")]))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&laid.fragment_tree.root, &mut all);
+    let abs = all
+        .into_iter()
+        .find(|fragment| (fragment.rect.width - 50.0).abs() <= 0.01)
+        .ok_or("missing width-50 absolute box")?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    if abs.rect.height <= 0.0 {
+        return Err(format!("auto height is {}", abs.rect.height));
+    }
+    Ok(())
+}
+
+#[test]
+fn absolute_auto_insets_without_static_position_use_no_inset() -> Result<(), String> {
     let fonts = fonts()?;
     let abs_style = definite_absolute(&[]);
     let cases = [
@@ -3905,18 +4095,59 @@ fn absolute_grid_and_table_static_position_is_unsupported() -> Result<(), String
             ("table-layout", "fixed"),
             ("width", "100px"),
         ]),
+        // A plain block parent records the static position; it stays the
+        // control case for the fallback path.
+        styles(&[("display", "block"), ("width", "100px"), ("height", "40px")]),
     ];
     for root_style in cases {
         let root = element(
             &root_style,
             vec![Node::Element(element(&abs_style, Vec::new()))],
         );
-        expect_unsupported(
-            layout(&root, &fonts, &ConstraintSpace::horizontal(200.0)),
-            "left",
-            "auto",
-        )?;
+        // Spec: CSS Position 3 §3.1 — `auto` is the initial value of every
+        // inset and means no inset. With no hypothetical static position the
+        // box takes the containing block's start edge instead of aborting.
+        let tree = layout(&root, &fonts, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+        near("abs x", abs.rect.x, 0.0)?;
+        near("abs y", abs.rect.y, 0.0)?;
     }
+    Ok(())
+}
+
+#[test]
+fn absolute_auto_insets_and_auto_size_shrink_to_fit() -> Result<(), String> {
+    let fonts = fonts()?;
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("border-right-width", "0"),
+        ("border-right-style", "solid"),
+    ]);
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "100px"),
+        ("height", "40px"),
+        ("grid-template-columns", "100px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, vec![Node::Text("AB")]))],
+    );
+    // Spec: CSS 2.2 §10.3.7 with CSS Position 3 §3.1: both insets are `auto`,
+    // so the box starts at the containing block's inline-start edge and its
+    // auto width shrink-to-fits the text.
+    let tree = layout(&root, &fonts, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let abs = all
+        .iter()
+        .find(|fragment| fragment.rect.width > 0.0 && fragment.rect.width < 100.0)
+        .ok_or("missing shrink-to-fit box")?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
     Ok(())
 }
 
@@ -4205,6 +4436,123 @@ fn mono_run_widths(parts: &[&str]) -> Result<Vec<f64>, String> {
         return Err(format!("{} text runs, want {}", widths.len(), parts.len()));
     }
     Ok(widths)
+}
+
+/// Number of line boxes under `fragment`.
+fn line_count(fragment: &Fragment) -> usize {
+    fragment
+        .children
+        .iter()
+        .filter(|child| matches!(child.kind, FragmentKind::Line))
+        .count()
+}
+
+#[test]
+fn word_break_break_word_wraps_like_overflow_wrap_anywhere() -> Result<(), String> {
+    // Spec: CSS Text 3 §5.2 — `word-break: break-word` is a legacy alias for
+    // `word-break: normal` plus `overflow-wrap: anywhere`. The min-content
+    // size therefore breaks inside the word instead of overflowing.
+    let word = mono_run_widths(&["ABCDEFGH"])?[0];
+    let width = format!("{}px", word / 2.0 + 0.5);
+    let style = mono_styles(&[
+        ("display", "block"),
+        ("word-break", "break-word"),
+        ("width", &width),
+    ]);
+    let root = element(&style, vec![Node::Text("ABCDEFGH")]);
+    let laid = layout(
+        &root,
+        &fonts()?,
+        &ConstraintSpace::horizontal(word / 2.0 + 0.5),
+    )
+    .map_err(|err| err.to_string())?;
+    if line_count(&laid.fragment_tree.root) < 2 {
+        return Err("word-break: break-word did not break the word".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn grid_template_math_functions_size_tracks() -> Result<(), String> {
+    // Spec: CSS Values 4 §10.6 — `min()`, `max()`, and `clamp()` are
+    // `<length-percentage>` values, so they are valid track breadths
+    // (CSS Grid 1 §7.2.1). `max(40px, 30%)` in a 200px content box is 60px.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("height", "20px"),
+        ("grid-template-columns", "max(40px, 30%) min(40px, 30%)"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first width", kids[0].rect.width, 60.0)?;
+    near("second width", kids[1].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_span_on_both_placement_lines_uses_the_start_span() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.3.1 — if the placement contains two spans, the end
+    // span is discarded, so `span 2 / span 2` is `span 2 / auto`.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "120px"),
+        ("grid-template-columns", "repeat(3, 40px)"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("height", "10px"),
+        ("grid-column", "span 2 / span 2"),
+    ]);
+    let filler = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&filler, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(120.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("spanning width", kids[0].rect.width, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn hyphens_auto_does_not_require_a_dictionary() -> Result<(), String> {
+    // Spec: CSS Text 3 §5.4 — `auto` hyphenation points are UA-determined.
+    // Without a dictionary the UA may leave words unbroken; the page must
+    // still lay out.
+    let style = mono_styles(&[("display", "block"), ("hyphens", "auto")]);
+    let root = element(&style, vec![Node::Text("ABCDEFGH")]);
+    layout(&root, &fonts()?, &ConstraintSpace::horizontal(20.0)).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn text_wrap_balance_falls_back_to_normal_wrapping() -> Result<(), String> {
+    // Spec: CSS Text 4 §5.2 — `balance` is a wrapping preference. A formatter
+    // without a balancing pass wraps normally instead of refusing the page.
+    let style = mono_styles(&[("display", "block"), ("text-wrap", "balance")]);
+    let root = element(&style, vec![Node::Text("ABCD EFGH IJKL")]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(90.0))
+        .map_err(|err| err.to_string())?;
+    if line_count(&laid.fragment_tree.root) == 0 {
+        return Err("text-wrap: balance produced no lines".to_owned());
+    }
+    Ok(())
 }
 
 fn lay_absolute<'a>(
@@ -4543,7 +4891,7 @@ fn fixed_block_shrink_fits_child_height() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_block_shrink_flex_stays_unsupported() -> Result<(), String> {
+fn absolute_flex_auto_height_uses_its_content() -> Result<(), String> {
     let abs_style = styles(&[
         ("position", "absolute"),
         ("display", "flex"),
@@ -4557,11 +4905,12 @@ fn absolute_block_shrink_flex_stays_unsupported() -> Result<(), String> {
         &root_style,
         vec![Node::Element(element(&abs_style, Vec::new()))],
     );
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "height",
-        "auto",
-    )
+    // Spec: CSS 2.2 §10.6.4 — an empty flex container's auto height is 0.
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 50.0, 0.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)
 }
 
 #[test]
@@ -6302,6 +6651,112 @@ fn repeat_of_flexible_tracks_shares_the_free_space() -> Result<(), String> {
     near("a", kids[0].rect.width, 100.0)?;
     near("b x", kids[1].rect.x, 100.0)?;
     near("b", kids[1].rect.width, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_justify_content_center_offsets_the_track_band() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §5.2. Three 40px tracks in a 200px content
+    // box leave 80px free, so `center` offsets the band by 40px.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "center"),
+        ("width", "200px"),
+        ("height", "20px"),
+        ("grid-template-columns", "repeat(3, 40px)"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        (0..3)
+            .map(|_| Node::Element(element(&item, Vec::new())))
+            .collect(),
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 40.0)?;
+    near("second x", kids[1].rect.x, 80.0)?;
+    near("third x", kids[2].rect.x, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_justify_content_end_offsets_the_track_band() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §5.2. The same 80px of free space moves the
+    // whole band to the content-box end under `end` / `flex-end` / `right`.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "end"),
+        ("width", "200px"),
+        ("height", "20px"),
+        ("grid-template-columns", "repeat(3, 40px)"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        (0..3)
+            .map(|_| Node::Element(element(&item, Vec::new())))
+            .collect(),
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 80.0)?;
+    near("third x", kids[2].rect.x, 160.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_align_content_center_offsets_the_row_band() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §5.2. Two 20px rows in a 100px content box
+    // leave 60px free, so `center` offsets the row band by 30px.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("align-content", "center"),
+        ("width", "40px"),
+        ("height", "100px"),
+        ("grid-template-columns", "40px"),
+        ("grid-template-rows", "repeat(2, 20px)"),
+    ]);
+    let item = styles(&[("display", "block")]);
+    let root = element(
+        &root_style,
+        (0..2)
+            .map(|_| Node::Element(element(&item, Vec::new())))
+            .collect(),
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(40.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first y", kids[0].rect.y, 30.0)?;
+    near("second y", kids[1].rect.y, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_space_distribution_values_lay_out_deterministically() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §5.2. These are valid content-distribution
+    // values; they must place the tracks deterministically instead of
+    // aborting the page.
+    for keyword in ["space-between", "space-around", "space-evenly"] {
+        let root_style = styles(&[
+            ("display", "grid"),
+            ("justify-content", keyword),
+            ("width", "200px"),
+            ("height", "20px"),
+            ("grid-template-columns", "repeat(3, 40px)"),
+        ]);
+        let item = styles(&[("display", "block"), ("height", "20px")]);
+        let root = element(
+            &root_style,
+            (0..3)
+                .map(|_| Node::Element(element(&item, Vec::new())))
+                .collect(),
+        );
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| format!("{keyword}: {err}"))?;
+    }
     Ok(())
 }
 

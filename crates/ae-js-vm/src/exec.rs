@@ -720,6 +720,9 @@ impl Realm {
                 &installed.click_in_progress,
             )
             .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_EVENT_HANDLER_ROOT, &installed.event_handlers)
+            .map_err(host_gc)?;
         self.dom_host = Some(host);
         Ok(())
     }

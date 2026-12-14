@@ -251,6 +251,8 @@ pub struct Document {
     slots: Arc<Mutex<SlotAllocator>>,
     heap: GcHeap,
     pub(crate) quirks_mode: ae_html::QuirksMode,
+    /// The document's URL. Embedder state: this crate has no browsing context.
+    url: Option<ae_url::Url>,
     pub(crate) columns: Columns,
     pub(crate) attrs: Vec<Attr>,
     pub(crate) definitions: Vec<crate::types::CustomElementDefinition>,
@@ -429,6 +431,7 @@ impl Document {
             slots,
             heap,
             quirks_mode: ae_html::QuirksMode::NoQuirks,
+            url: None,
             columns: Columns::new(),
             attrs: Vec::new(),
             definitions: Vec::new(),
@@ -478,6 +481,35 @@ impl Document {
     #[must_use]
     pub const fn root(&self) -> NodeSlot {
         self.root_node
+    }
+
+    /// Sets the document URL.
+    ///
+    /// Spec: WHATWG DOM §4.2 (`Document` URL) and WHATWG HTML §2.6.1
+    /// (encoding-parsing a URL relative to the document). A document fetched
+    /// from the network is created with that resource's URL; a document the
+    /// embedder never gives a URL to resolves absolute URLs only, and an
+    /// algorithm whose base URL is required returns without navigating.
+    pub fn set_document_url(&mut self, url: ae_url::Url) {
+        self.url = Some(url);
+    }
+
+    /// The document URL, or `None` before the embedder sets one.
+    #[must_use]
+    pub fn document_url(&self) -> Option<&ae_url::Url> {
+        self.url.as_ref()
+    }
+
+    /// Resolves `input` against the document URL.
+    ///
+    /// Spec: WHATWG HTML §2.6.1 (encoding-parsing a URL). A document without a
+    /// URL can still resolve an absolute URL, which is the only thing a base of
+    /// `about:blank` allows.
+    pub(crate) fn resolve_url(&self, input: &str) -> Option<ae_url::Url> {
+        match self.url.as_ref() {
+            Some(base) => base.join(input).ok(),
+            None => ae_url::Url::parse(input).ok(),
+        }
     }
 
     /// Deepest element currently hovered by the pointer.

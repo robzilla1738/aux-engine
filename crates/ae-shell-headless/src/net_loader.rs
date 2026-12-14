@@ -321,6 +321,52 @@ pub fn fetch_document(url: &str) -> Result<FetchedDocument, NetworkError> {
     })
 }
 
+/// Fetches a document with a form `POST` body.
+///
+/// Spec: WHATWG HTML §4.10.22.3 step 26 (`Submit as entity body`). The body
+/// bytes and `Content-Type` come from the submission's encoding
+/// (`application/x-www-form-urlencoded` or `text/plain`); the response is
+/// required to be HTML exactly like a `GET` navigation, and redirects are
+/// followed by the client.
+///
+/// # Errors
+/// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
+/// non-HTML response, or a transport failure.
+pub fn fetch_document_post(
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+) -> Result<FetchedDocument, NetworkError> {
+    use ae_net::headers::{HeaderName, HeaderValue};
+    let parsed = parse_http_url(url)?;
+    let (mut client, partition) = session_for(&parsed)?;
+    let mut request = FetchRequest::get(&parsed.serialize(true), partition);
+    "POST".clone_into(&mut request.method);
+    request.body = body.to_vec();
+    let name = HeaderName::new("content-type")
+        .map_err(|error| NetworkError::Transport(error.to_string()))?;
+    let value = HeaderValue::from_str_value(content_type)
+        .map_err(|error| NetworkError::Transport(error.to_string()))?;
+    request.headers.set(name, value);
+    let response = client
+        .fetch(&request)
+        .map_err(|error| map_client(&parsed.href(), error))?;
+    if !(200..300).contains(&response.status) {
+        return Err(NetworkError::Status {
+            url: response.url,
+            status: response.status,
+        });
+    }
+    let response_type = require_html(&response)?;
+    let html = decode_document(&response.body, &response_type);
+    Ok(FetchedDocument {
+        html,
+        final_url: response.url,
+        status: response.status,
+        content_type: response_type,
+    })
+}
+
 /// Fetches a classic script's source over `http` or `https`.
 ///
 /// Spec: WHATWG HTML §4.12.1 — a response whose `Content-Type` is not a

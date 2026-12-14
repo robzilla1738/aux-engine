@@ -7718,6 +7718,68 @@ mod language_edge_tests {
         Ok(())
     }
 
+    /// A callback runs script, so it can reach a safepoint and move the nursery
+    /// underneath the pump. The queue and the record the pump is working on are
+    /// native locals, not interpreter-stack values: they must be published as
+    /// native roots before any call that can collect, and re-read afterwards.
+    #[test]
+    fn timer_pump_keeps_its_queue_and_record_across_a_minor_collection() -> Result<(), VmError> {
+        // A production-shaped nursery, so the queue allocated by boot is still
+        // young when the first callback scavenges it.
+        let mut realm = Realm::with_config(ae_gc::GcConfig {
+            reserved_bytes: 256 * 1024 * 1024,
+            nursery_semi_space_bytes: 8 * 1024 * 1024,
+            tenure_age: 2,
+        })?;
+        eval(
+            &mut realm,
+            "var ticks = 0;
+             var id = setInterval(function () {
+               ticks++;
+               // Dead on the next iteration: enough cells to cross the minor
+               // trigger, so the scavenge copies the live queue to the survivor
+               // space while the pump still holds the old address.
+               for (var i = 0; i < 24000; i += 1) { ({ index: i }); }
+             }, 1);",
+        )?;
+        // Each pump fires one tick and then touches the queue again: the record
+        // to reschedule the interval, and the scan of the next pump.
+        for now in 1..=2 {
+            let outcome = realm.run_due_timers(now)?;
+            assert_eq!(outcome.fired, 1, "pump at {now}: {outcome:?}");
+            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        }
+        assert_eq!(eval(&mut realm, "ticks")?, "2");
+        assert_eq!(eval(&mut realm, "clearInterval(id), ticks")?, "2");
+        Ok(())
+    }
+
+    /// `ToNumber(delay)` can run a `valueOf` that collects, and the native
+    /// argument slice the dispatcher passes is a copy, so the callback and the
+    /// extra arguments must be rooted before the conversion.
+    #[test]
+    fn timer_schedule_keeps_its_handler_across_a_collecting_delay() -> Result<(), VmError> {
+        let mut realm = Realm::with_config(ae_gc::GcConfig {
+            reserved_bytes: 256 * 1024 * 1024,
+            nursery_semi_space_bytes: 8 * 1024 * 1024,
+            tenure_age: 2,
+        })?;
+        eval(
+            &mut realm,
+            "var fired = 0;
+             var delay = { valueOf: function () {
+               for (var i = 0; i < 24000; i += 1) { ({ index: i }); }
+               return 0;
+             } };
+             setTimeout(function () { fired += 1; }, delay, 'tag');",
+        )?;
+        let outcome = realm.run_due_timers(0)?;
+        assert_eq!(outcome.fired, 1, "{outcome:?}");
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(eval(&mut realm, "fired")?, "1");
+        Ok(())
+    }
+
     #[test]
     fn timer_arguments_are_validated_before_any_record_is_stored() -> Result<(), VmError> {
         let mut realm = realm()?;
@@ -11361,6 +11423,325 @@ mod dom_tests {
         )?;
         realm.fire_dom_mouse_event(body, HostMouseEvent::Click, f64::NAN, f64::INFINITY, 0)?;
         assert_eval(&mut realm, "nanSeen", "0:0")?;
+        Ok(())
+    }
+
+    /// A host error inside a test setup is a harness failure, not a VM outcome.
+    fn host_error(error: DomHostError) -> VmError {
+        VmError::Host(format!("{error:?}"))
+    }
+
+    #[test]
+    fn event_handler_content_attributes_run_at_the_target() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        let button = dom.element("button");
+        dom.link(body, button);
+        dom.set_attribute(
+            button,
+            "onclick",
+            "clicks++;\
+             order.push('handler');\
+             seen.push('handler:' + event.type + ':' + event.eventPhase\
+               + ':' + (this === document.querySelector('button'))\
+               + ':' + (event.currentTarget === this)\
+               + ':' + (event.target === this));",
+        )
+        .map_err(host_error)?;
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var clicks = 0; var seen = []; var order = [];
+             document.addEventListener('click', function () { order.push('doc-capture'); }, true);
+             var target = document.querySelector('button');
+             target.addEventListener('click', function () { order.push('target-capture'); }, true);
+             target.addEventListener('click', function () { order.push('target-bubble'); });",
+        )?;
+
+        let allowed = realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 1.0, 2.0, 0)?;
+        assert!(allowed, "a handler without `return false` does not cancel");
+        assert_eval(&mut realm, "clicks", "1")?;
+        assert_eval(
+            &mut realm,
+            "seen.join(',')",
+            "handler:click:2:true:true:true",
+        )?;
+        // The handler is a bubble/AT_TARGET participant: it runs after the
+        // capture listeners and before the target's bubble listeners.
+        assert_eval(
+            &mut realm,
+            "order.join(',')",
+            "doc-capture,target-capture,handler,target-bubble",
+        )?;
+        eval(&mut realm, "order = [];")?;
+
+        // The compiled function is cached: a second dispatch runs the same one.
+        realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 1.0, 2.0, 0)?;
+        assert_eval(&mut realm, "clicks", "2")?;
+        assert_eval(
+            &mut realm,
+            "seen.join(',')",
+            "handler:click:2:true:true:true,handler:click:2:true:true:true",
+        )?;
+        assert_eval(
+            &mut realm,
+            "order.join(',')",
+            "doc-capture,target-capture,handler,target-bubble",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn event_handler_content_attribute_returning_false_cancels_the_event() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        let button = dom.element("button");
+        dom.link(body, button);
+        dom.set_attribute(button, "onclick", "clicks++; return false;")
+            .map_err(host_error)?;
+        realm.install_dom(Box::new(dom))?;
+        eval(&mut realm, "var clicks = 0;")?;
+
+        let allowed = realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert!(!allowed, "`return false` from a content attribute cancels");
+        assert_eval(&mut realm, "clicks", "1")?;
+
+        // Only the boolean `false` cancels; a legacy `0` completion does not.
+        eval(
+            &mut realm,
+            "document.querySelector('button').setAttribute('onclick', 'clicks++; return 0;')",
+        )?;
+        let allowed = realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert!(allowed, "a non-boolean completion does not cancel");
+        assert_eval(&mut realm, "clicks", "2")?;
+        Ok(())
+    }
+
+    #[test]
+    fn event_handler_content_attribute_on_ancestor_runs_while_bubbling() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        let div = dom.element("div");
+        let span = dom.element("span");
+        dom.link(body, div);
+        dom.link(div, span);
+        dom.set_attribute(
+            div,
+            "onmouseover",
+            "hits.push('div:' + (this === divRef) + ':' + event.eventPhase\
+               + ':' + (event.target === spanRef));",
+        )
+        .map_err(host_error)?;
+        dom.set_attribute(span, "onmouseover", "hits.push('span');")
+            .map_err(host_error)?;
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var hits = [];
+             var divRef = document.querySelector('div');
+             var spanRef = document.querySelector('span');",
+        )?;
+
+        // A bubbling dispatch from the child reaches both handlers, target first.
+        eval(
+            &mut realm,
+            "spanRef.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));",
+        )?;
+        assert_eval(&mut realm, "hits.join(',')", "span,div:true:3:true")?;
+
+        // A non-bubbling dispatch never leaves the target.
+        eval(
+            &mut realm,
+            "hits = []; spanRef.dispatchEvent(new MouseEvent('mouseover'));",
+        )?;
+        assert_eval(&mut realm, "hits.join(',')", "span")?;
+        Ok(())
+    }
+
+    #[test]
+    fn event_handler_exception_does_not_stop_dispatch() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        let button = dom.element("button");
+        dom.link(body, button);
+        dom.set_attribute(button, "onclick", "throw new Error('boom');")
+            .map_err(host_error)?;
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var seen = [];
+             document.querySelector('button').addEventListener('click', function () {
+               seen.push('listener');
+             });",
+        )?;
+
+        let allowed = realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert!(allowed, "a throwing handler does not cancel the event");
+        assert_eval(&mut realm, "seen.join(',')", "listener")?;
+        assert!(
+            realm.dom_last_error_present()?,
+            "the handler exception is recorded at web.dom.lastError"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn event_handler_content_attribute_writes_replace_and_remove() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        let button = dom.element("button");
+        dom.link(body, button);
+        dom.set_attribute(button, "onclick", "hits.push('first');")
+            .map_err(host_error)?;
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var hits = []; var button = document.querySelector('button');",
+        )?;
+
+        realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert_eval(&mut realm, "hits.join(',')", "first")?;
+
+        // setAttribute replaces the compiled function instead of running the
+        // stale body or both bodies.
+        eval(
+            &mut realm,
+            "button.setAttribute('onclick', \"hits.push('second');\")",
+        )?;
+        realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert_eval(&mut realm, "hits.join(',')", "first,second")?;
+
+        // removeAttribute disables the handler, and a later host click is not
+        // canceled by a stale compiled entry.
+        eval(&mut realm, "button.removeAttribute('onclick')")?;
+        let allowed = realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert!(allowed);
+        assert_eval(&mut realm, "hits.join(',')", "first,second")?;
+
+        // Re-setting the attribute revives the handler.
+        eval(
+            &mut realm,
+            "button.setAttribute('onclick', \"hits.push('third');\")",
+        )?;
+        realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert_eval(&mut realm, "hits.join(',')", "first,second,third")?;
+
+        // A write that does not route through `setAttribute` (`Attr.value`) is
+        // still seen: the cached source is revalidated against the live
+        // attribute, so the new body replaces the compiled function.
+        eval(
+            &mut realm,
+            "var attr = document.createAttribute('onclick');
+             attr.value = \"hits.push('fourth');\";
+             button.setAttributeNode(attr);
+             attr.value = \"hits.push('fifth');\";",
+        )?;
+        realm.fire_dom_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert_eval(&mut realm, "hits.join(',')", "first,second,third,fifth")?;
+        Ok(())
+    }
+
+    #[test]
+    fn event_handler_content_attribute_onload_runs_through_the_load_path() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        let script = dom.element("script");
+        dom.link(body, script);
+        dom.set_attribute(
+            body,
+            "onload",
+            "loaded++;\
+             what = (this === document.body) + ':' + event.type\
+               + ':' + (event.target === document.body)\
+               + ':' + (event.currentTarget === document.body);",
+        )
+        .map_err(host_error)?;
+        realm.install_dom(Box::new(dom))?;
+        eval(&mut realm, "var loaded = 0; var what = '';")?;
+
+        realm.fire_dom_load(body)?;
+        assert_eval(&mut realm, "loaded", "1")?;
+        assert_eval(&mut realm, "what", "true:load:true:true")?;
+
+        // While the content attribute is present it owns the handler, so a
+        // window-linked IDL value never runs the same load twice.
+        eval(&mut realm, "window.onload = function () { loaded += 10; };")?;
+        realm.fire_dom_load(body)?;
+        assert_eval(&mut realm, "loaded", "2")?;
+
+        // A non-body element keeps its IDL `on<type>` property: the host fire
+        // path invokes it when there is no content attribute.
+        eval(
+            &mut realm,
+            "var idlLoads = 0;
+             document.querySelector('script').onload = function () { idlLoads++; };",
+        )?;
+        realm.fire_dom_load(script)?;
+        assert_eval(&mut realm, "idlLoads", "1")?;
+        Ok(())
+    }
+
+    #[test]
+    fn event_handler_content_attributes_cover_the_dispatch_types() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var hits = 0;
+             var button = document.createElement('button');
+             document.body.appendChild(button);",
+        )?;
+
+        let types = [
+            "click",
+            "dblclick",
+            "mousedown",
+            "mouseup",
+            "mousemove",
+            "mouseover",
+            "mouseout",
+            "mouseenter",
+            "mouseleave",
+            "input",
+            "change",
+            "submit",
+            "reset",
+            "focus",
+            "blur",
+            "focusin",
+            "focusout",
+            "keydown",
+            "keyup",
+            "keypress",
+            "load",
+            "error",
+            "scroll",
+            "wheel",
+            "contextmenu",
+            "pointerdown",
+            "pointerup",
+            "pointermove",
+            "touchstart",
+            "touchend",
+        ];
+        for type_name in types {
+            eval(
+                &mut realm,
+                &format!(
+                    "button.setAttribute('on{type_name}', 'hits++');\
+                     button.dispatchEvent(new Event('{type_name}', {{ bubbles: true }}));"
+                ),
+            )?;
+        }
+        assert_eval(&mut realm, "hits", &types.len().to_string())?;
         Ok(())
     }
 

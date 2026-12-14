@@ -15,13 +15,14 @@
 //!   (site assignment, rendering, input, selection, stitched OOPIF accessibility
 //!   bounds, session history + `BFCache`, and child renderer crash/restart) with
 //!   startup, frame-time, and memory telemetry, and
-//! - `window` (macOS arm64 only) opens a real native window presenting a
-//!   live document: a click dispatches trusted `mousedown`/`mouseup`/`click`
+//! - `window` (macOS arm64 only) opens a real native window with engine-built
+//!   chrome (tab strip, back/forward, reload, editable address bar) above a
+//!   live page: a click dispatches trusted `mousedown`/`mouseup`/`click`
 //!   events and follows link activations over http(s) or file, the wheel
-//!   scrolls the painted viewport, typing edits the focused control (DEL
-//!   deletes backward, Tab moves focus; no caret movement or IME yet), and a
-//!   resize re-renders at the new content size. Other platforms refuse with a
-//!   typed error.
+//!   scrolls the painted viewport, typing edits the address bar or the focused
+//!   control (DEL deletes backward, Tab moves focus; no caret movement or IME
+//!   yet), and a resize re-renders at the new content size. Other platforms
+//!   refuse with a typed error.
 //!
 //! Headed painting means selecting the session's [`HostSurface`](ae_embed::sdk::HostSurface)
 //! through `WAYLAND_DISPLAY` on Linux (Wayland) or the native layer path on
@@ -40,9 +41,12 @@ use ae_embed::sdk::{
 use ae_embed::{ABI_VERSION, EmbedError};
 use ae_shell::{ProcessLauncher, locate_renderer_binary, replay_canonical_journey};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod window_ui;
+
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
-                     window <html-file> [--timeout-ms N] | \
+                     window <html-file>... [--timeout-ms N] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] [--json]]";
 
 fn main() -> ExitCode {
@@ -403,21 +407,21 @@ fn command_snapshot(args: impl IntoIterator<Item = std::ffi::OsString>) -> Resul
 /// Parsed `window` arguments.
 #[derive(Debug, PartialEq, Eq)]
 struct WindowArgs {
-    /// HTML file position argument, as given.
-    file: String,
+    /// HTML file positional arguments, as given; one tab each.
+    files: Vec<String>,
     /// Optional run bound in milliseconds; absent means run until closed.
     timeout_ms: Option<u64>,
 }
 
-/// Parses `window <html-file> [--timeout-ms N]` arguments.
+/// Parses `window <html-file>... [--timeout-ms N]` arguments.
 ///
 /// # Errors
-/// No file argument, a second positional argument, an unknown flag, or a
-/// `--timeout-ms` value that is missing or not a non-negative integer.
+/// No file argument, an unknown flag, or a `--timeout-ms` value that is
+/// missing or not a non-negative integer.
 fn parse_window_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<WindowArgs, String> {
-    let mut file: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
     let mut timeout_ms: Option<u64> = None;
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
@@ -435,16 +439,14 @@ fn parse_window_args(
             timeout_ms = Some(parse_timeout_ms(value)?);
         } else if text.starts_with('-') {
             return Err(format!("unexpected window argument {text:?}\n{USAGE}"));
-        } else if file.is_none() {
-            file = Some(text);
         } else {
-            return Err(format!("unexpected window argument {text:?}\n{USAGE}"));
+            files.push(text);
         }
     }
-    let Some(file) = file else {
+    if files.is_empty() {
         return Err(format!("window needs an .html file\n{USAGE}"));
-    };
-    Ok(WindowArgs { file, timeout_ms })
+    }
+    Ok(WindowArgs { files, timeout_ms })
 }
 
 /// Parses one `--timeout-ms` value.
@@ -457,13 +459,15 @@ fn parse_timeout_ms(value: &str) -> Result<u64, String> {
         .map_err(|_| format!("--timeout-ms needs a non-negative integer, got {value:?}\n{USAGE}"))
 }
 
-/// `window <file.html> [--timeout-ms N]`: open the file in a live
-/// interactive browser session and present it in a real native window,
-/// re-rendering after handled input. Input limits, stated plainly: click
-/// focuses only (no DOM click events yet); scroll is state-only (no visual
-/// scroll yet); typing appends printable text (no caret, no backspace, no
-/// IME). Resize re-renders at the new content size, presented at points
-/// size (the layer stretches; no device-scale raster path exists yet).
+/// `window <file.html>... [--timeout-ms N]`: open each file as a tab in a
+/// live interactive browser session and present it in a real native window,
+/// re-rendering after handled input.
+///
+/// The window draws its own chrome (tab strip, back/forward, reload, editable
+/// address bar) above the page; see [`window_ui`] for the layout and input
+/// routing. Input limits, stated plainly: there is no IME, no caret movement,
+/// no selection-aware delete, and no form submission; a navigation blocks the
+/// pump while it fetches.
 ///
 /// Spec: Aux Engine SPEC §21 (`ae-shell` headed reference browser).
 ///
@@ -473,315 +477,20 @@ fn parse_timeout_ms(value: &str) -> Result<u64, String> {
 /// pretends a text-only run presented a window.
 fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let parsed = parse_window_args(args)?;
-    let Address::File(path) = parse_address(&parsed.file)?;
+    let mut paths = Vec::with_capacity(parsed.files.len());
+    for file in &parsed.files {
+        let Address::File(path) = parse_address(file)?;
+        paths.push(path);
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        run_native_window(&path, parsed.timeout_ms)
+        window_ui::run(&paths, parsed.timeout_ms)
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = &path;
+        let _ = &paths;
         Err("native window unsupported here; use replay/headless".to_owned())
     }
-}
-
-/// CSS-pixel coordinate for the interactive APIs, which take `f32`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[allow(clippy::cast_possible_truncation)]
-fn window_css_px(value: f64) -> f32 {
-    value as f32
-}
-
-/// A window content size in points as a non-zero `u32` pixel count for the
-/// interactive viewport (rounded, clamped to a sane range; non-finite
-/// values become 1 rather than panicking).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn window_pts_to_u32(value: f64) -> u32 {
-    if !value.is_finite() {
-        return 1;
-    }
-    (value.round().clamp(1.0, 16_384.0) as u32).max(1)
-}
-
-/// Records the first handler error for reporting once the pump ends (the
-/// pump handler itself cannot return an error).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn record_window_error(slot: &std::cell::RefCell<Option<String>>, message: String) {
-    if let Ok(mut guard) = slot.try_borrow_mut()
-        && guard.is_none()
-    {
-        *guard = Some(message);
-    }
-}
-
-/// Rasterizes the browser's live root document at `options`' viewport.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn render_live_image(
-    browser: &ae_shell::InteractiveBrowser,
-    options: &ae_shell_headless::render::RenderOptions,
-) -> Result<ae_raster::Image, String> {
-    browser
-        .with_root_document(|document| {
-            ae_shell_headless::render::render_live_document(document, options)
-        })
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
-}
-
-/// Per-run window counters shared between the pump handler and the receipt.
-///
-/// Interior mutability keeps the handler a `FnMut` over one shared record: the
-/// pump calls it synchronously on the main thread, so no locking is needed.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(Debug, Default)]
-struct WindowCounters {
-    /// First internal handler failure, reported after the pump ends.
-    first_error: std::cell::RefCell<Option<String>>,
-    /// Control characters refused by the text-input path.
-    refused_chars: std::cell::Cell<u64>,
-    /// Successful link navigations.
-    navigations: std::cell::Cell<u64>,
-    /// Most recent failed navigation (a dead link keeps the session alive).
-    navigation_failure: std::cell::RefCell<Option<String>>,
-}
-
-/// Re-renders the live document and presents it in `window`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn render_and_present(
-    browser: &ae_shell::InteractiveBrowser,
-    options: &ae_shell_headless::render::RenderOptions,
-    window: &mut ae_appkit::Window,
-) -> Result<(), String> {
-    let image = render_live_image(browser, options)?;
-    window
-        .present_rgba(&image.pixels, image.width, image.height)
-        .map_err(|error| error.to_string())
-}
-
-/// Handles one classified window event against the live browser session:
-/// mouse-down dispatches a full trusted click at the hit element and follows a
-/// link activation through the network or file loader, scroll-wheel moves the
-/// document scroll offset (negated, because `AppKit` reports content motion)
-/// and repaints, resize re-renders at the new content size, and key-down types
-/// printable text, treats DEL/backspace as a backward delete, and moves focus
-/// on Tab. The first internal error is recorded in the counters; navigation
-/// failures are counted and reported without ending the run.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn handle_window_event(
-    event: ae_appkit::WindowEvent,
-    browser: &mut ae_shell::InteractiveBrowser,
-    options: &mut ae_shell_headless::render::RenderOptions,
-    viewport: &mut (u32, u32),
-    handle: &mut ae_appkit::Window,
-    counters: &WindowCounters,
-) {
-    use ae_appkit::{WindowEvent, content_point_to_css};
-
-    match event {
-        WindowEvent::MouseDown { point } => {
-            let (css_x, css_y) = content_point_to_css(point, f64::from(viewport.1));
-            match browser.click_at(window_css_px(css_x), window_css_px(css_y)) {
-                Ok(outcome) => {
-                    if let Some(url) = outcome.navigation {
-                        match browser.navigate_to_url(&url) {
-                            Ok(_) => {
-                                counters
-                                    .navigations
-                                    .set(counters.navigations.get().saturating_add(1));
-                            }
-                            Err(error) => {
-                                // A dead link is page content, not a shell
-                                // failure: keep the session alive and report.
-                                if let Ok(mut slot) = counters.navigation_failure.try_borrow_mut() {
-                                    *slot = Some(error.to_string());
-                                }
-                            }
-                        }
-                    }
-                    if let Err(error) = render_and_present(browser, options, handle) {
-                        record_window_error(&counters.first_error, error);
-                    }
-                }
-                Err(error) => record_window_error(&counters.first_error, error.to_string()),
-            }
-        }
-        WindowEvent::MouseUp { .. } => {
-            // The whole click sequence runs on mouse-down; a native mouse-up
-            // carries no separate DOM action in this pump.
-        }
-        WindowEvent::KeyDown { text } => {
-            let mut consumed = false;
-            for ch in text.chars() {
-                match ch {
-                    '\u{7f}' | '\u{8}' => {
-                        consumed = true;
-                        if let Err(error) = browser.backspace_in_focused() {
-                            record_window_error(&counters.first_error, error.to_string());
-                            break;
-                        }
-                    }
-                    '\t' => {
-                        consumed = true;
-                        if let Err(error) = browser.focus_next() {
-                            record_window_error(&counters.first_error, error.to_string());
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let printable = ae_shell::printable_key_text(&text);
-            let refused = text
-                .chars()
-                .filter(|ch| ch.is_control() && !matches!(ch, '\u{7f}' | '\u{8}' | '\t'))
-                .count();
-            counters.refused_chars.set(
-                counters
-                    .refused_chars
-                    .get()
-                    .saturating_add(u64::try_from(refused).unwrap_or(u64::MAX)),
-            );
-            if !printable.is_empty()
-                && let Err(error) = browser.type_into_focused(&printable)
-            {
-                record_window_error(&counters.first_error, error.to_string());
-                return;
-            }
-            if (consumed || !printable.is_empty())
-                && let Err(error) = render_and_present(browser, options, handle)
-            {
-                record_window_error(&counters.first_error, error);
-            }
-        }
-        WindowEvent::ScrollWheel { point, dx, dy } => {
-            let (css_x, css_y) = content_point_to_css(point, f64::from(viewport.1));
-            // `NSEvent.scrollingDeltaY` is content motion; the scroll offset
-            // moves the other way (the same sign rule `NSScrollView` uses).
-            if let Err(error) = browser.scroll_at(
-                window_css_px(css_x),
-                window_css_px(css_y),
-                window_css_px(-dx),
-                window_css_px(-dy),
-            ) {
-                record_window_error(&counters.first_error, error.to_string());
-            } else if let Err(error) = render_and_present(browser, options, handle) {
-                record_window_error(&counters.first_error, error);
-            }
-        }
-        WindowEvent::Resized { content_pts } => {
-            let new_w = window_pts_to_u32(content_pts.0);
-            let new_h = window_pts_to_u32(content_pts.1);
-            *viewport = (new_w, new_h);
-            options.viewport_width = f64::from(new_w);
-            options.viewport_height = f64::from(new_h);
-            if let Err(error) = browser.resize_root_frame(new_w, new_h) {
-                record_window_error(&counters.first_error, error.to_string());
-            } else if let Err(error) = render_and_present(browser, options, handle) {
-                record_window_error(&counters.first_error, error);
-            }
-        }
-    }
-}
-
-/// Opens `path` in a live interactive browser, presents it in a native
-/// window, and pumps input until close/timeout, returning receipt lines
-/// (`window=created ...`, `frames_presented=...`, `close_reason=...`,
-/// `events_handled=...`, `clicks=...`, `keys=...`, `resizes=...`,
-/// `typed_refused=...`, `backing_scale=...`).
-///
-/// Honest input limits: click focuses only (no DOM click events yet);
-/// scroll is state-only (no visual scroll yet); typing appends printable
-/// text (no caret, no backspace, no IME).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<String, String> {
-    use std::time::Duration;
-
-    use ae_shell::InteractiveBrowser;
-
-    let html = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read {display}: {error}", display = path.display()))?;
-    // Same launcher pattern as `replay`: a sandboxed `ae-renderer` binary
-    // located next to/above this executable. Missing binary is a typed
-    // error, never a silent launcher fallback.
-    let renderer = locate_renderer_binary().map_err(|error| error.to_string())?;
-    let url = format!("file://{}", path.display());
-    let base_dir = path.parent().map(std::path::PathBuf::from);
-    let mut browser = InteractiveBrowser::open_with_base(
-        HostSurface::MacOS { layer_id: 0 },
-        ProcessLauncher::SandboxedRenderer(renderer),
-        &url,
-        &html,
-        base_dir.clone(),
-    )
-    .map_err(|error| error.to_string())?;
-
-    let (viewport_w, viewport_h) = browser.root_viewport().map_err(|error| error.to_string())?;
-    let mut options = ae_shell_headless::render::RenderOptions::new(f64::from(viewport_w));
-    options.viewport_height = f64::from(viewport_h);
-    options.canvas_covers_viewport = true;
-    options.document_dir = base_dir;
-
-    let image = render_live_image(&browser, &options)?;
-    let (image_w, image_h) = (image.width, image.height);
-    let title = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let mut window =
-        ae_appkit::Window::open(image_w, image_h, &title).map_err(|error| error.to_string())?;
-    window
-        .present_rgba(&image.pixels, image_w, image_h)
-        .map_err(|error| error.to_string())?;
-    let backing_scale = window
-        .backing_scale_factor()
-        .map_err(|error| error.to_string())?;
-
-    // The handler presents re-renders through a cloned window handle; the
-    // pump never holds the platform borrow across the handler call.
-    let mut handle = window.clone();
-    let counters = WindowCounters::default();
-    let mut viewport = (viewport_w, viewport_h);
-    let mut handler = |event: ae_appkit::WindowEvent| {
-        handle_window_event(
-            event,
-            &mut browser,
-            &mut options,
-            &mut viewport,
-            &mut handle,
-            &counters,
-        );
-    };
-    let receipt = window
-        .run_until_closed_with(timeout_ms.map(Duration::from_millis), &mut handler)
-        .map_err(|error| error.to_string())?;
-    if let Ok(mut slot) = counters.first_error.try_borrow_mut()
-        && let Some(message) = slot.take()
-    {
-        return Err(format!("window input failed: {message}"));
-    }
-    let navigation_failure = counters
-        .navigation_failure
-        .try_borrow()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .unwrap_or_default();
-    Ok([
-        format!("window=created {image_w}x{image_h} title={title}"),
-        format!("frames_presented={}", receipt.frames_presented),
-        format!("close_reason={}", receipt.close_reason),
-        format!("events_handled={}", receipt.events_handled),
-        format!("clicks={}", receipt.clicks),
-        format!("keys={}", receipt.keys),
-        format!("resizes={}", receipt.resizes),
-        format!("typed_refused={}", counters.refused_chars.get()),
-        format!("navigations={}", counters.navigations.get()),
-        format!("navigation_failure={navigation_failure}"),
-        format!("scripts_executed={}", browser.scripts_executed()),
-        format!("script_errors={}", browser.script_errors().len()),
-        format!("backing_scale={backing_scale}"),
-    ]
-    .join("\n"))
 }
 
 fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
@@ -1041,7 +750,7 @@ mod tests {
     #[test]
     fn window_args_parse_file_and_timeout() -> Result<(), String> {
         let plain = parse_window_args([OsString::from("page.html")])?;
-        assert_eq!(plain.file, "page.html");
+        assert_eq!(plain.files, vec!["page.html".to_owned()]);
         assert_eq!(plain.timeout_ms, None);
         let spaced = parse_window_args([
             OsString::from("page.html"),
@@ -1053,7 +762,7 @@ mod tests {
             OsString::from("--timeout-ms=2000"),
             OsString::from("page.html"),
         ])?;
-        assert_eq!(equals.file, "page.html");
+        assert_eq!(equals.files, vec!["page.html".to_owned()]);
         assert_eq!(equals.timeout_ms, Some(2000));
         assert!(parse_window_args([OsString::from("--timeout-ms")]).is_err());
         assert!(
@@ -1072,10 +781,8 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(
-            parse_window_args([OsString::from("page.html"), OsString::from("other.html"),])
-                .is_err()
-        );
+        let two = parse_window_args([OsString::from("page.html"), OsString::from("other.html")])?;
+        assert_eq!(two.files.len(), 2);
         assert!(parse_window_args([OsString::from("--bogus")]).is_err());
         assert!(parse_window_args([] as [OsString; 0]).is_err());
         Ok(())

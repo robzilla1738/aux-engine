@@ -422,20 +422,6 @@ impl Document {
             ) && self.attribute(control, "readonly")?.is_some())))
     }
 
-    fn has_datalist_ancestor(&self, node: NodeSlot) -> Result<bool, DomError> {
-        let mut current = self.parent(node)?;
-        for _ in 0..self.columns.kind.len().saturating_add(1) {
-            let Some(ancestor) = current else {
-                return Ok(false);
-            };
-            if self.is_html(ancestor, "datalist")? {
-                return Ok(true);
-            }
-            current = self.parent(ancestor)?;
-        }
-        Err(DomError::InvalidNode)
-    }
-
     fn suffers_missing(&mut self, control: NodeSlot) -> Result<bool, DomError> {
         if self.attribute(control, "required")?.is_none() {
             return Ok(false);

@@ -49,7 +49,7 @@ pub use svg::{
     SvgAlign, SvgAlignX, SvgAlignY, SvgDiffuseLighting, SvgDraw, SvgFill, SvgLayout, SvgLength,
     SvgLinearGradient, SvgMeetOrSlice, SvgNode, SvgPaint, SvgPreserveAspectRatio, SvgRect,
     SvgSizing, SvgSpread, SvgTextRun, SvgUsedSize, ViewBox, ViewportTransform, layout_svg,
-    layout_svg_with_sizing,
+    layout_svg_with_sizing, layout_svg_with_sizing_and_font,
 };
 pub use token::BreakToken;
 pub use tree::{ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break};

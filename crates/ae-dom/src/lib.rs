@@ -50,7 +50,8 @@ pub use editing::{
 };
 pub use error::DomError;
 pub use forms::{
-    ControlDisplay, FormEntry, SelectPhase, SelectPopup, ValidationReport, ValidityState,
+    ControlDisplay, FormEntry, FormSubmission, SelectPhase, SelectPopup, SubmitEncoding,
+    SubmitMethod, ValidationReport, ValidityState,
 };
 pub use html_steps::RenderingUpdate;
 pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};

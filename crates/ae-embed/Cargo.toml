@@ -14,6 +14,7 @@ ae-devtools = { workspace = true }
 ae-dom = { workspace = true }
 ae-js-vm = { workspace = true }
 ae-runtime = { workspace = true }
+ae-url = { workspace = true }
 ae-sandbox = { workspace = true }
 
 [lints]

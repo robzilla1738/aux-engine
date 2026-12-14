@@ -1720,6 +1720,12 @@ pub(crate) const DOM_LISTENERS_ROOT: &str = "web.dom.listeners";
 pub(crate) const DOM_LAST_ERROR_ROOT: &str = "web.dom.lastError";
 /// Hidden root of the click-in-progress flags, keyed by element handle.
 pub(crate) const DOM_CLICK_IN_PROGRESS_ROOT: &str = "web.dom.clickInProgress";
+/// Hidden root of the compiled event handler content attributes (WHATWG HTML
+/// §8.1.8.1), keyed by `h<handle>:<type>`; each entry is an object with the
+/// attribute `source` it was compiled from and the `handler` function (or
+/// `null` when the body does not parse), so a dispatch can tell whether the
+/// compiled function still matches the attribute the host reports.
+pub(crate) const DOM_EVENT_HANDLER_ROOT: &str = "web.dom.eventHandlers";
 /// Hidden root of the `Window` animation-frame callback registry.
 ///
 /// Spec: WHATWG HTML, "Animation frames". The registry belongs to the realm
@@ -14162,6 +14168,7 @@ pub(crate) struct InstalledDom {
     pub listeners: Root<JsCell>,
     pub last_error: Root<JsCell>,
     pub click_in_progress: Root<JsCell>,
+    pub event_handlers: Root<JsCell>,
 }
 
 /// A Web IDL interface object (WHATWG Web IDL §3.7.1).
@@ -17766,6 +17773,10 @@ pub(crate) fn install_dom(
     // WHATWG HTML §6.5: one click-in-progress flag per element, keyed by handle.
     let click_in_progress = ordinary(scope)?;
     set_proto(scope, click_in_progress, object_proto)?;
+    // WHATWG HTML §8.1.8.1: compiled `on<type>` content attributes, keyed by
+    // element handle and event type.
+    let event_handlers = ordinary(scope)?;
+    set_proto(scope, event_handlers, object_proto)?;
     def_gc(scope, global, "Event", event_ctor, true, false, true)?;
     def_gc(
         scope,
@@ -18373,6 +18384,7 @@ pub(crate) fn install_dom(
         listeners: scope.root(listeners)?,
         last_error: scope.root(last_error)?,
         click_in_progress: scope.root(click_in_progress)?,
+        event_handlers: scope.root(event_handlers)?,
     })
 }
 

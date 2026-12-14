@@ -966,6 +966,74 @@ mod tests {
     }
 
     #[test]
+    fn inline_event_handler_content_attributes_fire_and_cancel() -> Result<(), EmbedError> {
+        use ae_js_vm::HostMouseEvent;
+
+        let mut embed = Embed::empty()?;
+        embed.load_html(
+            "<!doctype html><html><body>\
+             <button id=\"a\" onclick=\"window.inlineHits = (window.inlineHits || 0) + 1; \
+               window.inlineThis = this.id;\">go</button>\
+             <button id=\"b\" onclick=\"return false\">stop</button>\
+             </body></html>",
+        )?;
+        let mut no_external = |_src: &str| None;
+        let report = embed.run_document_scripts(&mut no_external)?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let (button, cancel) = {
+            let document = embed
+                .document()
+                .ok_or_else(|| EmbedError::Response("no document".to_owned()))?;
+            let button = document
+                .get_element_by_id("a")
+                .map_err(EmbedError::Document)?
+                .ok_or_else(|| EmbedError::Response("button missing".to_owned()))?;
+            let cancel = document
+                .get_element_by_id("b")
+                .map_err(EmbedError::Document)?
+                .ok_or_else(|| EmbedError::Response("cancel button missing".to_owned()))?;
+            (button, cancel)
+        };
+
+        // An inline handler from the parsed document runs with `this` = element.
+        assert!(embed.fire_mouse_event(button, HostMouseEvent::Click, 1.0, 2.0, 0)?);
+        assert_eq!(embed.eval_js("String(window.inlineHits)")?, "1");
+        assert_eq!(embed.eval_js("String(window.inlineThis)")?, "a");
+
+        // `return false` from a content attribute cancels the host click.
+        assert!(!embed.fire_mouse_event(cancel, HostMouseEvent::Click, 0.0, 0.0, 0)?);
+
+        // A second load replaces the tree in the same realm: the new document's
+        // attribute compiles fresh and the old handler never runs again.
+        embed.load_html(
+            "<!doctype html><html><body>\
+             <button id=\"a\" onclick=\"window.secondHits = (window.secondHits || 0) + 1;\">go</button>\
+             </body></html>",
+        )?;
+        let report = embed.run_document_scripts(&mut no_external)?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let button = {
+            let document = embed
+                .document()
+                .ok_or_else(|| EmbedError::Response("no document".to_owned()))?;
+            document
+                .get_element_by_id("a")
+                .map_err(EmbedError::Document)?
+                .ok_or_else(|| EmbedError::Response("button missing".to_owned()))?
+        };
+        assert!(embed.fire_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?);
+        assert_eq!(embed.eval_js("String(window.secondHits)")?, "1");
+        assert_eq!(embed.eval_js("String(window.inlineHits)")?, "1");
+
+        // removeAttribute disables the parsed handler in the real host too.
+        embed.eval_js("document.getElementById('a').removeAttribute('onclick')")?;
+        assert!(embed.fire_mouse_event(button, HostMouseEvent::Click, 0.0, 0.0, 0)?);
+        assert_eq!(embed.eval_js("String(window.secondHits)")?, "1");
+        Ok(())
+    }
+
+    #[test]
     fn page_scripts_skip_modules_and_report_unloadable_sources() -> Result<(), EmbedError> {
         let mut embed = Embed::empty()?;
         embed.load_html(

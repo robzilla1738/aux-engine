@@ -355,6 +355,7 @@ dependencies = [
  "ae-css",
  "ae-dom",
  "ae-embed",
+ "ae-js-vm",
  "ae-kernel",
  "ae-layout",
  "ae-net",

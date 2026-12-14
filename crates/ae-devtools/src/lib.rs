@@ -27,7 +27,7 @@ use std::fmt;
 
 use ae_a11y::{Snapshot, SnapshotNode};
 pub use ae_gc::{GcConfig, GcHeapStats};
-use ae_js_vm::{DomHost, DomHostError, EvalOutcome, Realm, VmError};
+use ae_js_vm::{DomHost, DomHostError, EvalOutcome, HostMouseEvent, Realm, VmError};
 
 use json::Json;
 
@@ -219,6 +219,43 @@ impl Session {
     /// The realm already has a document, or platform installation failed.
     pub fn install_dom(&mut self, host: Box<dyn DomHost>) -> Result<(), SessionError> {
         self.realm.install_dom(host).map_err(SessionError::Realm)
+    }
+
+    /// Runs `source` as a classic script in the session realm, returning the
+    /// completion value.
+    ///
+    /// This is the embedder entry point for page scripts: the realm is the one
+    /// that already owns the installed document, so a listener registered here
+    /// sees the same tree the embedder reads and calls back through
+    /// [`Self::fire_mouse_event`].
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] for a syntax error, a thrown exception, or a
+    /// host failure.
+    pub fn run_script(&mut self, source: &str) -> Result<EvalOutcome, SessionError> {
+        self.realm.eval(source).map_err(SessionError::Realm)
+    }
+
+    /// Fires one host-generated mouse event at the DOM node identified by
+    /// `handle`, returning `false` when a listener canceled it.
+    ///
+    /// Spec: UI Events §3.2/§5.3 and WHATWG DOM §2.9. The realm dispatches the
+    /// trusted event to `addEventListener` and `on*` listeners; the caller
+    /// runs any activation behavior when the result is `true`.
+    ///
+    /// # Errors
+    /// The realm has no document, or a listener threw.
+    pub fn fire_mouse_event(
+        &mut self,
+        handle: u64,
+        kind: HostMouseEvent,
+        client_x: f64,
+        client_y: f64,
+        button: u16,
+    ) -> Result<bool, SessionError> {
+        self.realm
+            .fire_dom_mouse_event(handle, kind, client_x, client_y, button)
+            .map_err(SessionError::Realm)
     }
 
     /// Answer one CDP JSON-RPC message. Protocol failures are JSON errors.

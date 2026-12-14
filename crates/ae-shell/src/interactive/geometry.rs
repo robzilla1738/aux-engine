@@ -108,6 +108,19 @@ pub struct DomHit {
     pub frame_content_y: f32,
 }
 
+/// Result of clicking a root-viewport coordinate on a live document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickOutcome {
+    /// The element the click hit, with its frame and process.
+    pub hit: DomHit,
+    /// URL a link activation requests, resolved against the frame URL and
+    /// limited to `http`, `https`, and `file`. `None` when no element
+    /// activated or activation was canceled.
+    pub navigation: Option<String>,
+    /// Whether the click's default action ran (no listener canceled it).
+    pub activated: bool,
+}
+
 /// Output of painting and compositing one frame's live document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameRenderReceipt {

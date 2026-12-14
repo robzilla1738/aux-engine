@@ -58,6 +58,44 @@ mod scripts;
 mod storage;
 
 pub use event_loop::{PumpReport, PumpTurn};
+
+/// `window.onload`, else the `<body onload>` source, then listeners for `load`.
+///
+/// Spec: WHATWG HTML §8.1.7.3 (the `load` event fires after the document and
+/// its blocking subresources settle). One shared source keeps a live
+/// interactive realm and the offline renderer firing the same load sequence;
+/// the dispatch is a script-level `dispatchEvent`, which is what a realm
+/// without a host load entry point can do.
+pub const WINDOW_LOAD_SCRIPT: &str = "\
+(function () {\
+  var body = document.body;\
+  var code = body && body.getAttribute && body.getAttribute('onload');\
+  if (typeof window.onload === 'function') window.onload();\
+  else if (code) (0, eval)(code);\
+  try {\
+    if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {\
+      window.dispatchEvent(new Event('load'));\
+    }\
+  } catch (e) {}\
+})()";
+
+/// Copies element ids onto `window` when that name is still free.
+///
+/// Spec: WHATWG HTML §7.3.3 (named access on the `Window` object). A classic
+/// script's bare `target` reads that property. The realm global does not
+/// perform the lookup, so the host publishes the ids that exist now. An own or
+/// inherited property of the same name is left alone.
+pub const WINDOW_NAMED_ELEMENTS: &str = "\
+(function () {\
+  try {\
+    var list = document.querySelectorAll('[id]');\
+    for (var i = 0; i < list.length; i++) {\
+      var el = list[i];\
+      var id = el.id;\
+      if (id && !(id in window)) window[id] = el;\
+    }\
+  } catch (e) {}\
+})()";
 pub use scripts::{ClassicScriptLoad, ClassicScriptReport};
 pub use storage::{
     StorageContext, TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId,

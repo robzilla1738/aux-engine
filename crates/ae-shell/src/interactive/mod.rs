@@ -21,6 +21,7 @@ use ae_embed::sdk::{
     Engine, EngineConfig, HostSurface, NavigationDecision, NavigationEvent, PartitionSpec,
     StoragePartition, ViewDelegate, WebView,
 };
+use ae_js_vm::HostMouseEvent;
 use ae_kernel::{
     BfcachePolicy, ChildFrame, DocumentSnapshot, FocusTarget, FrameBox, HistoryError, HistoryEvent,
     HistoryOutcome, IsolatedSession, IsolationMode, KernelError, NavigateDisposition,
@@ -32,7 +33,7 @@ use ae_net::cache::{CacheDecision, CacheEntry};
 use ae_net::cookies::{CookieRequest, parse_set_cookie};
 use ae_url::Url;
 
-pub use geometry::{A11yBounds, DomHit, FrameRenderReceipt, StitchedA11yNode};
+pub use geometry::{A11yBounds, ClickOutcome, DomHit, FrameRenderReceipt, StitchedA11yNode};
 pub use replay::{
     A11yLandmarkSummary, HitTargetSummary, InteractionDigest, InteractionStep,
     InteractionTelemetry, InteractionTrace, IsolationVerdicts, MemorySnapshot,
@@ -78,6 +79,8 @@ pub enum InteractionError {
     Compositor(CompositorError),
     /// Layout, paint, or rasterization failure.
     Render(String),
+    /// Network fetch, URL, or local file failure during navigation.
+    Network(String),
     /// Invariant or lookup failure during an interactive action.
     InvalidState(String),
 }
@@ -91,6 +94,7 @@ impl fmt::Display for InteractionError {
             Self::Dom(err) => write!(f, "dom error: {err}"),
             Self::Compositor(err) => write!(f, "compositor error: {err}"),
             Self::Render(msg) => write!(f, "render error: {msg}"),
+            Self::Network(msg) => write!(f, "network error: {msg}"),
             Self::InvalidState(msg) => write!(f, "interaction state error: {msg}"),
         }
     }
@@ -254,6 +258,12 @@ pub struct InteractiveBrowser {
     frame_times_us: Vec<u64>,
     navigations_seen: Arc<Mutex<Vec<String>>>,
     crashes_seen: Arc<Mutex<Vec<String>>>,
+    /// Directory the initial document came from, for relative subresources.
+    base_dir: Option<PathBuf>,
+    /// Classic scripts evaluated so far (initial load and every navigation).
+    scripts_executed: usize,
+    /// Script failures so far, in load order.
+    script_errors: Vec<String>,
 }
 
 impl InteractiveBrowser {
@@ -269,6 +279,21 @@ impl InteractiveBrowser {
         launcher: ProcessLauncher,
         initial_url: &str,
         initial_html: &str,
+    ) -> Result<Self, InteractionError> {
+        Self::open_with_base(surface, launcher, initial_url, initial_html, None)
+    }
+
+    /// [`Self::open`] with a document directory for relative subresources and
+    /// external classic scripts read from disk.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_base(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        initial_url: &str,
+        initial_html: &str,
+        base_dir: Option<PathBuf>,
     ) -> Result<Self, InteractionError> {
         let started = Instant::now();
         let viewport = surface_dimensions(&surface);
@@ -302,6 +327,7 @@ impl InteractiveBrowser {
                 "initial navigation was cancelled by delegate".to_owned(),
             ));
         }
+        let script_report = run_view_scripts(&mut view, initial_url, base_dir.as_deref())?;
 
         let root_frame = kernel.root_frame();
         let focus_map = collect_focusables(&view)?;
@@ -351,6 +377,9 @@ impl InteractiveBrowser {
             frame_times_us: Vec::new(),
             navigations_seen,
             crashes_seen,
+            base_dir,
+            scripts_executed: script_report.executed,
+            script_errors: script_report.errors,
         };
         let _ = browser.composite_frame(root_frame)?;
         browser.startup_us = elapsed_us(started);
@@ -507,26 +536,179 @@ impl InteractiveBrowser {
         })
     }
 
-    /// Clicks at `(root_x, root_y)`, focusing the hit element if focusable, and
-    /// returns the hit result.
+    /// Clicks at `(root_x, root_y)` in viewport coordinates: dispatches trusted
+    /// `mousedown`, `mouseup`, and `click` events at the hit element, focuses
+    /// it on the mouse-down default action, and runs the click activation
+    /// behavior (following a link, toggling a checkbox or radio) unless a
+    /// listener canceled the event.
+    ///
+    /// Spec: WHATWG HTML §6.5 (activation behavior), UI Events §3.2/§5.3, and
+    /// WHATWG DOM §2.9. The returned [`ClickOutcome::navigation`] is the URL a
+    /// link activation requests, resolved against the frame's URL; the caller
+    /// decides whether to fetch it (see [`Self::navigate_to_url`]). Form
+    /// submission, `javascript:` URLs, and same-document fragment scrolling
+    /// are not activated here and are reported as no navigation.
     ///
     /// # Errors
-    /// Returns [`InteractionError`] if hit-testing or DOM focus fails.
-    pub fn click_at(&mut self, root_x: f32, root_y: f32) -> Result<DomHit, InteractionError> {
+    /// Returns [`InteractionError`] if hit-testing, DOM focus, or event
+    /// dispatch fails (including a throwing listener).
+    pub fn click_at(&mut self, root_x: f32, root_y: f32) -> Result<ClickOutcome, InteractionError> {
         let hit = self.hit_test_point(root_x, root_y)?;
-        if let Some(slot) = hit.element {
+        let Some(element) = hit.element else {
+            return Ok(ClickOutcome {
+                hit,
+                navigation: None,
+                activated: true,
+            });
+        };
+        let frame_id = hit.frame_id;
+        // A click point is in viewport coordinates; a DOM event reports client
+        // coordinates, which are content coordinates minus the frame's scroll.
+        let (scroll_x, scroll_y) = self.frame_scroll(frame_id)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let scroll_x = scroll_x as f32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let scroll_y = scroll_y as f32;
+        let client_x = f64::from(hit.frame_content_x - scroll_x);
+        let client_y = f64::from(hit.frame_content_y - scroll_y);
+
+        let down_allowed =
+            self.fire_mouse_event(frame_id, element, HostMouseEvent::Down, client_x, client_y)?;
+        if down_allowed {
+            // The mouse-down default action focuses the nearest focusable
+            // ancestor; `apply_dom_focus` walks the frame's focus map.
             let local_stop = self
-                .frame_ref(hit.frame_id)?
+                .frame_ref(frame_id)?
                 .focus_map
                 .iter()
-                .find_map(|(stop_id, candidate)| (*candidate == slot).then_some(*stop_id));
+                .find_map(|(stop_id, candidate)| (*candidate == element).then_some(*stop_id));
             if let Some(target_stop) = local_stop {
-                self.advance_focus_until(hit.frame_id, target_stop)?;
+                self.advance_focus_until(frame_id, target_stop)?;
             } else {
-                self.apply_dom_focus(hit.frame_id, Some(slot))?;
+                self.apply_dom_focus(frame_id, Some(element))?;
             }
         }
-        Ok(hit)
+        self.fire_mouse_event(frame_id, element, HostMouseEvent::Up, client_x, client_y)?;
+        let activated =
+            self.fire_mouse_event(frame_id, element, HostMouseEvent::Click, client_x, client_y)?;
+        let navigation = if activated {
+            self.activation_target(frame_id, element)?
+        } else {
+            None
+        };
+        Ok(ClickOutcome {
+            hit,
+            navigation,
+            activated,
+        })
+    }
+
+    /// The frame's stored viewport scroll offset in CSS pixels.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the frame is unknown.
+    pub fn frame_scroll(&self, frame_id: FrameId) -> Result<(i32, i32), InteractionError> {
+        let frame = self.frame_ref(frame_id)?;
+        let Some(document) = frame.view.embed().document() else {
+            return Err(InteractionError::InvalidState(
+                "frame has no live document".to_owned(),
+            ));
+        };
+        Ok(document.scroll_offset())
+    }
+
+    /// Dispatches one host mouse event at `element` inside `frame_id` and
+    /// returns whether the default action may proceed.
+    fn fire_mouse_event(
+        &mut self,
+        frame_id: FrameId,
+        element: NodeSlot,
+        kind: HostMouseEvent,
+        client_x: f64,
+        client_y: f64,
+    ) -> Result<bool, InteractionError> {
+        let frame = self.frame_mut(frame_id)?;
+        let allowed = frame
+            .view
+            .embed_mut()
+            .fire_mouse_event(element, kind, client_x, client_y, 0)?;
+        Ok(allowed)
+    }
+
+    /// Runs the activation behavior for a completed click at `element` and
+    /// returns a link's resolved navigation URL, if any.
+    ///
+    /// Spec: WHATWG HTML §6.5 (activation behavior), §4.5.1 (`a`/`area` with an
+    /// `href`), and §4.10.5.1.4 (checkbox/radio checkedness toggling).
+    fn activation_target(
+        &mut self,
+        frame_id: FrameId,
+        element: NodeSlot,
+    ) -> Result<Option<String>, InteractionError> {
+        let frame = self.frame_mut(frame_id)?;
+        let frame_url = frame.url.clone();
+        let href = frame.view.embed_mut().with_document_mut(|document| {
+            activate_control(document, element)?;
+            link_href_at(document, element)
+        })?;
+        let Some(href) = href else {
+            return Ok(None);
+        };
+        let trimmed = href.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let Ok(base) = Url::parse(&frame_url) else {
+            return Ok(None);
+        };
+        let Ok(target) = base.join(trimmed) else {
+            return Ok(None);
+        };
+        if !matches!(target.protocol().as_str(), "http:" | "https:" | "file:") {
+            // `javascript:`, `mailto:`, `tel:`, and unknown schemes are not
+            // executed by this shell; the click still happened.
+            return Ok(None);
+        }
+        // A same-document fragment change is a scroll, not a load; scrolling
+        // to fragments is not implemented yet.
+        if target.href().split('#').next() == frame_url.split('#').next()
+            && !target.hash().is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(target.href()))
+    }
+
+    /// Navigates the root frame to `url`, fetching `http`/`https` documents
+    /// through the network loader and reading `file` documents from disk.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] for an unsupported scheme, a fetch failure,
+    /// an unreadable file, or a navigation/history failure.
+    pub fn navigate_to_url(
+        &mut self,
+        url: &str,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        let parsed = Url::parse(url)
+            .map_err(|error| InteractionError::Network(format!("invalid URL {url}: {error}")))?;
+        match parsed.protocol().as_str() {
+            "http:" | "https:" => {
+                let fetched = ae_shell_headless::net_loader::fetch_document(&parsed.href())
+                    .map_err(|error| InteractionError::Network(error.to_string()))?;
+                self.navigate_root(&fetched.final_url, &fetched.html)
+            }
+            "file:" => {
+                let decoded = ae_url::percent_decode_str(parsed.pathname().trim_start_matches('/'));
+                let path = format!("/{decoded}");
+                let html = std::fs::read_to_string(&path).map_err(|error| {
+                    InteractionError::Network(format!("cannot read {path}: {error}"))
+                })?;
+                self.navigate_root(&parsed.href(), &html)
+            }
+            scheme => Err(InteractionError::Network(format!(
+                "unsupported navigation scheme {scheme}"
+            ))),
+        }
     }
 
     /// Advances `Tab` focus to the next stop across root and cross-site child frames.
@@ -580,6 +762,60 @@ impl InteractiveBrowser {
         })?;
         let _ = self.composite_frame(focused.frame_id)?;
         Ok(resulting_value)
+    }
+
+    /// Deletes one character before the caret in the focused control and
+    /// returns the resulting value or element text.
+    ///
+    /// This interactive tier keeps an end-of-value caret: `<input>` and
+    /// `<textarea>` lose their last scalar value, and a `contenteditable` host
+    /// loses the last scalar in its last non-empty text node. Mid-text caret
+    /// movement and selection-aware deletion are not implemented yet.
+    ///
+    /// Spec: WHATWG HTML §4.10.5.5 (`input` value sanitization runs on each
+    /// edit) and §6.6.5 (Backspace deletes backward in an editing host).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when no editable element is focused or
+    /// paint fails.
+    pub fn backspace_in_focused(&mut self) -> Result<String, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame = self.frame_mut(focused.frame_id)?;
+        let resulting = frame.view.embed_mut().with_document_mut(|document| {
+            let Some(slot) = document.focused_element() else {
+                return Err(DomError::InvalidState);
+            };
+            let tag = document.element_local_name(slot)?.to_owned();
+            if matches!(tag.as_str(), "input" | "textarea") {
+                let mut value = document.control_value(slot)?;
+                if value.pop().is_none() {
+                    return Ok(value);
+                }
+                document.set_control_value_from_user(slot, &value)?;
+                document.set_attribute(slot, "value", &value)?;
+                return Ok(value);
+            }
+            if document.is_editable(slot)? {
+                if let Some((node, length)) = last_filled_text_node(document, slot)?
+                    && length > 0
+                {
+                    document.delete_data(node, length.saturating_sub(1), 1)?;
+                }
+                return collect_element_text(document, slot);
+            }
+            Err(DomError::InvalidState)
+        })?;
+        let _ = self.composite_frame(focused.frame_id)?;
+        Ok(resulting)
+    }
+
+    /// Moves focus to the next stop (`Tab`) and returns the focused id.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
+    pub fn focus_next(&mut self) -> Result<Option<String>, InteractionError> {
+        let (_, focused_id) = self.tab_next()?;
+        Ok(focused_id)
     }
 
     /// Selects `[start_utf16, end_utf16)` inside `#element_id`'s text node in
@@ -640,8 +876,12 @@ impl InteractiveBrowser {
             let delta_x = dx as i32;
             #[allow(clippy::cast_possible_truncation)]
             let delta_y = dy as i32;
-            document
-                .set_scroll_offset(cur_x.saturating_add(delta_x), cur_y.saturating_add(delta_y));
+            // A negative offset is outside the scrollable region (CSS Overflow
+            // 3 §3): the paint also clamps the upper bound to the content.
+            document.set_scroll_offset(
+                cur_x.saturating_add(delta_x).max(0),
+                cur_y.saturating_add(delta_y).max(0),
+            );
             Ok(())
         })?;
         Ok(hit.frame_id)
@@ -683,6 +923,19 @@ impl InteractiveBrowser {
     pub fn root_viewport(&self) -> Result<(u32, u32), InteractionError> {
         let frame = self.frame_ref(self.root_frame())?;
         Ok((frame.viewport_width, frame.viewport_height))
+    }
+
+    /// Classic scripts evaluated so far, across the initial load and every
+    /// navigation.
+    #[must_use]
+    pub const fn scripts_executed(&self) -> usize {
+        self.scripts_executed
+    }
+
+    /// Script failures recorded so far, in load order.
+    #[must_use]
+    pub fn script_errors(&self) -> &[String] {
+        &self.script_errors
     }
 
     /// Runs `f` against the root frame's live document, e.g. to rasterize
@@ -1020,6 +1273,10 @@ impl InteractiveBrowser {
                     )),
                 )?;
                 let _ = view.navigate_html(url, html)?;
+                let script_report = run_view_scripts(&mut view, url, self.base_dir.as_deref())?;
+                self.scripts_executed =
+                    self.scripts_executed.saturating_add(script_report.executed);
+                self.script_errors.extend(script_report.errors);
                 let focus_map = collect_focusables(&view)?;
                 let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
                 self.kernel.set_focusables(root, &stops)?;
@@ -1519,6 +1776,105 @@ fn is_element_tab_focusable(document: &Document, element: NodeSlot) -> Result<bo
     Ok(document.attribute(element, "tabindex")?.is_some())
 }
 
+/// Runs one view's classic scripts, resolving external sources against the
+/// document URL (or the shell's document directory for a non-URL base).
+fn run_view_scripts(
+    view: &mut WebView,
+    document_url: &str,
+    base_dir: Option<&std::path::Path>,
+) -> Result<ae_embed::ScriptRunReport, InteractionError> {
+    let mut load = |src: &str| load_script_source(src, document_url, base_dir);
+    let report = view.run_page_scripts(&mut load)?;
+    Ok(report)
+}
+
+/// Reads one external classic script.
+///
+/// `http`/`https` go through the network loader with the JavaScript MIME gate;
+/// `file` (and a relative reference against a non-URL base) is read from disk.
+/// A refused load returns `None`, which the script runner reports as an error.
+fn load_script_source(
+    src: &str,
+    document_url: &str,
+    base_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    let Ok(base) = Url::parse(document_url) else {
+        return base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok());
+    };
+    let Ok(resolved) = base.join(src) else {
+        return None;
+    };
+    match resolved.protocol().as_str() {
+        "http:" | "https:" => ae_shell_headless::net_loader::fetch_script(&resolved.href()).ok(),
+        "file:" => {
+            let decoded = ae_url::percent_decode_str(resolved.pathname().trim_start_matches('/'));
+            std::fs::read_to_string(format!("/{decoded}")).ok()
+        }
+        _ => base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok()),
+    }
+}
+
+/// Runs the click activation behavior for form controls at `element`.
+///
+/// Spec: WHATWG HTML §4.10.5.1.4 (checkedness toggling for checkbox and
+/// radio) and §4.10.5.1.5 (radio button groups). `set_checked` enforces the
+/// radio group invariant in the document. Other controls (submit buttons,
+/// `<select>`, `<a>`) are not activated here: link following is the caller's
+/// job and form submission has no navigation layer in this shell yet.
+fn activate_control(document: &mut Document, element: NodeSlot) -> Result<(), DomError> {
+    if document.element_local_name(element)? != "input" {
+        return Ok(());
+    }
+    let input_type = document
+        .attribute(element, "type")?
+        .map_or_else(|| "text".to_owned(), str::to_ascii_lowercase);
+    match input_type.as_str() {
+        "checkbox" => {
+            let checked = document.is_checked(element)?;
+            document.set_checked(element, !checked)?;
+        }
+        // Re-checking an already checked radio keeps the group unchanged.
+        "radio" => check_radio(document, element)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Checks a radio button unless its group already has it checked.
+///
+/// Spec: WHATWG HTML §4.10.5.1.15 (checkedness of a radio button group).
+fn check_radio(document: &mut Document, element: NodeSlot) -> Result<(), DomError> {
+    if !document.is_checked(element)? {
+        document.set_checked(element, true)?;
+    }
+    Ok(())
+}
+
+/// The nearest ancestor-or-self `a`/`area` with an `href` attribute.
+///
+/// Spec: WHATWG HTML §4.5.1 (`a`), §4.8.14 (`area`). The walk stops at the
+/// document root.
+fn link_href_at(document: &Document, element: NodeSlot) -> Result<Option<String>, DomError> {
+    let mut current = Some(element);
+    let mut steps = 0_usize;
+    while let Some(node) = current {
+        steps = steps.saturating_add(1);
+        if document.node_type(node)? == 1 {
+            let name = document.element_local_name(node)?;
+            if matches!(name, "a" | "area")
+                && let Some(href) = document.attribute(node, "href")?
+            {
+                return Ok(Some(href.to_owned()));
+            }
+        }
+        current = document.parent(node)?;
+        if steps > 16_384 {
+            return Err(DomError::InvalidState);
+        }
+    }
+    Ok(None)
+}
+
 fn find_element_by_id(document: &Document, target_id: &str) -> Result<Option<NodeSlot>, DomError> {
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
@@ -1545,6 +1901,34 @@ fn first_text_child(document: &Document, element: NodeSlot) -> Result<Option<Nod
             return Ok(Some(node));
         }
         child = document.next_sibling(node)?;
+    }
+    Ok(None)
+}
+
+/// The last non-empty text node inside `root`, in tree order, with its
+/// UTF-16 length.
+fn last_filled_text_node(
+    document: &Document,
+    root: NodeSlot,
+) -> Result<Option<(NodeSlot, u32)>, DomError> {
+    // Reverse preorder: children are pushed in order and popped from the end,
+    // so the first non-empty text node found is the last one in tree order.
+    let mut stack = vec![root];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 3 {
+            let length = document.node_length(slot)?;
+            if length > 0 {
+                return Ok(Some((slot, length)));
+            }
+            continue;
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        stack.extend(children);
     }
     Ok(None)
 }

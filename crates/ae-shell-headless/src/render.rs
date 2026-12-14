@@ -163,6 +163,19 @@ pub struct RenderOptions {
     /// viewport. The layout root stays the border box. Off by default so
     /// fixture canvases stay the border box.
     pub canvas_covers_viewport: bool,
+    /// Viewport scroll offset in CSS pixels, when the caller presents a
+    /// scrolled viewport rather than the whole document.
+    ///
+    /// `None` (the default) keeps the document-sized canvas that reftests and
+    /// fixtures compare against. `Some((x, y))` paints exactly the viewport:
+    /// the fragment tree is translated by `(-x, -y)`, the canvas is
+    /// `viewport_width` x `viewport_height`, and the offset is clamped to the
+    /// document's scrollable extent, so a stored offset past the content paints
+    /// the last full viewport instead of blank space. Layout also receives the
+    /// offset, so `position: sticky` boxes resolve against the scrolled
+    /// viewport (CSS Position 3 §3.4). This is what an interactive surface
+    /// presents.
+    pub scroll: Option<(i32, i32)>,
 }
 
 impl RenderOptions {
@@ -178,6 +191,7 @@ impl RenderOptions {
             server_root: None,
             system_fonts: false,
             canvas_covers_viewport: false,
+            scroll: None,
         }
     }
 
@@ -197,6 +211,7 @@ impl RenderOptions {
             server_root,
             system_fonts: false,
             canvas_covers_viewport: false,
+            scroll: None,
         }
     }
 }
@@ -587,8 +602,14 @@ pub fn render_live_document(
 ) -> Result<ae_raster::Image, RenderError> {
     let mut loader = open_loader(base)?;
     let frames = HashMap::new();
+    // The live document owns its scroll state, so it is the source of truth
+    // rather than a copied option: a caller that scrolled the document and
+    // then renders gets the scrolled viewport without a second bookkeeping
+    // step that could drift.
+    let mut options = base.clone();
+    options.scroll = Some(document.scroll_offset());
     let (image, _layout_root, _diagnostics) =
-        rasterize_document_image(document, base, loader.as_page(), &frames)?;
+        rasterize_document_image(document, &options, loader.as_page(), &frames)?;
     Ok(image)
 }
 
@@ -720,6 +741,8 @@ const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
 /// The XHTML namespace, WHATWG Infra §6.
 const XHTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+/// The HTML namespace, for element checks (WHATWG Infra §6).
+const HTML_NAMESPACE: &str = XHTML_NAMESPACE;
 
 fn xml_qualified_name(name: &XmlName) -> String {
     match &name.prefix {
@@ -959,7 +982,7 @@ fn drive_document_loop(
     let post_load_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, post_load_frames, &mut scripts.errors);
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
-    if let Err(error) = event_loop.window().eval(WINDOW_LOAD_SCRIPT) {
+    if let Err(error) = event_loop.window().eval(ae_runtime::WINDOW_LOAD_SCRIPT) {
         scripts.errors.push(error.to_string());
     }
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
@@ -1175,41 +1198,9 @@ fn run_scripts(
     Ok(scripts)
 }
 
-/// `window.onload`, else the `<body onload>` source, then listeners for `load`.
-const WINDOW_LOAD_SCRIPT: &str = "\
-(function () {\
-  var body = document.body;\
-  var code = body && body.getAttribute && body.getAttribute('onload');\
-  if (typeof window.onload === 'function') window.onload();\
-  else if (code) (0, eval)(code);\
-  try {\
-    if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {\
-      window.dispatchEvent(new Event('load'));\
-    }\
-  } catch (e) {}\
-})()";
-
-/// Copies element ids onto `window` when that name is still free.
-///
-/// Spec: WHATWG HTML §7.3.3 (named access on the `Window` object). A classic
-/// script's bare `target` reads that property. The realm global does not
-/// perform the lookup, so the render host publishes the ids that exist now.
-/// An own or inherited property of the same name is left alone.
-const WINDOW_NAMED_ELEMENTS: &str = "\
-(function () {\
-  try {\
-    var list = document.querySelectorAll('[id]');\
-    for (var i = 0; i < list.length; i++) {\
-      var el = list[i];\
-      var id = el.id;\
-      if (id && !(id in window)) window[id] = el;\
-    }\
-  } catch (e) {}\
-})()";
-
 /// Records a failure of [`WINDOW_NAMED_ELEMENTS`] without failing the page.
 fn publish_window_named_elements(window: &mut ae_runtime::WindowProxy, errors: &mut Vec<String>) {
-    if let Err(error) = window.eval(WINDOW_NAMED_ELEMENTS) {
+    if let Err(error) = window.eval(ae_runtime::WINDOW_NAMED_ELEMENTS) {
         errors.push(error.to_string());
     }
 }
@@ -1356,8 +1347,55 @@ fn collect_page_sheets(
     Ok(collected)
 }
 
-fn canvas_size(root: PhysicalRect, base: &RenderOptions) -> Result<(u32, u32), RenderError> {
-    let (width, height) = if base.canvas_covers_viewport {
+/// Lays out `document`, clamping the requested scroll offset to the document's
+/// scrollable extent and reporting the offset the caller must translate by.
+///
+/// A clamped value changes what sticky boxes see (CSS Position 3 §3.4), so the
+/// rare clamped case re-lays out once with the clamped offset; the common case
+/// lays out once.
+fn layout_with_clamped_scroll(
+    document: &Document,
+    base: &RenderOptions,
+    mut loader: Option<&mut dyn PageLoader>,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
+) -> Result<(PageLayout, Option<(i32, i32)>), RenderError> {
+    let layout = layout_page_with_frames(
+        document,
+        base,
+        loader
+            .as_mut()
+            .map(|loader| &mut **loader as &mut dyn PageLoader),
+        frames,
+    )?;
+    let requested = base.scroll;
+    let clamped =
+        requested.map(|offset| clamp_scroll(offset, layout.laid.fragment_tree.root.rect, base));
+    if clamped == requested {
+        return Ok((layout, clamped));
+    }
+    let mut clamped_options = base.clone();
+    clamped_options.scroll = clamped;
+    let layout = layout_page_with_frames(
+        document,
+        &clamped_options,
+        loader
+            .as_mut()
+            .map(|loader| &mut **loader as &mut dyn PageLoader),
+        frames,
+    )?;
+    Ok((layout, clamped))
+}
+
+fn canvas_size(
+    root: PhysicalRect,
+    base: &RenderOptions,
+    scroll: Option<(i32, i32)>,
+) -> Result<(u32, u32), RenderError> {
+    let (width, height) = if scroll.is_some() {
+        // A scrolled presentation is the viewport, never the document: the
+        // surface shows what the scroll offset selects.
+        (base.viewport_width, base.viewport_height)
+    } else if base.canvas_covers_viewport {
         (
             root.width.max(base.viewport_width),
             root.height.max(base.viewport_height),
@@ -1366,6 +1404,20 @@ fn canvas_size(root: PhysicalRect, base: &RenderOptions) -> Result<(u32, u32), R
         (root.width, root.height)
     };
     Ok((canvas_edge(width)?, canvas_edge(height)?))
+}
+
+/// Clamps a requested viewport scroll to `[0, content - viewport]` on both
+/// axes, using the laid-out root border box as the scrollable extent.
+///
+/// Spec: CSS Overflow 3 §3 (the scrollable overflow region). Non-finite
+/// viewport sizes keep the requested offset; a document smaller than the
+/// viewport clamps to zero.
+fn clamp_scroll(request: (i32, i32), root: PhysicalRect, base: &RenderOptions) -> (i32, i32) {
+    #[allow(clippy::cast_possible_truncation)]
+    let max_x = (root.width - base.viewport_width).max(0.0).round() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let max_y = (root.height - base.viewport_height).max(0.0).round() as i32;
+    (request.0.clamp(0, max_x), request.1.clamp(0, max_y))
 }
 
 struct Cascade {
@@ -1389,8 +1441,9 @@ fn resolve_styles(
     let sheets = collected.sheets_matching(&media);
     let shadow_sheets = collected.shadow_sheets_matching(&media);
     let sheet_count = sheets.len() + shadow_sheets.values().map(Vec::len).sum::<usize>();
-    let styles = RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media)
+    let mut styles = RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media)
         .map_err(RenderError::Styles)?;
+    apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
 
     Ok(Cascade {
         styles,
@@ -1398,6 +1451,71 @@ fn resolve_styles(
         sheet_count,
         inert_stylesheets: collected.inert().len(),
         inline_styles: collected.inline().len(),
+    })
+}
+
+/// Writes the UA presentation of a widget control into its computed style.
+///
+/// Spec: WHATWG HTML §15.5.1 — the rendering section leaves the native look of
+/// checkbox, radio, color, and range controls to the UA. This tier paints
+/// widget state as a solid fill instead of a native theme: a checked checkbox
+/// or radio fills with the field text color, a color input fills with its
+/// value, and a range fills with the track color. Author `background-color`
+/// still applies to every other control; these longhands are the UA's for
+/// exactly these widgets.
+fn apply_widget_presentation(
+    document: &Document,
+    styles: &mut ae_render_tree::StyleMap,
+) -> Result<(), DomError> {
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 {
+            let is_input = document.element_namespace_uri(slot)? == Some(HTML_NAMESPACE)
+                && document.element_local_name(slot)? == "input";
+            if is_input
+                && let Some(presentation) = widget_fill(document, slot)?
+                && let Some(base) = styles.style(slot)
+            {
+                let mut style = (**base).clone();
+                style.properties.insert(
+                    "background-color".to_owned(),
+                    PropertyValue::Color(presentation),
+                );
+                styles.set_style(slot, std::sync::Arc::new(style));
+            }
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        stack.extend(children);
+    }
+    Ok(())
+}
+
+/// The fill color a widget's state paints, or `None` for a non-widget input.
+fn widget_fill(
+    document: &Document,
+    slot: NodeSlot,
+) -> Result<Option<ae_css::color::Rgba>, DomError> {
+    use ae_css::color::Rgba;
+    use ae_dom::ControlDisplay;
+    Ok(match document.control_display(slot)? {
+        Some(ControlDisplay::Checkbox { checked } | ControlDisplay::Radio { checked }) => {
+            if checked {
+                Some(Rgba::from_u8(0x33, 0x33, 0x33, 255))
+            } else {
+                None
+            }
+        }
+        Some(ControlDisplay::Color { rgb }) => {
+            let (r, g, b) = rgb.unwrap_or((0, 0, 0));
+            Some(Rgba::from_u8(r, g, b, 255))
+        }
+        Some(ControlDisplay::Range { .. }) => Some(Rgba::from_u8(0xd0, 0xd0, 0xd0, 255)),
+        _ => None,
     })
 }
 
@@ -1454,9 +1572,13 @@ fn layout_page_with_frames(
         &image_store.intrinsic,
     )
     .map_err(RenderError::Layout)?;
-    let laid = arena
-        .layout(&ConstraintSpace::horizontal(base.viewport_width))
-        .map_err(RenderError::Layout)?;
+    let mut constraint = ConstraintSpace::horizontal(base.viewport_width);
+    // CSS Position 3 §3.4: sticky boxes resolve against the viewport scroll,
+    // so layout sees the offset the paint will translate by.
+    let (scroll_x, scroll_y) = base.scroll.unwrap_or((0, 0));
+    constraint.scroll_inline = f64::from(scroll_x);
+    constraint.scroll_block = f64::from(scroll_y);
+    let laid = arena.layout(&constraint).map_err(RenderError::Layout)?;
 
     Ok(PageLayout {
         cascade,
@@ -1570,24 +1692,25 @@ fn rasterize_nested_frames(
 fn rasterize_document_image(
     document: &Document,
     base: &RenderOptions,
-    mut loader: Option<&mut dyn PageLoader>,
+    loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
 ) -> Result<(ae_raster::Image, PhysicalRect, RenderDiagnostics), RenderError> {
+    let (layout, scroll) = layout_with_clamped_scroll(document, base, loader, frames)?;
     let PageLayout {
         cascade,
         fonts,
         font_faces_installed,
         font_faces_skipped,
         mut image_store,
-        laid,
-    } = layout_page_with_frames(
-        document,
-        base,
-        loader
-            .as_mut()
-            .map(|loader| &mut **loader as &mut dyn PageLoader),
-        frames,
-    )?;
+        mut laid,
+    } = layout;
+    // Paint in viewport coordinates: the whole tree moves by the negative
+    // scroll offset. Sticky fragments were already resolved against the scroll
+    // by layout, so this one shift puts them at their viewport position.
+    if let Some((scroll_x, scroll_y)) = scroll {
+        laid.fragment_tree
+            .translate(-f64::from(scroll_x), -f64::from(scroll_y));
+    }
     let Cascade {
         styles,
         sheet_count,
@@ -1602,7 +1725,7 @@ fn rasterize_document_image(
     image_store.paint.frames =
         rasterize_nested_frames(&laid.fragment_tree.root, &styles, base, frames)?;
     let layout_root = laid.fragment_tree.root.rect;
-    let (width, height) = canvas_size(layout_root, base)?;
+    let (width, height) = canvas_size(layout_root, base, scroll)?;
 
     let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);
     let mut builder =
@@ -2717,6 +2840,66 @@ mod tests {
                 .iter()
                 .any(|px| px == &[255, 0, 0, 255]),
             "live-document raster has no red pixel from the styled div"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_document_scroll_paints_the_viewport_at_the_offset() -> TestResult {
+        let mut document = ae_dom::Document::new()?;
+        document.set_document_html(
+            "<!doctype html><html><body style=\"margin:0\">\
+             <div style=\"height:500px;background:#ffffff\"></div>\
+             <div style=\"height:100px;background:#ff0000\"></div>\
+             </body></html>",
+        )?;
+        let mut scrolled = options(200.0);
+        scrolled.viewport_height = 100.0;
+        scrolled.scroll = Some((0, 0));
+        // Scroll 450 down: the red block spans content y 500..600, so it
+        // paints at viewport y 50..100.
+        document.set_scroll_offset(0, 450);
+        let image = render_live_document(&document, &scrolled)?;
+        assert_eq!((image.width, image.height), (200, 100));
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let index = usize::try_from(y).unwrap_or(0) * usize::try_from(image.width).unwrap_or(0)
+                + usize::try_from(x).unwrap_or(0);
+            let start = index.saturating_mul(4);
+            image
+                .pixels
+                .get(start..start.saturating_add(4))
+                .map_or([0, 0, 0, 0], |chunk| {
+                    [chunk[0], chunk[1], chunk[2], chunk[3]]
+                })
+        };
+        assert_eq!(pixel(10, 10), [255, 255, 255, 255], "band above the block");
+        assert_eq!(pixel(10, 75), [255, 0, 0, 255], "block after scrolling");
+        assert_eq!(pixel(10, 5), [255, 255, 255, 255]);
+
+        // A live document always presents its viewport: at offset zero the
+        // block is below the fold and every pixel is the white band.
+        document.set_scroll_offset(0, 0);
+        let top = render_live_document(&document, &scrolled)?;
+        assert_eq!((top.width, top.height), (200, 100));
+        assert!(
+            top.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px == &[255, 255, 255, 255]),
+            "unscrolled viewport must not show the block below the fold"
+        );
+
+        // A scroll past the content clamps to the last full viewport.
+        document.set_scroll_offset(0, 99_999);
+        let clamped = render_live_document(&document, &scrolled)?;
+        assert_eq!((clamped.width, clamped.height), (200, 100));
+        let last = 95_usize.saturating_mul(200) + 10;
+        let start = last.saturating_mul(4);
+        assert_eq!(
+            clamped.pixels.get(start..start.saturating_add(4)),
+            Some(&[255_u8, 0, 0, 255][..]),
+            "a clamped scroll still shows the bottom of the document"
         );
         Ok(())
     }

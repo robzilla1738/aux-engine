@@ -22,7 +22,7 @@ pub use ae_agent::{
     StyleProbe, TrustTier, ViewportRect, WebMcpError, WebMcpRegistry,
 };
 
-use super::{Embed, EmbedError, GcHeapStats};
+use super::{Embed, EmbedError, GcHeapStats, ScriptRunReport};
 
 /// A host-owned or offscreen surface a [`WebView`] renders into.
 ///
@@ -341,6 +341,21 @@ impl WebView {
         self.embed.load_html(html)?;
         url.clone_into(&mut self.url);
         Ok(decision)
+    }
+
+    /// Runs the live document's classic scripts and fires `load`.
+    ///
+    /// `resolve_external` maps a script `src` to source text; returning `None`
+    /// records an error and keeps later scripts running. See
+    /// [`Embed::run_document_scripts`] for the exact rules.
+    ///
+    /// # Errors
+    /// The session has no document or the document is borrowed elsewhere.
+    pub fn run_page_scripts(
+        &mut self,
+        resolve_external: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Result<ScriptRunReport, EmbedError> {
+        self.embed.run_document_scripts(resolve_external)
     }
 
     /// Evaluates `expression` in the view's realm and returns the value.

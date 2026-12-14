@@ -91,8 +91,8 @@ mod temporal;
 mod value;
 
 pub use exec::{
-    ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, Realm, RealmSnapshot, TimerOutcome,
-    VmError,
+    ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, HostMouseEvent, Realm, RealmSnapshot,
+    TimerOutcome, VmError,
 };
 
 pub use exec::jit;
@@ -7917,7 +7917,8 @@ mod regexp_duplicate_named_group_tests {
 #[cfg(test)]
 mod dom_tests {
     use super::{
-        AttributeName, AttributeValue, DomHost, DomHostError, Realm, VmError, test_config,
+        AttributeName, AttributeValue, DomHost, DomHostError, HostMouseEvent, Realm, VmError,
+        test_config,
     };
 
     fn realm() -> Result<Realm, VmError> {
@@ -11287,6 +11288,79 @@ mod dom_tests {
             "seen.join(',')",
             "prop:opacity,body:transitionend:0.05::true:false:true:true:true:true:true:0,doc,micro",
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn host_mouse_events_are_trusted_and_report_cancellation() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let body = dom.add_skeleton();
+        let button = dom.element("button");
+        dom.link(body, button);
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var seen = [];
+             document.body.addEventListener('click', function (e) {
+               seen.push(['body', e.type, e.isTrusted, e.bubbles, e.cancelable, e.composed,
+                 e.detail, e.button, e.buttons, e.clientX, e.clientY,
+                 e instanceof MouseEvent, e instanceof UIEvent, e.target === document.body,
+                 e.currentTarget === document.body].join(':'));
+             });
+             document.addEventListener('click', function (e) {
+               seen.push('doc:' + e.type + ':' + (e.target === document.body));
+             });",
+        )?;
+        // Trusted, bubbling, cancelable click with the host's coordinates.
+        let allowed = realm.fire_dom_mouse_event(body, HostMouseEvent::Click, 12.5, 34.0, 0)?;
+        assert!(allowed, "an unhandled click is not canceled");
+        assert_eval(
+            &mut realm,
+            "seen.join(',')",
+            "body:click:true:true:true:true:1:0:0:12.5:34:true:true:true:true,\
+             doc:click:true",
+        )?;
+
+        // mousedown reports buttons === 1 and detail 0.
+        eval(
+            &mut realm,
+            "seen = [];
+             document.body.addEventListener('mousedown', function (e) {
+               seen.push(e.type + ':' + e.detail + ':' + e.buttons + ':' + e.button);
+             });",
+        )?;
+        realm.fire_dom_mouse_event(body, HostMouseEvent::Down, 1.0, 2.0, 0)?;
+        assert_eval(&mut realm, "seen.join(',')", "mousedown:0:1:0")?;
+
+        // preventDefault suppresses the activation behavior.
+        eval(
+            &mut realm,
+            "document.body.addEventListener('click', function (e) { e.preventDefault(); });",
+        )?;
+        let allowed = realm.fire_dom_mouse_event(body, HostMouseEvent::Click, 0.0, 0.0, 0)?;
+        assert!(!allowed, "preventDefault must suppress activation");
+
+        // Microtasks queued by a listener drain before the host regains control.
+        eval(
+            &mut realm,
+            "seen = [];
+             document.body.addEventListener('mouseup', function () {
+               Promise.resolve().then(function () { seen.push('micro'); });
+             });",
+        )?;
+        realm.fire_dom_mouse_event(body, HostMouseEvent::Up, 0.0, 0.0, 0)?;
+        assert_eval(&mut realm, "seen.join(',')", "micro")?;
+
+        // Non-finite coordinates cannot leak NaN into the event.
+        eval(
+            &mut realm,
+            "seen = [];
+             var nanSeen = null;
+             document.body.addEventListener('click', function (e) { nanSeen = e.clientX + ':' + e.clientY; });",
+        )?;
+        realm.fire_dom_mouse_event(body, HostMouseEvent::Click, f64::NAN, f64::INFINITY, 0)?;
+        assert_eval(&mut realm, "nanSeen", "0:0")?;
         Ok(())
     }
 

@@ -20,6 +20,34 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-14 the working tree carrying this batch (live native-window input,
+page-script execution, visual scroll, and widget form controls, on top of
+[`9e3d85958`](https://github.com/robzilla1738/aux-engine/commit/9e3d859587e63da2347d7342803f23331561dfbd))
+passed `cargo xtask verify` on macOS arm64 with Rust 1.99.0: EXIT 0 in 4m16s
+(317.87s user, 46.74s system), **3,972 passed, 0 failed and 7 ignored across
+207 test suites**, real oxlint 0/0, cargo-deny clean, and the unsafe-ledger
+audit at 0 violations with every crate's budget unchanged (no new `unsafe`
+block was added). Log sha256
+`ebfd7f10d8644b64089110e847dbd3c0bd82e1cc1fcd5aaa3a89093e06ea5736`. The two
+additional suites over the previous 205 are the new `ae-shell` live-input
+integration binary and the new `ae-shell-headless` widget-control binary.
+
+On 2026-12-14 [`9e3d85958`](https://github.com/robzilla1738/aux-engine/commit/9e3d859587e63da2347d7342803f23331561dfbd)
+passed a cold native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
+`bx_x8yaqe63` (8 vCPU, 15 GiB, Ubuntu 24.04.4, Linux 7.0.0-44, rustc/cargo
+1.99.0, cargo-deny 0.20.2, Node 22.24.0, pnpm 11.28.12): EXIT 0 in 575s
+(9m35s), **3,933 passed, 0 failed and 7 ignored across 205 suites**, all
+stages green including workspace clippy `-D warnings`, cargo-deny, the
+unsafe-ledger audit (0 violations), oxlint (0 warnings, 0 errors), and the
+WPT-exclusion check. 1,020 tracked files matched a `sha256` manifest of
+`git archive HEAD` byte for byte. Log sha256
+`e4ed0b95b40548cc2de7c3ffdd2bcd70a64c450cf3b49ba46fda71cc095f9b1c`. The
+macOS-to-Linux delta of −22 passed tests is macOS-cfg-only test code, the
+same inference the earlier Linux run recorded. This closes the Linux x86-64
+half of the N01 cross-host row for the current head; Linux arm64 remains open
+because every Boat machine is x86-64 (no emulation is claimed), and the
+in-flight change above has no Linux run yet.
+
 On 2026-12-13 [`249ad23b3`](https://github.com/robzilla1738/aux-engine/commit/249ad23b39852fca2f45b382f0903579667768b9)
 — the merge head landing Tier 2 `Declare`+`InitName` pair lowering
 (`14de89af1`) — passed `cargo xtask verify` on macOS arm64 with Rust 1.99.0:
@@ -351,7 +379,23 @@ executes the fixture scripts for another 12 assertions on detached trees.
   check live text values, placeholder visibility, and distinct paint for
   `::placeholder` and `::file-selector-button`. Password display uses
   masked text. File controls render the empty selection state. A native
-  file picker, checkboxes, and other control types remain open.
+  file picker remains open.
+- [Widget control tests](../crates/ae-shell-headless/tests/widget_controls.rs)
+  (2026-12-14): every `input` type now projects a box instead of refusing the
+  whole page. Before this change `<input type=checkbox>` (or radio, submit,
+  button, color, range, image, date, …) made the renderer fail with
+  `unsupported layout input element: input`; only text-like types rendered.
+  Layout gives widgets the desktop UA sizes (`13x13` checkbox/radio,
+  `44x23` color, `129x21` range, `16x16` opaque) as border-box boxes
+  (WHATWG HTML §15.5.1, CSS UI 4 §3.1); buttons paint their `value` or the
+  UA `Submit`/`Reset` label; date and time fields show their UA pattern
+  (`mm/dd/yyyy`, `--:--`, …). A renderer pass writes the UA widget state into
+  the computed style: a checked checkbox or radio fills, a color input paints
+  its simple-color value, and a range paints its track. Limits: the checkbox
+  has no check glyph (checked is a solid fill), the radio has no dot, the
+  range has no thumb, `select` popups and a native file picker do not open,
+  and author `background-color` on those four widget types is overridden by
+  the UA presentation.
 - [Inline SVG tests](../crates/ae-shell-headless/tests/svg_scopes.rs)
   cover rectangle fills and user-space rectangular clips with local ID lookup. A matching
   ID in a different shadow tree cannot supply the clip. Clipping in
@@ -766,6 +810,63 @@ content size and presents at point size. The ledger entry is now 29/29: four
 input wrappers (`send_usize0`, `send_point0`, `send_f64_0`,
 `send_u16_1_usize`) under the owner-delegated exception. `EventCounts::record`
 is compiled for the macOS arm64 pump and for tests.
+
+Window input v3 — the first live browsing loop (2026-12-14, uncommitted tree on
+`9e3d859`). The native window now runs a real page loop instead of counting
+events:
+
+- **Host mouse events are real DOM events.** `Realm::fire_dom_mouse_event`
+  ([`dom_event.rs`](../crates/ae-js-vm/src/exec/dom_event.rs)) constructs a
+  trusted `MouseEvent` (UI Events §3.2/§5.3) with `bubbles`, `cancelable`,
+  `composed`, the host's `clientX`/`clientY`, `button`, `buttons`, and
+  `detail`, dispatches it over the WHATWG DOM §2.9 path, drains the microtasks
+  its listeners queued, and returns `!defaultPrevented`. Non-finite
+  coordinates become 0 rather than leaking `NaN`. `Event.composed` is now a
+  real getter (WHATWG DOM §2.9) — it was missing before.
+- **Clicks activate.** `InteractiveBrowser::click_at` dispatches
+  `mousedown` → focus default action → `mouseup` → `click` at the hit
+  element and returns `ClickOutcome { hit, navigation, activated }`. A
+  checkbox toggles, a radio checks (WHATWG HTML §4.10.5.1.14/§4.10.5.1.15),
+  and the nearest `a`/`area` with an `href` resolves against the frame URL
+  (WHATWG HTML §6.5, §4.5.1). `http`, `https`, and `file` are followed;
+  `javascript:`, `mailto:`, and unknown schemes are refused without execution.
+- **Navigations are real.** `InteractiveBrowser::navigate_to_url` fetches
+  `http`/`https` documents through the headless network loader (redirects
+  followed, HTML content type required) and reads `file` documents from disk,
+  then commits a `SessionHistory` load with the existing process-per-site
+  reassignment and `BFCache` rules.
+- **Page scripts run in the same realm the clicks dispatch into.**
+  `Embed::run_document_scripts` evaluates the document's classic scripts in
+  tree order (inline and external), then publishes named element ids
+  (WHATWG HTML §7.3.3) and fires `load`. Module scripts, data blocks, and
+  scripts inside `<template>` are skipped and counted. External script MIME
+  acceptance now follows the HTML spec's JavaScript MIME type list instead of
+  only `text/javascript` (WHATWG HTML §4.12.1), and
+  `net_loader::fetch_script` exposes the same gated fetch.
+- **Scrolling is visual.** `RenderOptions::scroll` selects a viewport-clipped
+  presentation: layout receives the offset (so `position: sticky` resolves
+  against it, CSS Position 3 §3.4), the fragment tree is translated by
+  `(-x, -y)`, the canvas is exactly the viewport, and the offset is clamped
+  to the document's scrollable extent (CSS Overflow 3 §3). `render_live_document`
+  reads the live document's own scroll offset, so a window always presents
+  what the document says. The window's wheel handler negates
+  `NSEvent.scrollingDelta` (content motion, the `NSScrollView` rule).
+- **Editing got a delete key.** DEL/backspace edits the focused
+  `input`/`textarea` value or the last text node of a `contenteditable` host;
+  Tab moves focus; the receipt reports `navigations`, `navigation_failure`,
+  `scripts_executed`, and `script_errors`.
+
+Honest limits of v3: there is no caret movement, selection-aware delete, IME,
+or clipboard in the window; inline `on*` content attributes are not compiled
+into handlers (only `addEventListener` listeners run); module scripts have no
+loader graph; fixed-position boxes translate with the scrolled content rather
+than staying viewport-anchored; there is no scrollbar, focus ring, hover
+dispatch, `pointer*` event, form submission, or back/forward UI; a
+same-document `#fragment` animation is not turned into a scroll; the stored
+scroll offset is clamped at paint time, so CSSOM `scrollY` can exceed the
+scrollable extent; a window navigation blocks the pump while it fetches; a
+navigation keeps the same JavaScript realm globals (`Embed::load_html`
+semantics) instead of creating a fresh window.
 
 Linux clippy/test fixes landed with this batch: the `ae-sandbox`
 `manual_is_variant_and` rewrite (in code macOS clippy never lints), cfg gates

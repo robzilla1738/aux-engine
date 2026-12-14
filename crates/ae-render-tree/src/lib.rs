@@ -126,6 +126,17 @@ impl StyleMap {
         self.styles.get(&node)
     }
 
+    /// Replaces `node`'s principal computed style.
+    ///
+    /// The renderer's UA widget pass uses this: a checkbox's checked fill and a
+    /// color input's swatch are UA paint state, not author CSS, so the renderer
+    /// writes that presentation into the computed style before layout and paint
+    /// read it. Author rules still win — the pass only overrides the longhands
+    /// the UA owns for the widget.
+    pub fn set_style(&mut self, node: NodeSlot, style: Arc<ComputedStyle>) {
+        self.styles.insert(node, style);
+    }
+
     /// Every element slot with a principal computed style in this map.
     pub fn style_nodes(&self) -> impl Iterator<Item = NodeSlot> + '_ {
         self.styles.keys().copied()

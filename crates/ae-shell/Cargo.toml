@@ -14,6 +14,7 @@ ae-compositor = { workspace = true }
 ae-css = { workspace = true }
 ae-dom = { workspace = true }
 ae-embed = { workspace = true }
+ae-js-vm = { workspace = true }
 ae-kernel = { workspace = true }
 ae-layout = { workspace = true }
 ae-net = { workspace = true }

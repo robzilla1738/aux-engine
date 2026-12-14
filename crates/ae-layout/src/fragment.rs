@@ -258,6 +258,20 @@ pub struct FragmentTree {
     pub root: Fragment,
 }
 
+impl FragmentTree {
+    /// Shifts every fragment and glyph by `(dx, dy)` CSS pixels.
+    ///
+    /// Used by a viewport-scrolled paint: layout stays in root border-box
+    /// coordinates and the paint translates the whole tree by the negative
+    /// scroll offset, so sticky boxes already shifted by
+    /// [`ConstraintSpace::scroll_block`](crate::ConstraintSpace) land at their
+    /// scroll-adjusted viewport position. Every fragment is in the same
+    /// coordinate space, so one whole-tree shift is the whole job.
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        translate(&mut self.root, dx, dy);
+    }
+}
+
 pub(crate) fn translate(fragment: &mut Fragment, dx: f64, dy: f64) {
     if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
         return;

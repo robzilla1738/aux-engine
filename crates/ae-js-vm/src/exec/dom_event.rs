@@ -590,6 +590,13 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(self.dom_event_flag(cell, FLAG_BUBBLES)?))
     }
 
+    /// `Event.composed` (WHATWG DOM §2.9): `EventInit.composed`, set by the
+    /// constructor, `initEvent`, or a host-fired event.
+    pub(crate) fn dom_event_composed(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.dom_event_cell(this)?;
+        Ok(Val::bool(self.dom_event_flag(cell, FLAG_COMPOSED)?))
+    }
+
     pub(crate) fn dom_event_cancelable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
         Ok(Val::bool(self.dom_event_flag(cell, FLAG_CANCELABLE)?))
@@ -2515,6 +2522,62 @@ impl<'gc> Interp<'gc> {
         })
     }
 
+    /// Fires one host-generated `MouseEvent` at the DOM node identified by
+    /// `handle`, returning whether the event's default action may proceed
+    /// (`!defaultPrevented`).
+    ///
+    /// Spec: UI Events §3.2/§5.3 and WHATWG DOM §2.9. The event is trusted
+    /// (host dispatch, not `dispatchEvent`), bubbles, is cancelable and
+    /// composed, and carries the host's client coordinates, button, and
+    /// button state. Running the activation behavior — following a link,
+    /// toggling a checkbox, submitting a form — is the embedder's job
+    /// (WHATWG HTML §6.5); this only dispatches and reports the verdict.
+    /// Non-finite coordinates are reported as 0 rather than leaking `NaN`.
+    pub(crate) fn fire_host_mouse_event(
+        &mut self,
+        handle: u64,
+        kind: HostMouseEvent,
+        client_x: f64,
+        client_y: f64,
+        button: u16,
+    ) -> Result<bool, Fail<'gc>> {
+        let type_name = kind.type_name();
+        let (cell, event) = self.dom_ui_alloc(
+            type_name,
+            true,
+            true,
+            true,
+            crate::native::DOM_MOUSE_EVENT_PROTO_ROOT,
+        )?;
+        // Host dispatch is trusted (WHATWG DOM §2.9); `dom_ui_alloc` only sets
+        // the init-dictionary flags, so the bit is set here exactly as
+        // `fire_element_load` does.
+        let flags = self.dom_event_flags(cell)? | FLAG_TRUSTED;
+        self.dom_event_set_flags(cell, flags)?;
+        let client_x = if client_x.is_finite() { client_x } else { 0.0 };
+        let client_y = if client_y.is_finite() { client_y } else { 0.0 };
+        // No screen mapping exists in this tier: screen coordinates repeat the
+        // client coordinates rather than pretending to know the window origin.
+        self.dom_ui_store(cell, H_VIEW, Val::null())?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(kind.detail()))?;
+        self.dom_ui_store(cell, H_SCREEN_X, Val::number(client_x))?;
+        self.dom_ui_store(cell, H_SCREEN_Y, Val::number(client_y))?;
+        self.dom_ui_store(cell, H_CLIENT_X, Val::number(client_x))?;
+        self.dom_ui_store(cell, H_CLIENT_Y, Val::number(client_y))?;
+        self.dom_ui_store(cell, H_BUTTON, Val::number(f64::from(button)))?;
+        self.dom_ui_store(cell, H_BUTTONS, Val::number(kind.buttons()))?;
+        self.dom_ui_store(cell, H_CTRL, Val::bool(false))?;
+        self.dom_ui_store(cell, H_SHIFT, Val::bool(false))?;
+        self.dom_ui_store(cell, H_ALT, Val::bool(false))?;
+        self.dom_ui_store(cell, H_META, Val::bool(false))?;
+        self.dom_ui_store(cell, H_RELATED, Val::null())?;
+        let path = self.dom_event_dispatch_keys(&handle.to_string(), type_name)?;
+        let verdict = self.dom_dispatch_path_host_trusted(event, &path)?;
+        let allowed = self.as_bool(verdict).unwrap_or(false);
+        self.drain_microtasks()?;
+        Ok(allowed)
+    }
+
     /// Fires a non-bubbling, non-cancelable `load` event on the DOM element at `handle`
     /// (WHATWG HTML §4.8.5 and §4.8.7).
     pub(crate) fn fire_element_load(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
@@ -2605,6 +2668,55 @@ impl<'gc> Interp<'gc> {
     }
 }
 
+/// One host-generated mouse event kind fired into a realm.
+///
+/// Spec: WHATWG HTML §6.5 (activation behavior is the embedder's to run) and
+/// UI Events §3.2/§5.3 (`mousedown`, `mouseup`, `click`; `MouseEvent`).
+/// The bits a `MouseEvent` needs beyond the type — coordinates, button,
+/// buttons — are call arguments, so this stays a plain discriminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMouseEvent {
+    /// `mousedown`: the primary button went down.
+    Down,
+    /// `mouseup`: the primary button went up.
+    Up,
+    /// `click`: the activation click, fired after the matching mouse-up.
+    Click,
+}
+
+impl HostMouseEvent {
+    /// The DOM event type this kind fires.
+    #[must_use]
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Down => "mousedown",
+            Self::Up => "mouseup",
+            Self::Click => "click",
+        }
+    }
+
+    /// `MouseEvent.buttons` while this event fires (UI Events §5.3): the
+    /// primary button is held during `mousedown` and released by `mouseup`
+    /// and `click`.
+    #[must_use]
+    pub const fn buttons(self) -> f64 {
+        match self {
+            Self::Down => 1.0,
+            Self::Up | Self::Click => 0.0,
+        }
+    }
+
+    /// `MouseEvent.detail`: `mousedown`/`mouseup` report 0, `click` the
+    /// current click count, which a single host click reports as 1.
+    #[must_use]
+    pub const fn detail(self) -> f64 {
+        match self {
+            Self::Down | Self::Up => 0.0,
+            Self::Click => 1.0,
+        }
+    }
+}
+
 impl crate::Realm {
     /// Fires a `load` event at the DOM node identified by `handle` (WHATWG HTML §4.8.5, §4.8.7).
     ///
@@ -2613,6 +2725,28 @@ impl crate::Realm {
     pub fn fire_dom_load(&mut self, handle: u64) -> Result<(), crate::VmError> {
         self.with_interp(|vm| {
             vm.fire_element_load(handle)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a host-generated mouse event at the DOM node identified by
+    /// `handle`, returning `false` when a listener canceled the event (so the
+    /// caller must skip the activation behavior).
+    ///
+    /// Spec: UI Events §3.2/§5.3, WHATWG DOM §2.9, WHATWG HTML §6.5.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when a listener throws or the interpreter fails.
+    pub fn fire_dom_mouse_event(
+        &mut self,
+        handle: u64,
+        kind: HostMouseEvent,
+        client_x: f64,
+        client_y: f64,
+        button: u16,
+    ) -> Result<bool, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_host_mouse_event(handle, kind, client_x, client_y, button)
                 .map_err(|fail| vm.fail_to_vm(fail))
         })
     }

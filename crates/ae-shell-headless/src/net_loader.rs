@@ -26,9 +26,9 @@ use ae_url::Url;
 
 use crate::page_loader::{PageLoader, ResourceFailure, ResourceFailureReason};
 
-/// A document fetched for [`crate::render::render_url`].
+/// A document fetched for [`crate::render::render_url`] or a headed navigation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FetchedDocument {
+pub struct FetchedDocument {
     /// Decoded HTML or XHTML source.
     pub html: String,
     /// Final URL after redirects. Subresources resolve against this URL.
@@ -299,7 +299,7 @@ impl PageLoader for NetLoader {
 /// Returns [`NetworkError`] when the URL is not fetchable HTML, the status is
 /// not successful, or the transport fails. Redirects are followed by the client.
 /// The returned [`FetchedDocument::final_url`] is the URL after those redirects.
-pub(crate) fn fetch_document(url: &str) -> Result<FetchedDocument, NetworkError> {
+pub fn fetch_document(url: &str) -> Result<FetchedDocument, NetworkError> {
     let parsed = parse_http_url(url)?;
     let (mut client, partition) = session_for(&parsed)?;
     let response = client
@@ -319,6 +319,39 @@ pub(crate) fn fetch_document(url: &str) -> Result<FetchedDocument, NetworkError>
         status: response.status,
         content_type,
     })
+}
+
+/// Fetches a classic script's source over `http` or `https`.
+///
+/// Spec: WHATWG HTML §4.12.1 — a response whose `Content-Type` is not a
+/// JavaScript MIME type is refused rather than executed, exactly like the
+/// renderer's own script loads. The body is decoded with the BOM, the
+/// transport charset, then UTF-8.
+///
+/// # Errors
+/// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
+/// non-JavaScript type, or a transport failure.
+pub fn fetch_script(url: &str) -> Result<String, NetworkError> {
+    let parsed = parse_http_url(url)?;
+    let (mut client, partition) = session_for(&parsed)?;
+    let response = client
+        .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
+        .map_err(|error| map_client(&parsed.href(), error))?;
+    if !(200..300).contains(&response.status) {
+        return Err(NetworkError::Status {
+            url: response.url,
+            status: response.status,
+        });
+    }
+    let content_type = content_type_of(&response).unwrap_or_default();
+    let javascript = MimeType::parse(&content_type).is_some_and(|mime| script_mime(&mime));
+    if !javascript {
+        return Err(NetworkError::ContentType {
+            url: response.url,
+            content_type,
+        });
+    }
+    Ok(decode_subresource(&response.body, Some(&content_type)))
 }
 
 /// Resolves `href` against `base` to an `http` or `https` URL without a fragment.
@@ -490,8 +523,31 @@ fn css_mime(mime: &MimeType) -> bool {
     mime.type_name == "text" && mime.subtype == "css"
 }
 
+/// Whether `mime` is one of the HTML spec's JavaScript MIME type essences
+/// (WHATWG HTML §4.12.1). Parameters are ignored; the type and subtype are
+/// compared case-insensitively through [`MimeType`]'s normalization.
 fn script_mime(mime: &MimeType) -> bool {
-    mime.minimized() == "text/javascript"
+    matches!(
+        (mime.type_name.as_str(), mime.subtype.as_str()),
+        (
+            "application",
+            "ecmascript" | "javascript" | "x-ecmascript" | "x-javascript"
+        ) | (
+            "text",
+            "ecmascript"
+                | "javascript"
+                | "javascript1.0"
+                | "javascript1.1"
+                | "javascript1.2"
+                | "javascript1.3"
+                | "javascript1.4"
+                | "javascript1.5"
+                | "jscript"
+                | "livescript"
+                | "x-ecmascript"
+                | "x-javascript"
+        )
+    )
 }
 
 fn binary_mime(mime: &MimeType) -> bool {

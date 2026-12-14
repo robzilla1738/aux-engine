@@ -999,10 +999,8 @@ fn canvas_fallback_content_generates_no_box() -> TestResult {
 /// The canvas projection does not drop the other replaced-element refusals.
 #[test]
 fn unsupported_replaced_elements_still_refuse() -> TestResult {
-    for name in ["audio", "embed", "iframe", "input", "object"] {
-        let markup = if name == "input" {
-            "<html><body><input type=checkbox></body></html>".to_owned()
-        } else if name == "embed" {
+    for name in ["audio", "embed", "iframe", "object"] {
+        let markup = if name == "embed" {
             format!("<html><body><{name}></body></html>")
         } else {
             format!("<html><body><{name}></{name}></body></html>")
@@ -1014,6 +1012,61 @@ fn unsupported_replaced_elements_still_refuse() -> TestResult {
             }
             other => return Err(missing(&format!("{name}: {other:?}")).into()),
         }
+    }
+    Ok(())
+}
+
+/// Widget inputs generate an atomic box at the UA size instead of refusing.
+///
+/// Spec: WHATWG HTML §4.10.5, §15.5.1 (checkbox and radio UA size).
+#[test]
+fn widget_inputs_project_atomic_boxes() -> TestResult {
+    for (markup, width, height) in [
+        (
+            "<html><body><input type=checkbox></body></html>",
+            13.0,
+            13.0,
+        ),
+        ("<html><body><input type=radio></body></html>", 13.0, 13.0),
+        ("<html><body><input type=color></body></html>", 44.0, 23.0),
+        ("<html><body><input type=range></body></html>", 129.0, 21.0),
+        ("<html><body><input type=submit></body></html>", 0.0, 0.0),
+        ("<html><body><input type=date></body></html>", 0.0, 0.0),
+    ] {
+        let (document, arena) = arena(markup)?;
+        let laid = arena.layout(&ConstraintSpace::horizontal(600.0))?;
+        let mut all = Vec::new();
+        fragments(&laid.fragment_tree.root, &mut all);
+        let input = all
+            .iter()
+            .find(|fragment| {
+                fragment.node.is_some_and(|slot| {
+                    document
+                        .element_local_name(slot)
+                        .is_ok_and(|name| name == "input")
+                })
+            })
+            .ok_or_else(|| missing("no input fragment"))?;
+        assert!(
+            matches!(input.kind, FragmentKind::InlineBlock),
+            "{markup}: widget is atomic"
+        );
+        if width > 0.0 {
+            assert!(
+                near(input.rect.width, width),
+                "{markup}: width {}",
+                input.rect.width
+            );
+            assert!(
+                near(input.rect.height, height),
+                "{markup}: height {}",
+                input.rect.height
+            );
+        }
+        assert!(
+            input.rect.width > 0.0 && input.rect.height > 0.0,
+            "{markup}: positive box"
+        );
     }
     Ok(())
 }

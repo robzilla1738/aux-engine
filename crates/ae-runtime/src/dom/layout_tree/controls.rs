@@ -11,6 +11,22 @@ use ae_dom::ControlDisplay;
 use ae_style::computed::{BoxPseudo, ComputedStyle, PropertyValue};
 use std::sync::Arc;
 
+/// A non-widget column count for controls that size to content.
+const AUTO_COLUMNS: u32 = 0;
+
+/// What one control's children and intrinsic size contribute.
+struct ControlParts {
+    /// Generated child boxes and text runs, in paint order.
+    children: Vec<OwnedNode>,
+    /// Character columns for the `ch` intrinsic inline size, or
+    /// [`AUTO_COLUMNS`] when the control sizes to its content instead.
+    columns: u32,
+    /// Line boxes for the `lh` intrinsic block size.
+    lines: u32,
+    /// A widget's fixed CSS-pixel box, when it has one.
+    widget_size: Option<(f64, f64)>,
+}
+
 impl Builder<'_> {
     pub(super) fn control(
         &self,
@@ -21,6 +37,29 @@ impl Builder<'_> {
     ) -> Result<OwnedElement, LayoutTreeError> {
         let mut style = style.clone();
         adjust_atomic_display(&mut style);
+        let parts = self.control_parts(node, display)?;
+        apply_control_size(&mut style, &parts);
+        Ok(OwnedElement {
+            name: name.to_owned(),
+            node,
+            style: Arc::new(style),
+            first_line: None,
+            marker: None,
+            ran_in: false,
+            children: parts.children,
+        })
+    }
+
+    /// Projects a control's children and intrinsic size.
+    ///
+    /// Spec: WHATWG HTML §15.5.1 (each input type's UA presentation) and CSS
+    /// Pseudo-Elements 4 §4.5 (`::file-selector-button` is a tree-abiding
+    /// pseudo-element inside the control).
+    fn control_parts(
+        &self,
+        node: NodeSlot,
+        display: ControlDisplay,
+    ) -> Result<ControlParts, LayoutTreeError> {
         let text_node = |data| {
             OwnedNode::Text(OwnedText {
                 node,
@@ -47,6 +86,10 @@ impl Builder<'_> {
             }
             Ok(())
         };
+        // Intrinsic CSS-pixel sizes for the widget controls. The HTML
+        // rendering section leaves these UA-defined; these match the desktop
+        // browser sizes a user recognizes.
+        let mut widget_size = None;
         let (columns, lines) = match display {
             ControlDisplay::Text {
                 text,
@@ -62,6 +105,30 @@ impl Builder<'_> {
                     }
                 }
                 (columns, rows)
+            }
+            ControlDisplay::Button { label } => {
+                if !label.is_empty() {
+                    children.push(text_node(label));
+                }
+                // A button sizes to its label plus UA padding; only the
+                // one-line minimum block size is imposed.
+                (AUTO_COLUMNS, 1)
+            }
+            ControlDisplay::Checkbox { .. } | ControlDisplay::Radio { .. } => {
+                widget_size = Some((13.0, 13.0));
+                (AUTO_COLUMNS, 1)
+            }
+            ControlDisplay::Color { .. } => {
+                widget_size = Some((44.0, 23.0));
+                (AUTO_COLUMNS, 1)
+            }
+            ControlDisplay::Range { .. } => {
+                widget_size = Some((129.0, 21.0));
+                (AUTO_COLUMNS, 1)
+            }
+            ControlDisplay::Opaque => {
+                widget_size = Some((16.0, 16.0));
+                (AUTO_COLUMNS, 1)
             }
             ControlDisplay::File { multiple } => {
                 let caption = if multiple {
@@ -83,34 +150,51 @@ impl Builder<'_> {
                 (32, 1)
             }
         };
-        for (axis, extent, unit) in [
-            ("width", columns, LengthUnit::Ch),
-            ("height", lines, LengthUnit::Lh),
-        ] {
+        Ok(ControlParts {
+            children,
+            columns,
+            lines,
+            widget_size,
+        })
+    }
+}
+
+/// Applies a control's intrinsic size to its computed style.
+///
+/// A widget keeps its fixed border-box size (CSS UI 4 §3.1); a text control
+/// takes `ch` columns and an `lh` minimum block size, so a taller generated
+/// child still sizes the control.
+fn apply_control_size(style: &mut ComputedStyle, parts: &ControlParts) {
+    if let Some((width, height)) = parts.widget_size {
+        for (axis, value) in [("width", width), ("height", height)] {
             if is_auto_size(style.properties.get(axis)) {
-                let value = PropertyValue::LengthPercentage(LengthPercentage::Length(
-                    f64::from(extent),
-                    unit,
-                ));
-                if axis == "height" {
-                    // Form-control intrinsic block size is a minimum, not a hard
-                    // replaced-element height: a tree-abiding pseudo box such as
-                    // ::file-selector-button can be taller than the one-line
-                    // default and then sizes the control (CSS Pseudo-Elements 4 §4.5).
-                    style.properties.insert("min-height".to_owned(), value);
-                } else {
-                    style.properties.insert(axis.to_owned(), value);
-                }
+                style.properties.insert(
+                    axis.to_owned(),
+                    PropertyValue::LengthPercentage(LengthPercentage::Length(
+                        value,
+                        LengthUnit::Px,
+                    )),
+                );
             }
         }
-        Ok(OwnedElement {
-            name: name.to_owned(),
-            node,
-            style: Arc::new(style),
-            first_line: None,
-            marker: None,
-            ran_in: false,
-            children,
-        })
+        style.properties.insert(
+            "box-sizing".to_owned(),
+            PropertyValue::Keyword("border-box".to_owned()),
+        );
+        return;
+    }
+    for (axis, extent, unit) in [
+        ("width", parts.columns, LengthUnit::Ch),
+        ("height", parts.lines, LengthUnit::Lh),
+    ] {
+        if is_auto_size(style.properties.get(axis)) {
+            let value =
+                PropertyValue::LengthPercentage(LengthPercentage::Length(f64::from(extent), unit));
+            if axis == "height" {
+                style.properties.insert("min-height".to_owned(), value);
+            } else {
+                style.properties.insert(axis.to_owned(), value);
+            }
+        }
     }
 }

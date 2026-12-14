@@ -1253,6 +1253,8 @@ pub(crate) const N_EVENT_CANCEL_BUBBLE_SET: u32 = 920;
 pub(crate) const N_EVENT_RETURN_VALUE: u32 = 921;
 /// Legacy `Event.returnValue` setter.
 pub(crate) const N_EVENT_RETURN_VALUE_SET: u32 = 922;
+/// `Event.composed` getter (WHATWG DOM §2.9).
+pub(crate) const N_EVENT_COMPOSED: u32 = 3236;
 /// `Window.addEventListener`.
 pub(crate) const N_WINDOW_ADD_LISTENER: u32 = 923;
 /// `Window.removeEventListener`.
@@ -6349,6 +6351,7 @@ pub(crate) fn call<'gc>(
         N_EVENT_CURRENT_TARGET => vm.dom_event_target(this, true),
         N_EVENT_PHASE => vm.dom_event_phase_value(this),
         N_EVENT_BUBBLES => vm.dom_event_bubbles(this),
+        N_EVENT_COMPOSED => vm.dom_event_composed(this),
         N_EVENT_CANCELABLE => vm.dom_event_cancelable(this),
         N_EVENT_DEFAULT_PREVENTED => vm.dom_event_default_prevented(this),
         N_EVENT_IS_TRUSTED => vm.dom_event_is_trusted(this),
@@ -17168,6 +17171,7 @@ pub(crate) fn install_dom(
         ("currentTarget", N_EVENT_CURRENT_TARGET),
         ("eventPhase", N_EVENT_PHASE),
         ("bubbles", N_EVENT_BUBBLES),
+        ("composed", N_EVENT_COMPOSED),
         ("cancelable", N_EVENT_CANCELABLE),
         ("defaultPrevented", N_EVENT_DEFAULT_PREVENTED),
         ("timeStamp", N_EVENT_TIME_STAMP),

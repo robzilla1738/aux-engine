@@ -469,10 +469,10 @@ fn exercise_input_and_focus(
     child_frame: ae_base::FrameId,
     steps: &mut Vec<InteractionStep>,
 ) -> Result<(Vec<HitTargetSummary>, TypedValues), InteractionError> {
-    let root_hit = browser.click_at(30.0, 26.0)?;
+    let root_hit = browser.click_at(30.0, 26.0)?.hit;
     let typed_input_value = browser.type_into_focused("-engine")?;
 
-    let child_hit = browser.click_at(450.0, 40.0)?;
+    let child_hit = browser.click_at(450.0, 40.0)?.hit;
     let typed_child_value = browser.type_into_focused("-42")?;
 
     // Walk the full cross-process Tab ring from the current stop (`widget-input`):

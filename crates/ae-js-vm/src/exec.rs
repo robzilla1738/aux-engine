@@ -2078,6 +2078,7 @@ mod window_event;
 pub(crate) use animation_frame::install as install_animation_frames;
 pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
+pub use dom_event::HostMouseEvent;
 pub(crate) use exec_run::fail_gc;
 pub(crate) use promise::CombinatorKind;
 pub use timers::TimerOutcome;

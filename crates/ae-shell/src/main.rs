@@ -16,9 +16,12 @@
 //!   bounds, session history + `BFCache`, and child renderer crash/restart) with
 //!   startup, frame-time, and memory telemetry, and
 //! - `window` (macOS arm64 only) opens a real native window presenting a
-//!   live document: click focuses only (no DOM click events yet); scroll is
-//!   state-only (no visual scroll yet); typing appends printable text (no
-//!   caret, no backspace, no IME). Other platforms refuse with a typed error.
+//!   live document: a click dispatches trusted `mousedown`/`mouseup`/`click`
+//!   events and follows link activations over http(s) or file, the wheel
+//!   scrolls the painted viewport, typing edits the focused control (DEL
+//!   deletes backward, Tab moves focus; no caret movement or IME yet), and a
+//!   resize re-renders at the new content size. Other platforms refuse with a
+//!   typed error.
 //!
 //! Headed painting means selecting the session's [`HostSurface`](ae_embed::sdk::HostSurface)
 //! through `WAYLAND_DISPLAY` on Linux (Wayland) or the native layer path on
@@ -526,6 +529,23 @@ fn render_live_image(
         .map_err(|error| error.to_string())
 }
 
+/// Per-run window counters shared between the pump handler and the receipt.
+///
+/// Interior mutability keeps the handler a `FnMut` over one shared record: the
+/// pump calls it synchronously on the main thread, so no locking is needed.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Debug, Default)]
+struct WindowCounters {
+    /// First internal handler failure, reported after the pump ends.
+    first_error: std::cell::RefCell<Option<String>>,
+    /// Control characters refused by the text-input path.
+    refused_chars: std::cell::Cell<u64>,
+    /// Successful link navigations.
+    navigations: std::cell::Cell<u64>,
+    /// Most recent failed navigation (a dead link keeps the session alive).
+    navigation_failure: std::cell::RefCell<Option<String>>,
+}
+
 /// Re-renders the live document and presents it in `window`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn render_and_present(
@@ -540,11 +560,13 @@ fn render_and_present(
 }
 
 /// Handles one classified window event against the live browser session:
-/// mouse-down focuses only (no DOM click events yet), key-down appends
-/// printable text only (control characters are counted refusals, never
-/// inserted), scroll-wheel is state-only (no visual scroll yet), and
-/// resize re-renders at the new content size. The first error is recorded
-/// in `first_error` for reporting after the pump ends.
+/// mouse-down dispatches a full trusted click at the hit element and follows a
+/// link activation through the network or file loader, scroll-wheel moves the
+/// document scroll offset (negated, because `AppKit` reports content motion)
+/// and repaints, resize re-renders at the new content size, and key-down types
+/// printable text, treats DEL/backspace as a backward delete, and moves focus
+/// on Tab. The first internal error is recorded in the counters; navigation
+/// failures are counted and reported without ending the run.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn handle_window_event(
     event: ae_appkit::WindowEvent,
@@ -552,55 +574,99 @@ fn handle_window_event(
     options: &mut ae_shell_headless::render::RenderOptions,
     viewport: &mut (u32, u32),
     handle: &mut ae_appkit::Window,
-    first_error: &std::cell::RefCell<Option<String>>,
-    refused_chars: &std::cell::Cell<u64>,
+    counters: &WindowCounters,
 ) {
     use ae_appkit::{WindowEvent, content_point_to_css};
 
     match event {
         WindowEvent::MouseDown { point } => {
             let (css_x, css_y) = content_point_to_css(point, f64::from(viewport.1));
-            if let Err(error) = browser.click_at(window_css_px(css_x), window_css_px(css_y)) {
-                record_window_error(first_error, error.to_string());
-            } else if let Err(error) = render_and_present(browser, options, handle) {
-                record_window_error(first_error, error);
+            match browser.click_at(window_css_px(css_x), window_css_px(css_y)) {
+                Ok(outcome) => {
+                    if let Some(url) = outcome.navigation {
+                        match browser.navigate_to_url(&url) {
+                            Ok(_) => {
+                                counters
+                                    .navigations
+                                    .set(counters.navigations.get().saturating_add(1));
+                            }
+                            Err(error) => {
+                                // A dead link is page content, not a shell
+                                // failure: keep the session alive and report.
+                                if let Ok(mut slot) = counters.navigation_failure.try_borrow_mut() {
+                                    *slot = Some(error.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Err(error) = render_and_present(browser, options, handle) {
+                        record_window_error(&counters.first_error, error);
+                    }
+                }
+                Err(error) => record_window_error(&counters.first_error, error.to_string()),
             }
         }
         WindowEvent::MouseUp { .. } => {
-            // Focus is decided on mouse-down; mouse-up changes nothing.
+            // The whole click sequence runs on mouse-down; a native mouse-up
+            // carries no separate DOM action in this pump.
         }
         WindowEvent::KeyDown { text } => {
+            let mut consumed = false;
+            for ch in text.chars() {
+                match ch {
+                    '\u{7f}' | '\u{8}' => {
+                        consumed = true;
+                        if let Err(error) = browser.backspace_in_focused() {
+                            record_window_error(&counters.first_error, error.to_string());
+                            break;
+                        }
+                    }
+                    '\t' => {
+                        consumed = true;
+                        if let Err(error) = browser.focus_next() {
+                            record_window_error(&counters.first_error, error.to_string());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let printable = ae_shell::printable_key_text(&text);
             let refused = text
                 .chars()
-                .count()
-                .saturating_sub(printable.chars().count());
-            refused_chars.set(
-                refused_chars
+                .filter(|ch| ch.is_control() && !matches!(ch, '\u{7f}' | '\u{8}' | '\t'))
+                .count();
+            counters.refused_chars.set(
+                counters
+                    .refused_chars
                     .get()
                     .saturating_add(u64::try_from(refused).unwrap_or(u64::MAX)),
             );
             if !printable.is_empty()
                 && let Err(error) = browser.type_into_focused(&printable)
             {
-                record_window_error(first_error, error.to_string());
-            } else if !printable.is_empty()
+                record_window_error(&counters.first_error, error.to_string());
+                return;
+            }
+            if (consumed || !printable.is_empty())
                 && let Err(error) = render_and_present(browser, options, handle)
             {
-                record_window_error(first_error, error);
+                record_window_error(&counters.first_error, error);
             }
         }
         WindowEvent::ScrollWheel { point, dx, dy } => {
             let (css_x, css_y) = content_point_to_css(point, f64::from(viewport.1));
+            // `NSEvent.scrollingDeltaY` is content motion; the scroll offset
+            // moves the other way (the same sign rule `NSScrollView` uses).
             if let Err(error) = browser.scroll_at(
                 window_css_px(css_x),
                 window_css_px(css_y),
-                window_css_px(dx),
-                window_css_px(dy),
+                window_css_px(-dx),
+                window_css_px(-dy),
             ) {
-                record_window_error(first_error, error.to_string());
+                record_window_error(&counters.first_error, error.to_string());
             } else if let Err(error) = render_and_present(browser, options, handle) {
-                record_window_error(first_error, error);
+                record_window_error(&counters.first_error, error);
             }
         }
         WindowEvent::Resized { content_pts } => {
@@ -610,9 +676,9 @@ fn handle_window_event(
             options.viewport_width = f64::from(new_w);
             options.viewport_height = f64::from(new_h);
             if let Err(error) = browser.resize_root_frame(new_w, new_h) {
-                record_window_error(first_error, error.to_string());
+                record_window_error(&counters.first_error, error.to_string());
             } else if let Err(error) = render_and_present(browser, options, handle) {
-                record_window_error(first_error, error);
+                record_window_error(&counters.first_error, error);
             }
         }
     }
@@ -629,8 +695,6 @@ fn handle_window_event(
 /// text (no caret, no backspace, no IME).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<String, String> {
-    use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
     use std::time::Duration;
 
     use ae_shell::InteractiveBrowser;
@@ -642,11 +706,13 @@ fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<
     // error, never a silent launcher fallback.
     let renderer = locate_renderer_binary().map_err(|error| error.to_string())?;
     let url = format!("file://{}", path.display());
-    let mut browser = InteractiveBrowser::open(
+    let base_dir = path.parent().map(std::path::PathBuf::from);
+    let mut browser = InteractiveBrowser::open_with_base(
         HostSurface::MacOS { layer_id: 0 },
         ProcessLauncher::SandboxedRenderer(renderer),
         &url,
         &html,
+        base_dir.clone(),
     )
     .map_err(|error| error.to_string())?;
 
@@ -654,7 +720,7 @@ fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<
     let mut options = ae_shell_headless::render::RenderOptions::new(f64::from(viewport_w));
     options.viewport_height = f64::from(viewport_h);
     options.canvas_covers_viewport = true;
-    options.document_dir = path.parent().map(std::path::PathBuf::from);
+    options.document_dir = base_dir;
 
     let image = render_live_image(&browser, &options)?;
     let (image_w, image_h) = (image.width, image.height);
@@ -674,8 +740,7 @@ fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<
     // The handler presents re-renders through a cloned window handle; the
     // pump never holds the platform borrow across the handler call.
     let mut handle = window.clone();
-    let first_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let refused_chars: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+    let counters = WindowCounters::default();
     let mut viewport = (viewport_w, viewport_h);
     let mut handler = |event: ae_appkit::WindowEvent| {
         handle_window_event(
@@ -684,18 +749,23 @@ fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<
             &mut options,
             &mut viewport,
             &mut handle,
-            &first_error,
-            &refused_chars,
+            &counters,
         );
     };
     let receipt = window
         .run_until_closed_with(timeout_ms.map(Duration::from_millis), &mut handler)
         .map_err(|error| error.to_string())?;
-    if let Ok(mut slot) = first_error.try_borrow_mut()
+    if let Ok(mut slot) = counters.first_error.try_borrow_mut()
         && let Some(message) = slot.take()
     {
         return Err(format!("window input failed: {message}"));
     }
+    let navigation_failure = counters
+        .navigation_failure
+        .try_borrow()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_default();
     Ok([
         format!("window=created {image_w}x{image_h} title={title}"),
         format!("frames_presented={}", receipt.frames_presented),
@@ -704,7 +774,11 @@ fn run_native_window(path: &std::path::Path, timeout_ms: Option<u64>) -> Result<
         format!("clicks={}", receipt.clicks),
         format!("keys={}", receipt.keys),
         format!("resizes={}", receipt.resizes),
-        format!("typed_refused={}", refused_chars.get()),
+        format!("typed_refused={}", counters.refused_chars.get()),
+        format!("navigations={}", counters.navigations.get()),
+        format!("navigation_failure={navigation_failure}"),
+        format!("scripts_executed={}", browser.scripts_executed()),
+        format!("script_errors={}", browser.script_errors().len()),
         format!("backing_scale={backing_scale}"),
     ]
     .join("\n"))

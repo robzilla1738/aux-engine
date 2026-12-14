@@ -27,7 +27,7 @@ use ae_base::NodeSlot;
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
 pub use ae_devtools::{GcConfig, GcHeapStats};
 use ae_dom::{Document, DomError};
-use ae_js_vm::{DomHost, DomHostError};
+use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
 
 use json::Json;
@@ -201,6 +201,88 @@ impl Embed {
         self.with_document_mut(|document| document.set_document_html(html))
     }
 
+    /// Runs the live document's classic scripts in tree order, then fires the
+    /// `load` event (WHATWG HTML §4.12.1, §8.1.7.3).
+    ///
+    /// Inline scripts run from their element text. An external `src` is
+    /// resolved by `resolve_external`, which returns `None` when the resource
+    /// cannot be loaded; that is recorded as an error and later scripts still
+    /// run. Module scripts, data blocks, and scripts inside a `<template>` are
+    /// skipped and counted: this tier has no module graph.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the session has no document or the document
+    /// is borrowed elsewhere. Script failures are reported, not returned.
+    pub fn run_document_scripts(
+        &mut self,
+        resolve_external: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Result<ScriptRunReport, EmbedError> {
+        let mut pending = Vec::new();
+        {
+            let Some(document) = self.document.as_ref() else {
+                return Err(EmbedError::Response("embed has no document".to_owned()));
+            };
+            let document = document
+                .try_borrow()
+                .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+            collect_pending_scripts(&document, &mut pending)?;
+        }
+        let mut report = ScriptRunReport::default();
+        for script in pending {
+            let source = match script {
+                PendingScript::Skipped => {
+                    report.skipped = report.skipped.saturating_add(1);
+                    continue;
+                }
+                PendingScript::Inline(text) => text,
+                PendingScript::External(src) => {
+                    let Some(text) = resolve_external(&src) else {
+                        report.errors.push(format!("cannot load script {src}"));
+                        continue;
+                    };
+                    text
+                }
+            };
+            report.executed = report.executed.saturating_add(1);
+            if let Err(error) = self.session.run_script(&source) {
+                report.errors.push(error.to_string());
+            }
+        }
+        // Named access precedes the load handlers so a handler that reads a
+        // bare id sees the element (WHATWG HTML §7.3.3).
+        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_NAMED_ELEMENTS) {
+            report.errors.push(error.to_string());
+        }
+        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_LOAD_SCRIPT) {
+            report.errors.push(error.to_string());
+        }
+        Ok(report)
+    }
+
+    /// Fires one host-generated mouse event at `slot` and reports whether the
+    /// event's default action may proceed (`false` means a listener called
+    /// `preventDefault`).
+    ///
+    /// Spec: UI Events §3.2/§5.3, WHATWG DOM §2.9, WHATWG HTML §6.5. The
+    /// caller runs the activation behavior (following a link, toggling a
+    /// control) when this returns `true`.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the session has no document or a listener
+    /// throws.
+    pub fn fire_mouse_event(
+        &mut self,
+        slot: NodeSlot,
+        kind: HostMouseEvent,
+        client_x: f64,
+        client_y: f64,
+        button: u16,
+    ) -> Result<bool, EmbedError> {
+        self.session
+            .fire_mouse_event(node_handle(slot), kind, client_x, client_y, button)
+            .map_err(EmbedError::Session)
+    }
+
     /// Rebuilds the accessibility snapshot from the live document.
     ///
     /// Walks the document tree and records one snapshot node per element
@@ -280,8 +362,29 @@ impl Embed {
     }
 }
 
-/// The runtime document shared with the realm's DOM host.
-#[derive(Debug)]
+/// Report from [`Embed::run_document_scripts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptRunReport {
+    /// Classic scripts evaluated.
+    pub executed: usize,
+    /// Script elements deliberately not run (module script, data block, or a
+    /// script inside a `<template>`).
+    pub skipped: usize,
+    /// Failures in document order: an unloadable `src`, a syntax error, or a
+    /// thrown exception. A failing script does not stop later ones.
+    pub errors: Vec<String>,
+}
+
+/// One classic script found in the document, in tree order.
+enum PendingScript {
+    /// Inline source text.
+    Inline(String),
+    /// External `src`, resolved by the caller's loader.
+    External(String),
+    /// A script this tier does not run.
+    Skipped,
+}
+
 struct LiveDocument {
     /// The document node's handle, captured once at installation.
     root: u64,
@@ -516,6 +619,97 @@ fn description_text(remote: &Json) -> String {
         .to_owned()
 }
 
+/// The HTML spec's "JavaScript MIME type" essence list (WHATWG HTML §4.12.1).
+fn is_javascript_mime(value: &str) -> bool {
+    matches!(
+        value,
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
+/// Collects the document's classic scripts in tree order.
+///
+/// Spec: WHATWG HTML §4.12.1 (script element processing). A `<template>`'s
+/// contents never run; a `type` that is neither absent, empty, nor a
+/// JavaScript MIME type is a data block (module scripts included) and is
+/// reported as skipped rather than executed.
+fn collect_pending_scripts(
+    document: &Document,
+    out: &mut Vec<PendingScript>,
+) -> Result<(), EmbedError> {
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        let is_element = document.node_type(slot).map_err(EmbedError::Document)? == 1;
+        if is_element {
+            let name = document
+                .element_local_name(slot)
+                .map_err(EmbedError::Document)?;
+            if name == "template" {
+                continue;
+            }
+            if name == "script" {
+                let type_ok = match document
+                    .attribute(slot, "type")
+                    .map_err(EmbedError::Document)?
+                {
+                    None => true,
+                    Some(value) => {
+                        let essence = value
+                            .split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase();
+                        essence.is_empty() || is_javascript_mime(&essence)
+                    }
+                };
+                if !type_ok {
+                    out.push(PendingScript::Skipped);
+                    continue;
+                }
+                match document
+                    .attribute(slot, "src")
+                    .map_err(EmbedError::Document)?
+                {
+                    Some(src) if !src.trim().is_empty() => {
+                        out.push(PendingScript::External(src.to_owned()));
+                    }
+                    _ => {
+                        let text = document.text_content(slot).map_err(EmbedError::Document)?;
+                        out.push(PendingScript::Inline(text));
+                    }
+                }
+                continue;
+            }
+        }
+        let mut child = document.first_child(slot).map_err(EmbedError::Document)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node).map_err(EmbedError::Document)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::json::Json;
@@ -703,6 +897,92 @@ mod tests {
             }
             assert_eq!(embed.eval_js("a.join('')")?, "00".repeat(512));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn page_scripts_run_and_host_clicks_reach_their_listeners() -> Result<(), EmbedError> {
+        use ae_js_vm::HostMouseEvent;
+
+        let mut embed = Embed::empty()?;
+        embed.load_html(
+            "<!doctype html><html><head><title>t</title></head><body>\
+             <button id=\"b\">go</button>\
+             <button id=\"c\">cancel</button>\
+             <script>\
+               window.hits = 0;\
+               window.trusted = null;\
+               window.micro = 0;\
+               document.getElementById('b').addEventListener('click', function (e) {\
+                 window.hits += 1;\
+                 window.trusted = e.isTrusted;\
+                 Promise.resolve().then(function () { window.micro += 1; });\
+               });\
+               document.getElementById('c').addEventListener('click', function (e) {\
+                 e.preventDefault();\
+               });\
+             </script></body></html>",
+        )?;
+        let mut no_external = |_src: &str| None;
+        let report = embed.run_document_scripts(&mut no_external)?;
+        assert_eq!(report.executed, 1, "one inline classic script");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(embed.eval_js("String(window.hits)")?, "0");
+
+        let (button, cancel) = {
+            let document = embed
+                .document()
+                .ok_or_else(|| EmbedError::Response("no document".to_owned()))?;
+            let button = document
+                .get_element_by_id("b")
+                .map_err(EmbedError::Document)?
+                .ok_or_else(|| EmbedError::Response("button missing".to_owned()))?;
+            let cancel = document
+                .get_element_by_id("c")
+                .map_err(EmbedError::Document)?
+                .ok_or_else(|| EmbedError::Response("cancel button missing".to_owned()))?;
+            (button, cancel)
+        };
+
+        // A host click is trusted, bubbles, and drains microtasks it queued.
+        assert!(embed.fire_mouse_event(button, HostMouseEvent::Click, 12.0, 34.0, 0)?);
+        assert_eq!(embed.eval_js("String(window.hits)")?, "1");
+        assert_eq!(embed.eval_js("String(window.trusted)")?, "true");
+        assert_eq!(embed.eval_js("String(window.micro)")?, "1");
+
+        // A listener that prevents the default suppresses activation.
+        assert!(!embed.fire_mouse_event(cancel, HostMouseEvent::Click, 0.0, 0.0, 0)?);
+
+        // A second load replaces the tree but keeps the realm's globals, and
+        // the new document's script runs against the new tree.
+        embed.load_html(
+            "<!doctype html><html><body><script>window.second = (window.hits || 0) + 1;</script></body></html>",
+        )?;
+        let report = embed.run_document_scripts(&mut no_external)?;
+        assert_eq!(report.executed, 1);
+        assert_eq!(embed.eval_js("String(window.second)")?, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn page_scripts_skip_modules_and_report_unloadable_sources() -> Result<(), EmbedError> {
+        let mut embed = Embed::empty()?;
+        embed.load_html(
+            "<!doctype html><html><body>\
+             <script type=\"module\">import x from './x.js';</script>\
+             <script type=\"application/json\">{\"a\":1}</script>\
+             <script src=\"missing.js\"></script>\
+             <script>window.after = 1;</script>\
+             </body></html>",
+        )?;
+        let mut resolve = |_src: &str| None;
+        let report = embed.run_document_scripts(&mut resolve)?;
+        assert_eq!(report.skipped, 2, "module and JSON data block");
+        assert_eq!(report.executed, 1, "inline script still runs");
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("missing.js"));
+        assert_eq!(embed.eval_js("String(window.after)")?, "1");
         Ok(())
     }
 

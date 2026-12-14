@@ -6,7 +6,7 @@
 //! pipeline lives here so other embedders and tools can render a document without a
 //! process boundary.
 
-mod net_loader;
+pub mod net_loader;
 mod page_loader;
 
 pub mod render;

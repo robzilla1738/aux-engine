@@ -20,6 +20,32 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-14 [`3720a1664`](https://github.com/robzilla1738/aux-engine/commit/3720a16640acaf140db365e7ba79433f25f8ecc0)
+— identical code to [`51665178f`], plus STATUS/Test262-evidence regeneration
+— passed a cold native `cargo xtask verify` (EXIT 0, 868s) on Linux x86_64 in
+the Boat sandbox (`bx_prr7jy9u`: 8 vCPU, 15 GiB, Ubuntu 24.04.4,
+`x86_64-unknown-linux-gnu`, rustc/cargo 1.99.0, cargo-deny 0.20.2; log sha256
+`1f62bb34111090b68c6e141bcd647590d554a3d9aa4b3c14bd4b834b4619ed49` at sandbox
+`~/aux-engine-linux2-verify.log`). All 13 stages passed, including workspace
+clippy `-D warnings` (the `ae-sandbox`, `ae-text`/`ae-raster`, `ae-shell`, and
+appkit-lint fixes above are what make this stage pass on Linux; pristine
+`92ad537` failed it on the `ae-sandbox` lint) and real oxlint (0 warnings,
+0 errors). Linux tests: 3,875 passed, 0 failed, 7 ignored across 205 suites,
+versus 3,897 on macOS at the same code — the −22 delta is inferred to be
+macOS-cfg-only tests not compiled on Linux (marked inference; suite and
+ignored counts are identical). The N00 smokes pass natively on Linux,
+including `renderer_is_fully_namespaced_with_strict_seccomp`,
+`exchanges_typed_messages_over_socket_pair`,
+`socket_ipc_session_isolates_sites_and_restarts_crashed_child` (warm-spare
+reuse and crash restart),
+`canonical_interaction_replays_identically_across_macos_wayland_and_headless`,
+and `window_refuses_honestly_off_macos`. Honest gaps: Linux arm64 native
+verification remains open (every Boat sandbox is x86_64; QEMU emulation was
+not run and is not claimed as native); the upstream parse-audit corpus rows
+were skipped (AUX_* corpus env unset; the Test262 corpus is unprovisioned in
+the sandbox), so those rows are open, not passed; pinned-performance-lab,
+72-hour fuzz, and energy runs remain open as listed below.
+
 On 2026-12-13 [`51665178f`](https://github.com/robzilla1738/aux-engine/commit/51665178f1f90d87727159aeb98dc0861678421a)
 — the merge head landing Tier 2 `GetName` lowering (`dd1295cc4`) and the
 `ae-shell` off-macOS test lint fix (`9055e036`, a test-only whole-`Result`
@@ -29,8 +55,8 @@ macOS arm64 with Rust 1.99.0: 3,897 passed, 0 failed and 7 ignored across
 205 test suites, all gates green including real oxlint in the main tree. The
 nine-directory Test262 slice is unchanged in counts (Tier 0 1,328/1,328;
 distinct native 877/1,328) and the css-color lane is unchanged at 312/321.
-Linux x86_64 full native verification rerun on this revision is pending in
-the sandbox; no Linux green claim yet. (At the parent revision the sandbox
+Linux x86_64 full native verification rerun on this revision passed on
+2026-12-14 (see the paragraph above). (At the parent revision the sandbox
 run proved every Linux stage green except that one lint, supplementally.)
 
 On 2026-12-13 [`15276d3ad`](https://github.com/robzilla1738/aux-engine/commit/15276d3addc3f02f89b592da45e93d7ab8a717bd)
@@ -162,7 +188,7 @@ regressions:
   box-shadow never paints), `t32-opacity-offscreen-multiple-boxes-1-c.xht` and
   `-2-c.xht` (overlapping boxes composite per box instead of once per element
   group), and `t422-rgba-values-meaning-b.xht` / `t425-hsla-values-b.xht`
-  (single-cell rows pending diff localization). The 3 errors are the two
+  (upstream-reference edge flaws; see below). The 3 errors are the two
   `opacity-animation-ending-correctly` rows (no `transitionend` dispatch yet)
   and `t32-opacity-zorder-c.xht` (opacity-group stacking contiguity).
   `t31-color-text-a.xht` is a skip because `rel=mismatch` comparisons are not
@@ -170,6 +196,19 @@ regressions:
 - `css-display`: `run-in/run-in-float-between-002.xht` and
   `run-in/run-in-replaced-001.xht` mismatch references that do not match
   shipping browsers either; the upstream inconsistency analysis is pending.
+- `css-color` (upstream reference flaws, engine correct):
+  `t422-rgba-values-meaning-b.xht` (480px, max delta 61) and
+  `t425-hsla-values-b.xht` (576px, max delta 61) differ only on 1px-tall
+  fractional rows where a table edge and a cell-div edge coincide (t422
+  y=116, 334, 769, 878, 987; t425 y=219, 398, 577, 756, 1115, 1185;
+  x=46..141). There the reference paints the opaque rgb() equivalent at
+  coverage c, which equals the test's alpha-colored paint only at full
+  coverage; the engine's alpha-times-coverage source-over (CSS Compositing
+  and Blending 1 §5.1) is the spec compositing. Worked fit at t422 y=116,
+  alpha 0.8 red cell over black at coverage 0.802: engine (182, 18, 18),
+  reference (173, 10, 10) — both exactly as the two formulas predict, and
+  every interior pixel matches. Both pairs remain in the css-color
+  denominator (312/321); no tolerance was widened (threshold/budget 0).
 - `css-shadow` `part/exportparts-layered.html` passes vacuously (blank on
   both sides) because paint drops glyph runs whose computed `font-size` is a
   root-relative length: the cascade keeps `rem` unresolved by design and the
@@ -671,9 +710,10 @@ aarch64; W^X expectations now follow the production `host_can_publish_wx`
 predicate). On this Mac, cross-target clippy for `ae-text`, `ae-raster`, and
 `ae-appkit` (`x86_64-unknown-linux-gnu`, `-D warnings`) is clean; the
 `ae-shell` cross run is blocked here by the missing `x86_64-linux-gnu-gcc`
-for `aws-lc-sys` before lints are reachable. Linux x86_64 full
-`cargo xtask verify` on this revision remains pending a native sandbox
-rerun — no Linux green claim is made.
+for `aws-lc-sys` before lints are reachable. The full native Linux
+x86_64 `cargo xtask verify` rerun on the landed revision passed on
+2026-12-14 (see Checkout and verification); Linux arm64 native
+verification remains open.
 
 ## Agent-native engine primitives
 

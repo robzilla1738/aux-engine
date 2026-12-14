@@ -142,6 +142,9 @@ pub struct Fragment {
     /// clip (CSS 2.2 §11.1.1). `None` keeps the clip inherited from the parent
     /// fragment.
     pub clip_from: Option<NodeSlot>,
+    /// Font content-area vertical `(y, height)` for [`FragmentKind::Text`] inline
+    /// background painting (CSS 2.2 §10.6.1), independent of `line-height`.
+    pub inline_content_box: Option<(f64, f64)>,
 }
 
 /// Physical border widths. Zero is the initial value.
@@ -210,6 +213,7 @@ impl Fragment {
             legend: None,
             scrollport: false,
             clip_from: None,
+            inline_content_box: None,
         }
     }
 
@@ -278,6 +282,9 @@ pub(crate) fn translate(fragment: &mut Fragment, dx: f64, dy: f64) {
     }
     fragment.rect.x += dx;
     fragment.rect.y += dy;
+    if let Some((y, _)) = &mut fragment.inline_content_box {
+        *y += dy;
+    }
     for glyph in &mut fragment.glyphs {
         glyph.x += dx;
         glyph.y += dy;

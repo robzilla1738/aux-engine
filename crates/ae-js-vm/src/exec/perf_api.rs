@@ -156,7 +156,7 @@ impl PerformanceClock {
         self.time_origin_ms
     }
 
-    fn now_ms(&self) -> f64 {
+    pub(crate) fn now_ms(&self) -> f64 {
         match &self.source {
             ClockSource::Process { started } => started.elapsed().as_secs_f64() * 1_000.0,
             ClockSource::Host(now_ms) => now_ms(),

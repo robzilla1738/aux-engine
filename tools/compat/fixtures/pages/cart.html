@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cart update</title>
+<style>
+  body { margin: 0; }
+  #summary { width: 320px; background: #aa3333; height: 120px; }
+  #summary.ready { background: #167858; }
+</style>
+<div id="summary"></div>
+<button id="add" hidden>Add to cart</button>
+<script>
+  const add = document.getElementById("add");
+  const summary = document.getElementById("summary");
+  add.onclick = () => Promise.resolve(2).then(count => {
+    summary.style.width = (count * 200) + "px";
+    summary.className = "ready";
+  });
+  add.click();
+</script>

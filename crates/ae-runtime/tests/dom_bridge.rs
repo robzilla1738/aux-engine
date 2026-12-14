@@ -1891,3 +1891,28 @@ fn selector_levels_follow_each_document_mode_and_live_class_tokens() -> TestResu
     assert_eq!(result.value, "BackCompat,CSS1Compat,1,0,false,true,true,0");
     Ok(())
 }
+
+#[test]
+fn image_handler_has_its_own_listener_identity_and_position() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    let outcome = window.eval(
+        r#"
+        var img = new Image(16, 24);
+        var calls = [];
+        function onload() { calls.push("same"); }
+        img.onload = onload;
+        img.addEventListener("load", onload);
+        img.dispatchEvent(new Event("load"));
+        img.removeEventListener("load", onload);
+        img.addEventListener("load", function () { calls.push("last"); });
+        img.onload = function () { calls.push("updated"); };
+        img.dispatchEvent(new Event("load"));
+        img.onload = null;
+        img.dispatchEvent(new Event("load"));
+        [img.width, img.height, calls.join(",")].join("|");
+        "#,
+    )?;
+    assert_eq!(outcome.value, "16|24|same,same,updated,last,last");
+    Ok(())
+}

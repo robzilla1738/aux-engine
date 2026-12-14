@@ -121,7 +121,24 @@ impl RenderTree {
                         .get(&exposure.tree_host)
                         .ok_or(DomError::InvalidNode)?,
                     depth: exposure.depth,
+                    requires_host_selector: false,
                 });
+                // Spec: CSS Shadow 1 §5.4 & CSS Cascade 5 §6.1 — when a nested part
+                // is forwarded via `exportparts` onto an ancestor shadow host, that
+                // ancestor host's own shadow tree may also style the forwarded part
+                // through `:host::part(...)` at that ancestor shadow tree's context depth.
+                if Some(exposure.host) != host
+                    && let Some(host_resolver) = scopes.get(&Some(exposure.host))
+                {
+                    parts.push(PartStyle {
+                        originating_host: element(exposure.host),
+                        boundary_host: Some(element(exposure.host)),
+                        names: exposure.names.as_slice(),
+                        resolver: host_resolver,
+                        depth: exposure.depth.saturating_sub(1),
+                        requires_host_selector: true,
+                    });
+                }
             }
             let inner = document.shadow_root_for_rendering(node)?.map(|_| {
                 let mut tree = StyleResolver::new(

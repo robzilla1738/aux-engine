@@ -466,7 +466,10 @@ impl<'gc> Interp<'gc> {
     /// One `BufferSource` as the byte sequence the decoder consumes
     /// (Web IDL §3.2.25): whole `ArrayBuffer`/`SharedArrayBuffer` views and
     /// the visible byte range of an `ArrayBufferView`.
-    fn text_codec_buffer_source(&mut self, input: Val<'gc>) -> Result<Vec<u8>, Fail<'gc>> {
+    pub(super) fn text_codec_buffer_source(
+        &mut self,
+        input: Val<'gc>,
+    ) -> Result<Vec<u8>, Fail<'gc>> {
         let Some(cell) = input.cell else {
             return Err(self.type_error("Value is not an ArrayBuffer or ArrayBufferView"));
         };

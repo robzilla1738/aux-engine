@@ -304,27 +304,41 @@ fn subtract(sum: &mut PremulLinearColor, pixel: PremulLinearColor) {
     sum.a -= pixel.a;
 }
 
-/// `invert()` is a component transfer on straight gamma-encoded sRGB. Alpha is
-/// kept. An amount of `0` skips the transfer so an identity filter does not
-/// move samples.
+/// Per-pixel layer filters (`invert()` and `grayscale()`) run on straight
+/// gamma-encoded sRGB while preserving alpha. Identity amounts skip the
+/// transfer so samples stay bit-exact.
+///
+/// Spec: CSS Filter Effects Module Level 1 §6 and §9.3.
 fn apply_layer_filter(
     src: PremulLinearColor,
     filter: crate::scene::LayerFilter,
 ) -> PremulLinearColor {
-    let crate::scene::LayerFilter::Invert { amount } = filter else {
-        return src;
-    };
     if src.a <= 0.0 {
         return src;
     }
-    let straight_r = crate::color::invert_channel(src.r / src.a, amount);
-    let straight_g = crate::color::invert_channel(src.g / src.a, amount);
-    let straight_b = crate::color::invert_channel(src.b / src.a, amount);
-    PremulLinearColor {
-        r: straight_r * src.a,
-        g: straight_g * src.a,
-        b: straight_b * src.a,
-        a: src.a,
+    match filter {
+        crate::scene::LayerFilter::None | crate::scene::LayerFilter::Blur { .. } => src,
+        crate::scene::LayerFilter::Invert { amount } => {
+            let straight_r = crate::color::invert_channel(src.r / src.a, amount);
+            let straight_g = crate::color::invert_channel(src.g / src.a, amount);
+            let straight_b = crate::color::invert_channel(src.b / src.a, amount);
+            PremulLinearColor {
+                r: straight_r * src.a,
+                g: straight_g * src.a,
+                b: straight_b * src.a,
+                a: src.a,
+            }
+        }
+        crate::scene::LayerFilter::Grayscale { amount } => {
+            let (straight_r, straight_g, straight_b) =
+                crate::color::grayscale_rgb(src.r / src.a, src.g / src.a, src.b / src.a, amount);
+            PremulLinearColor {
+                r: straight_r * src.a,
+                g: straight_g * src.a,
+                b: straight_b * src.a,
+                a: src.a,
+            }
+        }
     }
 }
 

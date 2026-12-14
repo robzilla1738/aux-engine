@@ -327,6 +327,44 @@ pub fn invert_channel(linear: f32, amount: f32) -> f32 {
     }
 }
 
+/// `grayscale(amount)` on straight linear-light RGB channels.
+///
+/// Spec: CSS Filter Effects Module Level 1 §6 and §9.3 — `grayscale(amount)`
+/// is equivalent to `<feColorMatrix type="saturate" values="1 - amount">` in
+/// gamma-encoded sRGB (`color-interpolation-filters: sRGB`). An amount of `0`
+/// leaves the channels untouched without sRGB round-trip drift.
+#[allow(clippy::float_cmp)]
+#[must_use]
+pub fn grayscale_rgb(r: f32, g: f32, b: f32, amount: f32) -> (f32, f32, f32) {
+    let clamped = amount.clamp(0.0, 1.0);
+    if clamped == 0.0 {
+        return (r, g, b);
+    }
+    let encode = |v: f32| {
+        if v == 0.0 || v == 1.0 {
+            v
+        } else {
+            srgb_encode(v)
+        }
+    };
+    let decode = |v: f32| {
+        if v == 0.0 || v == 1.0 {
+            v
+        } else {
+            srgb_decode(v)
+        }
+    };
+    let sr = encode(r);
+    let sg = encode(g);
+    let sb = encode(b);
+    let s = 1.0 - clamped;
+    let lum = (0.2126 * sr) + (0.7152 * sg) + (0.0722 * sb);
+    let out_r = (lum + (s * (sr - lum))).clamp(0.0, 1.0);
+    let out_g = (lum + (s * (sg - lum))).clamp(0.0, 1.0);
+    let out_b = (lum + (s * (sb - lum))).clamp(0.0, 1.0);
+    (decode(out_r), decode(out_g), decode(out_b))
+}
+
 /// Encodes the sRGB electro-optical transfer function.
 ///
 /// Spec: CSS Color 4 §4.4; IEC 61966-2-1.

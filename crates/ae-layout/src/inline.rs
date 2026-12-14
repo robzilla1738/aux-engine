@@ -266,6 +266,8 @@ struct Run {
     lead: f64,
     tail: f64,
     edges: Vec<RelEdge>,
+    /// Grouping inline ancestors (opacity/filter), outer to inner.
+    effect_groups: Vec<NodeSlot>,
     /// Ascent and descent of a zero-width inline box: a relative marker, or
     /// the line box a forced break contributes to the line it ends.
     box_ascent: f64,
@@ -298,6 +300,7 @@ impl Run {
             lead: 0.0,
             tail: 0.0,
             edges: Vec::new(),
+            effect_groups: Vec::new(),
             box_ascent: 0.0,
             box_descent: 0.0,
             align: VerticalAlign::Baseline,
@@ -565,6 +568,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 run.lead = lead;
                 run.tail = tail;
                 run.edges.clone_from(&item.edges);
+                run.effect_groups.clone_from(&item.effect_groups);
                 run.align = atomic.align;
                 run.level = atomic.level;
                 run.font_size = atomic.font_size;
@@ -578,6 +582,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 run.lead = lead;
                 run.tail = tail;
                 run.edges.clone_from(&item.edges);
+                run.effect_groups.clone_from(&item.effect_groups);
                 run.align = atomic.align;
                 run.level = atomic.level;
                 run.font_size = atomic.font_size;
@@ -628,6 +633,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                         lead,
                         tail,
                         edges: &item.edges,
+                        effect_groups: &item.effect_groups,
                     },
                     &mut collapse_state,
                 )?;
@@ -647,6 +653,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                         lead,
                         tail,
                         edges: &item.edges,
+                        effect_groups: &item.effect_groups,
                     },
                     &mut collapse_state,
                 )?;
@@ -672,6 +679,7 @@ struct ShapedText<'a> {
     lead: f64,
     tail: f64,
     edges: &'a [RelEdge],
+    effect_groups: &'a [NodeSlot],
 }
 
 /// Composes an inline element's style over the block container's `::first-line`
@@ -724,6 +732,7 @@ fn push_shaped_text(
     run.lead = text.lead;
     run.tail = text.tail;
     run.edges = text.edges.to_vec();
+    run.effect_groups = text.effect_groups.to_vec();
     run.align = text.align;
     run.font_size = text.used.font_size;
     run.line_height = text.used.line_height;
@@ -1742,7 +1751,8 @@ impl<'a, 'b> Painter<'a, 'b> {
             self.pen + atomic.margin_left,
             self.baseline - shift - atomic.baseline,
         );
-        self.children.push(placed);
+        self.children
+            .push(wrap_effect_groups(placed, &self.runs[run].effect_groups));
         self.pen += atomic.margin_width;
     }
 
@@ -1763,6 +1773,8 @@ impl<'a, 'b> Painter<'a, 'b> {
         );
         let line_height = run_line_height(&self.runs[run], first_line);
         let align = run_align(&self.runs[run], first_line);
+        let mut content_top = f64::INFINITY;
+        let mut content_bottom = f64::NEG_INFINITY;
         while *slot < self.order.len() {
             let next = self.units[self.order[*slot]];
             if next.run != run {
@@ -1782,6 +1794,9 @@ impl<'a, 'b> Painter<'a, 'b> {
                     self.pen += self.cluster_extra;
                 }
                 self.first_cluster = false;
+                let cluster_baseline = self.baseline - shift;
+                content_top = content_top.min(cluster_baseline - cluster.ascent);
+                content_bottom = content_bottom.max(cluster_baseline + cluster.descent);
             }
             paint_cluster(
                 cluster,
@@ -1797,14 +1812,22 @@ impl<'a, 'b> Painter<'a, 'b> {
             *slot += 1;
         }
         if !glyphs.is_empty() {
-            self.children.push(text_fragment(
+            let mut fragment = text_fragment(
                 origin,
                 self.frame.y,
                 self.pen - origin,
                 self.frame.height,
                 glyphs,
                 &self.runs[run],
-            ));
+            );
+            // Spec: CSS 2.2 §10.6.1 — the content area of a non-replaced inline box is
+            // determined by its font metrics, independent of the enclosing `line-height`.
+            if content_top.is_finite() && content_bottom.is_finite() {
+                fragment.inline_content_box =
+                    Some((content_top, (content_bottom - content_top).max(0.0)));
+            }
+            self.children
+                .push(wrap_effect_groups(fragment, &self.runs[run].effect_groups));
         }
     }
 }

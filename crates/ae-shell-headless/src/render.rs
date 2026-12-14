@@ -891,6 +891,27 @@ impl DocumentView for PageView {
     }
 }
 
+fn wire_window_url_and_fetch(
+    window: &mut ae_runtime::WindowProxy,
+    base: &RenderOptions,
+    view: &Rc<PageView>,
+) -> Result<(), RenderError> {
+    if let Some(doc_url) = &base.document_url {
+        window.set_url_base(doc_url).map_err(RenderError::Script)?;
+    }
+    let view = Rc::clone(view);
+    window.set_fetch_handler(move |request| {
+        let opened = view.opened.try_borrow().map_err(|err| err.to_string())?;
+        match &*opened {
+            OpenedLoader::Net(loader) => loader.fetch_for_script(request),
+            OpenedLoader::File(_) | OpenedLoader::None => {
+                Err("Fetch requires a network document".to_owned())
+            }
+        }
+    });
+    Ok(())
+}
+
 fn prepare_document_loop(
     html: &str,
     base: &RenderOptions,
@@ -902,6 +923,7 @@ fn prepare_document_loop(
         .window()
         .install_dom_with_view(view.clone())
         .map_err(RenderError::Script)?;
+    wire_window_url_and_fetch(event_loop.window(), base, view)?;
     event_loop
         .window()
         .set_document_html(html)
@@ -1126,6 +1148,7 @@ fn prepare_xhtml_document_loop(
         .window()
         .install_xml_document_with_view(document, "application/xhtml+xml", view.clone())
         .map_err(RenderError::Script)?;
+    wire_window_url_and_fetch(event_loop.window(), base, view)?;
     let document_ref = event_loop
         .window()
         .document_ref()

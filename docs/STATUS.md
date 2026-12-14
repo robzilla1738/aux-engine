@@ -1,14 +1,15 @@
 # Current integration status
 
-Aux Engine is experimental. This report covers the engine through
-[the December 14, 2026 JavaScript runtime fixes](https://github.com/robzilla1738/aux-engine/commit/b6b5d628b07aeb468447dde1bce94adf2eff2316).
+Aux Engine is experimental. This report covers the December 14, 2026
+rendering, Web API and compatibility work on top of
+[the JavaScript integration checkpoint](https://github.com/robzilla1738/aux-engine/commit/2e98f364ebbc2a653c6216d6254f1e7de5ea2465).
 Each result describes a particular build and workload. Only the foundation
 node (N00) has passed its acceptance review.
 
 | Area | Latest recorded result | Limits |
 | --- | --- | --- |
-| [Workspace](#checkout-and-verification) | 4,139 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
-| [CSS rendering](#measured-rendering) | 668 of 678 reference pairs passed, including 667 exact matches | Four CSS directories from Web Platform Tests (WPT). |
+| [Workspace](#checkout-and-verification) | 4,151 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
+| [CSS rendering](#measured-rendering) | 672 of 678 reference pairs passed, including 671 exact matches | Four CSS directories from Web Platform Tests (WPT). |
 | [JavaScript interpreter](#full-test262-run) | 52,336 of 52,336 runnable Test262 cases passed | Tier 0 only. Excludes staging and fixtures. |
 | [JavaScript compilers](#javascript-call-optimization) | 877 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
 | [Live sites](#live-site-rendering-breadth) | 46 of 100 URLs produced a PNG, 39 above the non-white pixel threshold | A snapshot of headless rendering. Page accuracy and interaction need separate checks. |
@@ -27,6 +28,68 @@ Run commands from the repository root. The engine builds independently of
 the Aux browser. See the [setup instructions](../README.md#run-locally)
 for tool versions and a render check. The [pinned corpora](../corpus-pins.toml)
 live in `.corpora/` by default.
+
+### December 14 integration checks
+
+`cargo xtask verify` passed on macOS arm64 with Rust 1.99.0. The
+workspace recorded **4,151 passed,
+0 failed and 8 ignored across 218 suites**, up from 4,139 passed with
+8 ignored. The focused runs included 987 passes and 3 ignored tests in
+the five rendering crates and 851 passes and 2 ignored tests across
+`ae-js-vm`, `ae-runtime` and `ae-shell-headless`. Both counts include
+documentation tests and overlap with the workspace run.
+
+The DOM event run gained **52 passes** and retained every previously
+passing subtest by file and name. With the same 189 files selected, 161
+files produced subtests, up from 122. The additional results include
+unsupported cases. Checkbox and radio pre-click activation and rollback
+helped `Event-dispatch-click.html` improve from 10/33 to 30/33.
+
+| DOM events | Pass | Fail | Error | Unsupported | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 427 | 290 | 12 | 38 | 767 |
+| After | 479 | 237 | 5 | 89 | 810 |
+
+Reproduce with `cargo run --release -p ae-testing --bin wpt_dom_runner -- --tests .corpora/wpt/dom/events --corpus-root .corpora/wpt --out target/wpt-dom-events.json`.
+The corpus root makes shared support scripts available to the runner.
+
+The [application tests](../crates/ae-runtime/tests/spa_frameworks.rs)
+exercise hydration, batched events, two-way binding, history traversal,
+JSON fetches, custom elements and layout observers. All five tests passed,
+including an origin isolation check. These are self-contained patterns
+modeled on React, Next.js, Vue and Svelte. Running production framework
+bundles remains open.
+
+The headless HTTP loader sends the request method, headers and body,
+checks the document origin at every redirect and preserves HTTP error
+responses. The transport runs synchronously behind a promise. Cross-origin
+Fetch, streaming and HTTP reason phrases remain open.
+
+The [Chromium comparison](../tools/compat/README.md) uses `pnpm compat`
+and Chrome for Testing 160.0.8195.7 at 800 × 600. All three classification
+controls passed. The cart and gallery matched exactly. The article differed
+at 74,467 pixels (maximum channel delta 238) and the dashboard at 1,070
+(delta 71). The strict comparison exits 1 for those two pages. It runs
+separately from `cargo xtask verify`.
+
+The [development performance report](../evidence/perf-lab-report.json)
+comes from `cargo build --release -p ae-renderer` followed by
+`cargo xtask perf --enforce` on macOS arm64. These measurements describe
+two local runs with uncontrolled background load. They cannot establish
+a speedup or slowdown attributable to this patch.
+
+| Measurement | Previous report | December 14 |
+| --- | ---: | ---: |
+| Local DOM workload, ops/s | 15,505 | 24,205 |
+| Workload p50 / p99, ms | 286.20 / 509.24 | 190.11 / 256.36 |
+| Cold start to first paint, ms | 9.78 | 14.74 |
+| Renderer spawn, ms | 40.70 | 132.61 |
+| Pre-warmed assignment, µs | 107.75 | 19.50 |
+
+Both runs passed the startup and assignment budgets, synthetic memory
+scaling and background throttling checks. The scheduler dropped zero
+frames at 60, 120 and 240 Hz over 240 frames per rate. The RSS comparison
+still requires measurements of both browsers on the same pinned host.
 
 ### Verification history
 
@@ -350,34 +413,22 @@ increases in measured differences even inside an allowed range.
 
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
-| [CSS Color](../evidence/reftests/css-color.json) | 313/321 | 312 | 6 / 1 / 1 |
+| [CSS Color](../evidence/reftests/css-color.json) | 317/321 | 316 | 3 / 0 / 1 |
 | [CSS Display](../evidence/reftests/css-display.json) | 224/226 | 224 | 2 / 0 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 114/114 | 114 | 0 / 0 / 0 |
 
-Across the four suites 668 of 678 pairs pass and 667 match exactly.
-`css-nesting` and `css-shadow` are fully green including their nested
-directories. The remaining cases are tracked reduction targets, not
-regressions:
+The December 14 run improved from 668 to 672 passes across 678 pairs.
+Pixel-identical pairs rose from 667 to 671. Errors dropped from one to zero.
+Inline opacity groups and stacking order fixed `t32-opacity-zorder-c.xht`
+and both `t32-opacity-offscreen-multiple-boxes` cases. Grayscale compositing
+fixed `animation/opacity-animation-ending-correctly-002.html`.
 
-- `css-color`: `t32-opacity-clamping-0.0-b.xht` (opacity values now clamp only
-  at computed-value time, CSS Color 3 §3.2) and the three legacy HSL rows
-  (`t424-hsl-basic-a`, `t424-hsl-parsing-f`, `t425-hsla-parsing-f`; legacy sRGB
-  channels now quantize to the 8-bit grid at resolve, CSS Color 4 §7.1/§15)
-  now pass. `animation/opacity-animation-ending-correctly-001.html` passes
-  pixel-identical: the opacity transition completes and clears `reftest-wait`.
-  The remaining 6 failures are
-  `animation/contrast-color-interpolation.html` (a keyframed `contrast-color()`
-  box-shadow never paints),
-  `animation/opacity-animation-ending-correctly-002.html` (the transition runs;
-  grayscale paint still misses, max channel delta 51 across 39,200 pixels),
-  `t32-opacity-offscreen-multiple-boxes-1-c.xht` and
-  `-2-c.xht` (overlapping boxes composite per box instead of once per element
-  group), and `t422-rgba-values-meaning-b.xht` / `t425-hsla-values-b.xht`
-  (upstream-reference edge flaws; see below). The one error is
-  `t32-opacity-zorder-c.xht` (opacity-group stacking contiguity).
-  `t31-color-text-a.xht` is a skip because `rel=mismatch` comparisons are not
-  yet supported.
+Five pairs still differ and one is skipped.
+
+- `css-color` still fails `animation/contrast-color-interpolation.html`
+  because the keyframed shadow does not paint. The runner skips
+  `t31-color-text-a.xht` because it requires a mismatch comparison.
 - `css-display`: `run-in/run-in-float-between-002.xht` and
   `run-in/run-in-replaced-001.xht` mismatch references that do not match
   shipping browsers either; the upstream inconsistency analysis is pending.
@@ -393,24 +444,30 @@ regressions:
   alpha 0.8 red cell over black at coverage 0.802: engine (182, 18, 18),
   reference (173, 10, 10) — both exactly as the two formulas predict, and
   every interior pixel matches. Both pairs remain in the css-color
-  denominator (313/321); no tolerance was widened (threshold/budget 0).
-- `css-shadow` `part/exportparts-layered.html` passes vacuously (blank on
-  both sides) because paint drops glyph runs whose computed `font-size` is a
-  root-relative length: the cascade keeps `rem` unresolved by design and the
-  paint face reconstruction cannot resolve it. The reference uses `2rem`.
-  Any `font-size` in `rem` currently paints no text; the fix is planned
-  cascade work, not a threshold change.
+  denominator (317/321); no tolerance was widened (threshold/budget 0).
 
-Outside the reftest pairs, [`wpt_dom_runner`](../crates/ae-testing/src/bin/wpt_dom_runner.rs) executes the `testharness.js` HTML files across the four CSS directories. The top-level lanes pass **645/650** subtests (**99.2%**):
+The previously blank `css-shadow` comparison for `part/exportparts-layered.html`
+now paints 13,728 non-background pixels on each side with zero differences.
+Root-relative font sizing and nested shadow-part forwarding both affect this case.
+
+The [DOM runner](../crates/ae-testing/src/bin/wpt_dom_runner.rs) uses
+`--top-level-only --testharness-only --corpus-root .corpora/wpt` for the
+following CSS results. The pass count held at **645/649 (99.4%)**. A second run without
+`--testharness-only` reproduced 645/650 because it included a script in a reference test,
+`slotted-text-with-flex.html`, outside this selection. Its declarative
+shadow-root timing issue remains a separate check.
 
 | Suite (`testharness.js`) | Files | Passed | Failed / errors / unsupported |
 | --- | ---: | ---: | ---: |
 | [CSS Color](../evidence/wpt-css-testharness-css-color.json) | 22 | 246/246 | 0 / 0 / 0 |
 | [CSS Display](../evidence/wpt-css-testharness-css-display.json) | 24 | 55/55 | 0 / 0 / 0 |
 | [CSS Nesting](../evidence/wpt-css-testharness-css-nesting.json) | 24 | 126/126 | 0 / 0 / 0 |
-| [CSS Shadow](../evidence/wpt-css-testharness-css-shadow.json) | 57 | 218/223 | 4 / 1 / 0 |
+| [CSS Shadow](../evidence/wpt-css-testharness-css-shadow.json) | 56 | 218/222 | 4 / 0 / 0 |
 
-`css-color` (`246/246`), `css-display` (`55/55`), and `css-nesting` (`126/126`) pass at `100.0%` with zero script errors. `css-shadow` passes `218/223` (`97.8%`): the four upstream tentative `has-slotted-functional-changing-001..004.tentative.html` assertions fail (they contain `'rgb(0, 0,  255)'` spacing typos and inverted `:not(:has-slotted(div))` expectations), and `slotted-text-with-flex.html` — a reftest file whose probe script this lane executes — reports one script error because the declarative shadow root is not yet attached when the parser-inserted script after the host element runs. The `idlharness.html` row now passes 12/12 offline.
+The four remaining failures are the tentative CSS Shadow
+`has-slotted-functional-changing-001..004` cases. The runner now serves
+static corpus files through the engine's Fetch API, including the interface
+definitions used by `idlharness.html`.
 
 Recursive `testharness.js` measurement (nested directories included, first
 full scan on 2026-12-13): `css-display` passes **712/714** subtests across 47

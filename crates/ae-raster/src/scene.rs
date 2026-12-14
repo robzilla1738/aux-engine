@@ -267,6 +267,13 @@ pub enum LayerFilter {
         /// Amount in the CSS filter function (`1` means `100%`).
         amount: f32,
     },
+    /// `grayscale(amount)` color-matrix desaturation in `[0, 1]`.
+    ///
+    /// Spec: CSS Filter Effects 1 §6 and §9.3.
+    Grayscale {
+        /// Desaturation amount in `[0, 1]`.
+        amount: f32,
+    },
     /// `blur(radius)`: a Gaussian with the given standard deviation in CSS
     /// pixels (Filter Effects 1 §8.3), applied to the layer before it
     /// composites.
@@ -463,6 +470,13 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
                 {
                     return Err(RasterError::Validation(
                         "invert() amount must be finite".into(),
+                    ));
+                }
+                if let LayerFilter::Grayscale { amount } = filter
+                    && !(0.0..=1.0).contains(amount)
+                {
+                    return Err(RasterError::Validation(
+                        "grayscale() amount must be finite and in [0, 1]".into(),
                     ));
                 }
                 depth -= 1;

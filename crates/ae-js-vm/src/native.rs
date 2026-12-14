@@ -1643,6 +1643,8 @@ pub(crate) const DOM_DRAG_EVENT_PROTO_ROOT: &str = "web.dom.dragEvent.proto";
 /// Hidden root of the `HashChangeEvent.prototype` object (HTML §7.5.3, legacy
 /// `createEvent` alias).
 pub(crate) const DOM_HASH_CHANGE_PROTO_ROOT: &str = "web.dom.hashChange.proto";
+/// Hidden root of `HTMLImageElement.prototype` registered under its interface name.
+pub(crate) const DOM_HTML_IMAGE_PROTO_ROOT: &str = "HTMLImageElement";
 /// Hidden root of the `MessageEvent.prototype` object (HTML §9.4, legacy
 /// `createEvent` alias).
 pub(crate) const DOM_MESSAGE_EVENT_PROTO_ROOT: &str = "web.dom.messageEvent.proto";
@@ -5044,6 +5046,18 @@ pub(crate) fn call<'gc>(
             crate::exec::canvas2d::call(vm, id, this, args, new_target, construct)
         }
         id if crate::exec::hit_test::owns(id) => crate::exec::hit_test::call(vm, id, this, args),
+        id if crate::exec::event_handlers::owns(id) => {
+            crate::exec::event_handlers::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::observers::owns(id) => {
+            crate::exec::observers::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::navigation::owns(id) => {
+            crate::exec::navigation::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::fetch_api::owns(id) => {
+            crate::exec::fetch_api::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
             vm,
             id,
@@ -17926,6 +17940,62 @@ pub(crate) fn install_dom(
             html_element_proto,
         },
     )?;
+    let array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
+    let find_html_proto = |target: &str| {
+        HTML_INTERFACES
+            .iter()
+            .position(|entry| entry.name == target)
+            .map(|idx| html_interface_protos[idx])
+    };
+    let find_html_ctor = |target: &str| {
+        HTML_INTERFACES
+            .iter()
+            .position(|entry| entry.name == target)
+            .and_then(|idx| html_interface_ctors[idx])
+    };
+    crate::exec::event_handlers::install(
+        scope,
+        global,
+        html_element_proto,
+        document_proto,
+        shadow_root_proto,
+        find_html_proto("HTMLBodyElement"),
+        find_html_proto("HTMLFrameSetElement"),
+        find_html_proto("HTMLImageElement"),
+        find_html_ctor("HTMLImageElement"),
+        string_proto,
+        function_proto,
+    )?;
+    crate::exec::observers::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        array_proto,
+        string_proto,
+        function_proto,
+    )?;
+    crate::exec::navigation::install(
+        scope,
+        global,
+        document_proto,
+        cache,
+        event_proto,
+        event_ctor,
+        hash_change_proto,
+        object_proto,
+        array_proto,
+        string_proto,
+        function_proto,
+    )?;
+    crate::exec::fetch_api::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
     Ok(InstalledDom {
         document: scope.root(document)?,
         cache: scope.root(cache)?,
@@ -20207,7 +20277,7 @@ pub(crate) fn def_accessor_pair<'gc>(
 
 /// [`def_accessor_pair`] with enumerable accessors, for the window-linked
 /// event handlers enumerated by `Body-FrameSet-Event-Handlers`.
-fn def_enumerable_accessor_pair<'gc>(
+pub(crate) fn def_enumerable_accessor_pair<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,

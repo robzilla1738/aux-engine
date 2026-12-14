@@ -437,11 +437,31 @@ impl HttpClient {
     /// # Errors
     /// Returns transport, protocol, or policy errors.
     pub fn fetch(&mut self, request: &FetchRequest) -> Result<FetchResponse, ClientError> {
+        self.fetch_with_origin(request, None)
+    }
+
+    /// Fetch §4.1, same-origin mode. Check every hop before any network or cache access.
+    ///
+    /// # Errors
+    /// Returns a policy error on an origin change or embedded credentials, or a fetch error.
+    pub fn fetch_same_origin(
+        &mut self,
+        request: &FetchRequest,
+        document: &Url,
+    ) -> Result<FetchResponse, ClientError> {
+        self.fetch_with_origin(request, Some(document))
+    }
+
+    fn fetch_with_origin(
+        &mut self,
+        request: &FetchRequest,
+        document: Option<&Url>,
+    ) -> Result<FetchResponse, ClientError> {
         let mut current = request.clone();
         let mut redirects = 0u8;
         let deadline = self.timeouts.total.map(|total| Instant::now() + total);
         loop {
-            let response = self.fetch_once(&current, deadline)?;
+            let response = self.fetch_once(&current, deadline, document)?;
             if is_redirect(response.status) {
                 // Fetch §2.2.6 `location URL`: no `Location` field means the
                 // redirect response is returned to the caller unchanged.
@@ -523,6 +543,7 @@ impl HttpClient {
         &mut self,
         request: &FetchRequest,
         deadline: Option<Instant>,
+        document: Option<&Url>,
     ) -> Result<FetchResponse, ClientError> {
         // 0. Total budget: checked before every hop so a redirect chain cannot
         // stretch a fetch past its overall deadline.
@@ -540,6 +561,15 @@ impl HttpClient {
             && let Some(upgraded) = self.hsts.upgrade_url(&request.url, now_unix())
         {
             url = Url::parse(&upgraded).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        }
+        if let Some(base) = document
+            && (url.origin() != base.origin()
+                || !url.username().is_empty()
+                || !url.password().is_empty())
+        {
+            return Err(ClientError::InvalidUrl(
+                "same-origin fetch policy".to_owned(),
+            ));
         }
         let scheme = url.scheme().to_owned();
         if scheme != "http" && scheme != "https" {
@@ -1773,6 +1803,19 @@ mod fetch_client_tests {
         assert_eq!(request.body, b"payload");
         assert_eq!(request.header("content-length"), Some("7"));
         assert_eq!(request.header("content-type"), Some("text/plain"));
+        Ok(())
+    }
+
+    #[test]
+    fn same_origin_redirect_stops_before_contacting_another_port() -> TestResult<()> {
+        let other = ScriptedServer::start(vec![ScriptedResponse::ok(Vec::new())])?;
+        let server = ScriptedServer::start(vec![ScriptedResponse::redirect(307, &other.url("/"))])?;
+        let request = FetchRequest::get(&server.url("/start"), partition()?);
+        let document = ae_url::Url::parse(&server.url("/"))?;
+        let result = client()?.fetch_same_origin(&request, &document);
+        assert!(matches!(result, Err(ClientError::InvalidUrl(_))));
+        assert_eq!(server.requests().len(), 1);
+        assert!(other.requests().is_empty());
         Ok(())
     }
 

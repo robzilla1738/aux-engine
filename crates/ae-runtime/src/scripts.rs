@@ -634,9 +634,6 @@ impl WindowProxy {
                var element = document.getElementsByTagName('script')[{index}];\
                if (!element) {{ return; }}\
                var event = new Event('error');\
-               if (typeof element.onerror === 'function') {{\
-                 element.onerror.call(element, event);\
-               }}\
                element.dispatchEvent(event);\
              }})()"
         );

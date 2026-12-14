@@ -16,11 +16,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ae_embed::Embed;
-use ae_shell_headless::render::{RenderOptions, render_html, render_url};
+use ae_shell_headless::render::{RenderOptions, RenderedPage, render_html, render_url};
 use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
-                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] | \
+                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] | \
                      ae-shell-headless serve";
 
 fn main() -> ExitCode {
@@ -59,29 +59,43 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `render <file.html|http-url> <out.png> [--width <css-px>]`.
+/// `render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>]`.
 ///
 /// An `http` or `https` input is fetched. Anything else is a filesystem path.
 /// Exits non-zero with the typed pipeline error when any stage rejects the document.
 fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
-    let mut width: Option<f64> = None;
+    let mut width = None;
+    let mut height = None;
+    let mut report = None;
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
         let text = raw
             .into_string()
             .map_err(|_| "argument is not utf-8".to_owned())?;
-        if text == "--width" {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("--width needs a value\n{USAGE}"))?;
+        let (flag, inline) = text
+            .split_once('=')
+            .map_or((text.as_str(), None), |(flag, value)| (flag, Some(value)));
+        if matches!(flag, "--width" | "--height" | "--report") {
+            let value = inline
+                .map(OsString::from)
+                .or_else(|| args.next())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
+            if flag == "--report" {
+                report = Some(PathBuf::from(value));
+                continue;
+            }
             let value = value
                 .into_string()
                 .map_err(|_| "argument is not utf-8".to_owned())?;
-            width = Some(parse_width(&value)?);
-        } else if let Some(value) = text.strip_prefix("--width=") {
-            width = Some(parse_width(value)?);
+            let size = parse_size(flag, &value)?;
+            if flag == "--width" {
+                width = Some(size);
+            } else {
+                height = Some(size);
+            }
         } else if text.starts_with("--") {
             return Err(format!("unknown render option {text}\n{USAGE}"));
         } else if input.is_none() {
@@ -108,14 +122,26 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     if let Some(width) = width {
         options.viewport_width = width;
     }
-    let page = if let Some(url) = http_url(&input) {
-        render_url(&url, &options).map_err(|error| error.to_string())?
-    } else {
-        let html = std::fs::read_to_string(&input)
-            .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
-        options.document_dir = input.parent().map(std::path::Path::to_path_buf);
-        render_html(&html, &options).map_err(|error| error.to_string())?
-    };
+    // An explicit height requests a viewport screenshot, including blank space
+    // below short documents and clipping content below the fold.
+    if let Some(height) = height {
+        options.viewport_height = height;
+        options.scroll = Some((0, 0));
+    }
+    if report
+        .as_ref()
+        .is_some_and(|path| path == &input || path == &output)
+    {
+        return Err("report path must differ from input and output".to_owned());
+    }
+    let started = std::time::Instant::now();
+    let result = render_input(&input, &mut options);
+    if let Some(path) = report {
+        let data = render_report(result.as_ref(), started.elapsed().as_micros());
+        std::fs::write(&path, data)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    let page = result?;
     std::fs::write(&output, &page.png)
         .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     let mut message = format!(
@@ -136,6 +162,60 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     Ok(message)
 }
 
+fn render_input(
+    input: &std::path::Path,
+    options: &mut RenderOptions,
+) -> Result<RenderedPage, String> {
+    if let Some(url) = http_url(input) {
+        return render_url(&url, options).map_err(|error| error.to_string());
+    }
+    let html = std::fs::read_to_string(input)
+        .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
+    options.document_dir = input.parent().map(std::path::Path::to_path_buf);
+    render_html(&html, options).map_err(|error| error.to_string())
+}
+
+fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> String {
+    let page = match result {
+        Ok(page) => page,
+        Err(error) => {
+            return format!(
+                r#"{{"schema":1,"elapsed_us":{elapsed_us},"error":{}}}"#,
+                json_string(error)
+            );
+        }
+    };
+    let d = &page.diagnostics;
+    format!(
+        r#"{{
+  "schema":1,"elapsed_us":{elapsed_us},"width":{},"height":{},"png_bytes":{},
+  "scripts_executed":{},"script_errors":{},"reftest_wait":{},
+  "resource_failures":{},"resource_timeouts":{},
+  "stylesheets":{},"inert_stylesheets":{},"resolved_elements":{},
+  "fragments":{},"dropped_out_of_flow":{},"missing_element_styles":{},
+  "display_items":{},"glyph_runs":{},"scene_commands":{},"unsupported_svg_elements":{}
+}}"#,
+        page.width,
+        page.height,
+        page.png.len(),
+        d.scripts_executed,
+        d.script_errors,
+        d.reftest_wait,
+        d.resource_failures,
+        d.resource_timeouts,
+        d.stylesheets,
+        d.inert_stylesheets,
+        d.resolved_elements,
+        d.fragments,
+        d.dropped_out_of_flow,
+        d.missing_element_styles,
+        d.display_items,
+        d.glyph_runs,
+        d.scene_commands,
+        d.unsupported_svg_elements
+    )
+}
+
 /// Returns the URL when `input` is an `http` or `https` document address.
 fn http_url(input: &std::path::Path) -> Option<String> {
     let text = input.to_str()?;
@@ -143,13 +223,13 @@ fn http_url(input: &std::path::Path) -> Option<String> {
     matches!(url.scheme(), "http" | "https").then(|| text.to_owned())
 }
 
-/// Parses a positive, finite viewport width in CSS pixels.
-fn parse_width(value: &str) -> Result<f64, String> {
+/// Parses a positive, finite viewport size in CSS pixels.
+fn parse_size(flag: &str, value: &str) -> Result<f64, String> {
     let width = value
         .parse::<f64>()
-        .map_err(|_| format!("invalid --width value {value}"))?;
+        .map_err(|_| format!("invalid {flag} value {value}"))?;
     if !width.is_finite() || width <= 0.0 {
-        return Err(format!("--width must be positive and finite, got {value}"));
+        return Err(format!("{flag} must be positive and finite, got {value}"));
     }
     Ok(width)
 }
@@ -391,14 +471,22 @@ mod tests {
              </style></head><body><div>a</div></body></html>",
         )?;
 
+        let report = temp_path("json");
         let message = run([
             OsString::from("render"),
             input.clone().into_os_string(),
             output.clone().into_os_string(),
             OsString::from("--width"),
             OsString::from("200"),
+            OsString::from("--height=100"),
+            OsString::from("--report"),
+            report.clone().into_os_string(),
         ])?;
         let png = std::fs::read(&output)?;
+        let data = std::fs::read_to_string(&report)?;
+        std::fs::remove_file(report)?;
+        assert!(data.contains(r#""width":200,"height":100"#), "{data}");
+        assert!(data.contains(&format!(r#""png_bytes":{}"#, png.len())));
         let _ = std::fs::remove_file(&input);
         let _ = std::fs::remove_file(&output);
 
@@ -445,8 +533,11 @@ mod tests {
             format!(r#"<!doctype html><html style="width:{width}px"><body></body></html>"#),
         )?;
 
+        let report = temp_path("json");
         let result = run([
             OsString::from("render"),
+            OsString::from("--report"),
+            report.clone().into_os_string(),
             input.clone().into_os_string(),
             output.clone().into_os_string(),
         ]);
@@ -455,6 +546,9 @@ mod tests {
         let _ = std::fs::remove_file(&output);
 
         let message = result.err().ok_or("render should have failed")?;
+        let data = std::fs::read_to_string(&report)?;
+        std::fs::remove_file(report)?;
+        assert!(data.contains(&json_string(&message)), "{data}");
         assert!(message.contains("png encoding failed"), "{message}");
         assert!(message.contains("exceeds the device limit"), "{message}");
         assert!(!wrote_output, "a failed render must not write a PNG");

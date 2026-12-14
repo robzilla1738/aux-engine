@@ -1,9 +1,9 @@
 {
-  "errors": 1,
+  "errors": 0,
   "executed": 320,
-  "failed": 6,
+  "failed": 3,
   "harness": "aux-engine/wpt-reftest-runner",
-  "passed": 313,
+  "passed": 317,
   "policy": {
     "background": "#ffffff",
     "channel_threshold": 0,
@@ -147,26 +147,25 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 0,
+      "actual_non_background_pixels": 39200,
       "actual_script_errors": 0,
       "actual_scripts_executed": 1,
       "actual_size": "800x5066",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f34e912f68fdceb67da0bc48020a7324bb8d07526bf1e01075c70b45d9905848",
+        "actual": "6ad68f7bf0c0b5bf5c877b4e252f73084f6bfc28e7cebde701a7796471064a74",
         "expected": "6ad68f7bf0c0b5bf5c877b4e252f73084f6bfc28e7cebde701a7796471064a74"
       },
-      "differing_pixels": 39200,
+      "differing_pixels": 0,
       "expected_non_background_pixels": 39200,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x5066",
       "expected_unsupported_svg_elements": 0,
-      "max_channel_delta": 51,
+      "max_channel_delta": 0,
       "name": "animation/opacity-animation-ending-correctly-002.html",
       "pixel_budget": 0,
-      "reason": "channel delta 51 exceeds threshold 0 (39200 differing pixels)",
-      "status": "fail",
+      "status": "pass",
       "threshold": 0
     },
     {
@@ -940,17 +939,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 19071,
+      "actual_non_background_pixels": 4671,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c5cab8b97783200acbd7e96dc7af6d54dc2d9cdda937858c79840330ce67f01b",
-        "expected": "c5cab8b97783200acbd7e96dc7af6d54dc2d9cdda937858c79840330ce67f01b"
+        "actual": "ef37178c9ab82339c51996faaed3971005ea3d5a7126f7108553394188ff1383",
+        "expected": "ef37178c9ab82339c51996faaed3971005ea3d5a7126f7108553394188ff1383"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 19071,
+      "expected_non_background_pixels": 4671,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -5435,49 +5434,47 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 5853,
+      "actual_non_background_pixels": 6293,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "aa2ffae24c1c2d303f7bea44bbb7db2cce5be8ccf70489d8322c2e2efe1074d3",
-        "expected": "bad9ef0986a57338688a26dbf9db5cc7426c87eb5e64b460e9d55ccc2e1f125c"
+        "actual": "4684e2cbbe7f05543f3d7bf452c68f6e861b3c968e27ead5e3d886c80c6394a8",
+        "expected": "4684e2cbbe7f05543f3d7bf452c68f6e861b3c968e27ead5e3d886c80c6394a8"
       },
-      "differing_pixels": 1560,
-      "expected_non_background_pixels": 5733,
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 6293,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
-      "max_channel_delta": 255,
+      "max_channel_delta": 0,
       "name": "t32-opacity-offscreen-multiple-boxes-1-c.xht",
       "pixel_budget": 0,
-      "reason": "channel delta 255 exceeds threshold 0 (1560 differing pixels)",
-      "status": "fail",
+      "status": "pass",
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 5443,
+      "actual_non_background_pixels": 5973,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6f1273f010b9e0487ae8dc710dbb49f5cb550c89c180161fad1c508cf16467a0",
-        "expected": "f4c0b9712c15f28a20d6561fae394326d0e43432143ff99c0d799ec211e59c65"
+        "actual": "2ce982aa5ce114bbcd4864106a37b66d885c45d03353b2898f1810f86267e2b4",
+        "expected": "2ce982aa5ce114bbcd4864106a37b66d885c45d03353b2898f1810f86267e2b4"
       },
-      "differing_pixels": 1150,
-      "expected_non_background_pixels": 5093,
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 5973,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
-      "max_channel_delta": 255,
+      "max_channel_delta": 0,
       "name": "t32-opacity-offscreen-multiple-boxes-2-c.xht",
       "pixel_budget": 0,
-      "reason": "channel delta 255 exceeds threshold 0 (1150 differing pixels)",
-      "status": "fail",
+      "status": "pass",
       "threshold": 0
     },
     {
@@ -5503,18 +5500,25 @@
       "threshold": 1
     },
     {
+      "actual_non_background_pixels": 7151,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 0,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
+        "actual": "a433913aef8bbe9d13e18b8d166aecddc12f53f981432ee9185106568048c08d",
         "expected": "a433913aef8bbe9d13e18b8d166aecddc12f53f981432ee9185106568048c08d"
       },
+      "differing_pixels": 0,
       "expected_non_background_pixels": 7151,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
       "name": "t32-opacity-zorder-c.xht",
       "pixel_budget": 0,
-      "reason": "actual: paint failed: paint validation failed: opacity or filter group 7 is not a contiguous paint range",
-      "status": "error",
+      "status": "pass",
       "threshold": 0
     },
     {

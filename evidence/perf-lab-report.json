@@ -1,11 +1,11 @@
 {
   "cold_start": {
-    "boot_ns": 2009375,
+    "boot_ns": 996959,
     "budget_ns": 150000000,
-    "first_eval_ns": 817458,
-    "first_paint_ns": 6951875,
+    "first_eval_ns": 1857250,
+    "first_paint_ns": 11886667,
     "pass": true,
-    "total_ns": 9778708
+    "total_ns": 14740876
   },
   "energy": [
     {
@@ -103,11 +103,11 @@
   ],
   "schema": "aux-engine-perf-lab/1",
   "spare": {
-    "assign_ns": 107750,
+    "assign_ns": 19500,
     "budget_ns": 5000000,
     "measured": true,
     "pass": true,
-    "spawn_ns": 40704084
+    "spawn_ns": 132608458
   },
   "workload": {
     "iterations": 7,
@@ -115,35 +115,35 @@
       {
         "name": "dom-create",
         "operations_per_iteration": 1299,
-        "ops_per_sec": 30893.96871247209,
-        "p50_ns": 42047042,
-        "p99_ns": 86745351.97999999
+        "ops_per_sec": 34155.9716273522,
+        "p50_ns": 38031417,
+        "p99_ns": 42069358.96
       },
       {
         "name": "dom-update",
         "operations_per_iteration": 2308,
-        "ops_per_sec": 29765.42638683125,
-        "p50_ns": 77539625,
-        "p99_ns": 126534643.55999997
+        "ops_per_sec": 52502.27479526843,
+        "p50_ns": 43960000,
+        "p99_ns": 70799830.04
       },
       {
         "name": "dom-query",
         "operations_per_iteration": 503,
-        "ops_per_sec": 4049.2986574473825,
-        "p50_ns": 124219042,
-        "p99_ns": 226959574.95999998
+        "ops_per_sec": 6444.435456115425,
+        "p50_ns": 78051833,
+        "p99_ns": 112580814.5
       },
       {
         "name": "dom-events",
         "operations_per_iteration": 525,
-        "ops_per_sec": 12885.253747461298,
-        "p50_ns": 40744250,
-        "p99_ns": 69075873.03999999
+        "ops_per_sec": 22207.29985671004,
+        "p50_ns": 23640875,
+        "p99_ns": 35973371.96
       }
     ],
-    "totals_ops_per_sec": 15504.955846719547,
-    "totals_p50_ns": 286202875,
-    "totals_p99_ns": 509242228.4799999,
+    "totals_ops_per_sec": 24205.382737432905,
+    "totals_p50_ns": 190113459,
+    "totals_p99_ns": 256362173.5,
     "workload": "speedometer-local"
   }
 }

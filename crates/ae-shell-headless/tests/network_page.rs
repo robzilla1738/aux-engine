@@ -42,6 +42,38 @@ const SCRIPT: &str = "window.onload=function(){\
 document.getElementById('js').style.backgroundColor='#ff0000';};";
 
 #[test]
+fn script_fetch_preserves_http_errors_and_checks_redirects() -> Result<(), TestError> {
+    let other = Site::start(HashMap::new())?;
+    let html = br#"<!doctype html><style>body{margin:0}div{width:16px;height:16px}</style>
+        <div id="result"></div><script>
+        fetch('/start').then(function(response) {
+            if (response.status !== 418 || !response.redirected ||
+                response.headers.get('content-type') !== 'text/plain') return;
+            return response.text().then(function(text) {
+                if (text !== 'teapot') return;
+                return fetch('/away').catch(function() {
+                    document.getElementById('result').style.backgroundColor = 'lime';
+                });
+            });
+        });
+        </script>"#;
+    let site = Site::start(HashMap::from([
+        ("/".to_owned(), reply(200, "text/html", html)),
+        ("/start".to_owned(), redirect("/final")),
+        ("/final".to_owned(), reply(418, "text/plain", b"teapot")),
+        ("/away".to_owned(), redirect(&other.url("/"))),
+    ]))?;
+    let page = render_url(&site.url("/"), &RenderOptions::new(40.0))?;
+    assert_eq!(
+        decode(&page.png)?.pixel(2, 2),
+        [0, 255, 0, 255],
+        "{:?}",
+        page.diagnostics
+    );
+    Ok(())
+}
+
+#[test]
 fn external_page_paints_css_script_image_and_font() -> Result<(), TestError> {
     let image = ae_codec::decode_png(BLUE_PNG)?;
     assert_eq!(image.rgba(), [0, 0, 255, 255]);

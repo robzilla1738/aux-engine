@@ -23,6 +23,7 @@ ae-raster.workspace = true
 ae-runtime.workspace = true
 ae-shell-headless = { path = "../ae-shell-headless" }
 ae-specgen.workspace = true
+ae-url.workspace = true
 ae-wasm.workspace = true
 
 [lints]

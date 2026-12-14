@@ -750,6 +750,7 @@ impl AxisMap {
 fn physicalize(fragment: &mut Fragment, map: &AxisMap) {
     fragment.rect = map.rect(fragment.rect);
     fragment.border = map.edge(fragment.border);
+    fragment.inline_content_box = None;
     for glyph in &mut fragment.glyphs {
         let (x, y) = map.point(glyph.x, glyph.y);
         glyph.x = x;
@@ -1756,6 +1757,7 @@ fn push_inline<'a>(
             },
         );
         item.edges.extend_from_slice(emit.ancestors);
+        item.effect_groups = emit.effect_groups.to_vec();
         items.push(item);
         return Ok(());
     }
@@ -1774,6 +1776,7 @@ fn push_inline<'a>(
             },
         );
         item.edges.extend_from_slice(emit.ancestors);
+        item.effect_groups = emit.effect_groups.to_vec();
         items.push(item);
         return Ok(());
     }
@@ -1809,6 +1812,7 @@ fn push_inline<'a>(
                     },
                 );
                 item.edges.clone_from(&edges);
+                item.effect_groups.clone_from(&groups);
                 items.push(item);
             }
             Node::Element(nested) => {
@@ -2088,7 +2092,7 @@ fn push_mixed_inline<'a>(
         match child {
             Node::Text(text) => {
                 *run_has_inline = true;
-                run.push(InlineItem::new(
+                let mut item = InlineItem::new(
                     origin,
                     InlineBody::Text {
                         text,
@@ -2096,7 +2100,9 @@ fn push_mixed_inline<'a>(
                         inherited,
                         node: node.node,
                     },
-                ));
+                );
+                item.effect_groups.clone_from(&groups);
+                run.push(item);
             }
             Node::Element(nested) => {
                 let used = resolve(nested.style, &inherited)?;

@@ -723,9 +723,9 @@ fn isolates(node: EffectNode, count: usize) -> bool {
     match node.filter {
         // A blur must see its children already composited, so it isolates.
         FilterEffect::Blur { .. } => count > 0,
-        // One paint item can take `invert()` on its own color. Several items
-        // have to be composited before the transfer, so they need a layer.
-        FilterEffect::Invert { .. } => count > 1,
+        // One paint item can take `invert()` or `grayscale()` on its own color.
+        // Several items must be composited before the transfer, so they need a layer.
+        FilterEffect::Invert { .. } | FilterEffect::Grayscale { .. } => count > 1,
         FilterEffect::None => node.opacity < 1.0 && count > 1,
     }
 }
@@ -802,47 +802,71 @@ fn raster_filter(filter: FilterEffect) -> LayerFilter {
     match filter {
         FilterEffect::None => LayerFilter::None,
         FilterEffect::Invert { amount } => LayerFilter::Invert { amount },
+        FilterEffect::Grayscale { amount } => LayerFilter::Grayscale { amount },
         FilterEffect::Blur { radius } => LayerFilter::Blur { radius },
     }
 }
 
-/// Opacity and single-item `invert()` amounts applied to one item's own color.
+#[derive(Clone, Copy)]
+enum ColorTransfer {
+    Invert(f32),
+    Grayscale(f32),
+}
+
+/// Opacity and single-item color transfers applied to one item's own color.
 #[derive(Clone, Copy)]
 struct DirectPaint<'a> {
     opacity: f32,
-    inverts: &'a [f32],
+    transfers: &'a [ColorTransfer],
 }
 
-fn direct_inverts(
+#[allow(clippy::float_cmp)]
+fn direct_transfers(
     trees: &PaintPropertyTrees,
     effect: EffectNodeId,
     layers: &HashSet<EffectNodeId>,
-) -> Result<Vec<f32>, PaintError> {
-    let mut amounts = Vec::new();
+) -> Result<Vec<ColorTransfer>, PaintError> {
+    let mut transfers = Vec::new();
     // The chain is outermost-first. A child's filter sees the item before an
     // ancestor's filter does, so walk inward-out.
     for id in trees.effects.chain_ids_to_root(effect)?.into_iter().rev() {
         if layers.contains(&id) {
             continue;
         }
-        if let FilterEffect::Invert { amount } = trees.effects.node(id)?.filter {
-            amounts.push(amount);
+        match trees.effects.node(id)?.filter {
+            FilterEffect::Invert { amount } if amount != 0.0 => {
+                transfers.push(ColorTransfer::Invert(amount));
+            }
+            FilterEffect::Grayscale { amount } if amount != 0.0 => {
+                transfers.push(ColorTransfer::Grayscale(amount));
+            }
+            _ => {}
         }
     }
-    Ok(amounts)
+    Ok(transfers)
 }
 
-fn invert_color(mut color: LinearColor, amounts: &[f32]) -> LinearColor {
-    for &amount in amounts {
-        color.r = ae_raster::color::invert_channel(color.r, amount);
-        color.g = ae_raster::color::invert_channel(color.g, amount);
-        color.b = ae_raster::color::invert_channel(color.b, amount);
+fn transfer_color(mut color: LinearColor, transfers: &[ColorTransfer]) -> LinearColor {
+    for transfer in transfers {
+        match *transfer {
+            ColorTransfer::Invert(amount) => {
+                color.r = ae_raster::color::invert_channel(color.r, amount);
+                color.g = ae_raster::color::invert_channel(color.g, amount);
+                color.b = ae_raster::color::invert_channel(color.b, amount);
+            }
+            ColorTransfer::Grayscale(amount) => {
+                let (r, g, b) = ae_raster::color::grayscale_rgb(color.r, color.g, color.b, amount);
+                color.r = r;
+                color.g = g;
+                color.b = b;
+            }
+        }
     }
     color
 }
 
 fn tone(color: LinearColor, paint: DirectPaint<'_>) -> LinearColor {
-    scale_opacity(invert_color(color, paint.inverts), paint.opacity)
+    scale_opacity(transfer_color(color, paint.transfers), paint.opacity)
 }
 
 fn push_item(
@@ -855,16 +879,16 @@ fn push_item(
 ) -> Result<(), PaintError> {
     let transform = trees.item_transform(item)?;
     let clip = resolve_clip(item, trees)?;
-    let inverts = direct_inverts(trees, item.effect, layers)?;
+    let transfers = direct_transfers(trees, item.effect, layers)?;
     let paint = DirectPaint {
         opacity,
-        inverts: &inverts,
+        transfers: &transfers,
     };
     match &item.kind {
         DisplayItemKind::SolidRect { rect, color } => {
             lower_solid_rect(
                 *rect,
-                invert_color(*color, &inverts),
+                transfer_color(*color, &transfers),
                 opacity,
                 transform,
                 clip,
@@ -873,8 +897,8 @@ fn push_item(
         }
         DisplayItemKind::LinearGradientRect { rect, gradient } => {
             let mut gradient = *gradient;
-            gradient.start_color = invert_color(gradient.start_color, &inverts);
-            gradient.end_color = invert_color(gradient.end_color, &inverts);
+            gradient.start_color = transfer_color(gradient.start_color, &transfers);
+            gradient.end_color = transfer_color(gradient.end_color, &transfers);
             lower_gradient_rect(*rect, gradient, opacity, transform, clip, commands)?;
         }
         DisplayItemKind::FillPath {
@@ -893,9 +917,9 @@ fn push_item(
             lower_glyph_run(run, paint, transform, clip, text, commands)?;
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
-            if !inverts.is_empty() {
+            if !transfers.is_empty() {
                 return Err(PaintError::Unsupported(
-                    "invert() on a background image requires a filtered image sample".into(),
+                    "color filter on a background image requires a filtered image sample".into(),
                 ));
             }
             commands.push(DisplayCommand::RepeatedImage {
@@ -907,9 +931,9 @@ fn push_item(
             });
         }
         DisplayItemKind::Image(tile) => {
-            if !inverts.is_empty() {
+            if !transfers.is_empty() {
                 return Err(PaintError::Unsupported(
-                    "invert() on a replaced image requires a filtered image sample".into(),
+                    "color filter on a replaced image requires a filtered image sample".into(),
                 ));
             }
             let rect = if is_axis_aligned(transform) {

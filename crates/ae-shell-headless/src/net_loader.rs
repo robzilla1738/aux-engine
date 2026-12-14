@@ -196,7 +196,90 @@ pub(crate) struct NetLoader {
     failures: RefCell<Vec<ResourceFailure>>,
 }
 
+/// Fetch §2.2.2, forbidden request headers controlled by the transport.
+fn script_header_allowed(name: &str, value: &str) -> bool {
+    match name {
+        "accept-charset"
+        | "accept-encoding"
+        | "access-control-request-headers"
+        | "access-control-request-method"
+        | "connection"
+        | "content-length"
+        | "cookie"
+        | "cookie2"
+        | "date"
+        | "dnt"
+        | "expect"
+        | "host"
+        | "keep-alive"
+        | "origin"
+        | "referer"
+        | "set-cookie"
+        | "te"
+        | "trailer"
+        | "transfer-encoding"
+        | "upgrade"
+        | "via" => false,
+        "x-http-method" | "x-http-method-override" | "x-method-override" => {
+            !value.split(',').any(|method| {
+                matches!(
+                    method.trim().to_ascii_uppercase().as_str(),
+                    "CONNECT" | "TRACE" | "TRACK"
+                )
+            })
+        }
+        _ => !name.starts_with("proxy-") && !name.starts_with("sec-"),
+    }
+}
+
 impl NetLoader {
+    /// Fetch §§4.1, 4.4 and 4.6. HTTP errors are responses, transport errors reject.
+    pub(crate) fn fetch_for_script(
+        &self,
+        input: &ae_runtime::HostFetchRequest,
+    ) -> Result<ae_runtime::HostFetchResponse, String> {
+        let mut request = FetchRequest::get(&input.url, self.partition.clone());
+        request.method.clone_from(&input.method);
+        request.body.clone_from(&input.body);
+        request.include_credentials = input.credentials != "omit";
+        for (name, value) in &input.headers {
+            let lower = name.to_ascii_lowercase();
+            if script_header_allowed(&lower, value) {
+                request
+                    .headers
+                    .append_str(&lower, value)
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        let mut client = self
+            .client
+            .try_borrow_mut()
+            .map_err(|err| err.to_string())?;
+        client.timeouts.total = Some(self.next_budget().ok_or("Page fetch deadline exceeded")?);
+        let response = client
+            .fetch_same_origin(&request, &self.base)
+            .map_err(|err| err.to_string())?;
+        let headers = response
+            .headers
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.as_bytes().iter().copied().map(char::from).collect(),
+                )
+            })
+            .collect();
+        Ok(ae_runtime::HostFetchResponse {
+            redirected: response.url != input.url,
+            status: response.status,
+            status_text: String::new(),
+            url: response.url,
+            headers,
+            body: response.body,
+        })
+    }
+
     /// Loader whose base is `document_url`.
     ///
     /// # Errors

@@ -1205,14 +1205,13 @@ fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     if extracted.blocks.is_empty() && !includes.iter().any(ResolvedInclude::is_loaded) {
         return result;
     }
-    let offline_idl = offline_idl_bootstrap(root, &source);
-    let Some(mut window) = open_window(&mut result, test_dir, root) else {
+    let Some(mut window) = open_window(&mut result, path, root) else {
         return result;
     };
     if !is_any_js(path) {
         load_document(&mut window, &source, &mut result);
     }
-    if !install_harness(&mut window, &mut result, label, offline_idl.as_deref()) {
+    if !install_harness(&mut window, &mut result, label) {
         return result;
     }
     let mut harness_rows = Vec::new();
@@ -1279,7 +1278,7 @@ fn record_extraction(
     }
 }
 
-fn open_window(result: &mut FileResult, test_dir: &Path, root: &Path) -> Option<WindowProxy> {
+fn open_window(result: &mut FileResult, path: &Path, root: &Path) -> Option<WindowProxy> {
     let Ok(mut window) = WindowProxy::with_config(GcConfig::default()) else {
         result.subtests.push(harness_row(
             "<realm>",
@@ -1290,7 +1289,7 @@ fn open_window(result: &mut FileResult, test_dir: &Path, root: &Path) -> Option<
     };
     window.set_instruction_fuel(INSTRUCTION_FUEL);
     let view = std::rc::Rc::new(ae_runtime::dom::FileDocumentView::new(
-        Some(test_dir.to_path_buf()),
+        Some(path.parent().unwrap_or(root).to_path_buf()),
         Some(root.to_path_buf()),
     ));
     if let Err(error) = window.install_dom_with_view(view) {
@@ -1299,6 +1298,12 @@ fn open_window(result: &mut FileResult, test_dir: &Path, root: &Path) -> Option<
             SubtestStatus::Error,
             format!("the DOM bridge could not be installed: {error}"),
         ));
+        return None;
+    }
+    if let Err(error) = install_corpus_fetch(&mut window, path, root) {
+        result
+            .subtests
+            .push(harness_row("<realm>", SubtestStatus::Error, error));
         return None;
     }
     Some(window)
@@ -1321,241 +1326,54 @@ fn load_document(window: &mut WindowProxy, source: &str, result: &mut FileResult
     }
 }
 
-/// Builds the deterministic offline `fetch`/`Response` surface needed by
-/// `resources/idlharness.js` for one test file.
-///
-/// The WPT server serves `/interfaces/<spec>.idl` from the repository's
-/// `interfaces/` directory. There is no network in this runner and no general
-/// Fetch implementation yet, so an `idl_test` file receives a narrow,
-/// deterministic implementation backed by files already inside the pinned
-/// corpus. It is installed only when the file's own source calls `idl_test`;
-/// other tests continue to report the production `fetch` surface honestly.
-/// Interface names are read from the first two array arguments of every
-/// `idl_test(...)` call, so this is data-driven WPT resource resolution rather
-/// than a test-file allowlist.
-fn offline_idl_bootstrap(root: &Path, source: &str) -> Option<String> {
-    let names = idl_test_spec_names(source);
-    if names.is_empty() {
-        return None;
-    }
-    let mut entries = String::new();
-    for name in &names {
-        let relative = format!("interfaces/{name}.idl");
-        let candidate = root.join(&relative);
-        let Some(path) = normalize_under(root, &candidate) else {
-            continue;
+/// Give each test a document URL and serve static resources through the real
+/// Fetch bindings. Only regular files within the canonical corpus are readable.
+fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> Result<(), String> {
+    let mut base = ae_url::Url::parse("https://web-platform.test/").map_err(|e| e.to_string())?;
+    let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+    base.set_pathname(&relative.to_string_lossy().replace('%', "%25"));
+    window
+        .set_url_base(&base.href())
+        .map_err(|e| e.to_string())?;
+    let root = root.to_path_buf();
+    window.set_fetch_handler(move |request| {
+        let url = ae_url::Url::parse(&request.url).map_err(|e| e.to_string())?;
+        if url.origin() != base.origin() || !matches!(request.method.as_str(), "GET" | "HEAD") {
+            return Err("Unsupported offline request".to_owned());
+        }
+        let name = ae_url::percent_decode_str(&url.serialize_path());
+        let file = normalize_under(&root, &root.join(name.trim_start_matches('/')))
+            .and_then(|path| fs::canonicalize(path).ok())
+            .filter(|path| path.starts_with(&root) && path.is_file());
+        let (status, status_text, body) = match file {
+            Some(path) => {
+                let body = if request.method == "HEAD" {
+                    Vec::new()
+                } else {
+                    fs::read(path).map_err(|e| e.to_string())?
+                };
+                (200, "OK", body)
+            }
+            None => (404, "Not Found", Vec::new()),
         };
-        if let Ok(text) = fs::read_to_string(path) {
-            if !entries.is_empty() {
-                entries.push(',');
-            }
-            let _ = write!(
-                entries,
-                "{}:{}",
-                js_string_literal(name),
-                js_string_literal(&text)
-            );
-        }
-    }
-    Some(format!(
-        r##";(function(){{
-  var texts = {{{entries}}};
-  function OfflineResponse(text, status, url) {{
-    this._text = text;
-    this.status = status;
-    this.statusText = status === 200 ? "OK" : "Not Found";
-    this.ok = status >= 200 && status < 300;
-    this.url = url;
-  }}
-  OfflineResponse.prototype.text = function() {{ return Promise.resolve(this._text); }};
-  OfflineResponse.prototype.json = function() {{
-    var self = this;
-    return this.text().then(function(text) {{ return JSON.parse(text); }});
-  }};
-  OfflineResponse.prototype.arrayBuffer = function() {{
-    var text = this._text;
-    return Promise.resolve(text);
-  }};
-  OfflineResponse.prototype.clone = function() {{
-    return new OfflineResponse(this._text, this.status, this.url);
-  }};
-  function offlineFetch(input) {{
-    var url = String(input && input.url !== undefined ? input.url : input);
-    var path = url.split("#")[0].split("?")[0];
-    var match = /^\/interfaces\/([^\/]+)\.idl$/.exec(path);
-    if (match && Object.prototype.hasOwnProperty.call(texts, match[1])) {{
-      return Promise.resolve(new OfflineResponse(texts[match[1]], 200, url));
-    }}
-    return Promise.resolve(new OfflineResponse("", 404, url));
-  }}
-  if (typeof window.Response !== "function") {{
-    window.Response = OfflineResponse;
-  }}
-  if (typeof window.fetch !== "function") {{
-    window.fetch = offlineFetch;
-  }}
-}})();"##
-    ))
+        Ok(ae_runtime::HostFetchResponse {
+            url: url.serialize(true),
+            status,
+            status_text: status_text.to_owned(),
+            headers: Vec::new(),
+            body,
+            redirected: false,
+        })
+    });
+    Ok(())
 }
 
-/// Extracts source/dependency spec names from literal array arguments of every
-/// `idl_test([...], [...], ...)` invocation. The parser is intentionally small
-/// but lexical: nested brackets inside the arrays are balanced and quoted
-/// strings support backslash escapes.
-fn idl_test_spec_names(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
-    let mut names = Vec::<String>::new();
-    let mut offset = 0usize;
-    while let Some(found) = source[offset..].find("idl_test") {
-        let mut pos = offset + found + "idl_test".len();
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() || bytes[pos] != b'(' {
-            offset += found + 1;
-            continue;
-        }
-        pos += 1;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        let Some((first, end)) = parse_js_array_strings(source, pos) else {
-            offset += found + 1;
-            continue;
-        };
-        pos = end;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() || bytes[pos] != b',' {
-            offset += found + 1;
-            continue;
-        }
-        pos += 1;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        let Some((second, _)) = parse_js_array_strings(source, pos) else {
-            offset += found + 1;
-            continue;
-        };
-        for name in first.into_iter().chain(second) {
-            if !names.iter().any(|existing| existing == &name) {
-                names.push(name);
-            }
-        }
-        offset = pos + 1;
-    }
-    names
-}
-
-/// Parses one JavaScript array literal beginning at `start` and returns the
-/// string literal contents in source order plus the byte offset after the
-/// closing bracket. Non-string entries are ignored, matching this extractor's
-/// narrow purpose: WPT `idl_test` source/dependency lists are literal strings.
-fn parse_js_array_strings(source: &str, start: usize) -> Option<(Vec<String>, usize)> {
-    let bytes = source.as_bytes();
-    if bytes.get(start) != Some(&b'[') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut pos = start + 1;
-    let mut depth = 1usize;
-    while pos < bytes.len() && depth > 0 {
-        match bytes[pos] {
-            b'[' => {
-                depth += 1;
-                pos += 1;
-            }
-            b']' => {
-                depth -= 1;
-                pos += 1;
-            }
-            quote @ (b'\'' | b'"') => {
-                let (text, end) = parse_js_string_at(source, pos, quote)?;
-                if depth == 1 {
-                    out.push(text);
-                }
-                pos = end;
-            }
-            b'`' => {
-                // Template interpolations cannot name a static corpus resource;
-                // skip the balanced template body conservatively.
-                pos += 1;
-                while pos < bytes.len() && bytes[pos] != b'`' {
-                    if bytes[pos] == b'\\' {
-                        pos += 1;
-                    }
-                    pos += 1;
-                }
-                pos += usize::from(pos < bytes.len());
-            }
-            _ => pos += 1,
-        }
-    }
-    (depth == 0).then_some((out, pos))
-}
-
-/// Parses one simple quoted JavaScript string beginning at `start`. Only the
-/// escapes needed for resource names are materialised; unknown escapes keep
-/// their escaped character, which is adequate for the identifier-like spec
-/// names used by `idl_test` arrays.
-fn parse_js_string_at(source: &str, start: usize, quote: u8) -> Option<(String, usize)> {
-    let bytes = source.as_bytes();
-    if bytes.get(start) != Some(&quote) {
-        return None;
-    }
-    let mut text = String::new();
-    let mut pos = start + 1;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            byte if byte == quote => return Some((text, pos + 1)),
-            b'\\' if pos + 1 < bytes.len() => {
-                pos += 1;
-                let escaped = bytes[pos];
-                match escaped {
-                    b'n' => text.push('\n'),
-                    b'r' => text.push('\r'),
-                    b't' => text.push('\t'),
-                    other => text.push(other as char),
-                }
-                pos += 1;
-            }
-            byte if byte < 0x80 => {
-                text.push(byte as char);
-                pos += 1;
-            }
-            _ => {
-                let ch = source[pos..].chars().next()?;
-                text.push(ch);
-                pos += ch.len_utf8();
-            }
-        }
-    }
-    None
-}
-
-fn install_harness(
-    window: &mut WindowProxy,
-    result: &mut FileResult,
-    label: &str,
-    offline_idl_bootstrap: Option<&str>,
-) -> bool {
+fn install_harness(window: &mut WindowProxy, result: &mut FileResult, label: &str) -> bool {
     if let Err(message) = evaluate(window, HARNESS_PRELUDE) {
         result.subtests.push(harness_row(
             "<harness>",
             SubtestStatus::Error,
             format!("harness prelude failed: {message}"),
-        ));
-        return false;
-    }
-    if let Some(bootstrap) = offline_idl_bootstrap
-        && let Err(message) = evaluate(window, bootstrap)
-    {
-        result.subtests.push(harness_row(
-            "<harness>",
-            SubtestStatus::Error,
-            format!("offline IDL bootstrap failed: {message}"),
         ));
         return false;
     }
@@ -3348,6 +3166,32 @@ test(function () { assert_true(true); }, "upper case tag");
             "unexpected message: {}",
             rows[1].message
         );
+        Ok(())
+    }
+
+    #[test]
+    fn corpus_fetch_uses_the_test_directory_and_real_responses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixtures_root()?.canonicalize()?;
+        let path = root.join("nested/deep-src.html");
+        let mut result = empty_file_result();
+        let mut window = open_window(&mut result, &path, &root).ok_or("window setup failed")?;
+        evaluate(
+            &mut window,
+            r"
+            var fetched = [];
+            fetch('../support/helper.js?version=1').then(function (response) {
+                fetched.push(response instanceof Response, response.status);
+                return response.text();
+            }).then(function (text) { fetched.push(text.length > 0); });
+        ",
+        )?;
+        assert_eq!(evaluate(&mut window, "fetched.join(',')")?, "true,200,true");
+        evaluate(
+            &mut window,
+            "fetch('/missing').then(r => fetched.push(r.status))",
+        )?;
+        assert_eq!(evaluate(&mut window, "fetched.pop()")?, "404");
         Ok(())
     }
 

@@ -27,7 +27,7 @@ pub(super) fn paint(
     {
         return;
     }
-    let Some(em) = super::super::text::font_size_px(style) else {
+    let Some(em) = style.font_size_px() else {
         return;
     };
     // CSS Lists 3 §3.3. Images with no natural dimensions use a 1em square.

@@ -296,3 +296,36 @@ fn click_listener_mutations_reach_the_runtime_tree() -> TestResult {
     assert_eq!(document.attribute(added, "data-from")?, Some("click"));
     Ok(())
 }
+
+#[test]
+fn synthetic_mouse_click_preactivates_and_can_be_cancelled() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.set_document_html(
+        "<body><input type=checkbox><input type=radio name=g checked><input type=radio name=g>",
+    )?;
+    let result = window.eval(
+        r"
+        var inputs = document.querySelectorAll('input');
+        var box = inputs[0], oldRadio = inputs[1], newRadio = inputs[2];
+        var changes = [];
+        box.onclick = function () { changes.push('click:' + this.checked); };
+        box.oninput = function () { changes.push('input:' + this.checked); };
+        box.onchange = function () { changes.push('change:' + this.checked); };
+        box.dispatchEvent(new Event('click'));
+        box.click();
+        newRadio.onclick = function () {
+          changes.push('radio:' + oldRadio.checked + ':' + newRadio.checked);
+          return false;
+        };
+        newRadio.dispatchEvent(new MouseEvent('click', { cancelable: true }));
+        changes.push('restored:' + oldRadio.checked + ':' + newRadio.checked);
+        changes.join('|');
+        ",
+    )?;
+    assert_eq!(
+        result.value,
+        "click:false|click:true|input:true|change:true|radio:false:true|restored:true:false"
+    );
+    Ok(())
+}

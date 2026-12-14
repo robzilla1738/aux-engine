@@ -336,6 +336,8 @@ pub struct PartStyle<'a, E> {
     pub resolver: &'a StyleResolver,
     /// Positive outward encapsulation distance from the element's own tree.
     pub depth: usize,
+    /// True when consulting `originating_host`'s own shadow stylesheet for `:host::part()`.
+    pub requires_host_selector: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1233,9 +1235,9 @@ impl StyleResolver {
         // to name a part exposed by that host, so the tree's own resolver needs
         // a second matching interpretation at context depth zero.
         if let Some(originating_host) = host
-            && let Some(exposure) = parts
-                .iter()
-                .find(|part| part.originating_host == *originating_host)
+            && let Some(exposure) = parts.iter().find(|part| {
+                part.originating_host == *originating_host && !part.requires_host_selector
+            })
         {
             for entry in &self.indices {
                 contexts.push((
@@ -1306,7 +1308,7 @@ impl StyleResolver {
                     CascadeBoundary::Part {
                         element,
                         names: part.names,
-                        requires_host_selector: false,
+                        requires_host_selector: part.requires_host_selector,
                     },
                     depth,
                 ));
@@ -1791,82 +1793,67 @@ impl StyleResolver {
         Arc::new(style)
     }
 
-    /// Reduces `font-size` to absolute pixels once per element.
-    ///
-    /// Spec: CSS Fonts 4 §5 — percentages, font-relative lengths, and
-    /// `smaller`/`larger` compute against the parent's size exactly once.
-    /// Inheriting the specified relative value instead would re-resolve it
-    /// against every descendant (`200%` compounding to `400%`, `275%`, ...),
-    /// so Pass 3 can only copy absolute sizes after this runs. Parents
-    /// resolve before children, hence the parent's stored size is already
-    /// absolute. Viewport- and root-relative lengths are idempotent under
-    /// inheritance and stay untouched.
+    /// Spec: CSS Fonts 4 §5 and CSS Values 4 §6.1.1. Relative font sizes
+    /// compute once before inheritance. On the root, rem and rlh refer to
+    /// initial metrics to avoid a circular dependency.
     fn absolutize_font_size(style: &mut ComputedStyle, parent_style: Option<&Arc<ComputedStyle>>) {
+        use crate::computed::PropertyValue;
+        use ae_css::values::{LengthPercentage, LengthUnit};
         let parent_px = parent_style
-            .and_then(|parent| match parent.properties.get("font-size") {
-                Some(crate::computed::PropertyValue::LengthPercentage(
-                    ae_css::values::LengthPercentage::Length(px, ae_css::values::LengthUnit::Px),
-                )) => Some(*px),
-                _ => None,
-            })
+            .and_then(|parent| parent.font_size_px())
             .unwrap_or(16.0);
+        let mut context = Self::font_value_context(parent_px);
+        if let Some(parent) = parent_style {
+            style.root_font_size_px = parent.root_font_size_px;
+            style.root_line_height_px = parent.root_line_height_px;
+            context.root_font_size = parent.root_font_size_px.unwrap_or(16.0);
+            context.root_line_height = parent.root_line_height_px.unwrap_or(19.2);
+        }
         let resolved = match style.properties.get("font-size") {
-            Some(crate::computed::PropertyValue::Number(number))
-                if number.abs() <= f64::EPSILON =>
-            {
-                Some(0.0)
-            }
-            Some(crate::computed::PropertyValue::Percentage(percent)) => {
-                Some(parent_px * percent / 100.0)
-            }
-            Some(crate::computed::PropertyValue::LengthPercentage(length)) => {
-                Self::absolutize_font_length(length, parent_px)
-            }
-            Some(crate::computed::PropertyValue::Keyword(keyword)) if keyword == "smaller" => {
-                Some(parent_px / 1.2)
-            }
-            Some(crate::computed::PropertyValue::Keyword(keyword)) if keyword == "larger" => {
-                Some(parent_px * 1.2)
-            }
+            Some(PropertyValue::Number(number)) if number.abs() <= f64::EPSILON => Some(0.0),
+            Some(PropertyValue::Percentage(percent)) => Some(parent_px * percent / 100.0),
+            Some(PropertyValue::LengthPercentage(length)) => match length {
+                LengthPercentage::Length(value, unit)
+                    if unit.is_element_font_relative()
+                        || *unit == LengthUnit::Rlh
+                        || (*unit == LengthUnit::Rem && parent_style.is_none()) =>
+                {
+                    Some(unit.resolve_px(*value, &context))
+                }
+                LengthPercentage::Calc(_) => length.resolve(&context),
+                _ => None,
+            },
+            Some(PropertyValue::Keyword(keyword)) if keyword == "smaller" => Some(parent_px / 1.2),
+            Some(PropertyValue::Keyword(keyword)) if keyword == "larger" => Some(parent_px * 1.2),
             _ => None,
         };
         if let Some(px) = resolved {
             style.properties.insert(
                 "font-size".to_owned(),
-                crate::computed::PropertyValue::LengthPercentage(
-                    ae_css::values::LengthPercentage::Length(
-                        px.max(0.0),
-                        ae_css::values::LengthUnit::Px,
-                    ),
-                ),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(
+                    px.max(0.0),
+                    LengthUnit::Px,
+                )),
             );
         }
-    }
-
-    /// Resolves a `font-size` length to px when it is parent-relative.
-    ///
-    /// Font-relative units and `calc()` expressions that resolve against the
-    /// parent collapse to px; every other length (absolute, viewport- and
-    /// root-relative) is idempotent under inheritance and stays as written.
-    fn absolutize_font_length(
-        length: &ae_css::values::LengthPercentage,
-        parent_px: f64,
-    ) -> Option<f64> {
-        use ae_css::values::LengthPercentage;
-        match length {
-            LengthPercentage::Length(value, unit) if unit.is_element_font_relative() => {
-                Some(unit.resolve_px(*value, &Self::font_value_context(parent_px)))
-            }
-            LengthPercentage::Calc(_) => length.resolve(&Self::font_value_context(parent_px)),
-            _ => None,
+        if parent_style.is_none() {
+            let root = style.font_size_px().unwrap_or(16.0);
+            style.root_font_size_px = Some(root);
+            context.font_size = root;
+            context.root_font_size = root;
+            context.percentage_basis = Some(root);
+            style.root_line_height_px = Some(match style.get("line-height") {
+                Some(PropertyValue::Number(n)) => root * n,
+                Some(PropertyValue::Percentage(p)) => root * p / 100.0,
+                Some(PropertyValue::LengthPercentage(length)) => {
+                    length.resolve(&context).unwrap_or(root * 1.2)
+                }
+                _ => root * 1.2,
+            });
         }
     }
 
-    /// Value context for parent-relative `font-size` resolution.
-    ///
-    /// Only the parent font size feeds parent-relative units; the root slot
-    /// reuses it because `rlh` inside `font-size` is vanishingly rare and
-    /// viewport units never consult it.
+    /// Value context for font-relative and root-relative `font-size` resolution.
     fn font_value_context(parent_px: f64) -> ae_css::values::ValueContext {
         ae_css::values::ValueContext {
             viewport_width: 0.0,
@@ -1878,9 +1865,9 @@ impl StyleResolver {
             dynamic_viewport_width: 0.0,
             dynamic_viewport_height: 0.0,
             font_size: parent_px,
-            root_font_size: parent_px,
-            line_height: parent_px,
-            root_line_height: parent_px,
+            root_font_size: 16.0,
+            line_height: parent_px * 1.2,
+            root_line_height: 19.2,
             percentage_basis: Some(parent_px),
             container_width: None,
             container_height: None,
@@ -4072,6 +4059,32 @@ mod probe_regressions {
         let idx = tree.add("div", None);
         let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
         resolver.resolve(&tree.element(idx))
+    }
+
+    #[test]
+    fn root_relative_font_sizes_use_the_initial_basis_once() {
+        let tree = Rc::new(TestTree::new());
+        let root = tree.add("html", None);
+        let child = tree.add("div", Some(root));
+        let nested = tree.add("span", Some(child));
+        let mut resolver = StyleResolver::new(
+            &[Stylesheet::parse(
+                "html { font-size: 2rem; line-height: 1.5 } div { font-size: .5rem } span { font-size: calc(1rlh + 1em) }",
+            )],
+            media_env(),
+        );
+        assert_eq!(
+            resolver.resolve(&tree.element(root)).font_size_px(),
+            Some(32.0)
+        );
+        assert_eq!(
+            resolver.resolve(&tree.element(child)).font_size_px(),
+            Some(16.0)
+        );
+        assert_eq!(
+            resolver.resolve(&tree.element(nested)).font_size_px(),
+            Some(64.0)
+        );
     }
 
     #[test]

@@ -764,6 +764,9 @@ fn filter_value(style: &ComputedStyle) -> Option<FilterEffect> {
             if name.eq_ignore_ascii_case("invert") {
                 return parse_invert(value);
             }
+            if name.eq_ignore_ascii_case("grayscale") {
+                return parse_grayscale(value);
+            }
             None
         }
         Some(_) => None,
@@ -793,6 +796,25 @@ fn parse_invert(values: &[ComponentValue]) -> Option<FilterEffect> {
     };
     Some(FilterEffect::Invert {
         amount: scale_factor(amount)?,
+    })
+}
+
+/// Spec: CSS Filter Effects Module Level 1 §6 — `grayscale()` defaults to `1`,
+/// rejects negative values, and clamps values above `1` (`100%`) to `1`.
+fn parse_grayscale(values: &[ComponentValue]) -> Option<FilterEffect> {
+    if values
+        .iter()
+        .all(|value| matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+    {
+        return Some(FilterEffect::Grayscale { amount: 1.0 });
+    }
+    let arguments = argument_values(values)?;
+    let [amount] = arguments[..] else {
+        return None;
+    };
+    let raw = scale_factor(amount)?;
+    (raw >= 0.0).then_some(FilterEffect::Grayscale {
+        amount: raw.min(1.0),
     })
 }
 
@@ -1315,8 +1337,22 @@ mod tests {
 
         assert_eq!(list.items.len(), 3);
         assert_eq!(list.items[0].effect, EffectNodeId::ROOT);
-        assert_eq!(list.items[2].effect, EffectNodeId::ROOT, "opaque sibling");
-        let group = list.items[1].effect;
+        // Spec: CSS Color 3 §3.2 & CSS 2.2 Appendix E — the `opacity: 0.5` box
+        // establishes a stacking context painted in step 8 after normal-flow
+        // siblings, so the opaque sibling paints at index 1 and the grouped
+        // sibling paints at index 2.
+        assert_eq!(
+            list.items[1].node,
+            fragment_slot(2),
+            "opaque sibling paints in normal flow"
+        );
+        assert_eq!(list.items[1].effect, EffectNodeId::ROOT, "opaque sibling");
+        assert_eq!(
+            list.items[2].node,
+            fragment_slot(1),
+            "opacity sibling paints as a stacking context"
+        );
+        let group = list.items[2].effect;
         assert_ne!(group, EffectNodeId::ROOT);
         let trees = builder.properties();
         assert_eq!(
@@ -2070,14 +2106,67 @@ mod tests {
     }
 
     #[test]
+    fn grayscale_filter_parses_clamps_and_renders() -> TestResult {
+        let zero = styles(&[("filter", "grayscale(0%)")]);
+        assert_eq!(
+            super::filter_value(&zero),
+            Some(FilterEffect::Grayscale { amount: 0.0 })
+        );
+        let bare = styles(&[("filter", "grayscale()")]);
+        assert_eq!(
+            super::filter_value(&bare),
+            Some(FilterEffect::Grayscale { amount: 1.0 })
+        );
+        let over = styles(&[("filter", "grayscale(250%)")]);
+        assert_eq!(
+            super::filter_value(&over),
+            Some(FilterEffect::Grayscale { amount: 1.0 })
+        );
+        let neg = styles(&[("filter", "grayscale(-10%)")]);
+        assert_eq!(super::filter_value(&neg), None);
+
+        let root_style = styles(&[("height", "20px"), ("filter", "grayscale(100%)")]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(255, 0, 0)"),
+                ("filter", "grayscale(100%)"),
+            ]))
+        })?;
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(builder.property_diagnostics().unsupported_filters, 0);
+        let scene = paint(lower_display_list(
+            20,
+            20,
+            LinearColor::BLACK,
+            &list,
+            builder.properties(),
+        ))?;
+        let image = ae_raster::CpuRasterizer::new()
+            .rasterize(&scene)
+            .map_err(|err| err.to_string())?;
+        let px = image.pixel(5, 5).ok_or("missing pixel")?;
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
+        assert!(
+            px[0] > 50 && px[0] < 60,
+            "Rec.709 red luminance ~54, got {px:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_filter_functions_are_counted() -> TestResult {
-        let root_style = styles(&[("height", "20px"), ("filter", "grayscale(50%)")]);
+        let root_style = styles(&[("height", "20px"), ("filter", "sepia(50%)")]);
         let tree = layout_document(&root_style, Vec::new())?;
         let all = fragments(&tree);
         let map = style_map(&all, |_, _| {
             Some(styles(&[
                 ("background-color", "rgb(1, 2, 3)"),
-                ("filter", "grayscale(50%)"),
+                ("filter", "sepia(50%)"),
             ]))
         })?;
 

@@ -459,9 +459,57 @@ pub struct ComputedStyle {
     pub reversed_list: bool,
     /// Resolved tree-scoped `@keyframes` animation names active on this box.
     pub active_animations: Vec<String>,
+    /// Root element's computed `font-size` in CSS pixels, propagated down the tree
+    /// for `rem` and `rlh` resolution (CSS Values 4 §6.1.1).
+    pub root_font_size_px: Option<f64>,
+    /// Root line height for resolving `rlh` in descendant font sizes (CSS Values 4 §6.1.1).
+    pub root_line_height_px: Option<f64>,
+}
+
+/// Absolute `font-size` keywords as this engine sizes them, so paint and
+/// `ae-layout` agree on the shaped size.
+///
+/// Spec: CSS Fonts 4 §5.2 (absolute-size mapping is UA-defined).
+fn absolute_font_size(keyword: &str) -> Option<f64> {
+    Some(match keyword.to_ascii_lowercase().as_str() {
+        "xx-small" => 9.6,
+        "x-small" => 12.0,
+        "small" => 16.0 * 8.0 / 9.0,
+        "medium" => 16.0,
+        "large" => 19.2,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "xxx-large" => 48.0,
+        _ => return None,
+    })
 }
 
 impl ComputedStyle {
+    /// Resolves the used `font-size` in CSS pixels.
+    ///
+    /// Spec: CSS Values 4 §6.1.1 (`rem`, `rlh`) and CSS Fonts 4 §5.2. Root-relative
+    /// `font-size` units resolve against `ComputedStyle::root_font_size_px` (initial
+    /// `medium` = 16px when unspecified). Parent-relative `font-size` values (`em`,
+    /// `%`, `larger`, `smaller`) are resolved during style computation; any remaining
+    /// relative value in a hand-built style is reported instead of guessed.
+    #[must_use]
+    pub fn font_size_px(&self) -> Option<f64> {
+        use ae_css::values::LengthUnit;
+        match self.get("font-size") {
+            None => Some(16.0),
+            Some(PropertyValue::Keyword(keyword)) => absolute_font_size(keyword),
+            Some(PropertyValue::LengthPercentage(LengthPercentage::Length(value, unit))) => {
+                match unit {
+                    LengthUnit::Rem => Some(value * self.root_font_size_px.unwrap_or(16.0)),
+                    LengthUnit::Rlh => Some(value * self.root_line_height_px.unwrap_or(19.2)),
+                    unit => unit.to_px_absolute(*value),
+                }
+            }
+            Some(PropertyValue::Number(number)) if number.abs() <= f64::EPSILON => Some(0.0),
+            Some(_) => None,
+        }
+    }
+
     /// Spec: CSS Content 3 §1. A single image replaces the entire element.
     /// A URL in a list of generated content is not a replacement image.
     #[must_use]

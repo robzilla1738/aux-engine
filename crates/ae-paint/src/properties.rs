@@ -237,8 +237,14 @@ pub enum FilterEffect {
         /// Transfer amount. `0` leaves samples unchanged.
         amount: f32,
     },
-    /// Gaussian blur radius in CSS pixels. Modelled but rejected by lowering
-    /// until a blur rasterizer exists.
+    /// `grayscale(amount)` color-matrix desaturation in `[0, 1]` (CSS Filter
+    /// Effects 1 §6 and §9.3). `0` leaves samples unchanged; `1` is full Rec.709
+    /// luminance grayscale.
+    Grayscale {
+        /// Desaturation amount clamped to `[0, 1]`.
+        amount: f32,
+    },
+    /// Gaussian blur radius in CSS pixels.
     Blur {
         /// Gaussian standard deviation.
         radius: f32,

@@ -295,6 +295,26 @@ impl<'gc> Interp<'gc> {
         Ok(resolved)
     }
 
+    /// Spec: ECMA-262 §7.3.18 LengthOfArrayLike.
+    pub(crate) fn length_of_array_like(&mut self, obj: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        let length = self.get_str(obj, "length")?;
+        self.to_length(length)
+    }
+
+    pub(crate) fn number_property(&mut self, obj: Val<'gc>, name: &str) -> Result<f64, Fail<'gc>> {
+        let value = self.get_str(obj, name)?;
+        self.to_number(value)
+    }
+
+    pub(crate) fn string_property(
+        &mut self,
+        obj: Val<'gc>,
+        name: &str,
+    ) -> Result<String, Fail<'gc>> {
+        let value = self.get_str(obj, name)?;
+        self.to_string(value)
+    }
+
     pub(crate) fn get_str(&mut self, obj: Val<'gc>, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
         let key = parse_key(name);
         self.get(obj, key, obj)

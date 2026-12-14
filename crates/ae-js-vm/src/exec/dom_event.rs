@@ -70,6 +70,13 @@ const FLAG_INITIALIZED: u32 = 1 << 10;
 /// The in-passive-listener flag: the running listener is passive, so
 /// `preventDefault`/`returnValue` cannot set the canceled flag.
 const FLAG_IN_PASSIVE: u32 = 1 << 11;
+const FLAG_MOUSE_EVENT: u32 = 1 << 12;
+
+struct CheckableActivation {
+    handle: u64,
+    checked: bool,
+    previous_radio: Option<u64>,
+}
 
 /// Listener record flag: the callback runs during capture.
 const LISTENER_CAPTURE: u32 = 1 << 0;
@@ -79,6 +86,8 @@ const LISTENER_ONCE: u32 = 1 << 1;
 pub(crate) const LISTENER_REMOVED: u32 = 1 << 2;
 /// Listener record flag: the listener is passive (WHATWG DOM §2.7).
 const LISTENER_PASSIVE: u32 = 1 << 3;
+/// Listener record flag: active IDL `on<type>` event handler (WHATWG HTML §8.1.7.1).
+pub(crate) const LISTENER_IDL_HANDLER: u32 = 1 << 4;
 
 /// The `flags` slot of one listener record.
 pub(crate) const RECORD_FLAGS_SLOT: &str = "3";
@@ -751,7 +760,8 @@ impl<'gc> Interp<'gc> {
         let registry = self.dom_listener_registry()?;
         // WHATWG DOM §2.7: adding an event listener with the same type,
         // callback, and capture flag as an existing non-removed listener is a
-        // no-op. A removed record does not block re-adding the listener.
+        // no-op. An IDL handler has its own wrapper identity, even when its
+        // current value is the same function as an ordinary listener.
         let length = self.dom_listener_count(registry)?;
         for index in 0..length {
             let record = self.get_str(registry, &index.to_string())?;
@@ -764,7 +774,7 @@ impl<'gc> Interp<'gc> {
             if record_handle != key
                 || record_type != type_name
                 || u32::from(record_flags & LISTENER_CAPTURE != 0) != u32::from(capture)
-                || record_flags & LISTENER_REMOVED != 0
+                || record_flags & (LISTENER_REMOVED | LISTENER_IDL_HANDLER) != 0
             {
                 continue;
             }
@@ -846,7 +856,7 @@ impl<'gc> Interp<'gc> {
             let record_handle = self.dom_record_string(record, 0)?;
             let record_type = self.dom_record_string(record, 1)?;
             let record_flags = self.dom_record_flags(record)?;
-            if record_flags & LISTENER_REMOVED != 0 {
+            if record_flags & (LISTENER_REMOVED | LISTENER_IDL_HANDLER) != 0 {
                 continue;
             }
             if record_handle != key
@@ -983,6 +993,15 @@ impl<'gc> Interp<'gc> {
             vm.dom_event_set_target_key(event_cell, 0, path.first().map(String::as_str))?;
             vm.dom_event_set_target_key(event_cell, 1, None)?;
 
+            // Trusted pointer activation belongs to the embedder. Script-generated
+            // clicks run legacy pre-activation before the first capture listener.
+            let activation =
+                if !keep_trusted && type_name == "click" && flags & FLAG_MOUSE_EVENT != 0 {
+                    vm.pre_activate_checkable(path, flags & FLAG_BUBBLES != 0)?
+                } else {
+                    None
+                };
+
             // Capture phase: root -> target's parent. `invoke` checks the stop
             // flag on entry, so stopPropagation during capture also skips the
             // target passes, exactly as the spec's inner invoke does.
@@ -1023,10 +1042,127 @@ impl<'gc> Interp<'gc> {
             final_flags &= !FLAG_IN_PASSIVE;
             vm.dom_event_set_flags(event_cell, final_flags)?;
             vm.dom_event_set_target_key(event_cell, 1, None)?;
-            Ok(Val::bool(
-                !vm.dom_event_flag(event_cell, FLAG_DEFAULT_PREVENTED)?,
-            ))
+            let accepted = final_flags & FLAG_DEFAULT_PREVENTED == 0;
+            if let Some(activation) = activation {
+                vm.finish_checkable_activation(activation, accepted)?;
+            }
+            Ok(Val::bool(accepted))
         })
+    }
+
+    /// Spec: WHATWG DOM §2.9 dispatch and HTML §4.10.5 legacy-pre-activation.
+    fn pre_activate_checkable(
+        &mut self,
+        path: &[String],
+        bubbles: bool,
+    ) -> Result<Option<CheckableActivation>, Fail<'gc>> {
+        for (index, key) in path.iter().enumerate() {
+            if index != 0 && !bubbles {
+                break;
+            }
+            let Ok(handle) = key.parse::<u64>() else {
+                break;
+            };
+            if self.dom_host_call(|h| h.node_type(handle))? != NODE_TYPE_ELEMENT {
+                continue;
+            }
+            let local = self.dom_host_call(|h| h.local_name(handle))?;
+            if local == "button"
+                || (local == "a"
+                    && self
+                        .dom_host_call(|h| h.get_attribute(handle, "href"))?
+                        .is_some())
+            {
+                break;
+            }
+            if local != "input" {
+                continue;
+            }
+            let kind = self
+                .dom_host_call(|h| h.get_attribute(handle, "type"))?
+                .unwrap_or_default();
+            let radio = kind.eq_ignore_ascii_case("radio");
+            if !radio && !kind.eq_ignore_ascii_case("checkbox") {
+                break;
+            }
+            let checked = self.dom_host_call(|h| h.control_checked(handle))?;
+            let previous_radio = if radio && !checked {
+                self.checked_radio_peer(handle)?
+            } else {
+                None
+            };
+            self.dom_host_call(|h| h.set_control_checked(handle, radio || !checked))?;
+            return Ok(Some(CheckableActivation {
+                handle,
+                checked,
+                previous_radio,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Spec: WHATWG HTML §4.10.5.1.16 radio button group.
+    fn checked_radio_peer(&mut self, handle: u64) -> Result<Option<u64>, Fail<'gc>> {
+        let Some(name) = self
+            .dom_host_call(|h| h.get_attribute(handle, "name"))?
+            .filter(|name| !name.is_empty())
+        else {
+            return Ok(None);
+        };
+        let owner = self.dom_host_call(|h| h.form_owner(handle))?;
+        let root = self
+            .dom_ancestor_path(handle)?
+            .last()
+            .copied()
+            .unwrap_or(handle);
+        for peer in self.dom_host_call(|h| h.get_elements_by_tag_name(root, "input"))? {
+            if peer != handle
+                && self
+                    .dom_host_call(|h| h.get_attribute(peer, "name"))?
+                    .as_ref()
+                    == Some(&name)
+                && self
+                    .dom_host_call(|h| h.get_attribute(peer, "type"))?
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+                && self.dom_host_call(|h| h.form_owner(peer))? == owner
+                && self.dom_host_call(|h| h.control_checked(peer))?
+            {
+                return Ok(Some(peer));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Spec: WHATWG HTML §4.10.5.1.15–16 legacy-canceled-activation and input events.
+    fn finish_checkable_activation(
+        &mut self,
+        activation: CheckableActivation,
+        accepted: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let CheckableActivation {
+            handle,
+            checked,
+            previous_radio,
+        } = activation;
+        if !accepted {
+            self.dom_host_call(|h| h.set_control_checked(handle, checked))?;
+            if let Some(peer) = previous_radio {
+                self.dom_host_call(|h| h.set_control_checked(peer, true))?;
+            }
+        } else if self.is_connected_to_document(handle)? {
+            for name in ["input", "change"] {
+                let (_, event) = self.dom_ui_alloc(
+                    name,
+                    true,
+                    false,
+                    name == "input",
+                    crate::native::DOM_EVENT_PROTO_ROOT,
+                )?;
+                let path = self.dom_event_dispatch_keys(&handle.to_string(), name)?;
+                self.dom_dispatch_path_host_trusted(event, &path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Invokes one path step's listeners for `mode` and `phase`.
@@ -1133,9 +1269,22 @@ impl<'gc> Interp<'gc> {
                     }
                 };
                 let event_cell = vm.dom_event_argument(event.get(vm))?;
+                let in_passive = vm.dom_event_flag(event_cell, FLAG_IN_PASSIVE)?;
                 vm.dom_event_set_flag(event_cell, FLAG_IN_PASSIVE, false)?;
                 match called {
-                    Ok(_) => {}
+                    Ok(value) => {
+                        if flags & LISTENER_IDL_HANDLER != 0 && !in_passive {
+                            let should_cancel = if key == WINDOW_TARGET_KEY && type_name == "error"
+                            {
+                                vm.as_bool(value) == Some(true)
+                            } else {
+                                vm.as_bool(value) == Some(false)
+                            };
+                            if should_cancel && vm.dom_event_flag(event_cell, FLAG_CANCELABLE)? {
+                                vm.dom_event_set_flag(event_cell, FLAG_DEFAULT_PREVENTED, true)?;
+                            }
+                        }
+                    }
                     Err(Fail::Throw(value)) => vm.dom_record_listener_error(value)?,
                     Err(fail) => return Err(fail),
                 }
@@ -1219,7 +1368,8 @@ impl<'gc> Interp<'gc> {
         }
         let cache = self.dom_event_handler_cache()?;
         let key = Self::dom_event_handler_key(handle, type_name);
-        self.set_str(cache, &key, Val::undef(), true)
+        self.set_str(cache, &key, Val::undef(), true)?;
+        self.dom_clear_idl_handler_override(&handle.to_string(), type_name)
     }
 
     /// The `on<type>` content attribute handler for one path step, if any.
@@ -1247,6 +1397,11 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         if self.dom_host_call_raw(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Ok(());
+        }
+        if self.dom_has_active_idl_handler(key, type_name)?
+            || self.dom_idl_handler_overridden(key, type_name)?
+        {
             return Ok(());
         }
         let attr_name = format!("on{type_name}");
@@ -1313,7 +1468,7 @@ impl<'gc> Interp<'gc> {
     /// caller. A body that does not compile leaves the handler null, and the
     /// failure is cached with its source so the same broken body is not compiled
     /// again on every dispatch.
-    fn dom_event_handler_content(
+    pub(crate) fn dom_event_handler_content(
         &mut self,
         handle: u64,
         type_name: &str,
@@ -1625,6 +1780,9 @@ impl<'gc> Interp<'gc> {
             flags |= FLAG_COMPOSED;
         }
         flags |= FLAG_INITIALIZED;
+        if proto_root == crate::native::DOM_MOUSE_EVENT_PROTO_ROOT {
+            flags |= FLAG_MOUSE_EVENT;
+        }
         let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
@@ -2811,7 +2969,9 @@ impl<'gc> Interp<'gc> {
         // dispatch's AT_TARGET bubble step below, and a body/frameset attribute
         // forwards to the same window slot, so running both would invoke one
         // handler twice.
-        if !self.dom_event_handler_attribute_present(handle, "onload")? {
+        if !self.dom_event_handler_attribute_present(handle, "onload")?
+            && !self.dom_has_active_idl_handler(&handle.to_string(), "load")?
+        {
             let target = self.dom_wrap(handle)?;
             let onload = self.get_str(target, "onload")?;
             if self.is_callable(onload)? {
@@ -2870,7 +3030,9 @@ impl<'gc> Interp<'gc> {
         self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_value)?;
         // See `fire_element_load`: a content attribute, when present, owns the
         // handler and the dispatch step runs it.
-        if !self.dom_event_handler_attribute_present(handle, "ontransitionend")? {
+        if !self.dom_event_handler_attribute_present(handle, "ontransitionend")?
+            && !self.dom_has_active_idl_handler(&handle.to_string(), "transitionend")?
+        {
             let target = self.dom_wrap(handle)?;
             let on_transitionend = self.get_str(target, "ontransitionend")?;
             if self.is_callable(on_transitionend)? {

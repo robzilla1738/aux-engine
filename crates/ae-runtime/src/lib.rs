@@ -64,21 +64,20 @@ mod event_loop;
 mod scripts;
 mod storage;
 
+pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse};
 pub use event_loop::{PumpReport, PumpTurn};
 
-/// `window.onload`, else the `<body onload>` source, then listeners for `load`.
+/// Fires the window `load` event (plus any uncompiled `<body onload>` source).
 ///
 /// Spec: WHATWG HTML §8.1.7.3 (the `load` event fires after the document and
-/// its blocking subresources settle). One shared source keeps a live
-/// interactive realm and the offline renderer firing the same load sequence;
-/// the dispatch is a script-level `dispatchEvent`, which is what a realm
-/// without a host load entry point can do.
+/// its blocking subresources settle). `window.onload` is registered as an IDL
+/// event handler listener on `Window`, so `window.dispatchEvent(new Event('load'))`
+/// invokes it once with the `Event` argument in registration order.
 pub const WINDOW_LOAD_SCRIPT: &str = "\
 (function () {\
   var body = document.body;\
   var code = body && body.getAttribute && body.getAttribute('onload');\
-  if (typeof window.onload === 'function') window.onload();\
-  else if (code) (0, eval)(code);\
+  if (typeof window.onload !== 'function' && code) (0, eval)(code);\
   try {\
     if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {\
       window.dispatchEvent(new Event('load'));\
@@ -606,6 +605,29 @@ impl WindowProxy {
                 context: context.clone(),
             }))
             .map_err(RuntimeError::Realm)
+    }
+
+    /// Installs the embedder transport backing `window.fetch(...)` (WHATWG Fetch §5.6).
+    pub fn install_fetch_host(&mut self, host: Box<dyn FetchHost>) {
+        self.realm.install_fetch_host(host);
+    }
+
+    /// Installs a closure-backed `FetchHost` on this window's realm.
+    pub fn set_fetch_handler(
+        &mut self,
+        handler: impl FnMut(&HostFetchRequest) -> Result<HostFetchResponse, String> + 'static,
+    ) {
+        struct ClosureFetchHost<F>(F);
+        impl<F> FetchHost for ClosureFetchHost<F>
+        where
+            F: FnMut(&HostFetchRequest) -> Result<HostFetchResponse, String>,
+        {
+            fn fetch(&mut self, request: &HostFetchRequest) -> Result<HostFetchResponse, String> {
+                (self.0)(request)
+            }
+        }
+        self.realm
+            .install_fetch_host(Box::new(ClosureFetchHost(handler)));
     }
 
     /// Installs a real `document` bound to a fresh [`ae_dom::Document`].

@@ -69,6 +69,7 @@
 //! (`visibility`), Aux Engine SPEC §13 (`PaintNG` property trees).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
@@ -78,7 +79,7 @@ use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
 use crate::display::{DisplayItem, DisplayList, PaintPropertyTrees};
-use crate::properties::{ClipNodeId, ClipShape, TransformNodeId};
+use crate::properties::{ClipNodeId, ClipShape, EffectNodeId, TransformNodeId};
 
 mod box_decoration;
 pub mod effects;
@@ -266,8 +267,12 @@ impl<'a> DisplayListBuilder<'a> {
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
             items: Vec::new(),
-            paint_groups: Vec::new(),
-            paint_group: PaintGroup::Normal,
+            contexts: vec![StackingContext::default()],
+            positioned_layers: Vec::new(),
+            inline_effects: HashMap::new(),
+            active_sc: 0,
+            active_target: PaintTarget::Normal,
+            seq: 0,
             index: 0,
             clips_at: HashMap::new(),
             selection: self.selection.clone(),
@@ -280,13 +285,13 @@ impl<'a> DisplayListBuilder<'a> {
             false,
             None,
         );
-        recorder.order_positioned_items();
+        let ordered_items = recorder.flatten_stacking_contexts();
         self.properties = recorder.properties;
         self.diagnostics = recorder.diagnostics;
         self.property_diagnostics = recorder.property_diagnostics;
         self.text = recorder.text;
         DisplayList {
-            items: recorder.items,
+            items: ordered_items,
         }
     }
 
@@ -335,6 +340,78 @@ pub fn build_display_list(fragments: &FragmentTree, styles: &StyleMap) -> Displa
     builder.build()
 }
 
+/// One CSS 2.2 Appendix E stacking context.
+///
+/// Spec: CSS 2.2 §9.9.1 and Appendix E; CSS Color 3 §3.2 (`opacity < 1`);
+/// CSS Filter Effects 1 §2 (`filter`); CSS Transforms 1 §2 (`transform`).
+#[derive(Default)]
+struct StackingContext {
+    /// Document canvas background (root stacking context only, behind negative `z-index`).
+    canvas_items: Vec<Range<usize>>,
+    /// Step 2: background and borders of the element forming this stacking context.
+    own_items: Vec<Range<usize>>,
+    /// Step 3: child stacking contexts with negative `z-index`.
+    neg_z: Vec<ChildStackingEntry>,
+    /// Steps 4–7: in-flow non-positioned descendants (blocks, floats, inlines).
+    normal_items: Vec<Range<usize>>,
+    /// Step 10 (normal flow): outlines of non-positioned boxes.
+    normal_outline_items: Vec<Range<usize>>,
+    /// Step 8: positioned descendants with `z-index: auto`/`0` and non-positioned
+    /// stacking contexts (`opacity < 1`, `filter`, `transform`), sorted in tree order.
+    zero_or_auto: Vec<Step8Entry>,
+    /// Step 9: child stacking contexts with positive `z-index`.
+    pos_z: Vec<ChildStackingEntry>,
+}
+
+/// Child stacking context placed in step 3 (`neg_z`) or step 9 (`pos_z`).
+#[derive(Clone, Copy)]
+struct ChildStackingEntry {
+    z_index: i32,
+    tree_order: u32,
+    seq: usize,
+    sc_id: usize,
+}
+
+/// Entry placed in step 8 (`zero_or_auto`) of an enclosing stacking context.
+#[derive(Clone, Copy)]
+struct Step8Entry {
+    tree_order: u32,
+    seq: usize,
+    kind: Step8Kind,
+}
+
+#[derive(Clone, Copy)]
+enum Step8Kind {
+    /// Child stacking context (`z-index: 0`, `fixed`/`sticky` `auto`, or `opacity`/`filter`/`transform`).
+    StackingContext(usize),
+    /// Positioned box with `z-index: auto` that does not create a stacking context.
+    PositionedLayer(usize),
+}
+
+/// Non-stacking-context positioned layer (`position: relative`/`absolute` with `z-index: auto`).
+#[derive(Default)]
+struct PositionedLayer {
+    items: Vec<Range<usize>>,
+}
+
+/// Where newly emitted display items in the current fragment are recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintTarget {
+    /// Normal flow of `active_sc`.
+    Normal,
+    /// Positioned non-SC layer `layer_id` in `positioned_layers`.
+    PositionedLayer(usize),
+}
+
+/// Reused effect group + stacking context for an inline `FragmentKind::Effect`
+/// split across multiple line fragments or floats.
+#[derive(Clone, Copy)]
+struct InlineEffectEntry {
+    sc_id: usize,
+    children_context: effects::PropertyContext,
+    suppress_children: bool,
+}
+
 /// One display-list recording pass: fragment cursor, counters, trees, and items.
 struct Recorder<'a> {
     canvas: Option<box_decoration::canvas::Canvas<'a>>,
@@ -345,11 +422,19 @@ struct Recorder<'a> {
     property_diagnostics: effects::PropertyDiagnostics,
     text: text::TextDiagnostics,
     items: Vec<DisplayItem>,
-    /// Parallel to `items`. Records each item's painting layer (canvas,
-    /// normal flow, or positioned with its `z-index` and DOM order).
-    paint_groups: Vec<PaintGroup>,
-    /// Active paint group for the fragment currently being walked.
-    paint_group: PaintGroup,
+    /// Arena of CSS 2.2 Appendix E stacking contexts; index 0 is the root context.
+    contexts: Vec<StackingContext>,
+    /// Arena of non-SC positioned layers (`z-index: auto`).
+    positioned_layers: Vec<PositionedLayer>,
+    /// Maps `(enclosing_sc, parent_effect, element_dom_slot)` to the shared
+    /// stacking context and effect property context for split inline effects.
+    inline_effects: HashMap<(usize, EffectNodeId, NodeSlot), InlineEffectEntry>,
+    /// Active stacking context for the fragment currently being walked.
+    active_sc: usize,
+    /// Active paint target within `active_sc`.
+    active_target: PaintTarget,
+    /// Monotonic tie-breaker for entries with equal `(z_index, tree_order)`.
+    seq: usize,
     index: u32,
     /// Children-clip of each element, saved when that element's fragment is
     /// entered. An out-of-flow descendant whose containing block is an ancestor
@@ -367,6 +452,7 @@ impl Recorder<'_> {
     /// `suppressed` carries an unsupported ancestor property down the subtree: the walk still
     /// counts fragments and unsupported values, but paints nothing. `in_math` marks `MathML`
     /// descendants, whose glyphs layout scaled without recording the used size.
+    #[allow(clippy::too_many_lines)]
     fn walk(
         &mut self,
         fragment: &Fragment,
@@ -388,31 +474,65 @@ impl Recorder<'_> {
 
         let styles = self.styles;
         let style = styles.get(&slot);
-        let saved_group = self.enter_paint_group(style, fragment.node);
         if style.is_some() {
             self.diagnostics.styled_fragments += 1;
         } else {
             self.diagnostics.unstyled_fragments += 1;
         }
 
+        let saved_sc = self.active_sc;
+        let saved_target = self.active_target;
         let mut children_context = context;
         let mut children_suppressed = suppressed;
-        // An effect fragment is the inline ancestor of a float. It installs that
-        // inline's opacity or filter and paints no box of its own.
-        // Spec: CSS Color 3 §3.2.
+
+        // An effect fragment wraps an inline element's opacity or filter group
+        // around its split text, atomic, and float fragments. Reuse the same
+        // EffectNodeId and child StackingContext per `(active_sc, parent_effect,
+        // dom_slot)` so all boxes of that inline composite into one offscreen
+        // layer and emit contiguously (CSS Color 3 §3.2).
         if matches!(fragment.kind, FragmentKind::Effect)
             && let Some(style) = style
         {
-            let plan = effects::resolve(style, fragment.rect, &mut self.property_diagnostics);
-            let installed = effects::install(
-                &plan,
-                context,
-                suppressed,
-                &mut self.properties,
-                &mut self.property_diagnostics,
-            );
-            children_context = installed.children;
-            children_suppressed = suppressed || installed.suppress_children;
+            let cache_key = fragment
+                .node
+                .map(|node| (self.active_sc, context.effect, node));
+            if let Some(entry) = cache_key.and_then(|key| self.inline_effects.get(&key).copied()) {
+                children_context = entry.children_context;
+                children_suppressed = suppressed || entry.suppress_children;
+                self.active_sc = entry.sc_id;
+                self.active_target = PaintTarget::Normal;
+            } else {
+                let plan = effects::resolve(style, fragment.rect, &mut self.property_diagnostics);
+                let installed = effects::install(
+                    &plan,
+                    context,
+                    suppressed,
+                    &mut self.properties,
+                    &mut self.property_diagnostics,
+                );
+                children_context = installed.children;
+                children_suppressed = suppressed || installed.suppress_children;
+                let created_effect = installed.own.effect != context.effect
+                    || installed.own.transform != context.transform;
+                let (sc_id, _) = self.enter_stacking_for_style(
+                    Some(style.as_ref()),
+                    fragment.node,
+                    slot,
+                    created_effect,
+                );
+                if let Some(key) = cache_key
+                    && (created_effect || installed.suppress_children)
+                {
+                    self.inline_effects.insert(
+                        key,
+                        InlineEffectEntry {
+                            sc_id,
+                            children_context,
+                            suppress_children: installed.suppress_children,
+                        },
+                    );
+                }
+            }
         }
         // Anonymous boxes are generated by layout and are not associated with an
         // element, so they have no background of their own even if a caller leaves a
@@ -432,6 +552,14 @@ impl Recorder<'_> {
             );
             children_context = installed.children;
             children_suppressed = suppressed || installed.suppress_children;
+            let creates_effect_sc = installed.own.effect != context.effect
+                || installed.own.transform != context.transform;
+            let (_, is_sc_root) = self.enter_stacking_for_style(
+                Some(style.as_ref()),
+                fragment.node,
+                slot,
+                creates_effect_sc,
+            );
             self.record_box(
                 fragment,
                 slot,
@@ -439,6 +567,7 @@ impl Recorder<'_> {
                 grid,
                 installed.own,
                 suppressed || installed.suppress_own,
+                is_sc_root,
             );
         }
 
@@ -468,7 +597,101 @@ impl Recorder<'_> {
                 child_grid,
             );
         }
-        self.paint_group = saved_group;
+        self.active_sc = saved_sc;
+        self.active_target = saved_target;
+    }
+
+    /// Resolves whether a fragment establishes a new stacking context or a
+    /// positioned `z-index: auto` layer, updates `active_sc`/`active_target`,
+    /// and returns `(active_sc, is_sc_root)`.
+    ///
+    /// Spec: CSS 2.2 §9.9.1 and Appendix E; CSS Color 3 §3.2; CSS Filter
+    /// Effects 1 §2; CSS Transforms 1 §2; CSS Positioned Layout 3 §3.4 & §3.6.
+    fn enter_stacking_for_style(
+        &mut self,
+        style: Option<&ComputedStyle>,
+        node: Option<NodeSlot>,
+        slot: NodeSlot,
+        creates_effect_sc: bool,
+    ) -> (usize, bool) {
+        if slot == fragment_slot(0) {
+            return (0, true);
+        }
+        let Some(style) = style else {
+            return (self.active_sc, false);
+        };
+        let position = position_kind(style);
+        let z_index = if position.is_some() {
+            parsed_z_index(style)
+        } else {
+            None
+        };
+        let is_fixed_or_sticky = matches!(position, Some(PositionKind::FixedOrSticky));
+        let creates_sc = creates_effect_sc || z_index.is_some() || is_fixed_or_sticky;
+        let order = self.element_tree_order(node, slot);
+        if creates_sc {
+            let parent_sc = self.active_sc;
+            let sc_id = self.contexts.len();
+            self.contexts.push(StackingContext::default());
+            let seq = self.next_seq();
+            match z_index {
+                Some(z) if z < 0 => {
+                    self.contexts[parent_sc].neg_z.push(ChildStackingEntry {
+                        z_index: z,
+                        tree_order: order,
+                        seq,
+                        sc_id,
+                    });
+                }
+                Some(z) if z > 0 => {
+                    self.contexts[parent_sc].pos_z.push(ChildStackingEntry {
+                        z_index: z,
+                        tree_order: order,
+                        seq,
+                        sc_id,
+                    });
+                }
+                _ => {
+                    self.contexts[parent_sc].zero_or_auto.push(Step8Entry {
+                        tree_order: order,
+                        seq,
+                        kind: Step8Kind::StackingContext(sc_id),
+                    });
+                }
+            }
+            self.active_sc = sc_id;
+            self.active_target = PaintTarget::Normal;
+            return (sc_id, true);
+        }
+        if position.is_some() {
+            let layer_id = self.positioned_layers.len();
+            self.positioned_layers.push(PositionedLayer::default());
+            let seq = self.next_seq();
+            self.contexts[self.active_sc].zero_or_auto.push(Step8Entry {
+                tree_order: order,
+                seq,
+                kind: Step8Kind::PositionedLayer(layer_id),
+            });
+            self.active_target = PaintTarget::PositionedLayer(layer_id);
+        }
+        (self.active_sc, false)
+    }
+
+    fn element_tree_order(&self, node: Option<NodeSlot>, slot: NodeSlot) -> u32 {
+        match node {
+            Some(node) => self
+                .tree_order
+                .get(&node)
+                .copied()
+                .unwrap_or_else(|| node.raw_index()),
+            None => slot.raw_index(),
+        }
+    }
+
+    fn next_seq(&mut self) -> usize {
+        let seq = self.seq;
+        self.seq = self.seq.saturating_add(1);
+        seq
     }
 
     /// SVG 2 §8.2 and WHATWG HTML §15.3.12. Apply each clip in the element's
@@ -494,21 +717,9 @@ impl Recorder<'_> {
         }
     }
 
-    /// Sets the paint group when this fragment is positioned, and returns the previous group.
-    fn enter_paint_group(
-        &mut self,
-        style: Option<&Arc<ComputedStyle>>,
-        node: Option<NodeSlot>,
-    ) -> PaintGroup {
-        let saved = self.paint_group;
-        if let Some(group) = positioned_paint_group(style.map(Arc::as_ref), node, self.tree_order) {
-            self.paint_group = group;
-        }
-        saved
-    }
-
     /// Paint the canvas and box in the correct effect group. Only the
     /// local box inherits the element transform and clipping chain.
+    #[allow(clippy::too_many_arguments)]
     fn record_box(
         &mut self,
         fragment: &Fragment,
@@ -517,22 +728,28 @@ impl Recorder<'_> {
         grid: Option<&box_decoration::SharedGridLines>,
         own: effects::PropertyContext,
         suppressed: bool,
+        is_sc_root: bool,
     ) {
         // Spec: Compositing 1 §8.4. The canvas belongs to the root
         // group, independent of the body's effects or the root box clip.
         if slot == fragment_slot(0)
             && let Some(canvas) = self.canvas
         {
+            let canvas_start = self.items.len();
             canvas.emit(
                 fragment,
                 self.images,
                 &mut self.diagnostics,
                 &mut self.items,
             );
-            for item in &mut self.items {
+            for item in &mut self.items[canvas_start..] {
                 item.effect = own.effect;
             }
-            self.note_paint_group_as(0, PaintGroup::Canvas);
+            if canvas_start < self.items.len() {
+                self.contexts[0]
+                    .canvas_items
+                    .push(canvas_start..self.items.len());
+            }
         }
         if paints_visible(style) {
             if suppressed {
@@ -561,16 +778,19 @@ impl Recorder<'_> {
                 for clip in clips {
                     self.clip_items(clip, own);
                 }
-                let outline_group = if self.paint_group == PaintGroup::Normal {
-                    PaintGroup::NormalOutline
-                } else {
-                    self.paint_group
-                };
-                if outline_start < self.items.len() && outline_group != self.paint_group {
-                    self.note_paint_group_range(start, outline_start, self.paint_group);
-                    self.note_paint_group_as(outline_start, outline_group);
-                } else {
-                    self.note_paint_group(start);
+                let end = self.items.len();
+                if start < end {
+                    let bg_end = outline_start.min(end);
+                    if start < bg_end {
+                        if is_sc_root {
+                            self.contexts[self.active_sc].own_items.push(start..bg_end);
+                        } else {
+                            self.push_range(start..bg_end, false);
+                        }
+                    }
+                    if bg_end < end {
+                        self.push_range(bg_end..end, true);
+                    }
                 }
             }
         }
@@ -612,59 +832,81 @@ impl Recorder<'_> {
             item.effect = context.effect;
             item.scroll = context.scroll;
         }
-        self.note_paint_group(start);
-    }
-
-    /// Records the paint group of items emitted since `start`.
-    fn note_paint_group(&mut self, start: usize) {
-        self.note_paint_group_as(start, self.paint_group);
-    }
-
-    /// Records an explicit paint group for items emitted since `start`.
-    fn note_paint_group_as(&mut self, start: usize, group: PaintGroup) {
-        self.note_paint_group_range(start, self.items.len(), group);
-    }
-
-    /// Records an explicit paint group for items in `start..end`.
-    fn note_paint_group_range(&mut self, start: usize, end: usize, group: PaintGroup) {
-        if self.paint_groups.len() < start {
-            self.paint_groups.resize(start, PaintGroup::Normal);
-        }
-        if self.paint_groups.len() < end {
-            self.paint_groups.resize(end, group);
+        if start < self.items.len() {
+            self.push_range(start..self.items.len(), false);
         }
     }
 
-    /// Orders items by CSS 2.2 Appendix E stacking layers: document canvas,
-    /// negative `z-index` positioned boxes, normal-flow content, `z-index: auto`/0
-    /// positioned boxes, and positive `z-index` positioned boxes.
-    fn order_positioned_items(&mut self) {
-        if self.paint_groups.len() < self.items.len() {
-            self.paint_groups
-                .resize(self.items.len(), PaintGroup::Normal);
-        }
-        let mut order: Vec<usize> = (0..self.items.len()).collect();
-        order.sort_by(|&left, &right| {
-            let left_group = self
-                .paint_groups
-                .get(left)
-                .copied()
-                .unwrap_or(PaintGroup::Normal);
-            let right_group = self
-                .paint_groups
-                .get(right)
-                .copied()
-                .unwrap_or(PaintGroup::Normal);
-            left_group
-                .sort_key()
-                .cmp(&right_group.sort_key())
-                .then(left.cmp(&right))
-        });
-        let mut items: Vec<Option<DisplayItem>> = self.items.drain(..).map(Some).collect();
-        for index in order {
-            if let Some(item) = items.get_mut(index).and_then(Option::take) {
-                self.items.push(item);
+    /// Records a range of newly emitted display items in the active paint target.
+    fn push_range(&mut self, range: Range<usize>, is_outline: bool) {
+        match self.active_target {
+            PaintTarget::Normal => {
+                if is_outline {
+                    self.contexts[self.active_sc]
+                        .normal_outline_items
+                        .push(range);
+                } else {
+                    self.contexts[self.active_sc].normal_items.push(range);
+                }
             }
+            PaintTarget::PositionedLayer(layer_id) => {
+                self.positioned_layers[layer_id].items.push(range);
+            }
+        }
+    }
+
+    /// Flattens the hierarchical CSS 2.2 Appendix E stacking-context tree into
+    /// final display-list paint order.
+    fn flatten_stacking_contexts(&mut self) -> Vec<DisplayItem> {
+        let mut pool: Vec<Option<DisplayItem>> = self.items.drain(..).map(Some).collect();
+        let mut out = Vec::with_capacity(pool.len());
+        self.emit_stacking_context(0, &mut pool, &mut out);
+        out
+    }
+
+    fn emit_stacking_context(
+        &mut self,
+        sc_id: usize,
+        pool: &mut [Option<DisplayItem>],
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let mut sc = std::mem::take(&mut self.contexts[sc_id]);
+        for range in sc.canvas_items {
+            drain_range(range, pool, out);
+        }
+        for range in sc.own_items {
+            drain_range(range, pool, out);
+        }
+        sc.neg_z
+            .sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
+        for entry in sc.neg_z {
+            self.emit_stacking_context(entry.sc_id, pool, out);
+        }
+        for range in sc.normal_items {
+            drain_range(range, pool, out);
+        }
+        for range in sc.normal_outline_items {
+            drain_range(range, pool, out);
+        }
+        sc.zero_or_auto
+            .sort_by_key(|entry| (entry.tree_order, entry.seq));
+        for entry in sc.zero_or_auto {
+            match entry.kind {
+                Step8Kind::StackingContext(child_sc) => {
+                    self.emit_stacking_context(child_sc, pool, out);
+                }
+                Step8Kind::PositionedLayer(layer_id) => {
+                    let layer = std::mem::take(&mut self.positioned_layers[layer_id]);
+                    for range in layer.items {
+                        drain_range(range, pool, out);
+                    }
+                }
+            }
+        }
+        sc.pos_z
+            .sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
+        for entry in sc.pos_z {
+            self.emit_stacking_context(entry.sc_id, pool, out);
         }
     }
 
@@ -702,70 +944,33 @@ impl Recorder<'_> {
             item.effect = context.effect;
             item.scroll = context.scroll;
         }
-        self.note_paint_group(start);
-    }
-}
-
-/// Painting layer assigned to a display item (CSS 2.2 Appendix E).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PaintGroup {
-    /// Document canvas background (paints behind everything, including negative `z-index`).
-    Canvas,
-    /// Non-positioned normal-flow content.
-    Normal,
-    /// Outlines on non-positioned boxes (CSS 2.2 Appendix E step 10, painted after normal flow and floats).
-    NormalOutline,
-    /// Positioned element (and its descendants) with its `z-index` and DOM preorder index.
-    Positioned { z_index: Option<i32>, index: u32 },
-}
-
-impl PaintGroup {
-    fn sort_key(self) -> (u8, i32, u32) {
-        match self {
-            Self::Canvas => (0, 0, 0),
-            Self::Positioned {
-                z_index: Some(z),
-                index,
-            } if z < 0 => (1, z, index),
-            Self::Normal => (2, 0, 0),
-            Self::NormalOutline => (2, 1, 0),
-            Self::Positioned {
-                z_index: None | Some(0),
-                index,
-            } => (3, 0, index),
-            Self::Positioned {
-                z_index: Some(z),
-                index,
-            } => (4, z, index),
+        if start < self.items.len() {
+            self.push_range(start..self.items.len(), false);
         }
     }
 }
 
-/// Paint group of a positioned box, or `None` when `position` is `static` or absent.
-///
-/// Spec: CSS 2.2 §9.9.1 and Appendix E. Positioned elements sort by `z-index`
-/// layer first (negative, `auto`/0, positive), then by DOM preorder.
-fn positioned_paint_group(
-    style: Option<&ComputedStyle>,
-    node: Option<NodeSlot>,
-    tree_order: &HashMap<NodeSlot, u32>,
-) -> Option<PaintGroup> {
-    let style = style?;
-    let node = node?;
+fn drain_range(range: Range<usize>, pool: &mut [Option<DisplayItem>], out: &mut Vec<DisplayItem>) {
+    for index in range {
+        if let Some(item) = pool.get_mut(index).and_then(Option::take) {
+            out.push(item);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionKind {
+    RelativeOrAbsolute,
+    FixedOrSticky,
+}
+
+fn position_kind(style: &ComputedStyle) -> Option<PositionKind> {
     let PropertyValue::Keyword(keyword) = style.get("position")? else {
         return None;
     };
     match keyword.to_ascii_lowercase().as_str() {
-        "relative" | "absolute" | "fixed" | "sticky" => {
-            let index = tree_order
-                .get(&node)
-                .copied()
-                .unwrap_or_else(|| node.raw_index());
-            Some(PaintGroup::Positioned {
-                z_index: parsed_z_index(style),
-                index,
-            })
-        }
+        "relative" | "absolute" => Some(PositionKind::RelativeOrAbsolute),
+        "fixed" | "sticky" => Some(PositionKind::FixedOrSticky),
         _ => None,
     }
 }

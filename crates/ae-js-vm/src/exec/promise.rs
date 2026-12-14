@@ -770,6 +770,7 @@ impl<'gc> Interp<'gc> {
             } => self.run_dynamic_import(promise, &referrer, &specifier, phase, kind),
             Microtask::Callback { callback } => self.run_queued_callback(callback),
             Microtask::MutationObservers => self.deliver_mutation_observers(),
+            Microtask::LayoutObservers => self.deliver_layout_observers(),
         }
     }
 

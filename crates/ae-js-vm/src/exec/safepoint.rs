@@ -288,7 +288,7 @@ impl<'gc> Interp<'gc> {
                         out.push(cell.compressed());
                     }
                 }
-                Microtask::MutationObservers => {}
+                Microtask::MutationObservers | Microtask::LayoutObservers => {}
                 Microtask::DynamicImport { promise, .. } => {
                     out.push(promise.compressed());
                 }
@@ -553,7 +553,7 @@ impl<'gc> Interp<'gc> {
                         }
                     }
                 }
-                Microtask::MutationObservers => {}
+                Microtask::MutationObservers | Microtask::LayoutObservers => {}
                 Microtask::DynamicImport { .. } => {
                     let cell = take_cell(&self.scope, ptrs, &mut idx)?;
                     if let Microtask::DynamicImport { promise, .. } =

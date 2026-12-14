@@ -582,6 +582,7 @@ impl<'gc> Interp<'gc> {
             microtasks: std::collections::VecDeque::new(),
             performance: super::perf_api::PerformanceClock::process(),
             web_storage_host: None,
+            fetch_host: None,
             console_host: None,
             dom_host: None,
             dom_active_traversers: Vec::new(),

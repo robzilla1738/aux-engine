@@ -366,6 +366,7 @@ dependencies = [
  "ae-runtime",
  "ae-shell-headless",
  "ae-specgen",
+ "ae-url",
  "ae-wasm",
 ]
 

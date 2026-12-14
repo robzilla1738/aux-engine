@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Responsive analytics dashboard</title>
+<style>
+  body { margin: 0; background: #f4f6fa; }
+  header { height: 56px; background: #172942; }
+  main { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; padding: 24px; }
+  section { background: #b6d9ec; height: 128px; }
+  article { grid-column: 1 / -1; background: white; display: flex; align-items: end; height: 200px; }
+  i { width: 16%; background: #297878; margin: 0 4px; }
+  @media (max-width: 480px) { main { grid-template-columns: 1fr; } }
+</style>
+<header></header>
+<main>
+  <section></section><section></section><section></section>
+  <article>
+    <i style="height:35%"></i><i style="height:80%"></i><i style="height:45%"></i>
+    <i style="height:55%"></i><i style="height:75%"></i><i style="height:90%"></i>
+  </article>
+</main>

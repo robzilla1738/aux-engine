@@ -268,6 +268,8 @@ impl Realm {
             let frames = vm
                 .run_animation_frame_callbacks(now_ms)
                 .map_err(|fail| vm.fail_to_vm(fail))?;
+            vm.deliver_layout_observers()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
             let ready = vm
                 .settle_document_fonts()
                 .map_err(|fail| vm.fail_to_vm(fail))?;

@@ -310,12 +310,23 @@ pub(super) fn emit_text(
         Vec::new()
     };
     diagnostics.decoration_lines += decorations.len();
-    // CSS Backgrounds 3 §3.2 and CSS 2.2 §9.4.2. A non-replaced inline paints
-    // its background on each line's fragment. The selection overlay uses that
-    // same rect, so `::selection` and `background-color: Highlight` cover one box.
-    push_solid(slot, bounds, inline_background(style), items);
+    // CSS Backgrounds 3 §3.2, CSS 2.2 §9.4.2, and CSS 2.2 §10.6.1. A non-replaced
+    // inline paints its background across its font content area on each line rather
+    // than the enclosing `line-height` box. The selection overlay uses that same rect.
+    let bg_bounds = fragment
+        .inline_content_box
+        .and_then(|(cy, ch)| {
+            super::paint_rect(ae_layout::PhysicalRect {
+                x: fragment.rect.x,
+                y: cy,
+                width: fragment.rect.width,
+                height: ch,
+            })
+        })
+        .unwrap_or(bounds);
+    push_solid(slot, bg_bounds, inline_background(style), items);
     if let Some((background, _)) = highlight {
-        push_solid(slot, bounds, Some(background), items);
+        push_solid(slot, bg_bounds, Some(background), items);
     }
     items.push(DisplayItem {
         node: slot,
@@ -337,7 +348,7 @@ pub(super) fn emit_text(
 
 /// Resolves the face identity a run's glyph ids belong to.
 fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
-    let size_px = font_size_px(style).ok_or(Unresolved)?;
+    let size_px = style.font_size_px().ok_or(Unresolved)?;
     let weight = font_weight(style).ok_or(Unresolved)?;
     let italic = font_italic(style).ok_or(Unresolved)?;
     let stretch = font_stretch(style).ok_or(Unresolved)?;
@@ -555,41 +566,6 @@ fn length_percentage_px(length: &LengthPercentage, em_px: f64) -> Option<f64> {
         LengthPercentage::Percentage(percent) => Some(percent / 100.0 * em_px),
         LengthPercentage::Calc(_) => None,
     }
-}
-
-/// Resolves the used `font-size` in CSS pixels.
-///
-/// Relative `font-size` values resolve against the parent element, which paint
-/// cannot see from a text fragment's own style, so they are reported instead of
-/// guessed. `larger`/`smaller` are relative for the same reason.
-pub(super) fn font_size_px(style: &ComputedStyle) -> Option<f64> {
-    match style.get("font-size") {
-        None => Some(16.0),
-        Some(PropertyValue::Keyword(keyword)) => absolute_font_size(keyword),
-        Some(PropertyValue::LengthPercentage(LengthPercentage::Length(value, unit))) => {
-            unit.to_px_absolute(*value)
-        }
-        Some(PropertyValue::Number(number)) if number.abs() <= f64::EPSILON => Some(0.0),
-        Some(_) => None,
-    }
-}
-
-/// Absolute `font-size` keywords as this engine sizes them, so paint and
-/// `ae-layout` agree on the shaped size.
-///
-/// Spec: CSS Fonts 4 §5.2 (absolute-size mapping is UA-defined).
-fn absolute_font_size(keyword: &str) -> Option<f64> {
-    Some(match keyword.to_ascii_lowercase().as_str() {
-        "xx-small" => 9.6,
-        "x-small" => 12.0,
-        "small" => 16.0 * 8.0 / 9.0,
-        "medium" => 16.0,
-        "large" => 19.2,
-        "x-large" => 24.0,
-        "xx-large" => 32.0,
-        "xxx-large" => 48.0,
-        _ => return None,
-    })
 }
 
 /// Resolves `font-weight` to the numeric face weight.

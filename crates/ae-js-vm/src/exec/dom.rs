@@ -1905,9 +1905,8 @@ impl<'gc> Interp<'gc> {
     /// returns without firing, and a click listener that calls `click()` on the
     /// same element does not re-enter: each element has a click-in-progress flag,
     /// held here in a hidden handle-keyed object. The fired event is an untrusted
-    /// `Event("click")` with `bubbles`, `cancelable`, and `composed` set — the
-    /// closest shape this tier's event model has to the synthetic pointer event
-    /// the spec fires. `click()` does not focus the element: focusing is not part
+    /// `MouseEvent("click")` with `bubbles`, `cancelable`, and `composed` set.
+    /// `click()` does not focus the element: focusing is not part
     /// of its activation behavior.
     pub(crate) fn dom_click(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_element_handle(this)?;
@@ -2011,7 +2010,11 @@ impl<'gc> Interp<'gc> {
         self.set_str(init, "bubbles", Val::bool(bubbles), true)?;
         self.set_str(init, "cancelable", Val::bool(cancelable), true)?;
         self.set_str(init, "composed", Val::bool(true), true)?;
-        let event = self.dom_event_constructor(name, init, Val::undef(), true, false, 1)?;
+        let event = if type_name == "click" {
+            self.dom_mouse_event_constructor(name, init, Val::undef(), true, 2)?
+        } else {
+            self.dom_event_constructor(name, init, Val::undef(), true, false, 2)?
+        };
         self.dom_dispatch_event(target, event, 1)?;
         Ok(())
     }
@@ -2726,7 +2729,9 @@ impl<'gc> Interp<'gc> {
         Ok(value)
     }
 
-    /// Stores `value` (or clears) in the window's handler slot.
+    /// Stores `value` (or clears) in the window's handler slot and syncs the
+    /// window's active IDL listener record so `window.dispatchEvent(...)`
+    /// invokes `window.onload` / `window.onresize` / etc. in registration order.
     fn dom_handler_store_at(&mut self, value: Val<'gc>, index: usize) -> Result<(), Fail<'gc>> {
         let window = self.window_object()?;
         let cell = window.cell.ok_or_else(|| host("window lost its global"))?;
@@ -2737,7 +2742,18 @@ impl<'gc> Interp<'gc> {
             true,
             false,
             true,
-        )
+        )?;
+        let type_name = &Self::BODY_HANDLER_ATTRS[index][2..];
+        if self.is_callable(value)? {
+            self.dom_activate_or_update_idl_handler(
+                super::window_event::WINDOW_TARGET_KEY,
+                type_name,
+                value,
+            )?;
+        } else {
+            self.dom_deactivate_idl_handler(super::window_event::WINDOW_TARGET_KEY, type_name)?;
+        }
+        Ok(())
     }
 
     /// Compiles an event-handler body to `function(event){ body }` in global

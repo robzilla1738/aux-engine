@@ -97,9 +97,9 @@ results on macOS arm64 with enforcement enabled.
 
 | Gate | Result |
 | --- | --- |
-| `speedometer-local` proxy | 15,505 ops/s total (evidence file has per-scenario p50/p99) |
-| Cold start to first paint | 9.78 ms of the 150 ms budget |
-| Spare `assign_site` IPC (pre-warmed) | 107.75 µs of the 5 ms budget (spawn took 40.70 ms) |
+| `speedometer-local` proxy | 24,205 ops/s total (evidence file has per-scenario p50/p99) |
+| Cold start to first paint | 14.74 ms of the 150 ms budget |
+| Spare `assign_site` IPC (pre-warmed) | 19.50 µs of the 5 ms budget (spawn took 132.61 ms) |
 | Memory linear scaling 10/50/200 tabs | pass (2,390–2,426 bytes/tab synthetic source) |
 | RSS <= 70% of Chromium | pending pinned lab (both RSS figures must come from the same host) |
 | Zero scheduler drops 60/120/240 Hz | pass, 240 frames each |

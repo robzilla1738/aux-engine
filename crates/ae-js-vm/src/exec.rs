@@ -112,6 +112,8 @@ pub struct Realm {
     dispatch_offsets: Vec<u32>,
     buffer_registry: FinalizationRegistryId,
     web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// The embedder transport behind `fetch()` (WHATWG Fetch §5.6).
+    fetch_host: Option<Box<dyn FetchHost>>,
     /// The embedder sink for `console` records. `None` drops them: the
     /// namespace object exists in every realm, but nothing captures output
     /// until [`Realm::install_console`] attaches a host.
@@ -257,6 +259,7 @@ impl Realm {
             dispatch_offsets: image.handler_offsets,
             buffer_registry,
             web_storage_host: None,
+            fetch_host: None,
             console_host: None,
             dom_host: None,
             module_loader: None,
@@ -363,6 +366,11 @@ impl Realm {
         }
         self.web_storage_host = Some(host);
         Ok(())
+    }
+
+    /// Installs the embedder transport backing `window.fetch(...)` (WHATWG Fetch §5.6).
+    pub fn install_fetch_host(&mut self, host: Box<dyn FetchHost>) {
+        self.fetch_host = Some(host);
     }
 
     /// Installs a global `document` and the DOM wrapper prototypes for `host`.
@@ -883,6 +891,7 @@ impl Realm {
         let prng = self.prng;
         let buffer_registry = self.buffer_registry;
         let mut web_storage_host = self.web_storage_host.take();
+        let mut fetch_host = self.fetch_host.take();
         let mut console_host = self.console_host.take();
         let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
@@ -903,6 +912,7 @@ impl Realm {
                 buffer_registry,
             )?;
             vm.web_storage_host = web_storage_host.take();
+            vm.fetch_host = fetch_host.take();
             vm.console_host = console_host.take();
             vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
@@ -930,6 +940,7 @@ impl Realm {
                 vm.regexp_statics,
                 vm.prng,
                 vm.web_storage_host.take(),
+                vm.fetch_host.take(),
                 vm.console_host.take(),
                 vm.dom_host.take(),
                 vm.module_loader.take(),
@@ -947,6 +958,7 @@ impl Realm {
                 regexp_statics,
                 prng,
                 host,
+                fetch,
                 console,
                 dom,
                 loader,
@@ -960,6 +972,7 @@ impl Realm {
                 self.regexp_statics = regexp_statics;
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
+                self.fetch_host = fetch.or(fetch_host);
                 self.console_host = console.or(console_host);
                 self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
@@ -969,6 +982,7 @@ impl Realm {
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
+                self.fetch_host = fetch_host;
                 self.console_host = console_host;
                 self.dom_host = dom_host;
                 self.module_loader = module_loader;
@@ -1873,6 +1887,9 @@ pub(crate) enum Microtask<'gc> {
     /// queue a mutation observer microtask). `Interp::dom_host_call` enqueues
     /// one when a DOM operation runs and the realm has observers.
     MutationObservers,
+    /// Deliver pending `ResizeObserver` and `IntersectionObserver` observations
+    /// (Resize Observer 1 §3.3, Intersection Observer §3.2).
+    LayoutObservers,
     /// Host load of a dynamic `import()` (ECMA-262 §13.3.10).
     DynamicImport {
         /// Promise returned to the caller.
@@ -1983,6 +2000,7 @@ pub(crate) struct Interp<'gc> {
     /// the owning [`Realm`] on every eval; the source is shared, not restarted.
     pub(crate) performance: perf_api::PerformanceClock,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
+    pub(crate) fetch_host: Option<Box<dyn FetchHost>>,
     /// The embedder console sink for the active evaluation.
     pub(crate) console_host: Option<Box<dyn ConsoleHost>>,
     /// The embedder document for `document` and DOM wrappers. `None` means the
@@ -2059,11 +2077,15 @@ mod dom_traversal_node_iterator;
 #[cfg(test)]
 mod dom_traversal_test_host;
 mod dom_traversal_tree_walker;
+pub(crate) mod event_handlers;
 mod exec_eval;
 mod exec_run;
+pub(crate) mod fetch_api;
 mod forms_api;
 pub(crate) mod hit_test;
 mod mutation_observer;
+pub(crate) mod navigation;
+pub(crate) mod observers;
 pub(crate) mod perf_api;
 mod promise;
 mod safepoint;
@@ -2086,5 +2108,6 @@ pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
 pub use dom_event::HostMouseEvent;
 pub(crate) use exec_run::fail_gc;
+pub use fetch_api::{FetchHost, HostFetchRequest, HostFetchResponse};
 pub(crate) use promise::CombinatorKind;
 pub use timers::TimerOutcome;

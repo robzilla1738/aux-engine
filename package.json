@@ -6,10 +6,12 @@
   "packageManager": "pnpm@11.28.12",
   "scripts": {
     "lint": "oxlint",
+    "compat": "cargo build -p ae-shell-headless && node tools/compat/run-compat-suite.ts",
     "check:wpt-exclusions": "node tools/ci/check-wpt-exclusions.ts"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.95.0",
-    "oxlint": "1.95.0"
+    "oxlint": "1.95.0",
+    "pngjs": "7.0.0"
   }
 }

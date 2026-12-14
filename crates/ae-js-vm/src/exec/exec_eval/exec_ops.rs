@@ -4448,10 +4448,8 @@ impl<'gc> Interp<'gc> {
         self.invoke(callee, this, copied(args), Val::undef(), false)
     }
 
-    /// Resolves the frame that actually provides `this` for the given frame:
-    /// arrows forward to their invoking frame, and nested arrows chain, so
-    /// the walk continues until it reaches a frame that does not forward
-    /// (ECMA-262 §9.2.1.2 — the this-environment of the lexical enclosure).
+    /// Direct eval shares its caller's function environment (ECMA-262 §19.2.1.1).
+    /// Arrows carry their own lexical capture, even after the caller returns.
     pub(crate) fn this_owner_index(&self, start: usize) -> usize {
         let mut owner_index = self
             .frames
@@ -4471,56 +4469,29 @@ impl<'gc> Interp<'gc> {
         owner_index
     }
 
-    pub(crate) fn super_call(&mut self, dst: u32) -> Result<(), Fail<'gc>> {
-        let (callee, new_target, uninit, func, env) = {
-            let caller_index = self
-                .frames
-                .len()
-                .checked_sub(1)
-                .ok_or_else(|| host("no frame"))?;
-            let owner_index = self.this_owner_index(caller_index);
-            let frame = self
-                .frames
-                .get(caller_index)
-                .ok_or_else(|| host("no frame"))?;
-            let owner = self
-                .frames
-                .get(owner_index)
-                .ok_or_else(|| host("missing this owner frame"))?;
-            // ECMA-262 §9.2.1.2 GetSuperConstructor: the active function is
-            // the one whose environment provides `this` — for an arrow that
-            // is the enclosing constructor, never the arrow itself — so the
-            // callee, the field-initialiser metadata, and the captured
-            // environment all come from the this-owner frame.
-            let _ = frame;
-            (
-                owner.callee,
-                owner.new_target,
-                owner.this_uninit,
-                owner.func,
-                owner.captured_env,
-            )
-        };
-        let Some(ctor) = callee.cell else {
+    /// Spec: ECMA-262 §13.3.7.1, GetSuperConstructor. An escaped arrow
+    /// uses its defining constructor even if another invocation is active.
+    fn super_constructor(&mut self, owner: usize) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = self.frames.get(owner).and_then(|frame| frame.callee.cell) else {
             return Err(self.type_error("super() called outside a class constructor"));
         };
-        // An arrow's `super()` uses the constructor it was created in, not
-        // the arrow function. That constructor is captured so the call still
-        // works after the constructor frame has returned.
-        let ctor = if self
-            .scope
-            .get(ctor)
-            .map(|object| object.arrow)
-            .unwrap_or(false)
-        {
-            self.scope
-                .read_field(ctor, |object| &object.captured_ctor)
-                .ok()
-                .flatten()
-                .ok_or_else(|| self.type_error("super() called outside a class constructor"))?
-        } else {
-            ctor
-        };
+        if !self.scope.get(cell).map_err(fail_gc)?.arrow {
+            return Ok(cell);
+        }
+        self.scope
+            .read_field(cell, |object| &object.captured_ctor)
+            .map_err(fail_gc)?
+            .ok_or_else(|| self.type_error("super() called outside a class constructor"))
+    }
+
+    pub(crate) fn super_call(&mut self, dst: u32) -> Result<(), Fail<'gc>> {
+        let owner = self.this_owner_index(self.frames.len().saturating_sub(1));
+        let ctor = self.super_constructor(owner)?;
+        let new_target = self
+            .frames
+            .get(owner)
+            .ok_or_else(|| host("no frame"))?
+            .new_target;
         let super_ctor = self
             .proto_of(ctor)?
             .ok_or_else(|| self.type_error("Super constructor is null"))?;
@@ -4535,7 +4506,7 @@ impl<'gc> Interp<'gc> {
             new_target,
             true,
         )?;
-        if !uninit {
+        if self.bound_this(owner)?.is_some() {
             return Err(self.reference_error("Super constructor may only be called once"));
         }
         if !self.is_object(result)? {
@@ -4543,8 +4514,11 @@ impl<'gc> Interp<'gc> {
         }
         self.set_frame_this(result)?;
         self.write_reg(dst, result)?;
-        let inits = self.meta(func)?.field_inits;
-        self.run_inits(&inits, result, env, callee)
+        // The base constructor can collect, so reload the constructor from its frame.
+        let callee = Val::from_cell(self.super_constructor(owner)?);
+        let snap = self.func_snap(callee)?;
+        let inits = self.meta(snap.func_id)?.field_inits;
+        self.run_inits(&inits, result, snap.env, callee)
     }
 
     pub(crate) fn do_return(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -4581,10 +4555,25 @@ impl<'gc> Interp<'gc> {
                 .frames
                 .get(owner_index)
                 .ok_or_else(|| host("missing this owner frame"))?;
+            let target = frame.new_target;
             if frame.this_uninit {
-                (value::uninit(), None, true, frame.new_target)
+                // ECMA-262 §9.1.1.3. Allocate once per activation on first
+                // capture. Sibling and nested arrows must share the binding.
+                let record = if let Some(record) = frame.this_cell {
+                    record
+                } else {
+                    let record = self.alloc_with(|_| JsCell::blank(KIND_ENV))?;
+                    let owner = self
+                        .frames
+                        .get_mut(owner_index)
+                        .ok_or_else(|| host("missing this owner frame"))?;
+                    owner.this_cell = Some(record);
+                    owner.this_bits = Val::from_cell(record).bits;
+                    record
+                };
+                (value::uninit(), Some(record), true, target)
             } else {
-                (frame.this_bits, frame.this_cell, false, frame.new_target)
+                (frame.this_bits, frame.this_cell, false, target)
             }
         } else {
             (value::undef(), None, false, Val::undef())
@@ -12521,8 +12510,10 @@ impl<'gc> Interp<'gc> {
             ));
         }
         let (receiver, nt, uninit) = if snap.arrow {
-            let uninit = snap.this_val.cell.is_none()
-                && value::tag_of(snap.this_val.bits) == Some(TAG_UNINIT);
+            let uninit = match snap.this_val.cell {
+                Some(cell) => self.kind(cell)? == KIND_ENV,
+                None => value::tag_of(snap.this_val.bits) == Some(TAG_UNINIT),
+            };
             (snap.this_val, snap.target_val, uninit)
         } else {
             (
@@ -12542,33 +12533,18 @@ impl<'gc> Interp<'gc> {
             dst,
             callee,
         )?;
-        if snap.arrow {
-            // The arrow's `this` is the constructor it was created in, not
-            // whichever constructor is currently running. `super()` in a
-            // derived constructor invokes the base while the derived frame
-            // is still uninitialized; the nearest constructing frame would
-            // be the base (ECMA-262 §13.3.7.1, GetThisEnvironment).
-            let ctor = callee.cell.and_then(|cell| {
-                self.scope
-                    .read_field(cell, |object| &object.captured_ctor)
-                    .ok()
-                    .flatten()
-            });
-            let owner_index = ctor.and_then(|ctor| {
-                let want = ctor.compressed().raw();
-                (0..self.frames.len().saturating_sub(1))
-                    .rev()
-                    .find(|&index| {
-                        self.frames.get(index).is_some_and(|frame| {
-                            frame
-                                .callee
-                                .cell
-                                .is_some_and(|cell| cell.compressed().raw() == want)
-                        })
-                    })
-            });
-            if let (Some(owner), Some(frame)) = (owner_index, self.frames.last_mut()) {
-                frame.this_owner = Some(owner);
+        if snap.arrow
+            && let Some(cell) = callee.cell
+        {
+            let ctor = self
+                .scope
+                .read_field(cell, |object| &object.captured_ctor)
+                .map_err(fail_gc)?;
+            if let Some(ctor) = ctor {
+                let derived = self.scope.get(ctor).map_err(fail_gc)?.derived;
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.super_call = derived;
+                }
             }
         }
         Ok(Invoke::Pushed)
@@ -13028,6 +13004,19 @@ impl<'gc> Interp<'gc> {
             .frames
             .get_mut(owner_index)
             .ok_or_else(|| host("missing this owner frame"))?;
+        if frame.this_uninit
+            && let Some(record) = frame.this_cell
+        {
+            self.scope
+                .mutate_cell_field(
+                    record,
+                    |cell| &cell.captured_this,
+                    |cell, token| {
+                        cell.captured_this = token.field_option(value.cell);
+                    },
+                )
+                .map_err(fail_gc)?;
+        }
         frame.this_bits = value.bits;
         frame.this_cell = value.cell;
         frame.this_uninit = false;
@@ -13046,7 +13035,6 @@ impl<'gc> Interp<'gc> {
         let (
             constructing,
             derived,
-            this_uninit,
             this,
             entry,
             dst,
@@ -13058,11 +13046,7 @@ impl<'gc> Interp<'gc> {
             (
                 frame.constructing,
                 frame.derived,
-                frame.this_uninit,
-                Val {
-                    bits: frame.this_bits,
-                    cell: frame.this_cell,
-                },
+                self.bound_this(self.frames.len() - 1)?,
                 frame.entry_envs,
                 frame.return_dst,
                 frame.async_promise,
@@ -13082,12 +13066,12 @@ impl<'gc> Interp<'gc> {
             } else if derived {
                 if !self.is_undefined(value) {
                     ctor_error = Some("derived constructors may only return object or undefined");
-                } else if this_uninit {
+                } else if this.is_none() {
                     ctor_reference = true;
                 }
-                this
+                this.unwrap_or_else(Val::undef)
             } else {
-                this
+                this.ok_or_else(|| host("base constructor has no receiver"))?
             }
         } else {
             value

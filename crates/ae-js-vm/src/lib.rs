@@ -2053,6 +2053,52 @@ mod tests {
     }
 
     #[test]
+    fn derived_arrows_share_one_this_binding_per_invocation() -> Result<(), VmError> {
+        let mut vm = realm()?;
+        eval(
+            &mut vm,
+            r#"
+            let get, init;
+            class Base {}
+            class Derived extends Base {
+                field = 42;
+                constructor(escape) {
+                    const previous = get;
+                    get = () => this;
+                    init = () => eval("super()");
+                    if (escape) return {};
+                    thisBeforeSuper = previous();
+                    super();
+                }
+            }
+            let thisBeforeSuper;
+            new Derived(true);
+            const first = get;
+        "#,
+        )?;
+        let image = vm.snapshot()?;
+        vm.restore(&image)?;
+        vm.collect_minor()?;
+        assert_eq!(
+            eval(&mut vm, "try { first() } catch (e) { e.name }")?,
+            "ReferenceError"
+        );
+        assert_eq!(eval(&mut vm, "init().field")?, "42");
+        assert_eq!(
+            eval(&mut vm, "try { init() } catch (e) { e.name }")?,
+            "ReferenceError"
+        );
+        assert_eq!(
+            eval(
+                &mut vm,
+                "const second = new Derived(false); first() === thisBeforeSuper && get() === second && first() !== get()"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn array_from_async_constructs_this_and_closes_on_define_failure() -> Result<(), VmError> {
         let mut realm = realm()?;
         eval(

@@ -2358,17 +2358,32 @@ impl<'gc> Interp<'gc> {
             .checked_sub(1)
             .ok_or_else(|| host("no frame"))?;
         let owner_index = self.this_owner_index(caller_index);
+        self.bound_this(owner_index)?.ok_or_else(|| {
+            self.reference_error("Must call super constructor before accessing 'this'")
+        })
+    }
+
+    /// Spec: ECMA-262 §9.1.1.3.4, GetThisBinding. A constructor that
+    /// captured `this` before super() shares a traced record with its arrows.
+    fn bound_this(&self, owner_index: usize) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let frame = self
             .frames
             .get(owner_index)
             .ok_or_else(|| host("missing this owner frame"))?;
-        if frame.this_uninit {
-            return Err(self.reference_error("Must call super constructor before accessing 'this'"));
+        if !frame.this_uninit {
+            return Ok(Some(Val {
+                bits: frame.this_bits,
+                cell: frame.this_cell,
+            }));
         }
-        Ok(Val {
-            bits: frame.this_bits,
-            cell: frame.this_cell,
-        })
+        let Some(record) = frame.this_cell else {
+            return Ok(None);
+        };
+        Ok(self
+            .scope
+            .read_field(record, |cell| &cell.captured_this)
+            .map_err(fail_gc)?
+            .map(Val::from_cell))
     }
 
     pub(crate) fn frame_new_target(&self) -> Result<Val<'gc>, Fail<'gc>> {

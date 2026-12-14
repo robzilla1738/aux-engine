@@ -1755,6 +1755,9 @@ struct Frame<'gc> {
     env_base: usize,
     entry_envs: usize,
     this_bits: u64,
+    /// A direct receiver unless `this_uninit` is set. Before super(), the
+    /// first arrow capture installs a shared environment here. Its traced
+    /// receiver field is filled by BindThisValue, including after suspension.
     this_cell: Option<Gc<'gc, JsCell>>,
     this_uninit: bool,
     new_target: Val<'gc>,

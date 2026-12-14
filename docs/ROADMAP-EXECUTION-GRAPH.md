@@ -21,7 +21,7 @@ Deliver **Aux Engine** (`ae-*`), a standalone, clean-room Rust web engine meetin
 
 ### Integration checkpoint (2026-12-12)
 
-The [integration status](STATUS.md) records coverage on `main` through the 2026-12-12 multi-tier JIT, CSSOM, CSS Color 4/5, CSS Nesting, CSS Display, and CSS Shadow DOM milestones (extending `c5fca18b7`).
+The [integration status](STATUS.md) records coverage on `main` through the 2026-12-14 native-shell and live-site repairs (Aux-style chrome, system fonts on user-facing surfaces, the idle pump, and the CSS/paint fixes for justification, size grammars, unknown named grid lines, and rotated text), extending the 2026-12-12 multi-tier JIT, CSSOM, CSS Color 4/5, CSS Nesting, CSS Display, and CSS Shadow DOM milestones (extending `c5fca18b7`).
 The results below cover selected suites. Node acceptance states are unchanged.
 
 | Nodes | Landed | Remaining gate |

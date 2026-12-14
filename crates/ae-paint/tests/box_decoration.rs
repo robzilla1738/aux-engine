@@ -15,7 +15,7 @@ use ae_paint::{
     BuildDiagnostics, DisplayItem, DisplayItemKind, PaintPropertyTrees, StyleMap,
     build_display_list, fragment_slot, hit_test,
 };
-use ae_raster::{Color, CpuRasterizer, LinearColor, Point, Rect};
+use ae_raster::{Color, ColorSpace, CpuRasterizer, LinearColor, Point, Rect};
 use ae_style::computed::{ComputedStyle, compute_value};
 use ae_text::{FontSet, builtin_face};
 
@@ -678,5 +678,291 @@ fn missing_style_entries_paint_nothing_and_count_as_unstyled() -> TestResult {
     assert_eq!(builder.diagnostics().unstyled_fragments, all.len());
     assert_eq!(builder.diagnostics().border_items, 0);
     assert_eq!(builder.diagnostics().outline_items, 0);
+    Ok(())
+}
+
+/// Builds a one-child document whose child box is `width`x`height`, paints it
+/// with `painted` on the child (no image store: gradients must not need one),
+/// and returns the list, the counts this suite asserts on, the child border
+/// box, and the child's fragment border widths.
+#[allow(clippy::type_complexity)]
+fn gradient_document(
+    painted: &ComputedStyle,
+    width: u32,
+    height: u32,
+) -> Result<(ae_paint::DisplayList, (usize, usize, usize), Rect), String> {
+    let root_style = styles(&[("padding", "0px")]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("width", &format!("{width}px")),
+        ("height", &format!("{height}px")),
+    ]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+    let border_box = expected_rect(single_child(&tree)?)?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| painted.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+    let diagnostics = builder.diagnostics();
+    Ok((
+        list,
+        (
+            diagnostics.image_items,
+            diagnostics.unresolved_images,
+            diagnostics.background_items,
+        ),
+        border_box,
+    ))
+}
+
+fn gradient_item(item: &DisplayItem) -> Option<(Rect, ae_raster::LinearGradient)> {
+    match &item.kind {
+        DisplayItemKind::LinearGradientRect { rect, gradient } => Some((*rect, *gradient)),
+        _ => None,
+    }
+}
+
+fn only_gradient(list: &ae_paint::DisplayList) -> Option<(Rect, ae_raster::LinearGradient)> {
+    list.items.iter().find_map(gradient_item)
+}
+
+fn assert_close(actual: f32, expected: f32, what: &str) -> TestResult {
+    if (actual - expected).abs() > 0.05 {
+        return Err(format!("{what}: expected {expected}, got {actual}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_gradient_135deg_geometry_on_220x80_box() -> TestResult {
+    // Spec: CSS Images 3 §3.1.1 — 135deg points down-right; the line through
+    // the center of a 220x80 box has length (|220| + |80|) * sin(135deg).
+    let painted = styles(&[(
+        "background-image",
+        "linear-gradient(135deg, #ff5f6d, #ffc371)",
+    )]);
+    let (list, (image_items, unresolved, _), border_box) = gradient_document(&painted, 220, 80)?;
+    assert_eq!(border_box.width(), 220.0);
+    assert_eq!(border_box.height(), 80.0);
+    let (rect, gradient) = only_gradient(&list).ok_or("no gradient item emitted")?;
+    assert_eq!(rect, border_box, "gradient fills the padding box");
+    assert_close(gradient.x0, 35.0, "start x")?;
+    assert_close(gradient.y0, -35.0, "start y")?;
+    assert_close(gradient.x1, 185.0, "end x")?;
+    assert_close(gradient.y1, 115.0, "end y")?;
+    assert_eq!(gradient.start_pos, 0.0, "first stop defaults to 0%");
+    assert_eq!(gradient.end_pos, 1.0, "last stop defaults to 100%");
+    assert_eq!(
+        gradient.interpolation,
+        ColorSpace::Srgb,
+        "legacy hex colors default to encoded sRGB interpolation"
+    );
+    assert_eq!(image_items, 1);
+    assert_eq!(unresolved, 0);
+    Ok(())
+}
+
+#[test]
+fn linear_gradient_corner_keyword_uses_magic_corners() -> TestResult {
+    // Spec: CSS Images 3 §3.1.1 — `to right bottom` on a 200x100 box points
+    // along (H, W); the endpoints are offset (±40, ±80) from the center.
+    let painted = styles(&[(
+        "background-image",
+        "linear-gradient(to right bottom, black, white)",
+    )]);
+    let (list, (_, unresolved, _), _) = gradient_document(&painted, 200, 100)?;
+    let (_, gradient) = only_gradient(&list).ok_or("no gradient item emitted")?;
+    assert_close(gradient.x0, 60.0, "start x")?;
+    assert_close(gradient.y0, -30.0, "start y")?;
+    assert_close(gradient.x1, 140.0, "end x")?;
+    assert_close(gradient.y1, 130.0, "end y")?;
+    assert_eq!(unresolved, 0);
+    Ok(())
+}
+
+#[test]
+fn linear_gradient_stop_fixing_percentages_lengths_and_clamping() -> TestResult {
+    // Spec: CSS Images 3 §3.2 — explicit percentages, px lengths measured
+    // along the line, and a stop before its predecessor moves up to it.
+    let cases: [(&str, f32, f32); 3] = [
+        (
+            "linear-gradient(to right, black 50%, lightgray 50%)",
+            0.5,
+            0.5,
+        ),
+        ("linear-gradient(to right, black 55px, white)", 0.25, 1.0),
+        ("linear-gradient(to right, black 80%, white 20%)", 0.8, 0.8),
+    ];
+    for (value, start_pos, end_pos) in cases {
+        let painted = styles(&[("background-image", value)]);
+        let (list, (_, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
+        let (_, gradient) =
+            only_gradient(&list).ok_or_else(|| format!("no gradient for {value}"))?;
+        assert_eq!(gradient.start_pos, start_pos, "start_pos for {value}");
+        assert_eq!(gradient.end_pos, end_pos, "end_pos for {value}");
+        assert_eq!(unresolved, 0, "unresolved for {value}");
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_gradient_paints_over_background_color_in_order() -> TestResult {
+    // Spec: CSS Backgrounds 3 §3.2 — the color paints first, the image over it.
+    let painted = styles(&[
+        ("background-color", "rgb(255, 0, 0)"),
+        ("background-image", "linear-gradient(black, white)"),
+    ]);
+    let (list, (image_items, unresolved, background_items), _) =
+        gradient_document(&painted, 220, 80)?;
+    assert_eq!(list.items.len(), 2);
+    assert!(matches!(
+        list.items[0].kind,
+        DisplayItemKind::SolidRect { .. }
+    ));
+    assert!(gradient_item(&list.items[1]).is_some());
+    assert_eq!((background_items, image_items, unresolved), (1, 1, 0));
+    Ok(())
+}
+
+#[test]
+fn linear_gradient_on_rounded_box_is_unresolved() -> TestResult {
+    // The gradient rect cannot follow corner arcs (CSS Backgrounds 3 §5.5),
+    // so a rounded box counts the gradient unresolved instead of overflowing.
+    let painted = styles(&[
+        ("background-image", "linear-gradient(red, blue)"),
+        ("border-radius", "14px"),
+    ]);
+    let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
+    assert!(only_gradient(&list).is_none());
+    assert_eq!(image_items, 0);
+    assert_eq!(unresolved, 1);
+    Ok(())
+}
+
+#[test]
+fn multi_layer_and_unsupported_gradient_forms_are_unresolved() -> TestResult {
+    let cases = [
+        "linear-gradient(red, blue), linear-gradient(green, yellow)",
+        "repeating-linear-gradient(red, blue)",
+        "radial-gradient(red, blue)",
+        "conic-gradient(red, blue)",
+        "linear-gradient(red, green, blue)",
+        "linear-gradient(red)",
+        "linear-gradient(red calc(10px), blue)",
+        "linear-gradient(to right in oklab, red, blue)",
+        "linear-gradient(color(srgb 1 0 0), blue)",
+        "linear-gradient(rgb(from red r g b), blue)",
+    ];
+    for value in cases {
+        let painted = styles(&[("background-image", value)]);
+        let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
+        assert!(
+            only_gradient(&list).is_none(),
+            "gradient painted for {value}"
+        );
+        assert_eq!(image_items, 0, "image_items for {value}");
+        assert_eq!(unresolved, 1, "unresolved count for {value}");
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_gradient_explicit_interpolation_spaces() -> TestResult {
+    // Spec: CSS Images 4 §3.5 — an explicit method overrides the default.
+    let painted = styles(&[(
+        "background-image",
+        "linear-gradient(to right in srgb-linear, rgb(255, 0, 0), rgb(0, 255, 0))",
+    )]);
+    let (list, _, _) = gradient_document(&painted, 220, 80)?;
+    let (_, gradient) = only_gradient(&list).ok_or("no gradient item emitted")?;
+    assert_eq!(gradient.interpolation, ColorSpace::LinearSrgb);
+
+    let painted = styles(&[(
+        "background-image",
+        "linear-gradient(to right in srgb, rgb(255, 0, 0), rgb(0, 255, 0))",
+    )]);
+    let (list, _, _) = gradient_document(&painted, 220, 80)?;
+    let (_, gradient) = only_gradient(&list).ok_or("no gradient item emitted")?;
+    assert_eq!(gradient.interpolation, ColorSpace::Srgb);
+    Ok(())
+}
+
+#[test]
+fn linear_gradient_fills_the_padding_box_inside_borders() -> TestResult {
+    // Spec: CSS Backgrounds 3 §3.9 — the gradient is sized to the padding
+    // box, inset by the border widths layout resolved.
+    let root_style = styles(&[("padding", "0px")]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "60px"),
+        ("border-top-width", "10px"),
+        ("border-right-width", "10px"),
+        ("border-bottom-width", "10px"),
+        ("border-left-width", "10px"),
+        ("border-top-style", "solid"),
+        ("border-right-style", "solid"),
+        ("border-bottom-style", "solid"),
+        ("border-left-style", "solid"),
+    ]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+    let painted = styles(&[
+        (
+            "background-image",
+            "linear-gradient(to right, black, white)",
+        ),
+        ("border-width", "10px"),
+        ("border-style", "solid"),
+    ]);
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| painted.clone()))?;
+    let list = build_display_list(&tree, &map);
+    let (gradient_rect, _) = only_gradient(&list).ok_or("no gradient item emitted")?;
+    assert_eq!(gradient_rect, rect(10.0, 10.0, 110.0, 70.0)?);
+    Ok(())
+}
+
+#[test]
+fn url_background_still_wins_and_keeps_its_diagnostics() -> TestResult {
+    // The URL path is byte-unchanged: a resolvable-nothing store counts the
+    // URL unresolved, and a `url()` anywhere wins over a gradient layer.
+    use std::sync::Arc;
+    let store = ae_paint::ImagePaintStore {
+        resolve_url: Some(Arc::new(|_| None)),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    for value in [
+        "url(pic.png)",
+        "url(pic.png), linear-gradient(red, blue)",
+        "linear-gradient(red, blue), url(pic.png)",
+    ] {
+        let painted = styles(&[("background-image", value)]);
+        let root_style = styles(&[("padding", "0px")]);
+        let child_style = styles(&[("display", "block"), ("width", "20px"), ("height", "20px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| (index == 1).then(|| painted.clone()))?;
+        let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+        let list = builder.build();
+        assert!(
+            only_gradient(&list).is_none(),
+            "gradient painted for {value}"
+        );
+        assert_eq!(builder.diagnostics().unresolved_images, 1, "for {value}");
+        assert_eq!(builder.diagnostics().image_items, 0, "for {value}");
+    }
+    // Without any image store the URL path stays silent, as before.
+    let painted = styles(&[("background-image", "url(pic.png)")]);
+    let (_, (_, unresolved, _), _) = gradient_document(&painted, 20, 20)?;
+    assert_eq!(unresolved, 0);
     Ok(())
 }

@@ -7,7 +7,7 @@
 //! SVG 2 §9.4.3 (fill rules); Compositing and Blending 1 §5.1 (`source-over`).
 
 use crate::RasterError;
-use crate::color::{LinearColor, PremulLinearColor};
+use crate::color::{ColorSpace, LinearColor, PremulLinearColor, srgb_decode, srgb_encode};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, LineSegment};
 use crate::scene::{DisplayCommand, DisplayScene, GlyphPlacement, Image};
@@ -618,6 +618,9 @@ fn draw_command(
                     gradient.y1,
                     gradient.start_color,
                     gradient.end_color,
+                    gradient.start_pos,
+                    gradient.end_pos,
+                    gradient.interpolation,
                     x,
                     y,
                 )
@@ -791,8 +794,14 @@ fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
 
 /// Deterministic two-stop linear-gradient interpolation at a pixel center.
 ///
-/// Spec: CSS Images 4 §3.5.2 (color stops on the gradient line).
-#[allow(clippy::too_many_arguments)]
+/// Spec: CSS Images 3 §3.1 (the color at a point on the gradient line),
+/// CSS Images 3 §3.2 (stop positions along the line), and CSS Color 4 §12.2
+/// (interpolation is premultiplied by alpha, in the named interpolation
+/// space). Stop positions are fractions of the whole gradient line and may
+/// lie outside `[0, 1]`; equal positions are a hard stop where the end color
+/// takes over. A degenerate line (rejected by scene validation on the
+/// rasterization path) yields the end color here.
+#[allow(clippy::many_single_char_names, clippy::too_many_arguments)]
 #[must_use]
 pub fn gradient_color(
     x0: f32,
@@ -801,6 +810,9 @@ pub fn gradient_color(
     y1: f32,
     start: LinearColor,
     end: LinearColor,
+    start_pos: f32,
+    end_pos: f32,
+    interpolation: ColorSpace,
     x: f32,
     y: f32,
 ) -> LinearColor {
@@ -811,12 +823,47 @@ pub fn gradient_color(
         return end;
     }
     let numerator = ((x - x0) * dx) + ((y - y0) * dy);
-    let t = (numerator / len_sq).clamp(0.0, 1.0);
+    let line_t = (numerator / len_sq).clamp(0.0, 1.0);
+    let t = if end_pos > start_pos {
+        ((line_t - start_pos) / (end_pos - start_pos)).clamp(0.0, 1.0)
+    } else if line_t < start_pos {
+        0.0
+    } else {
+        1.0
+    };
+    let encoded = interpolation == ColorSpace::Srgb;
+    let premultiply = |color: LinearColor| {
+        let (r, g, b) = if encoded {
+            (
+                srgb_encode(color.r),
+                srgb_encode(color.g),
+                srgb_encode(color.b),
+            )
+        } else {
+            (color.r, color.g, color.b)
+        };
+        [r * color.a, g * color.a, b * color.a, color.a]
+    };
+    let from = premultiply(start);
+    let to = premultiply(end);
+    let a = from[3] + ((to[3] - from[3]) * t);
+    if a == 0.0 {
+        return LinearColor::TRANSPARENT;
+    }
+    let channel = |index: usize| {
+        let premultiplied = from[index] + ((to[index] - from[index]) * t);
+        let straight = premultiplied / a;
+        if encoded {
+            srgb_decode(straight)
+        } else {
+            straight
+        }
+    };
     LinearColor {
-        r: start.r + ((end.r - start.r) * t),
-        g: start.g + ((end.g - start.g) * t),
-        b: start.b + ((end.b - start.b) * t),
-        a: start.a + ((end.a - start.a) * t),
+        r: channel(0),
+        g: channel(1),
+        b: channel(2),
+        a,
     }
 }
 
@@ -1187,6 +1234,112 @@ mod tests {
         assert_ne!(ink, Some([0, 0, 0, 255]));
         assert_ne!(ink, Some([255, 255, 255, 255]));
         Ok(())
+    }
+
+    #[test]
+    fn gradient_encoded_srgb_midpoint_matches_legacy_interpolation() -> Result<(), RasterError> {
+        // CSS Color 4: legacy colors interpolate in gamma-encoded sRGB, so the
+        // red-to-green midpoint is (128, 128, 0), not the linear-light value.
+        let red = LinearColor::new(1.0, 0.0, 0.0, 1.0)?;
+        let green = LinearColor::new(0.0, 1.0, 0.0, 1.0)?;
+        let mid = gradient_color(
+            0.0,
+            0.0,
+            100.0,
+            0.0,
+            red,
+            green,
+            0.0,
+            1.0,
+            ColorSpace::Srgb,
+            50.0,
+            0.0,
+        );
+        let [r, g, b, a] = mid.to_rgba8_srgb();
+        assert!((127..=128).contains(&r), "red channel {r}");
+        assert!((127..=128).contains(&g), "green channel {g}");
+        assert_eq!([b, a], [0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn gradient_linear_midpoint_matches_srgb_linear_interpolation() -> Result<(), RasterError> {
+        let red = LinearColor::new(1.0, 0.0, 0.0, 1.0)?;
+        let green = LinearColor::new(0.0, 1.0, 0.0, 1.0)?;
+        let mid = gradient_color(
+            0.0,
+            0.0,
+            100.0,
+            0.0,
+            red,
+            green,
+            0.0,
+            1.0,
+            ColorSpace::LinearSrgb,
+            50.0,
+            0.0,
+        );
+        let [r, g, b, a] = mid.to_rgba8_srgb();
+        assert!((186..=189).contains(&r), "red channel {r}");
+        assert!((186..=189).contains(&g), "green channel {g}");
+        assert_eq!([b, a], [0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn gradient_interpolates_premultiplied_alpha() -> Result<(), RasterError> {
+        // Transparent red contributes no red at the midpoint (CSS Color 4
+        // premultiplied interpolation); a straight-alpha lerp would.
+        let clear_red = LinearColor::new(1.0, 0.0, 0.0, 0.0)?;
+        let blue = LinearColor::new(0.0, 0.0, 1.0, 1.0)?;
+        let mid = gradient_color(
+            0.0,
+            0.0,
+            100.0,
+            0.0,
+            clear_red,
+            blue,
+            0.0,
+            1.0,
+            ColorSpace::LinearSrgb,
+            50.0,
+            0.0,
+        );
+        assert_eq!(mid.r, 0.0);
+        assert_eq!(mid.g, 0.0);
+        assert_eq!(mid.b, 1.0);
+        assert_eq!(mid.a, 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn gradient_stop_positions_offset_clamp_and_hard_stop() {
+        let black = LinearColor::BLACK;
+        let white = LinearColor::WHITE;
+        let at = |x: f32, start_pos: f32, end_pos: f32| {
+            gradient_color(
+                0.0,
+                0.0,
+                100.0,
+                0.0,
+                black,
+                white,
+                start_pos,
+                end_pos,
+                ColorSpace::LinearSrgb,
+                x,
+                0.0,
+            )
+        };
+        // Offset stops: solid before 25%, solid after 75%, midpoint at 50%.
+        assert_eq!(at(0.0, 0.25, 0.75), black);
+        assert_eq!(at(100.0, 0.25, 0.75), white);
+        let mid = at(50.0, 0.25, 0.75);
+        assert!((mid.r - 0.5).abs() < 1e-6, "{}", mid.r);
+        // Hard stop: black before the shared position, white at and after it.
+        assert_eq!(at(25.0, 0.5, 0.5), black);
+        assert_eq!(at(50.0, 0.5, 0.5), white);
+        assert_eq!(at(75.0, 0.5, 0.5), white);
     }
 
     #[test]

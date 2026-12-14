@@ -14,7 +14,7 @@ use ae_gpu::{
 };
 
 use crate::RasterError;
-use crate::color::{LinearColor, PremulLinearColor, quantize_u8};
+use crate::color::{ColorSpace, LinearColor, PremulLinearColor, quantize_u8};
 use crate::cpu::{REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, LineSegment, Path};
@@ -96,7 +96,14 @@ fn rect_coverage_local(rect: vec4<f32>, x: f32, y: f32) -> f32 {
     return axis_coverage(rect.x, rect.z, x) * axis_coverage(rect.y, rect.w, y);
 }
 
-fn gradient_color_local(line: vec4<f32>, c0: vec4<f32>, c1: vec4<f32>, x: f32, y: f32) -> vec4<f32> {
+fn srgb_decode_local(c: f32) -> f32 {
+    let sign = select(-1.0, 1.0, c >= 0.0);
+    let a = abs(c);
+    if (a <= 0.04045) { return c / 12.92; }
+    return sign * pow((a + 0.055) / 1.055, 2.4);
+}
+
+fn gradient_color_local(line: vec4<f32>, c0: vec4<f32>, c1: vec4<f32>, x: f32, y: f32, space: f32, pos0: f32, pos1: f32) -> vec4<f32> {
     let dx = line.z - line.x;
     let dy = line.w - line.y;
     let len_sq = (dx * dx) + (dy * dy);
@@ -105,12 +112,27 @@ fn gradient_color_local(line: vec4<f32>, c0: vec4<f32>, c1: vec4<f32>, x: f32, y
         let numerator = ((x - line.x) * dx) + ((y - line.y) * dy);
         t = clamp(numerator / len_sq, 0.0, 1.0);
     }
-    return vec4<f32>(
-        c0.x + ((c1.x - c0.x) * t),
-        c0.y + ((c1.y - c0.y) * t),
-        c0.z + ((c1.z - c0.z) * t),
-        c0.w + ((c1.w - c0.w) * t),
-    );
+    var local = 0.0;
+    if (pos1 > pos0) {
+        local = clamp((t - pos0) / (pos1 - pos0), 0.0, 1.0);
+    } else if (t >= pos0) {
+        local = 1.0;
+    }
+    var p0 = c0;
+    var p1 = c1;
+    if (space > 0.5) {
+        p0 = vec4<f32>(srgb_encode(c0.x), srgb_encode(c0.y), srgb_encode(c0.z), c0.w);
+        p1 = vec4<f32>(srgb_encode(c1.x), srgb_encode(c1.y), srgb_encode(c1.z), c1.w);
+    }
+    let premul0 = vec4<f32>(p0.xyz * p0.w, p0.w);
+    let premul1 = vec4<f32>(p1.xyz * p1.w, p1.w);
+    let mixed = mix(premul0, premul1, local);
+    if (mixed.w == 0.0) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
+    var rgb = mixed.xyz / mixed.w;
+    if (space > 0.5) {
+        rgb = vec3<f32>(srgb_decode_local(rgb.x), srgb_decode_local(rgb.y), srgb_decode_local(rgb.z));
+    }
+    return vec4<f32>(rgb, mixed.w);
 }
 
 @fragment
@@ -136,6 +158,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             input.color1,
             x,
             y,
+            input.meta.y,
+            input.meta.z,
+            input.meta.w,
         );
     }
     let alpha = color.w * coverage;
@@ -652,6 +677,13 @@ impl QuadInstanceData {
         values[12..16].copy_from_slice(&[gradient.x0, gradient.y0, gradient.x1, gradient.y1]);
         values[16..20].copy_from_slice(&[clip.x0, clip.y0, clip.x1, clip.y1]);
         values[20] = 1.0;
+        values[21] = if gradient.interpolation == ColorSpace::Srgb {
+            1.0
+        } else {
+            0.0
+        };
+        values[22] = gradient.start_pos;
+        values[23] = gradient.end_pos;
         Self { values }
     }
 
@@ -862,6 +894,9 @@ mod tests {
                         y1: 24.0,
                         start_color: green,
                         end_color: blue,
+                        start_pos: 0.0,
+                        end_pos: 1.0,
+                        interpolation: ColorSpace::LinearSrgb,
                     },
                     clip: None,
                 },
@@ -1213,6 +1248,9 @@ mod tests {
                         y1: 14.0,
                         start_color: red,
                         end_color: blue,
+                        start_pos: 0.0,
+                        end_pos: 1.0,
+                        interpolation: ColorSpace::LinearSrgb,
                     },
                     clip: empty_clip,
                 }],

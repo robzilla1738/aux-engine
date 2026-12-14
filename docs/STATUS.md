@@ -20,6 +20,19 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
+On 2026-12-13 [`51665178f`](https://github.com/robzilla1738/aux-engine/commit/51665178f1f90d87727159aeb98dc0861678421a)
+— the merge head landing Tier 2 `GetName` lowering (`dd1295cc4`) and the
+`ae-shell` off-macOS test lint fix (`9055e036`, a test-only whole-`Result`
+assertion preserving the exact refusal-message check; it was the sole Linux
+clippy failure at the parent revision) — passed `cargo xtask verify` on
+macOS arm64 with Rust 1.99.0: 3,897 passed, 0 failed and 7 ignored across
+205 test suites, all gates green including real oxlint in the main tree. The
+nine-directory Test262 slice is unchanged in counts (Tier 0 1,328/1,328;
+distinct native 877/1,328) and the css-color lane is unchanged at 312/321.
+Linux x86_64 full native verification rerun on this revision is pending in
+the sandbox; no Linux green claim yet. (At the parent revision the sandbox
+run proved every Linux stage green except that one lint, supplementally.)
+
 On 2026-12-13 [`15276d3ad`](https://github.com/robzilla1738/aux-engine/commit/15276d3addc3f02f89b592da45e93d7ab8a717bd)
 — the merge head landing the Linux clippy fixes (`8e85becb` ae-text/ae-raster,
 `5930127c` ae-shell), the ae-jit/ae-testing x86_64 test-cfg fixes (`6a01eb1a`),
@@ -412,7 +425,18 @@ That gives **877 distinct cases with native execution** and 451 without.
 Tier 2 `LoadUndef` lowering — undefined provenance admitted only for
 equality consumption, with arithmetic, relational, unary, truthiness, and
 selection on undefined remaining typed refusals — accounts for the gain
-from the previous 745. A compiled helper or callback counts even when the
+from the previous 745. Tier 2 `GetName` lowering in the linear suffix
+planner (binding reads admitted only with no preceding computed op and no
+binding-write op anywhere in the region, guarded as int32 values with
+snapshot provenance; TDZ, unresolvable, object-environment, and
+non-int32 reads bail out to Tier 0 exactly once) changed no counts:
+sole-`GetName` cases were already native through the value-region path, and
+the rest remain blocked by binding writes, not-inlinable calls, method
+definitions, or pure-load regions. Its measurable effect is in the traces:
+the 198 `opcode GetName at pc N is not lowered` Tier 2 refusal entries in
+the previous evidence are 0 in the regenerated traces, with the new planner
+and differential tests proving the guard path directly. A compiled helper
+or callback counts even when the
 enclosing script runs in the interpreter.
 
 Multi-region installation lets active callbacks and fallback

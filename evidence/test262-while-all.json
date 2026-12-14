@@ -327,7 +327,7 @@
               {
                 "function": 1,
                 "function_name": "__func",
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -338,7 +338,7 @@
               {
                 "function": 1,
                 "function_name": "__func",
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": true
@@ -362,7 +362,7 @@
               {
                 "function": 1,
                 "function_name": "__func",
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -373,7 +373,7 @@
               {
                 "function": 1,
                 "function_name": "__func",
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": true
@@ -402,7 +402,7 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -412,7 +412,7 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": true
@@ -1108,7 +1108,7 @@
               {
                 "function": 1,
                 "function_name": "__func",
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -1135,7 +1135,7 @@
               {
                 "function": 1,
                 "function_name": "__func",
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -1167,7 +1167,7 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -1609,7 +1609,7 @@
             "refusals": [
               {
                 "function": 0,
-                "reason": "opcode Call at pc 30 is not lowered"
+                "reason": "opcode Declare at pc 0 is not lowered"
               }
             ],
             "regions": [
@@ -1766,7 +1766,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -1777,7 +1777,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": true
@@ -1790,7 +1790,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -1801,7 +1801,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": true
@@ -1813,7 +1813,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -1823,7 +1823,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": true
@@ -2401,7 +2401,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -2435,7 +2435,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -2471,7 +2471,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -2505,7 +2505,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -2540,7 +2540,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -2608,7 +2608,7 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -4005,7 +4005,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -4022,7 +4022,7 @@
             {
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -4038,7 +4038,7 @@
             },
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -4230,7 +4230,7 @@
           "refusals": [
             {
               "function": 0,
-              "reason": "opcode Call at pc 30 is not lowered"
+              "reason": "opcode Declare at pc 0 is not lowered"
             }
           ],
           "regions": [

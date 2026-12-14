@@ -375,115 +375,115 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 4,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 5,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 6,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 7,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 8,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 9,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 10,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 11,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 12,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 13,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 14,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 15,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 16,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 17,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 18,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 19,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 20,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 21,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 22,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 23,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 24,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 25,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 26,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 27,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 28,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -493,115 +493,115 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 4,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 5,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 6,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 7,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 8,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 9,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 10,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 11,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 12,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 13,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 14,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 15,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 16,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 17,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 18,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 19,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 20,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 21,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 22,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 23,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 24,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 25,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 26,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 27,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 28,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": true
@@ -624,11 +624,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -638,11 +638,11 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": true
@@ -687,12 +687,12 @@
               {
                 "function": 1,
                 "function_name": "x",
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
                 "function_name": "y",
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -703,12 +703,12 @@
               {
                 "function": 1,
                 "function_name": "x",
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
                 "function_name": "y",
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": true
@@ -1041,35 +1041,35 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 4,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 5,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 6,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 7,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 8,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -1079,35 +1079,35 @@
             "refusals": [
               {
                 "function": 1,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 4,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 5,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 6,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 7,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 8,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": true
@@ -5170,115 +5170,115 @@
               },
               {
                 "function": 1,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 4,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 5,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 6,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 7,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 8,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 9,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 10,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 11,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 12,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 13,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 14,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 15,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 16,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 17,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 18,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 19,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 20,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 21,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 22,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 23,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 24,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 25,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 26,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 27,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 28,
-                "reason": "opcode Object at pc 4 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -5304,11 +5304,11 @@
               },
               {
                 "function": 1,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -5357,12 +5357,12 @@
               {
                 "function": 1,
                 "function_name": "x",
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
                 "function_name": "y",
-                "reason": "opcode Throw at pc 5 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -5718,35 +5718,35 @@
               },
               {
                 "function": 1,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 2,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 3,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 4,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 5,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 6,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 7,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               },
               {
                 "function": 8,
-                "reason": "opcode InitName at pc 3 is not lowered"
+                "reason": "opcode Declare at pc 2 is not lowered"
               }
             ],
             "strict": false
@@ -6444,115 +6444,115 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 9,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 10,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 11,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 12,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 13,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 14,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 15,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 16,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 17,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 18,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 19,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 20,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 21,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 22,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 23,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 24,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 25,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 26,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 27,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 28,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -6562,115 +6562,115 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 9,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 10,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 11,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 12,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 13,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 14,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 15,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 16,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 17,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 18,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 19,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 20,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 21,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 22,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 23,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 24,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 25,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 26,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 27,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 28,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": true
@@ -6682,11 +6682,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -6696,11 +6696,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": true
@@ -6723,12 +6723,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -6739,12 +6739,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": true
@@ -6902,35 +6902,35 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -6940,35 +6940,35 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": true
@@ -8094,115 +8094,115 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 9,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 10,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 11,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 12,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 13,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 14,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 15,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 16,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 17,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 18,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 19,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 20,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 21,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 22,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 23,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 24,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 25,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 26,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 27,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 28,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -8354,115 +8354,115 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 9,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 10,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 11,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 12,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 13,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 14,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 15,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 16,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 17,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 18,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 19,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 20,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 21,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 22,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 23,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 24,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 25,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 26,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 27,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 28,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -8616,11 +8616,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -8695,11 +8695,11 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -8861,12 +8861,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -8935,12 +8935,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -11986,35 +11986,35 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -12138,35 +12138,35 @@
           "refusals": [
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "regions": [
@@ -21444,115 +21444,115 @@
             },
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 9,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 10,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 11,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 12,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 13,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 14,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 15,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 16,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 17,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 18,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 19,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 20,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 21,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 22,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 23,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 24,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 25,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 26,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 27,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 28,
-              "reason": "opcode Object at pc 4 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -21568,11 +21568,11 @@
             },
             {
               "function": 1,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -21601,12 +21601,12 @@
             {
               "function": 1,
               "function_name": "x",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
               "function_name": "y",
-              "reason": "opcode Throw at pc 5 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false
@@ -21802,35 +21802,35 @@
             },
             {
               "function": 1,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 2,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 3,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 4,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 5,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 6,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 7,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             },
             {
               "function": 8,
-              "reason": "opcode InitName at pc 3 is not lowered"
+              "reason": "opcode Declare at pc 2 is not lowered"
             }
           ],
           "strict": false

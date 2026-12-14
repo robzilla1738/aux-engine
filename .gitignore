@@ -16,3 +16,7 @@
 !.env.example
 
 /.corpora/
+
+# Local checkout archives and worktrees
+*.bundle
+/worktrees/

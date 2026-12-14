@@ -53,7 +53,7 @@ suite `css-color`.
 | 267 | 267 | 174 | 79 | 14 | 0 | 65.17 % |
 
 - **Directory**: `corpora/wpt/css/css-color` (sibling checkout at
-  `/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-color`). Selection was
+  `$AUX_CORPORA_DIR/wpt/css/css-color`). Selection was
   re-measured from the corpus: 289 candidate documents, **267 selected** by
   `rel=match` or a sibling `-ref.html`, 22 not reftests, 152 reference documents. The
   267 matches the receipt `total` exactly.
@@ -107,7 +107,7 @@ evidence-bundle: /tmp/wave3-E2-bundle/reftest-bundle.json is up to date   # exit
 $ python3 tools/evidence/bundle.py \
     --input reftest=evidence/wpt-reftest-css-color.json \
     --check evidence/roadmap-bundle.json
-evidence-bundle: /private/tmp/wave3-E2/evidence/roadmap-bundle.json:
+evidence-bundle: ./evidence/roadmap-bundle.json:
 cannot read bundle: No such file or directory                            # exit 1
 ```
 

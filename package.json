@@ -1,6 +1,7 @@
 {
   "name": "aux-engine-tooling",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@11.28.12",
   "scripts": {

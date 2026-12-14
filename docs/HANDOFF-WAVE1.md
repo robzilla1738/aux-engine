@@ -20,7 +20,7 @@ Non-negotiables from the original orchestration brief:
 - Tier 0 default; `unsafe` only in ledgered Tier 1/2 crates with meaningful `// SAFETY:` proofs.
 - Zero slop/stubs; no silent fallbacks on web-exposed paths.
 - Do not push unless the user explicitly asks.
-- Commit locally as `robzilla1738 <135086771+robzilla1738@users.noreply.github.com>`.
+- Commit locally using your own Git identity.
 - Use the pinned toolchain:
 
   ```sh
@@ -56,12 +56,12 @@ All six worktrees are clean at the time of this handoff.
 
 | Node | Worktree | Branch | Exact current HEAD | Current status |
 |---|---|---|---|---|
-| N01 specgen/oracles | `/private/var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/opencode/aux-engine-wt/wt-1` | `lane/n01-specgen-oracles` | `5154090c2d03863f05ad2d72c76ac81ad551b666` | remediated after rejection; **not independently re-audited** |
-| N07 GC/cage | `/private/var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/opencode/aux-engine-wt/wt-2` | `lane/n07-gc-cage` | `7722f0b2d86b5d057b89f9b96bbf45bc023a1302` | **broken/incomplete; do not merge** |
-| N02 URL/encoding/net | `/private/var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/opencode/aux-engine-wt/wt-3` | `lane/n02-url-encoding-net` | `6ebc7a36e8db43f93076d901fabb9eb67bdcf603` | remediated after rejection; **not independently re-audited** |
-| N06 shader/GPU/raster | `/private/var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/opencode/aux-engine-wt/wt-4` | `lane/n06-shader-gpu-raster` | `e706978fcc9c6e00ccd4eb81b8e10f757052ccd0` | remediated after rejection; **not independently re-audited** |
-| N03 HTML/XML/XSLT | `/private/var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/opencode/aux-engine-wt/wt-5` | `lane/n03-html-xml-xslt` | `8cb4c10cf073bdd2b73ef7ab8130ba5f4db626ec` | remediated after rejection; **not independently re-audited** |
-| N04 CSS/style | `/private/var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/opencode/aux-engine-wt/wt-6` | `lane/n04-css-style` | `db1ac8d97af603307b53dfa67f69029cb2f4a6aa` | remediated after rejection; **not independently re-audited** |
+| N01 specgen/oracles | `$WORKTREE_ROOT/wt-1` | `lane/n01-specgen-oracles` | `5154090c2d03863f05ad2d72c76ac81ad551b666` | remediated after rejection; **not independently re-audited** |
+| N07 GC/cage | `$WORKTREE_ROOT/wt-2` | `lane/n07-gc-cage` | `7722f0b2d86b5d057b89f9b96bbf45bc023a1302` | **broken/incomplete; do not merge** |
+| N02 URL/encoding/net | `$WORKTREE_ROOT/wt-3` | `lane/n02-url-encoding-net` | `6ebc7a36e8db43f93076d901fabb9eb67bdcf603` | remediated after rejection; **not independently re-audited** |
+| N06 shader/GPU/raster | `$WORKTREE_ROOT/wt-4` | `lane/n06-shader-gpu-raster` | `e706978fcc9c6e00ccd4eb81b8e10f757052ccd0` | remediated after rejection; **not independently re-audited** |
+| N03 HTML/XML/XSLT | `$WORKTREE_ROOT/wt-5` | `lane/n03-html-xml-xslt` | `8cb4c10cf073bdd2b73ef7ab8130ba5f4db626ec` | remediated after rejection; **not independently re-audited** |
+| N04 CSS/style | `$WORKTREE_ROOT/wt-6` | `lane/n04-css-style` | `db1ac8d97af603307b53dfa67f69029cb2f4a6aa` | remediated after rejection; **not independently re-audited** |
 
 Lane diff sizes versus `main` are large:
 
@@ -81,7 +81,7 @@ The N07 remediation subagent was interrupted/died with a connection error after 
 I independently ran:
 
 ```sh
-cd /private/var/folders/98/j36zgdnd0h507whjl16gxl780000gp/T/opencode/aux-engine-wt/wt-2
+cd $WORKTREE_ROOT/wt-2
 export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 CARGO_BUILD_JOBS=4 cargo test -p ae-gc --quiet
 ```
@@ -392,7 +392,7 @@ When a lane passes fresh audit as a checkpoint:
    cargo xtask verify
    ```
 
-8. Commit locally as `robzilla1738 <robertcourson1738@gmail.com>`.
+8. Commit locally using your own Git identity.
 9. Update `docs/ROADMAP-EXECUTION-GRAPH.md` truthfully. A checkpoint merge is not node acceptance.
 10. Do not push.
 

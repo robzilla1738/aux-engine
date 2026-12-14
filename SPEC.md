@@ -846,7 +846,7 @@ All product decisions are finalized:
 | **Ownership model** | **Clean-Room Engine**: zero forked codebases, zero Google DevTools UI, bare-metal Metal/Vulkan HAL + own WGSL/GLSL compiler (`ae-shader`), clean-room rasterizer & H2/H3, own OS a11y bridges; reuse only narrow pure-Rust leaf standards (`rustls`/`aws-lc-rs`, `ICU4X`, `encoding_rs`, `temporal_rs`, `HarfRust`, `Skrifa`, `quinn`, `hickory-dns`, `moxcms`, pure-Rust media/image decoders) |
 | **Engineering philosophy** | Maximum capability, zero artificial nerfs: full device APIs behind permission prompts, pure-safe-Rust XSLT 1.0 enabled, un-nerfed WebExtensions (MV3 + MV2 blocking `webRequest` + Native Messaging), embedder-authorized `ae-agent` without forced `navigator.webdriver` degradation |
 | **Target platforms** | **1. macOS** (Apple Silicon arm64 primary), **2. Linux** (x86-64 & arm64). Clean cross-platform abstractions so Windows, iOS (`BrowserEngineKit`), and Android plug in cleanly later |
-| **License** | Open source (`MIT OR Apache-2.0` dual license for maximum adoption and embedding freedom) |
+| **License** | MIT |
 | **DRM / EME** | ClearKey built in by default; full sandboxed CDM process architecture implemented so commercial CDMs (Widevine/FairPlay) plug in cleanly once licensed |
 | **User-Agent & Client Hints** | Chromium-compatible `User-Agent` by default for zero site breakage, with `"AuxEngine"` brand in `Sec-CH-UA` Client Hints (plus global and per-site override API) |
 | **Telemetry** | **Off by default** across standalone shells (strictly opt-in, privacy-safe only) |

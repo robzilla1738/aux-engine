@@ -1,29 +1,37 @@
 # Current integration status
 
-This page covers the current integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
-on `main` (Aux-style native chrome, system fonts on user-facing surfaces, the
-idle pump with coalesced scrolling, and the live-site CSS/paint repairs below),
-extending [`c5fca18b7`](https://github.com/robzilla1738/aux-engine/commit/c5fca18b78cda584399dd9c2de44c1dc9907b55d)
-with multi-tier JS JIT callback inlining, live CSSOM & constructible stylesheets,
-CSS Color 4/5 & CSS Nesting `testharness.js` completion, color-managed Canvas 2D,
-and CSS Display & Shadow DOM `testharness.js` conformance. The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
-lists the next tasks, dependencies and completion checks.
-Its dated measurements and the [Wave 1 handoff](HANDOFF-WAVE1.md) describe
-earlier builds.
+Aux Engine is experimental. This report covers the engine through
+[the December 14, 2026 rendering fixes](https://github.com/robzilla1738/aux-engine/commit/7b3da206f0fe5e25f6e996c1135a4e63d4b934b4).
+Each result describes a particular build and workload. Only the foundation
+node (N00) has passed its acceptance review.
+
+| Area | Latest recorded result | Limits |
+| --- | --- | --- |
+| [Workspace](#checkout-and-verification) | 4,129 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
+| [CSS rendering](#measured-rendering) | 668 of 678 reference pairs passed, including 667 exact matches | Four CSS directories from Web Platform Tests (WPT). |
+| [JavaScript interpreter](#full-test262-run) | 52,336 of 52,336 runnable Test262 cases passed | Tier 0 only. Excludes staging and fixtures. |
+| [JavaScript compilers](#javascript-call-optimization) | 877 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
+| [Live sites](#live-site-rendering-breadth) | 46 of 100 URLs produced a PNG, 39 above the non-white pixel threshold | A snapshot of headless rendering. Page accuracy and interaction need separate checks. |
+| [Interactive shell](#interactive-shell-and-multi-surface-replay) | Native macOS window with tabs, input, scrolling and animation | The Wayland replay adapter does not provide a native Linux window. |
+
+See the [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue) for next
+steps and the [node states](#node-states) for outstanding review gates.
+Other sections cover [WebCrypto](#webcrypto-on-cryptosubtle),
+[heap safety](#javascript-heap-and-native-callbacks),
+[resource loading](#offline-and-network-rendering),
+[CSSOM](#cssom-and-hit-testing) and [agent APIs](#agent-native-engine-primitives).
 
 ## Checkout and verification
 
-The root of `main` is the engine workspace. The separate `transfer-snapshot`
-branch contains a machine-transfer archive. References to a nested
-`aux-engine/`, `baseline-data/`, and `README-HANDOFF.md` apply only to
-that archive. No parent checkout or Aux browser project is required.
-Keep worktrees and Git bundles out of commits. Push only when asked.
+Run commands from the repository root. The engine builds independently of
+the Aux browser. See the [setup instructions](../README.md#run-locally)
+for tool versions and a render check. The [pinned corpora](../corpus-pins.toml)
+live in `.corpora/` by default.
 
-See the [local setup](../README.md#run-locally) for tool versions and a
-render check.
-The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
-WPT revision `791182be1d23` matches the test directories from the transfer
-archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
+### Verification history
+
+The runs below reflect the tools, hardware and corpus availability at the
+time of each measurement. The summary above lists the latest run per host.
 
 On 2026-12-14 the working tree carrying the shell batch (Aux-style chrome
 tokens, system fonts on user-facing surfaces, the idle tick with coalesced
@@ -34,7 +42,7 @@ clean, oxlint 0/0, ledger 0 violations. Log sha256
 `f843b22476ce8a53edace5ae9e77d4c908bc23e7419d1d077d61733b27cb8e43`. The extra
 suite over the previous 216 is `system_fonts`, and the extra ignored test is
 the manual `binary_window_presents_idle_animation_frames` WindowServer gate
-(which passes when run with `--ignored` on this Mac).
+(which passes when run with `--ignored` on macOS arm64).
 
 On 2026-12-14 the live-site repair batch (size/margin grammars,
 `text-align: justify`, unknown named grid lines, rotated/skewed text
@@ -47,10 +55,10 @@ placement tests, the size-keyword grammar test, and the two rotated-text
 paint tests. Log sha256
 `beddd7555ead255ca251dc21c64173fd9ef95dfa02284bd8346567820e112006`.
 
-On 2026-12-14 the same shell batch at commit
+On 2026-12-14 the native shell batch at commit
 [`13a675861`](https://github.com/robzilla1738/aux-engine/commit/13a6758615defe2cd3b08dea7285d8a7ea4bf05f)
-passed a cold native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
-`bx_pjmxgyny` (8 vCPU, 16 GiB, Ubuntu 24.04.4, kernel 7.0.0-44-generic,
+passed a cold native `cargo xtask verify` on Linux x86-64
+(8 vCPU, 16 GiB, Ubuntu 24.04.4, kernel 7.0.0-44-generic,
 rustc/cargo 1.99.0, cargo-deny 0.20.2, Node 22.24.0, pnpm 11.28.12): EXIT 0 in
 433 s, **4,096 passed, 0 failed and 8 ignored across 217 suites**, every gate
 green (fmt, build, clippy `-D warnings`, tests, specgen emit+check, four
@@ -67,16 +75,16 @@ procedure deviation is recorded: at this commit `xtask` has no
 `provision-corpora` subcommand, so the corpora were provisioned through the
 documented `node tools/ci/provision-corpora.ts --workspace-tests` path (wpt
 `791182be1d23`, html5lib `c5495c539ca8`, 0 failures). Linux arm64 native
-verification remains externally blocked (every Boat machine is x86-64).
+verification remains open.
 
 On 2026-12-14 [`12e3c9b9c`](https://github.com/robzilla1738/aux-engine/commit/12e3c9b9c447c0cc7dde96f4290fc3939c5e436a)
-passed a native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
-`bx_x357aax3` (8 vCPU AMD EPYC, 15.6 GiB, Ubuntu 24.04.4, Linux 6.8.0-117,
+passed a native `cargo xtask verify` on Linux x86-64
+(8 vCPU AMD EPYC, 15.6 GiB, Ubuntu 24.04.4, Linux 6.8.0-117,
 rustc/cargo 1.99.0, cargo-deny 0.20.2, Node 22.24.0, pnpm 11.28.12): EXIT 0 in
 638 s (10m38s), **4,092 passed, 0 failed and 7 ignored across 216 suites**,
 every gate green (fmt, build, clippy `-D warnings` with zero warnings, tests,
 specgen emit+check, four corpus smokes, three parse audits, oracle pixel
-smoke, fuzz compile, cargo-deny, unsafe ledge 0 violations, oxlint 0/0, WPT
+smoke, fuzz compile, cargo-deny, unsafe ledger 0 violations, oxlint 0/0, WPT
 exclusions). The verified tree was `git archive HEAD`, not the live worktree:
 `boat push` copied a tree that was being edited concurrently, so the runner
 discarded that snapshot and pushed the archive; a sha256 manifest of 1,053
@@ -85,8 +93,7 @@ Corpora pins were `wpt 791182be1d23` and `html5lib c5495c539ca8` at the pinned
 revisions. Log sha256
 `f2f5d6117d29f650f5b7cbde7d48b1537930679b9584898b20700190edf4196d`. The
 macOS-to-Linux delta of −26 passed tests is macOS-cfg-only test code (same
-suite and ignored counts). Linux arm64 remains externally blocked: every Boat
-machine is x86-64 and no emulation is claimed.
+suite and ignored counts). Linux arm64 was unavailable for this run.
 
 On 2026-12-14 the final tree of the same batch, after three more fatal-refusal
 removals (outline-less glyphs paint blank, frames without bitmaps occupy their
@@ -144,8 +151,8 @@ additional suites over the previous 205 are the new `ae-shell` live-input
 integration binary and the new `ae-shell-headless` widget-control binary.
 
 On 2026-12-14 [`9e3d85958`](https://github.com/robzilla1738/aux-engine/commit/9e3d859587e63da2347d7342803f23331561dfbd)
-passed a cold native `cargo xtask verify` on Linux x86-64 in the Boat sandbox
-`bx_x8yaqe63` (8 vCPU, 15 GiB, Ubuntu 24.04.4, Linux 7.0.0-44, rustc/cargo
+passed a cold native `cargo xtask verify` on Linux x86-64
+(8 vCPU, 15 GiB, Ubuntu 24.04.4, Linux 7.0.0-44, rustc/cargo
 1.99.0, cargo-deny 0.20.2, Node 22.24.0, pnpm 11.28.12): EXIT 0 in 575s
 (9m35s), **3,933 passed, 0 failed and 7 ignored across 205 suites**, all
 stages green including workspace clippy `-D warnings`, cargo-deny, the
@@ -154,10 +161,7 @@ WPT-exclusion check. 1,020 tracked files matched a `sha256` manifest of
 `git archive HEAD` byte for byte. Log sha256
 `e4ed0b95b40548cc2de7c3ffdd2bcd70a64c450cf3b49ba46fda71cc095f9b1c`. The
 macOS-to-Linux delta of −22 passed tests is macOS-cfg-only test code, the
-same inference the earlier Linux run recorded. This closes the Linux x86-64
-half of the N01 cross-host row for the current head; Linux arm64 remains open
-because every Boat machine is x86-64 (no emulation is claimed), and the
-in-flight change above has no Linux run yet.
+same inference the earlier Linux run recorded. This run covers Linux x86-64 for that revision only.
 
 On 2026-12-13 [`249ad23b3`](https://github.com/robzilla1738/aux-engine/commit/249ad23b39852fca2f45b382f0903579667768b9)
 — the merge head landing Tier 2 `Declare`+`InitName` pair lowering
@@ -165,8 +169,7 @@ On 2026-12-13 [`249ad23b3`](https://github.com/robzilla1738/aux-engine/commit/24
 3,914 passed, 0 failed and 7 ignored across 205 test suites, all gates green
 including real oxlint in the main tree. The nine-directory Test262 slice is
 again unchanged in counts (Tier 0 1,328/1,328; distinct native 877/1,328);
-its evidence traces were regenerated (see the Test262 section). Linux x86_64
-status is the native sandbox proof recorded in the next paragraph.
+see the [regenerated traces](#javascript-call-optimization).
 
 On 2026-12-13 [`02bbea1b3`](https://github.com/robzilla1738/aux-engine/commit/02bbea1b38e80ba73981f1737f17988853e0d1a9)
 landed four slices on [`b3f61d57a`](https://github.com/robzilla1738/aux-engine/commit/b3f61d57a0a550df77f04dd677aee43355824bc8):
@@ -175,24 +178,22 @@ AppKit window input v2 (`a355a7ad7`), the inline atomic-drop fix
 linear-gradient backgrounds (`3b6631dbb`). The `ae-appkit` `EventCounts::record`
 gate in this status commit keeps that method for the macOS arm64 pump and for
 tests, so a Linux `x86_64-unknown-linux-gnu` clippy build does not warn on a
-dead method (cross-target clippy `-D warnings` reconfirmed clean on this Mac).
+dead method (cross-target clippy `-D warnings` reconfirmed clean on macOS arm64).
 `cargo xtask verify` on that tree, macOS arm64, Rust 1.99.0, exited 0 in 292s:
 3,955 passed, 0 failed, 7 ignored across 205 suites, real oxlint 0/0, ledger
 scanner `ae-appkit` 29/29 (log sha256
 `17530154ffebceb7594b4ce8373448f24ed322ad9aef60af0bcac204a20ab264`). The
 css-color reftest receipt regenerated with this commit is 313/321 (312
-pixel-identical); see Measured rendering. The latest Linux x86_64 native proof
-is still the `41403f97` / `3720a1664` paragraph below; this merge has no new
-Linux run. Linux arm64 native verification, full-corpus denominators
+pixel-identical). See [Measured rendering](#measured-rendering). The Linux x86-64
+run at `9e3d85958` above covers the subsequent Clippy fix. Linux arm64 native verification, full-corpus denominators
 beyond the measured slices, and the pinned-performance lab remain open.
 
 On 2026-12-14 [`3720a1664`](https://github.com/robzilla1738/aux-engine/commit/3720a16640acaf140db365e7ba79433f25f8ecc0)
 — identical code to [`51665178f`], plus STATUS/Test262-evidence regeneration
 — passed a cold native `cargo xtask verify` (EXIT 0, 868s) on Linux x86_64 in
-the Boat sandbox (`bx_prr7jy9u`: 8 vCPU, 15 GiB, Ubuntu 24.04.4,
+a sandbox (8 vCPU, 15 GiB, Ubuntu 24.04.4,
 `x86_64-unknown-linux-gnu`, rustc/cargo 1.99.0, cargo-deny 0.20.2; log sha256
-`1f62bb34111090b68c6e141bcd647590d554a3d9aa4b3c14bd4b834b4619ed49` at sandbox
-`~/aux-engine-linux2-verify.log`). All 13 stages passed, including workspace
+`1f62bb34111090b68c6e141bcd647590d554a3d9aa4b3c14bd4b834b4619ed49`). All 13 stages passed, including workspace
 clippy `-D warnings` (the `ae-sandbox`, `ae-text`/`ae-raster`, `ae-shell`, and
 appkit-lint fixes above are what make this stage pass on Linux; pristine
 `92ad537` failed it on the `ae-sandbox` lint) and real oxlint (0 warnings,
@@ -206,17 +207,15 @@ including `renderer_is_fully_namespaced_with_strict_seccomp`,
 reuse and crash restart),
 `canonical_interaction_replays_identically_across_macos_wayland_and_headless`,
 and `window_refuses_honestly_off_macos`. Honest gaps: Linux arm64 native
-verification remains open (every Boat sandbox is x86_64; QEMU emulation was
-not run and is not claimed as native); the upstream parse-audit corpus rows
+verification remains open. The upstream parse-audit corpus rows
 were skipped (AUX_* corpus env unset; the Test262 corpus is unprovisioned in
 the sandbox), so those rows are open, not passed; pinned-performance-lab,
 72-hour fuzz, and energy runs remain open as listed below. Reproduced from
-scratch on a second fresh Boat VM (`bx_wccxkjse`, no prior state; corpora,
+scratch on a second fresh VM (corpora,
 toolchain, and dependencies all provisioned by the run) at `41403f97`: cold
 verify EXIT 0 in 507s with identical 3,875 passed / 0 failed / 7 ignored
 counts across 205 suites (log sha256
-`fbcc699030d696e716c26af80389fe1a66799f8e07fd376b11ad7e335c9db1d6` in sandbox
-`~/aux-engine-repro2-verify.log`).
+`fbcc699030d696e716c26af80389fe1a66799f8e07fd376b11ad7e335c9db1d6`).
 
 On 2026-12-13 [`51665178f`](https://github.com/robzilla1738/aux-engine/commit/51665178f1f90d87727159aeb98dc0861678421a)
 — the merge head landing Tier 2 `GetName` lowering (`dd1295cc4`) and the
@@ -282,8 +281,7 @@ On 2026-12-11 separate checks passed for the evidence tools (104 tests), offline
 provisioning (3) and the roadmap (12).
 The headless block render matched its golden PNG byte for byte.
 A JavaScript smoke case agreed with both V8 and JavaScriptCore.
-Linux host verification remains open on CI hardware, while the codegen and
-publication layers now target all three primary platforms:
+The codegen and publication layers target all three primary platforms.
 [`ae-codegen`](../crates/ae-codegen/src/lib.rs) implements strict W^X page
 publication across macOS `arm64` (`MAP_JIT` + `pthread_jit_write_protect_np` +
 `__clear_cache`), Linux `arm64` (`PROT_READ | PROT_WRITE` -> `mprotect(PROT_READ | PROT_EXEC)` +
@@ -1182,8 +1180,7 @@ instead of `[NSApplication run]`, and exits cleanly on timeout or window
 close, printing a receipt (`frames_presented`, `close_reason`). v1 did not
 deliver input beyond closing the window, and a resize re-presented the same
 frame without re-rendering. Other platforms return a typed unsupported error (exit
-nonzero) rather than pretending to open a window. Measured on this Mac
-(macOS arm64): a real GUI run created a 1024x768 window titled with the page
+nonzero) rather than pretending to open a window. Measured on macOS arm64: a real GUI run created a 1024x768 window titled with the page
 name, presented 1 frame, and exited 0 on timeout; comparison of the window
 capture against the headless golden matched in the interior (0 differing
 pixels away from the 1px block boundaries). The GUI smoke test is
@@ -1200,9 +1197,7 @@ input wrappers (`send_usize0`, `send_point0`, `send_f64_0`,
 `send_u16_1_usize`) under the owner-delegated exception. `EventCounts::record`
 is compiled for the macOS arm64 pump and for tests.
 
-Window input v3 — the first live browsing loop (2026-12-14, uncommitted tree on
-`9e3d859`). The native window now runs a real page loop instead of counting
-events:
+Window input v3 (2026-12-14, `65a0e3589`) added a live browsing loop.
 
 - **Host mouse events are real DOM events.** `Realm::fire_dom_mouse_event`
   ([`dom_event.rs`](../crates/ae-js-vm/src/exec/dom_event.rs)) constructs a
@@ -1272,7 +1267,7 @@ timers and `requestAnimationFrame` callbacks (`Session::tick` →
 `Embed`/`WebView`/`InteractiveBrowser`), advance the document transition
 clock, apply coalesced wheel deltas, and present a frame when anything moved.
 A wheel burst is therefore one scroll and one repaint per slice, not one
-repaint per event, and pages animate without input. Measured on this Mac: a
+repaint per event, and pages animate without input. Measured on macOS arm64: a
 `requestAnimationFrame` demo received **6 presented frames over 2.5 s with
 `events_handled=0`**, and the capture shows the box mid-colour-cycle (green)
 with system-font text ([capture](../evidence/native-window/idle-animation.png)).
@@ -1282,7 +1277,7 @@ repaint is coalesced but still a full viewport raster; damage-region band
 blitting is the next step, and a page whose single animation callback
 mutates the DOM still pays one whole-document cascade per slice.
 
-Startup and first-frame latency (measured on this Mac, macOS arm64, release
+Startup and first-frame latency (measured on macOS arm64, release
 build, 2026-12-14): `ae-shell-headless render` of a small local document is
 **10–20 ms** wall in steady state (five runs: 0.02, 0.02, 0.02, 0.01 s; 0.44 s
 on the first cold run) and 110 ms in the debug build. The native window's
@@ -1293,9 +1288,7 @@ window path is not yet, and the cost is the sandboxed `ae-renderer` process
 spawn plus `NSWindow`/layer setup, not parsing or layout. A pre-warmed spare
 renderer shared across the first window is the next reduction.
 
-The native shell now follows Aux's design language (the browser's
-[`tokens.md`](https://github.com/robzilla1738/Aux) palette and geometry)
-instead of a generic grey toolbar: a `#f4f4f5` page tint, translucent-white
+The [native toolbar](../crates/ae-shell/src/window_chrome.rs) uses a `#f4f4f5` page tint, translucent-white
 capsule tabs (9 px radius) where the active tab is a raised white pill,
 monochrome circle toolbar buttons, and an 18 px capsule address field with a
 10% black hairline that becomes a `#3b82f6` brand ring while editing; text is
@@ -1429,7 +1422,7 @@ refuses `javascript:`/`data:`/`mailto:` and unknown schemes, and refuses to
 invent a search provider. Back/forward traverse the tab's `SessionHistory`
 (restoring from `BFCache` when persisted); reload re-navigates the current URL;
 `+` opens a blank tab with the address bar focused; `x` closes a tab (never the
-last one). Measured on this Mac (macOS arm64, backing scale 2): a run with two
+last one). Measured on macOS arm64 (backing scale 2): a run with two
 file tabs created a 1024x768 window (68 px chrome, 700 px page), presented one
 frame, ran the page script once with zero script errors, and a per-window
 capture showed the active tab white and the inactive tab grey, the address bar
@@ -1439,7 +1432,7 @@ The live-document capture and a script-mutation capture (a `<script>` restyles
 a block and rewrites its text, visible as "SCRIPT RAN" on green) are in the
 same directory; the earlier proof run's receipts reported
 `frames_presented=1`, `scripts_executed=1`, `script_errors=0`, and
-`backing_scale=2`. Honest limits: this environment denies synthetic
+`backing_scale=2`. The test host denied synthetic
 `CGEvent` input (macOS accessibility permission), so chrome clicks and keyboard
 editing are proven by the hit-test/address unit tests and the live-document
 integration tests, not by a GUI input recording; there is no IME, no caret
@@ -1453,7 +1446,7 @@ for Apple-only `ae-text` helpers and an `ae-raster` test import, a cfg-scoped
 `unnecessary_wraps` allow in `ae-shell`, and x86_64 cfg fixes for
 `ae-jit`/`ae-testing` tests (AArch64 byte-pattern assertions gated to
 aarch64; W^X expectations now follow the production `host_can_publish_wx`
-predicate). On this Mac, cross-target clippy for `ae-text`, `ae-raster`, and
+predicate). On macOS arm64, cross-target clippy for `ae-text`, `ae-raster`, and
 `ae-appkit` (`x86_64-unknown-linux-gnu`, `-D warnings`) is clean; the
 `ae-shell` cross run is blocked here by the missing `x86_64-linux-gnu-gcc`
 for `aws-lc-sys` before lints are reachable. The full native Linux
@@ -1553,44 +1546,53 @@ These changes are on `main`. Node acceptance remains separate.
   conversion is abrupt.
 - `Iterator.zip` longest-mode padding stays reachable across a minor GC.
   `test/built-ins/Iterator` tier 0 was 684/684 on `4d6e60eed0`.
-- **The full Test262 corpus was measured on 2026-12-14** at pinned revision
-  `380d42b73e4b` (`.corpora/test262`, provisioned with
-  `provision-corpora.ts --test262-only`; 265 MB). The loader counts **52,336
-  cases** (54,117 `.js` files minus 1,495 `staging/` minus 286
-  `*_FIXTURE.js`; the older "52,341-file" wording is a counting convention,
-  not a different corpus). Command:
-  `target/release/test262_runner --tests .corpora/test262/test --harness
-  .corpora/test262/harness --tier 0 --jobs 10`. The first run measured
-  **52,329 passed / 52,336 = 99.9866%** with seven harness errors, all one host
-  fault (`invalid, freed, or pending-sweep GC pointer`) in
-  `built-ins/ArrayBuffer/prototype/sliceToImmutable/argument-coercion.js`,
-  `built-ins/Temporal/Duration/compare/order-of-operations.js`,
-  `built-ins/TypedArray/prototype/{filter,map}/callbackfn-this.js`,
-  `built-ins/TypedArray/prototype/map/resizable-buffer.js`,
-  `intl402/NumberFormat/prototype/format/bound-to-numberformat-instance.js`,
-  and the async `language/expressions/dynamic-import/await-import-evaluation.js`.
-  The fixes (a shared `NativeCell` pin in `ae-js-vm` plus rooting across
-  TypedArray/ArrayBuffer callbacks, the `add`/comparison operators,
-  `Duration.compare`, Intl `NumberFormat` initialization, and dynamic-import
-  jobs) raised the same corpus to **52,336 / 52,336 = 100.000%**, zero harness
-  errors, zero failures, with seven regression tests that fail on the
-  pre-fix sources under the production 8 MiB nursery.
-  Ten control cases (an injected wrong-value assertion, an injected throw, a
-  wrong `negative.type`, and an undefined function, including inside
-  `module`/`async` flags) all fail with the right verbatim errors, so the pass
-  rate is not produced by swallowing exceptions. By section: built-ins
-  23,896 (99.98%), language 23,832 (100%), intl402 3,405 (99.97%), annexB
-  1,086 (100%), harness 117 (100%).
-  **This is Tier 0 (the interpreter) only.** Tiers 1–3 were not measured over
-  the full corpus, and no cross-engine oracle was applied, so this is not the
-  four-tier or oracle headline. The nine-directory CI slice above is 2.5% of
-  this corpus. Tier 2 still deoptimizes most calls (`call at pc N is not
-  inlinable`), and Tier 3 is not a substitute for Tier 0.
 
-## Leave alone
+## Full Test262 run
 
-- `goal/batch-color` (`95fb736c20`) resolves color in a way that disagrees
-  with the WPT literals.
+The December 14, 2026 run used [Test262 revision `380d42b73e4b`](../corpus-pins.toml).
+The loader counted **52,336 cases** after excluding 1,495 staging files and
+286 fixtures from 54,117 JavaScript files. Older reports counted 52,341
+files at the same revision using a different convention.
+
+```sh
+cargo build --release -p ae-testing --bin test262_runner
+node tools/ci/provision-corpora.ts --test262-only --corpora-root .corpora --out target/test262-pins.json
+target/release/test262_runner --tests .corpora/test262/test --harness .corpora/test262/harness --tier 0 --jobs 10
+```
+
+The first run measured
+**52,329 passed / 52,336 = 99.9866%** with seven harness errors, all one host
+fault (`invalid, freed, or pending-sweep GC pointer`) in
+`built-ins/ArrayBuffer/prototype/sliceToImmutable/argument-coercion.js`,
+`built-ins/Temporal/Duration/compare/order-of-operations.js`,
+`built-ins/TypedArray/prototype/{filter,map}/callbackfn-this.js`,
+`built-ins/TypedArray/prototype/map/resizable-buffer.js`,
+`intl402/NumberFormat/prototype/format/bound-to-numberformat-instance.js`,
+and the async `language/expressions/dynamic-import/await-import-evaluation.js`.
+The fixes (a shared `NativeCell` pin in `ae-js-vm` plus rooting across
+TypedArray/ArrayBuffer callbacks, the `add`/comparison operators,
+`Duration.compare`, Intl `NumberFormat` initialization, and dynamic-import
+jobs) raised the same corpus to **52,336 / 52,336 = 100.000%**, zero harness
+errors, zero failures, with seven regression tests that fail on the
+pre-fix sources under the production 8 MiB nursery.
+Ten control cases (an injected wrong-value assertion, an injected throw, a
+wrong `negative.type`, and an undefined function, including inside
+`module`/`async` flags) all fail with the right verbatim errors, so the pass
+rate is not produced by swallowing exceptions.
+
+The full set of 52,336 cases comprised 23,896 built-ins, 23,832 language,
+3,405 intl402, 1,086 Annex B and 117 harness cases.
+
+**This is Tier 0 (the interpreter) only.** Tiers 1–3 were not measured over
+the full corpus, and no cross-engine oracle was applied, so this is not the
+four-tier or oracle headline. The nine-directory CI slice above is 2.5% of
+this corpus. Tier 2 still deoptimizes most calls (`call at pc N is not
+inlinable`), and Tier 3 is not a substitute for Tier 0.
+
+## Regression policy
+
+- Check color resolution against WPT literals. The earlier implementation
+  at `95fb736c20` disagreed with those expectations.
 - Do not lower reftest thresholds or widen `wpt-exclusions.toml` to make a
   suite green.
 - Do not mark N20 or N21 accepted from a green `cargo xtask verify`.

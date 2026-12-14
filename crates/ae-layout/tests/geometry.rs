@@ -4718,6 +4718,152 @@ fn inline_block_width_auto_is_shrink_to_fit() -> Result<(), String> {
     Ok(())
 }
 
+/// (x, y, width, height) of one inline-block fragment.
+type AtomicBoxRect = (f64, f64, f64, f64);
+
+/// Lays out [fixed-width atomic, collapsed space, auto-width atomic holding
+/// `second_text`, optional trailing collapsed space] and returns the root
+/// height plus the rect of every inline-block fragment.
+fn atomic_space_atomic(
+    container: f64,
+    second_text: &str,
+    trailing_space: bool,
+) -> Result<(f64, Vec<AtomicBoxRect>), String> {
+    let root_style = styles(&[
+        ("font-size", "10px"),
+        ("font-family", "Aux Mono"),
+        ("display", "block"),
+    ]);
+    let first_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "200px"),
+        ("height", "20px"),
+    ]);
+    let second_style = styles(&[
+        ("display", "inline-block"),
+        ("font-size", "10px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let mut children = vec![
+        Node::Element(element(&first_style, Vec::new())),
+        Node::Text(" "),
+        Node::Element(element(&second_style, vec![Node::Text(second_text)])),
+    ];
+    if trailing_space {
+        children.push(Node::Text(" "));
+    }
+    let root = element(&root_style, children);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(container))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let boxes = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .map(|fragment| {
+            (
+                fragment.rect.x,
+                fragment.rect.y,
+                fragment.rect.width,
+                fragment.rect.height,
+            )
+        })
+        .collect();
+    Ok((tree.fragment_tree.root.rect.height, boxes))
+}
+
+/// Spec: CSS Display 3 §2 (atomic inline-level boxes are single unbreakable
+/// units), §10.3.9 of CSS 2.2 (the auto-width box shrinks to its two-word
+/// contents, 50px at 10px mono), and CSS Text 3 §4.1.2 (a collapsible space
+/// is removed only at the end of a line). 200 + space 10 + 50 fits a 300px
+/// line, so both boxes sit on it; a trailing collapsed space after the
+/// second box must not retroactively trim the first space (and with it the
+/// second box) from the line.
+#[test]
+fn an_atomic_after_a_collapsible_space_survives_a_trailing_space() -> Result<(), String> {
+    for trailing_space in [false, true] {
+        let (height, boxes) = atomic_space_atomic(300.0, "AB CD", trailing_space)?;
+        if boxes.len() != 2 {
+            return Err(format!(
+                "trailing_space={trailing_space}: {} inline-blocks, expected 2: {boxes:?}",
+                boxes.len()
+            ));
+        }
+        near("first x", boxes[0].0, 0.0)?;
+        near("second x", boxes[1].0, 210.0)?;
+        near("second width", boxes[1].2, 50.0)?;
+        if boxes[1].1 >= boxes[0].1 + 20.0 {
+            return Err(format!("second box wrapped: {boxes:?}"));
+        }
+        near("root height", height, 22.0)?;
+    }
+    Ok(())
+}
+
+/// Same sequence in a 240px line: 200 + space + 50 does not fit, so the
+/// second atomic wraps whole to the next line instead of dropping.
+#[test]
+fn an_atomic_after_a_collapsible_space_wraps_when_it_does_not_fit() -> Result<(), String> {
+    let (height, boxes) = atomic_space_atomic(240.0, "AB CD", true)?;
+    if boxes.len() != 2 {
+        return Err(format!(
+            "{} inline-blocks, expected 2: {boxes:?}",
+            boxes.len()
+        ));
+    }
+    near("second x", boxes[1].0, 0.0)?;
+    if boxes[1].1 <= boxes[0].1 {
+        return Err(format!("second box did not wrap: {boxes:?}"));
+    }
+    near("root height", height, 32.0)?;
+    Ok(())
+}
+
+/// Spec: CSS Text 3 §4.1.2 (a collapsible space at the end of a line is
+/// removed) and CSS 2.2 §9.3.2 (an out-of-flow box's static position is
+/// where it would have lain in flow). A static mark paints nothing and
+/// commits no space, so in "AB" + space + static-mark at the line end the
+/// space trims: left-aligned, the absolute box anchors right after "AB"
+/// (x=20 at 10px mono, not 30 after the retained space); right-aligned,
+/// the line ink is the trimmed 20px, so "AB" sits at x=180 in 200px.
+#[test]
+fn a_trailing_space_before_a_static_mark_is_trimmed() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("width", "30px"),
+        ("height", "10px"),
+    ]);
+    for (align, want_text_x, want_abs_x) in [("left", 0.0, 20.0), ("right", 180.0, 200.0)] {
+        let root_style = styles(&[
+            ("font-size", "10px"),
+            ("font-family", "Aux Mono"),
+            ("display", "block"),
+            ("text-align", align),
+        ]);
+        let root = element(
+            &root_style,
+            vec![
+                Node::Text("AB"),
+                Node::Text(" "),
+                Node::Element(element(&abs_style, Vec::new())),
+            ],
+        );
+        let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        let mut all = Vec::new();
+        collect(&tree.fragment_tree.root, &mut all);
+        let text = all
+            .iter()
+            .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+            .ok_or("missing AB")?;
+        near("text x", text.rect.x, want_text_x)?;
+        let abs = find_box(&tree.fragment_tree.root, 30.0, 10.0)?;
+        near("abs x", abs.rect.x, want_abs_x)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn inline_flex_uses_the_atomic_line_slot() -> Result<(), String> {
     let root_style = styles(&[("font-size", "16px"), ("font-family", "Aux Mono")]);

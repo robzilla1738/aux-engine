@@ -1040,6 +1040,13 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_li
             if line.progressed {
                 line.content_end = line.end;
             }
+            // A static mark paints nothing and commits no collapsible space
+            // (CSS Text 3 §4.1.2): keep a pending trim alive past the mark so
+            // the space still trims at the line end. `build_line` records
+            // marks trimmed off the line end at the trimmed pen.
+            if let Some(trim) = line.pending_trim.as_mut() {
+                trim.resume = line.end;
+            }
             continue;
         }
         if runs[line.end.item].is_break {
@@ -1064,6 +1071,10 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_li
             }
             line.ink += extra;
             line.progressed = true;
+            // A marker box is painted content: it commits a preceding
+            // collapsible space (CSS Text 3 §4.1.2), as an absorbed atomic
+            // box does. A static mark paints nothing and commits nothing.
+            line.pending_trim = None;
             line.ascent = line.ascent.max(runs[line.end.item].box_ascent);
             line.descent = line.descent.max(runs[line.end.item].box_descent);
             line.end.item += 1;
@@ -1082,6 +1093,12 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut, first_li
             };
             line.ink = next_ink + tail;
             line.progressed = true;
+            // Spec: CSS Text 3 §4.1.2 and CSS Display 3 §2. The atomic box is
+            // content, so a collapsible space before it is no longer trailing:
+            // commit it by clearing the pending trim. Otherwise a later
+            // trailing space merges into the stale trim and the trim cuts
+            // this box (painted up to `content_end`) out of the line.
+            line.pending_trim = None;
             line.end.item += 1;
             line.end.cluster = 0;
             line.content_end = line.end;
@@ -1515,6 +1532,17 @@ fn build_line(
     let levels = unit_levels(runs, &units, frame.ctx.block.direction, frame.first_line);
     let mut painter = Painter::new(runs, units, visual_order(&levels), frame, fitted.ink);
     painter.paint();
+    // Static marks past `content_end` were trimmed off the line end with a
+    // trailing collapsible space; they still anchor at the trimmed pen.
+    for run in runs
+        .iter()
+        .take(fitted.end.item)
+        .skip(fitted.content_end.item)
+    {
+        if let Some(path) = run.static_mark.as_ref() {
+            painter.static_marks.push((path.clone(), painter.pen));
+        }
+    }
     let mut line = Fragment::new(
         FragmentKind::Line,
         PhysicalRect::new(frame.band.x, frame.y, frame.band.width, frame.height),

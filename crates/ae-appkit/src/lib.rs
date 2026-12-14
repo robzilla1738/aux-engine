@@ -92,6 +92,7 @@ pub(crate) struct EventCounts {
     pub(crate) resizes: u64,
 }
 
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
 impl EventCounts {
     pub(crate) fn record(&mut self, event: &WindowEvent) {
         self.events_handled = self.events_handled.saturating_add(1);
@@ -703,5 +704,28 @@ mod tests {
                 .join()
                 .unwrap_or(Err(AppKitError::NotMainThread));
         assert!(matches!(result, Err(AppKitError::NotMainThread)));
+    }
+
+    #[test]
+    fn event_counts_record_tallies_handled_events() {
+        let point = ContentPoint { x: 1.0, y: 2.0 };
+        let mut counts = super::EventCounts::default();
+        counts.record(&WindowEvent::MouseDown { point });
+        counts.record(&WindowEvent::MouseUp { point });
+        counts.record(&WindowEvent::KeyDown {
+            text: "x".to_owned(),
+        });
+        counts.record(&WindowEvent::ScrollWheel {
+            point,
+            dx: 0.0,
+            dy: 1.0,
+        });
+        counts.record(&WindowEvent::Resized {
+            content_pts: (800.0, 600.0),
+        });
+        assert_eq!(counts.events_handled, 5);
+        assert_eq!(counts.clicks, 1);
+        assert_eq!(counts.keys, 1);
+        assert_eq!(counts.resizes, 1);
     }
 }

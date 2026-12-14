@@ -29,16 +29,23 @@ again unchanged in counts (Tier 0 1,328/1,328; distinct native 877/1,328);
 its evidence traces were regenerated (see the Test262 section). Linux x86_64
 status is the native sandbox proof recorded in the next paragraph.
 
-Session wrap-up: work is paused at the owner's request after this push. Four
-slices were in flight and are preserved only as uncommitted worktree state
-(none is in this tree and none is landed): transitionend (opacity transition
-completion events), window-input (AppKit v2 input; its owner-delegated ledger
-exception, `ae-appkit` 25 → 29, is approved and already written into that
-paused worktree's uncommitted ledger entry — not landed here), inline-drop
-(the inline-layout atomic drop behind the missing demo button), and gradient
-(square-box linear-gradient backgrounds). Resume points are those worktrees;
-Linux arm64 native verification, full-corpus denominators beyond the measured
-slices, and the pinned-performance lab remain open.
+On 2026-12-13 [`02bbea1b3`](https://github.com/robzilla1738/aux-engine/commit/02bbea1b38e80ba73981f1737f17988853e0d1a9)
+landed four slices on [`b3f61d57a`](https://github.com/robzilla1738/aux-engine/commit/b3f61d57a0a550df77f04dd677aee43355824bc8):
+AppKit window input v2 (`a355a7ad7`), the inline atomic-drop fix
+(`18c891f00`), opacity `transitionend` (`1ac491eac`), and two-stop
+linear-gradient backgrounds (`3b6631dbb`). The `ae-appkit` `EventCounts::record`
+gate in this status commit keeps that method for the macOS arm64 pump and for
+tests, so a Linux `x86_64-unknown-linux-gnu` clippy build does not warn on a
+dead method (cross-target clippy `-D warnings` reconfirmed clean on this Mac).
+`cargo xtask verify` on that tree, macOS arm64, Rust 1.99.0, exited 0 in 292s:
+3,955 passed, 0 failed, 7 ignored across 205 suites, real oxlint 0/0, ledger
+scanner `ae-appkit` 29/29 (log sha256
+`17530154ffebceb7594b4ce8373448f24ed322ad9aef60af0bcac204a20ab264`). The
+css-color reftest receipt regenerated with this commit is 313/321 (312
+pixel-identical); see Measured rendering. The latest Linux x86_64 native proof
+is still the `41403f97` / `3720a1664` paragraph below; this merge has no new
+Linux run. Linux arm64 native verification, full-corpus denominators
+beyond the measured slices, and the pinned-performance lab remain open.
 
 On 2026-12-14 [`3720a1664`](https://github.com/robzilla1738/aux-engine/commit/3720a16640acaf140db365e7ba79433f25f8ecc0)
 — identical code to [`51665178f`], plus STATUS/Test262-evidence regeneration
@@ -195,12 +202,12 @@ increases in measured differences even inside an allowed range.
 
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
-| [CSS Color](../evidence/reftests/css-color.json) | 312/321 | 311 | 5 / 3 / 1 |
+| [CSS Color](../evidence/reftests/css-color.json) | 313/321 | 312 | 6 / 1 / 1 |
 | [CSS Display](../evidence/reftests/css-display.json) | 224/226 | 224 | 2 / 0 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 114/114 | 114 | 0 / 0 / 0 |
 
-Across the four suites 667 of 678 pairs pass and 666 match exactly.
+Across the four suites 668 of 678 pairs pass and 667 match exactly.
 `css-nesting` and `css-shadow` are fully green including their nested
 directories. The remaining cases are tracked reduction targets, not
 regressions:
@@ -209,14 +216,18 @@ regressions:
   at computed-value time, CSS Color 3 §3.2) and the three legacy HSL rows
   (`t424-hsl-basic-a`, `t424-hsl-parsing-f`, `t425-hsla-parsing-f`; legacy sRGB
   channels now quantize to the 8-bit grid at resolve, CSS Color 4 §7.1/§15)
-  now pass. The remaining 5 failures are
+  now pass. `animation/opacity-animation-ending-correctly-001.html` passes
+  pixel-identical: the opacity transition completes and clears `reftest-wait`.
+  The remaining 6 failures are
   `animation/contrast-color-interpolation.html` (a keyframed `contrast-color()`
-  box-shadow never paints), `t32-opacity-offscreen-multiple-boxes-1-c.xht` and
+  box-shadow never paints),
+  `animation/opacity-animation-ending-correctly-002.html` (the transition runs;
+  grayscale paint still misses, max channel delta 51 across 39,200 pixels),
+  `t32-opacity-offscreen-multiple-boxes-1-c.xht` and
   `-2-c.xht` (overlapping boxes composite per box instead of once per element
   group), and `t422-rgba-values-meaning-b.xht` / `t425-hsla-values-b.xht`
-  (upstream-reference edge flaws; see below). The 3 errors are the two
-  `opacity-animation-ending-correctly` rows (no `transitionend` dispatch yet)
-  and `t32-opacity-zorder-c.xht` (opacity-group stacking contiguity).
+  (upstream-reference edge flaws; see below). The one error is
+  `t32-opacity-zorder-c.xht` (opacity-group stacking contiguity).
   `t31-color-text-a.xht` is a skip because `rel=mismatch` comparisons are not
   yet supported.
 - `css-display`: `run-in/run-in-float-between-002.xht` and
@@ -234,7 +245,7 @@ regressions:
   alpha 0.8 red cell over black at coverage 0.802: engine (182, 18, 18),
   reference (173, 10, 10) — both exactly as the two formulas predict, and
   every interior pixel matches. Both pairs remain in the css-color
-  denominator (312/321); no tolerance was widened (threshold/budget 0).
+  denominator (313/321); no tolerance was widened (threshold/budget 0).
 - `css-shadow` `part/exportparts-layered.html` passes vacuously (blank on
   both sides) because paint drops glyph runs whose computed `font-size` is a
   root-relative length: the cascade keeps `rem` unresolved by design and the
@@ -379,6 +390,8 @@ rest of the `FontFaceSet` API remain open.
 compare individual channels with independent expectations for linear
 gradients, flood colors and diffuse lighting. The six rectangles in
 `color-svg-visited.html` previously painted black on both sides. The
+2026-12-13 receipt is still pixel-identical and now records 15,100
+non-background pixels per side (was 7,500). The
 new tests check the two link colors independently and exercise clipping,
 tree-scoped references and lighting interpolation. The current path covers
 rectangle fills and single-stage flood or point-light diffuse filters.
@@ -727,15 +740,15 @@ tests). Native Wayland window event loops and Linux host CI runs remain open.
 
 Native macOS window (display-only v1, 2026-12-13): the new Tier 1
 [`ae-appkit`](../crates/ae-appkit/src/lib.rs) crate (workspace crate 54; its
-own ledger entry, 25/25 unsafe blocks, all in its FFI module with per-block
+own ledger entry, then 25/25 unsafe blocks, all in its FFI module with per-block
 safety proofs; existing budgets unchanged) backs
 `ae-shell window <file.html> [--timeout-ms N]` on macOS/aarch64. It renders
 the page through the existing headless pipeline, presents the pixels in a
 real titled NSWindow (CALayer/CGImage upload), pumps events with a deadline
 instead of `[NSApplication run]`, and exits cleanly on timeout or window
-close, printing a receipt (`frames_presented`, `close_reason`). Input beyond
-closing the window is not wired in v1, and resize re-presents the same frame
-without re-rendering. Other platforms return a typed unsupported error (exit
+close, printing a receipt (`frames_presented`, `close_reason`). v1 did not
+deliver input beyond closing the window, and a resize re-presented the same
+frame without re-rendering. Other platforms return a typed unsupported error (exit
 nonzero) rather than pretending to open a window. Measured on this Mac
 (macOS arm64): a real GUI run created a 1024x768 window titled with the page
 name, presented 1 frame, and exited 0 on timeout; comparison of the window
@@ -743,6 +756,16 @@ capture against the headless golden matched in the interior (0 differing
 pixels away from the 1px block boundaries). The GUI smoke test is
 `#[ignore]`d because headless CI has no guaranteed WindowServer: it is a
 manual gate, not a CI pass.
+
+Window input v2 (2026-12-13, `a355a7ad7`): the pump classifies mouse down/up,
+printable key-down, and scroll-wheel events inside the content area and counts
+them on the receipt. A click focuses the window only (no DOM click dispatch
+yet). Printable typing appends text (no caret, backspace, or IME). Scroll
+updates state only (no visual scroll yet). Resize re-renders at the new
+content size and presents at point size. The ledger entry is now 29/29: four
+input wrappers (`send_usize0`, `send_point0`, `send_f64_0`,
+`send_u16_1_usize`) under the owner-delegated exception. `EventCounts::record`
+is compiled for the macOS arm64 pump and for tests.
 
 Linux clippy/test fixes landed with this batch: the `ae-sandbox`
 `manual_is_variant_and` rewrite (in code macOS clippy never lints), cfg gates
@@ -795,6 +818,18 @@ runs remain open.
 
 These changes are on `main`. Node acceptance remains separate.
 
+- Opacity transitions fire `transitionend` (`TransitionEvent` extends
+  `UIEvent`) on the document clock. The display transition machine still uses
+  its wall clock. `has_active_transitions` counts connected nodes only.
+- A collapsible space before an atomic inline no longer drops that atomic
+  from the line. A static mark does not keep the space; a mark trimmed off
+  the line end still anchors an absolutely positioned descendant.
+- Two-stop non-repeating `linear-gradient()` backgrounds paint on square
+  boxes (padding box; premultiplied sRGB, or linear-light when
+  `srgb-linear` is explicit). Repeating, radial, conic, rounded boxes, more
+  than two stops, and `calc()` stops do not paint.
+- The macOS window classifies clicks, printable keys, scroll, and resize.
+  DOM click dispatch and visual scroll consumption are still open.
 - Positioned boxes paint in DOM tree order. `z-index` other than `auto` is
   not reordered. Floats are not reordered.
 - Inline boxes paint their own `background-color`. Selected text uses

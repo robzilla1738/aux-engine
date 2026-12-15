@@ -124,7 +124,7 @@ impl DocumentMeta {
 /// Cloning shares the same documents: an embedder can install one handle in a
 /// realm and keep another for devtools bridges. Document 0 is the realm's
 /// primary document; `DOMParser` and `createHTMLDocument` append more.
-type LayoutCacheKey = (u64, u64, u64, u64, u64);
+type LayoutCacheKey = (u64, u64, Option<u64>, u64, u64);
 
 #[derive(Debug)]
 pub(crate) struct SharedDocuments {
@@ -660,10 +660,18 @@ impl RuntimeDomHost {
     fn layout_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
         let shared = self.shared.try_borrow().ok()?;
         let (vw, vh) = self.view.viewport();
+        // Spec: CSS Transitions 1 §3 / CSSOM View. `cached_layout` and
+        // `cached_styles` sample CSS animations at 0ms and only depend on the
+        // document transition clock while transitions are active. Gating the
+        // timestamp component avoids busting the cache across idle animation
+        // frames in `deliver_layout_observers`.
+        let transition_clock = document
+            .has_active_transitions()
+            .then(|| document.transition_time_ms().to_bits());
         Some((
             shared.doc_epoch,
             self.style.epoch(),
-            document.transition_time_ms().to_bits(),
+            transition_clock,
             vw.to_bits(),
             vh.to_bits(),
         ))

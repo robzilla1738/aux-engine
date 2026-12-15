@@ -43,6 +43,7 @@ pub struct Embed {
     snapshot: Snapshot,
     session: Session,
     document: Option<DocumentRef>,
+    url_base: Option<String>,
 }
 
 /// A snapshot, session, protocol, or evaluation failure.
@@ -116,6 +117,7 @@ impl Embed {
             snapshot,
             session,
             document: Some(document),
+            url_base: None,
         })
     }
 
@@ -187,6 +189,27 @@ impl Embed {
         Ok(value)
     }
 
+    /// Sets the document base URL used by `window.location`, `document.URL`,
+    /// `document.domain`, import maps, and module specifier resolution.
+    ///
+    /// Spec: WHATWG HTML §2.5.3 & §8.1.6.5.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Session`] when the realm rejects the update.
+    pub fn set_url_base(&mut self, base: &str) -> Result<(), EmbedError> {
+        self.session
+            .set_url_base(base)
+            .map_err(EmbedError::Session)?;
+        self.url_base = Some(base.to_owned());
+        Ok(())
+    }
+
+    /// Installs the embedder loader backing `<script type="module">` and
+    /// dynamic `import()` (WHATWG HTML §8.1.6.7).
+    pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
+        self.session.set_module_loader(loader);
+    }
+
     /// Replaces the live document by parsing `html` (WHATWG HTML §13.2).
     ///
     /// JavaScript state in the session realm survives; the DOM tree is
@@ -201,14 +224,18 @@ impl Embed {
         self.with_document_mut(|document| document.set_document_html(html))
     }
 
-    /// Runs the live document's classic scripts in tree order, then fires the
-    /// `load` event (WHATWG HTML §4.12.1, §8.1.7.3).
+    /// Runs the live document's classic scripts, import maps, and module
+    /// scripts in tree order, then fires the `load` event (WHATWG HTML §4.12.1,
+    /// §8.1.6.5, §8.1.7.3).
     ///
-    /// Inline scripts run from their element text. An external `src` is
-    /// resolved by `resolve_external`, which returns `None` when the resource
-    /// cannot be loaded; that is recorded as an error and later scripts still
-    /// run. Module scripts, data blocks, and scripts inside a `<template>` are
-    /// skipped and counted: this tier has no module graph.
+    /// Inline scripts run from their element text. External classic `src` URLs
+    /// are resolved by `resolve_external`, which returns `None` when the
+    /// resource cannot be loaded; that is recorded as an error and later
+    /// scripts still run. `<script type="importmap">` registers mappings in
+    /// tree order, `<script type="module">` evaluates via the realm module
+    /// graph (using the installed module loader or `resolve_external` for
+    /// external entry sources), and `nomodule` / non-JavaScript data blocks /
+    /// `<template>` descendants are skipped and counted.
     ///
     /// # Errors
     /// Returns [`EmbedError`] when the session has no document or the document
@@ -217,6 +244,7 @@ impl Embed {
         &mut self,
         resolve_external: &mut dyn FnMut(&str) -> Option<String>,
     ) -> Result<ScriptRunReport, EmbedError> {
+        const EMBED_SCRIPT_FUEL: u64 = 10_000_000;
         let mut pending = Vec::new();
         {
             let Some(document) = self.document.as_ref() else {
@@ -228,26 +256,72 @@ impl Embed {
             collect_pending_scripts(&document, &mut pending)?;
         }
         let mut report = ScriptRunReport::default();
+        let mut module_index = 0usize;
+        let base_str = self
+            .url_base
+            .clone()
+            .unwrap_or_else(|| "about:blank".to_owned());
         for script in pending {
-            let source = match script {
+            match script {
                 PendingScript::Skipped => {
                     report.skipped = report.skipped.saturating_add(1);
-                    continue;
                 }
-                PendingScript::Inline(text) => text,
+                PendingScript::ImportMap { external, text } => {
+                    if external {
+                        report
+                            .errors
+                            .push("importmap script cannot have src attribute".to_owned());
+                        continue;
+                    }
+                    if let Err(error) = self.session.register_import_map(&text, &base_str) {
+                        report.errors.push(error.to_string());
+                    }
+                }
+                PendingScript::Inline(text) => {
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                    report.executed = report.executed.saturating_add(1);
+                    if let Err(error) = self.session.run_script(&text) {
+                        report.errors.push(error.to_string());
+                    }
+                }
                 PendingScript::External(src) => {
                     let Some(text) = resolve_external(&src) else {
                         report.errors.push(format!("cannot load script {src}"));
                         continue;
                     };
-                    text
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                    report.executed = report.executed.saturating_add(1);
+                    if let Err(error) = self.session.run_script(&text) {
+                        report.errors.push(error.to_string());
+                    }
                 }
-            };
-            report.executed = report.executed.saturating_add(1);
-            if let Err(error) = self.session.run_script(&source) {
-                report.errors.push(error.to_string());
+                PendingScript::ModuleInline(text) => {
+                    module_index += 1;
+                    let entry = format!("{base_str}#inline-module-{module_index}");
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                    report.executed = report.executed.saturating_add(1);
+                    if let Err(error) = self.session.eval_page_module(&entry, Some(&text)) {
+                        report.errors.push(error.to_string());
+                    }
+                }
+                PendingScript::ModuleExternal(src) => {
+                    let resolved = ae_url::Url::parse(&base_str)
+                        .ok()
+                        .and_then(|base| ae_url::Url::parse_with_base(&src, Some(&base)).ok())
+                        .map_or_else(|| src.clone(), |u| u.href());
+                    let preloaded = resolve_external(&src).or_else(|| resolve_external(&resolved));
+                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                    report.executed = report.executed.saturating_add(1);
+                    if let Err(error) = self
+                        .session
+                        .eval_page_module(&resolved, preloaded.as_deref())
+                    {
+                        report.errors.push(error.to_string());
+                    }
+                }
             }
         }
+        self.session.set_instruction_fuel(u64::MAX);
         // Named access precedes the load handlers so a handler that reads a
         // bare id sees the element (WHATWG HTML §7.3.3).
         if let Err(error) = self.session.run_script(ae_runtime::WINDOW_NAMED_ELEMENTS) {
@@ -384,13 +458,19 @@ pub struct ScriptRunReport {
     pub errors: Vec<String>,
 }
 
-/// One classic script found in the document, in tree order.
+/// One script element found in the document, in tree order.
 enum PendingScript {
-    /// Inline source text.
+    /// Inline classic source text.
     Inline(String),
-    /// External `src`, resolved by the caller's loader.
+    /// External classic `src`, resolved by the caller's loader.
     External(String),
-    /// A script this tier does not run.
+    /// `<script type="importmap">` JSON block (WHATWG HTML §8.1.6.5).
+    ImportMap { external: bool, text: String },
+    /// Inline `<script type="module">` source text.
+    ModuleInline(String),
+    /// External `<script type="module" src="...">`.
+    ModuleExternal(String),
+    /// A script this tier skips (`nomodule` or non-JS data block).
     Skipped,
 }
 
@@ -672,35 +752,63 @@ fn collect_pending_scripts(
                 continue;
             }
             if name == "script" {
-                let type_ok = match document
+                let raw_type = document
                     .attribute(slot, "type")
                     .map_err(EmbedError::Document)?
-                {
-                    None => true,
-                    Some(value) => {
-                        let essence = value
-                            .split(';')
+                    .map(|v| {
+                        v.split(';')
                             .next()
                             .unwrap_or_default()
                             .trim()
-                            .to_ascii_lowercase();
-                        essence.is_empty() || is_javascript_mime(&essence)
-                    }
-                };
-                if !type_ok {
-                    out.push(PendingScript::Skipped);
-                    continue;
-                }
-                match document
+                            .to_ascii_lowercase()
+                    });
+                let has_nomodule = document
+                    .attribute(slot, "nomodule")
+                    .map_err(EmbedError::Document)?
+                    .is_some();
+                let src = document
                     .attribute(slot, "src")
                     .map_err(EmbedError::Document)?
-                {
-                    Some(src) if !src.trim().is_empty() => {
-                        out.push(PendingScript::External(src.to_owned()));
-                    }
-                    _ => {
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                match raw_type.as_deref() {
+                    Some("importmap") => {
                         let text = document.text_content(slot).map_err(EmbedError::Document)?;
-                        out.push(PendingScript::Inline(text));
+                        out.push(PendingScript::ImportMap {
+                            external: src.is_some(),
+                            text,
+                        });
+                    }
+                    Some("module") => {
+                        if let Some(src) = src {
+                            out.push(PendingScript::ModuleExternal(src));
+                        } else {
+                            let text = document.text_content(slot).map_err(EmbedError::Document)?;
+                            out.push(PendingScript::ModuleInline(text));
+                        }
+                    }
+                    None | Some("") => {
+                        if has_nomodule {
+                            out.push(PendingScript::Skipped);
+                        } else if let Some(src) = src {
+                            out.push(PendingScript::External(src));
+                        } else {
+                            let text = document.text_content(slot).map_err(EmbedError::Document)?;
+                            out.push(PendingScript::Inline(text));
+                        }
+                    }
+                    Some(essence) if is_javascript_mime(essence) => {
+                        if has_nomodule {
+                            out.push(PendingScript::Skipped);
+                        } else if let Some(src) = src {
+                            out.push(PendingScript::External(src));
+                        } else {
+                            let text = document.text_content(slot).map_err(EmbedError::Document)?;
+                            out.push(PendingScript::Inline(text));
+                        }
+                    }
+                    Some(_) => {
+                        out.push(PendingScript::Skipped);
                     }
                 }
                 continue;
@@ -1043,11 +1151,19 @@ mod tests {
     }
 
     #[test]
-    fn page_scripts_skip_modules_and_report_unloadable_sources() -> Result<(), EmbedError> {
+    fn page_scripts_execute_modules_skip_data_blocks_and_report_unloadable_sources()
+    -> Result<(), EmbedError> {
         let mut embed = Embed::empty()?;
+        embed.set_url_base("https://app.example.test/index.html")?;
+        embed.set_module_loader(|spec| match spec {
+            "https://cdn.example.test/lib.mjs" => Ok("export const answer = 42;".to_owned()),
+            other => Err(format!("missing module {other}")),
+        });
         embed.load_html(
             "<!doctype html><html><body>\
-             <script type=\"module\">import x from './x.js';</script>\
+             <script type=\"importmap\">{\"imports\":{\"pkg\":\"https://cdn.example.test/lib.mjs\"}}</script>\
+             <script type=\"module\">import { answer } from 'pkg'; window.modVal = answer;</script>\
+             <script nomodule>window.noModRan = true;</script>\
              <script type=\"application/json\">{\"a\":1}</script>\
              <script src=\"missing.js\"></script>\
              <script>window.after = 1;</script>\
@@ -1055,10 +1171,12 @@ mod tests {
         )?;
         let mut resolve = |_src: &str| None;
         let report = embed.run_document_scripts(&mut resolve)?;
-        assert_eq!(report.skipped, 2, "module and JSON data block");
-        assert_eq!(report.executed, 1, "inline script still runs");
+        assert_eq!(report.skipped, 2, "nomodule and JSON data block");
+        assert_eq!(report.executed, 2, "module and inline classic script");
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert!(report.errors[0].contains("missing.js"));
+        assert_eq!(embed.eval_js("String(window.modVal)")?, "42");
+        assert_eq!(embed.eval_js("String(window.noModRan)")?, "undefined");
         assert_eq!(embed.eval_js("String(window.after)")?, "1");
         Ok(())
     }

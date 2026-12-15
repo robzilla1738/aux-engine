@@ -23,10 +23,22 @@ impl<'gc> Interp<'gc> {
         Err(self.type_error("Illegal invocation"))
     }
 
+    fn font_set_items(&mut self, set: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let items = self.get_str(set, "\0faces")?;
+        if !self.is_undefined(items) {
+            return Ok(items);
+        }
+        let fresh = self.new_array()?;
+        self.set_str(set, "\0faces", fresh, true)?;
+        Ok(fresh)
+    }
+
     /// `get FontFaceSet.prototype.size` (CSS Font Loading 3 §3.1).
     pub(crate) fn font_set_size(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
-        Ok(Val::number(0.0))
+        let items = self.font_set_items(this)?;
+        let len = self.length_of_array_like(items)?;
+        Ok(Val::number(len))
     }
 
     /// `get FontFaceSet.prototype.status` (CSS Font Loading 3 §3.1).
@@ -36,9 +48,75 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `FontFaceSet.prototype.has(value)` (CSS Font Loading 3 §3.1).
-    pub(crate) fn font_set_has(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn font_set_has(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
+        let items = self.font_set_items(this)?;
+        let len_val = self.get_str(items, "length")?;
+        let len = usize::try_from(self.to_index(len_val)?).unwrap_or(0);
+        for i in 0..len {
+            let entry = self.get_str(items, &i.to_string())?;
+            if self.same_value_zero(entry, value)? {
+                return Ok(Val::bool(true));
+            }
+        }
         Ok(Val::bool(false))
+    }
+
+    /// `FontFaceSet.prototype.add(font)` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_add(
+        &mut self,
+        this: Val<'gc>,
+        face: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        let already = self.font_set_has(this, face)?;
+        if self.as_bool(already) != Some(true) {
+            let items = self.font_set_items(this)?;
+            let len_val = self.get_str(items, "length")?;
+            let len = usize::try_from(self.to_index(len_val)?).unwrap_or(0);
+            self.set_str(items, &len.to_string(), face, true)?;
+        }
+        Ok(this)
+    }
+
+    /// `FontFaceSet.prototype.delete(font)` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_delete(
+        &mut self,
+        this: Val<'gc>,
+        face: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        let items = self.font_set_items(this)?;
+        let len_val = self.get_str(items, "length")?;
+        let len = usize::try_from(self.to_index(len_val)?).unwrap_or(0);
+        let fresh = self.new_array()?;
+        let mut removed = false;
+        let mut out_idx = 0usize;
+        for i in 0..len {
+            let entry = self.get_str(items, &i.to_string())?;
+            if !removed && self.same_value_zero(entry, face)? {
+                removed = true;
+                continue;
+            }
+            self.set_str(fresh, &out_idx.to_string(), entry, true)?;
+            out_idx += 1;
+        }
+        if removed {
+            self.set_str(this, "\0faces", fresh, true)?;
+        }
+        Ok(Val::bool(removed))
+    }
+
+    /// `FontFaceSet.prototype.clear()` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_clear(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        let fresh = self.new_array()?;
+        self.set_str(this, "\0faces", fresh, true)?;
+        Ok(Val::undef())
     }
 
     /// `FontFaceSet.prototype.forEach(callback, thisArg)` (CSS Font Loading 3 §3.1).
@@ -46,12 +124,31 @@ impl<'gc> Interp<'gc> {
         &mut self,
         this: Val<'gc>,
         callback: Val<'gc>,
+        this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
         if !self.is_callable(callback)? {
             return Err(self.type_error("FontFaceSet.forEach callback is not callable"));
         }
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let cb_root = vm.root_native(callback);
+            let ta_root = vm.root_native(this_arg);
+            let items = vm.font_set_items(this_root.get(vm))?;
+            let items_root = vm.root_native(items);
+            let len_val = vm.get_str(items_root.get(vm), "length")?;
+            let len = usize::try_from(vm.to_index(len_val)?).unwrap_or(0);
+            for i in 0..len {
+                let entry = vm.get_str(items_root.get(vm), &i.to_string())?;
+                vm.call_value(
+                    cb_root.get(vm),
+                    ta_root.get(vm),
+                    &[entry, entry, this_root.get(vm)],
+                    CallMode::Call,
+                )?;
+            }
+            Ok(Val::undef())
+        })
     }
 
     /// `FontFaceSet.prototype.values` / `keys` / `entries` / `[Symbol.iterator]` (CSS Font Loading 3 §3.1).
@@ -61,9 +158,9 @@ impl<'gc> Interp<'gc> {
         method: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
-        let empty = self.new_array()?;
-        let iter_fn = self.get_str(empty, method)?;
-        self.call_value(iter_fn, empty, &[], CallMode::Call)
+        let items = self.font_set_items(this)?;
+        let iter_fn = self.get_str(items, method)?;
+        self.call_value(iter_fn, items, &[], CallMode::Call)
     }
 
     /// `FontFaceSet.prototype.check(font, text)` (CSS Font Loading 3 §3.5).

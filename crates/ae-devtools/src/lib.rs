@@ -236,6 +236,55 @@ impl Session {
         self.realm.eval(source).map_err(SessionError::Realm)
     }
 
+    /// Sets the document base URL used by `window.location`, `document.URL`,
+    /// `document.domain`, import maps, and module resolution.
+    ///
+    /// Spec: WHATWG HTML §2.5.3 & §8.1.6.5.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot update its base URL.
+    pub fn set_url_base(&mut self, base: &str) -> Result<(), SessionError> {
+        self.realm.set_url_base(base).map_err(SessionError::Realm)?;
+        self.realm.set_script_referrer(base);
+        Ok(())
+    }
+
+    /// Parses and merges one `<script type="importmap">` JSON document against
+    /// `base_url` (WHATWG HTML §8.1.6.5).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] if the import map JSON is malformed.
+    pub fn register_import_map(&mut self, json: &str, base_url: &str) -> Result<(), SessionError> {
+        self.realm
+            .register_import_map(json, base_url)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Installs the embedder module loader backing `<script type="module">`
+    /// and dynamic `import()` (WHATWG HTML §8.1.6.7).
+    pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
+        self.realm.set_module_loader(loader);
+    }
+
+    /// Evaluates one page `<script type="module">` entry (WHATWG HTML §8.1.6.4).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] on module resolution, syntax, or runtime failure.
+    pub fn eval_page_module(
+        &mut self,
+        specifier: &str,
+        inline_source: Option<&str>,
+    ) -> Result<EvalOutcome, SessionError> {
+        self.realm
+            .eval_page_module(specifier, inline_source)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Sets the per-evaluation bytecode instruction fuel cap (`u64::MAX` disables).
+    pub fn set_instruction_fuel(&mut self, fuel: u64) {
+        self.realm.set_instruction_fuel(fuel);
+    }
+
     /// Runs due timers and animation-frame callbacks at `now_ms`, returning
     /// whether any callback ran (or a timer callback threw).
     ///

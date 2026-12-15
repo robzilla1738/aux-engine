@@ -12605,7 +12605,7 @@ impl<'gc> Interp<'gc> {
         Ok(proto)
     }
 
-    fn invoke(
+    pub(crate) fn invoke(
         &mut self,
         callee: Val<'gc>,
         this: Val<'gc>,

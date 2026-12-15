@@ -122,8 +122,8 @@ input[type=file i] { border: none; padding: 0; background-color: transparent; }
 input[type=hidden i] { display: none; }
 img { display: inline; }
 iframe { border: 2px solid #767676; }
-/* Spec: WHATWG HTML §15.3.1 — hidden when scripting is enabled. */
-noscript { display: none; }
+/* Spec: WHATWG HTML §15.3.1 — hidden when scripting is enabled (cannot be overridden by author CSS). */
+noscript { display: none !important; }
 /* Spec: WHATWG HTML §15.3.5 — bidirectional rendering from `dir` attribute. */
 [dir="ltr" i] { direction: ltr; }
 [dir="rtl" i] { direction: rtl; }
@@ -185,9 +185,10 @@ mod tests {
         assert!(
             rule.is_some_and(|rule| rule.declarations.iter().any(|decl| {
                 decl.name == "display"
+                    && decl.important
                     && ae_css::parser::serialize_component_values(&decl.value).trim() == "none"
             })),
-            "expected UA noscript rule to set display: none"
+            "expected UA noscript rule to set display: none !important"
         );
     }
 

@@ -4,14 +4,14 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T09:05:00Z",
+  "updated_utc": "2026-12-15T09:30:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "5609ce7a9",
+        "commit": "b69817e8b",
         "workspace_suites": 219,
-        "workspace_passed": 4211,
+        "workspace_passed": 4224,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
@@ -19,12 +19,12 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "5609ce7a9 passed (4211 passed, 219 suites); verifying merged preview/runtime-net Increment 2A ee90db494"
+        "note": "b69817e8b passed (4224 passed, 219 suites) and pushed; verifying merged preview/compat-lab Wave 3 e64b8fe60"
       },
       "github_actions": {
-        "ci_run_id": 49484664139,
+        "ci_run_id": 49499170296,
         "perf_lab_run_id": 49494945265,
-        "commit": "cf0c2c2a7 / 939903636",
+        "commit": "5609ce7a9 / 939903636",
         "verify_macos_arm64": "success",
         "verify_linux_x86_64": "success",
         "verify_linux_arm64": "success",
@@ -98,6 +98,36 @@
       }
     },
     "real_world_compatibility": {
+      "wave3_100": {
+        "status": "measured",
+        "source_branch": "preview/compat-lab",
+        "merged_commit": "e64b8fe60",
+        "report": "evidence/compat-lab/wave3-100-2026-12-15.json",
+        "interaction_report": "evidence/compat-lab/interaction-fixtures-wave3-2026-12-15.json",
+        "perf_rss_report": "evidence/compat-lab/perf-rss-wave3-2026-12-15.json",
+        "total_sites": 100,
+        "chrome_network_available": 87,
+        "challenge_or_auth_walls": 12,
+        "aux_png_produced_desktop": 72,
+        "aux_png_produced_narrow": 76,
+        "meaningful_renders_desktop": 63,
+        "meaningful_renders_narrow": 68,
+        "meaningful_renders_both": 62,
+        "recognizably_correct_desktop": 40,
+        "recognizably_correct_narrow": 41,
+        "recognizably_correct_both": 34,
+        "interaction_ready_desktop": 43,
+        "mean_visual_fidelity_desktop": 41.8,
+        "mean_visual_fidelity_narrow": 42.6,
+        "priority_meaningful_desktop": 13,
+        "priority_recognizable_desktop": 8,
+        "strong_priority_website_results": 0,
+        "crashes": 0,
+        "timeouts": 13,
+        "interaction_fixtures_passed": "5/5",
+        "live_withaux_com_rss_mb": 365.0,
+        "live_withaux_com_vs_chrome_tree_pct": 50.3
+      },
       "wave2_priority_20": {
         "status": "measured",
         "source_branch": "preview/compat-lab",
@@ -248,10 +278,11 @@
     },
     "native_application_and_packaging": {
       "interaction_journeys": {
-        "status": "partial",
+        "status": "measured_wave3",
         "headless_8step_replay": "pass",
-        "headless_100site_interaction_ready": 15,
+        "headless_100site_interaction_ready": 43,
         "local_interaction_fixtures_initial": 5,
+        "local_interaction_fixtures_probes": 5,
         "native_macos_journeys": "pass_unit_and_windowserver"
       },
       "native_application": {
@@ -279,9 +310,9 @@
       }
     },
     "public_release_docs": {
-      "readme": "pending",
-      "release_notes_preview": "pending",
-      "compatibility_matrix": "pending"
+      "readme": "drafted_on_preview_docs_release",
+      "release_notes_preview": "drafted_on_preview_docs_release",
+      "compatibility_matrix": "drafted_on_preview_docs_release"
     }
   }
 }

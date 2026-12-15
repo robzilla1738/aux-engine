@@ -15657,3 +15657,70 @@ fn overflow_wrap_anywhere_and_word_break_break_word_prefer_word_boundaries() -> 
     }
     Ok(())
 }
+
+#[test]
+fn rtl_grid_places_columns_and_logical_alignment_from_right_edge() -> Result<(), String> {
+    // Spec: CSS Grid 1 §4 & §11 and CSS Box Alignment 3 §6 — in `direction: rtl`,
+    // column track 1 starts at the right (inline-start) edge of the grid container
+    // and advances right-to-left, and `justify-self: start` aligns to the right edge
+    // while `justify-self: end` aligns to the left edge.
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("direction", "rtl"),
+        ("width", "1000px"),
+        ("column-gap", "20px"),
+        ("grid-template-columns", "200px 1fr"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "30px"),
+        ("justify-self", "start"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "30px"),
+        ("justify-self", "end"),
+    ]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(&first, Vec::new())),
+            Node::Element(element(&second, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1000.0))
+        .map_err(|err| err.to_string())?;
+    let c0 = &laid.fragment_tree.root.children[0];
+    let c1 = &laid.fragment_tree.root.children[1];
+    // Column 0 is x=800..1000; `justify-self: start` (RTL inline-start = right) -> x=920.
+    near("rtl col 0 start x", c0.rect.x, 920.0)?;
+    // Column 1 is x=0..780; `justify-self: end` (RTL inline-end = left) -> x=0.
+    near("rtl col 1 end x", c1.rect.x, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn rtl_child_in_ltr_block_uses_containing_block_direction_for_overconstrained_margins()
+-> Result<(), String> {
+    // Spec: CSS 2.2 §10.3.3 — an over-constrained block child with `direction: rtl`
+    // inside an `ltr` containing block drops `margin-right` (staying left-aligned),
+    // NOT `margin-left`.
+    let parent_style = styles(&[("display", "block"), ("width", "400px")]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("direction", "rtl"),
+        ("width", "100px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &parent_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let child = &laid.fragment_tree.root.children[0];
+    near("rtl child in ltr cb stays at x=0", child.rect.x, 0.0)?;
+    Ok(())
+}

@@ -50,7 +50,7 @@ impl SystemFont {
     pub fn load(&self) -> Result<Face, TextError> {
         let bytes = std::fs::read(&self.path).map_err(TextError::Io)?;
         let mut fallback = None;
-        for index in 0..16u32 {
+        for index in 0..64u32 {
             let face = Face::from_bytes_named(&bytes, index, Some(self.family.clone()));
             let Ok(face) = face else {
                 if index == 0 && fallback.is_none() {
@@ -188,7 +188,7 @@ pub fn load_matching_face(fonts: &[SystemFont], query: &FontQuery) -> Result<Fac
 pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
     let mut loaded = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut try_load = |family: &str, weight: u16, italic: bool| {
+    let mut try_load = |family: &str, weight: u16, italic: bool| -> bool {
         let query = FontQuery {
             families: vec![family.to_owned()],
             weight,
@@ -209,13 +209,14 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
                 font.postscript.to_ascii_lowercase(),
             );
             if !seen.insert(key) {
-                return;
+                return false;
             }
             if let Ok(face) = font.load() {
                 loaded.push(face);
-                return;
+                return true;
             }
         }
+        false
     };
 
     for family in [
@@ -244,6 +245,19 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
         "Noto Sans Symbols",
     ] {
         try_load(symbol_family, 400, false);
+    }
+    // Load at most one broad CJK/pan-Unicode fallback face so CJK scripts
+    // (Hanzi, Kana, Hangul) render cleanly without multiplying collection RSS.
+    for cjk_family in [
+        "Arial Unicode MS",
+        "Hiragino Sans GB",
+        "PingFang SC",
+        "Noto Sans CJK SC",
+        "WenQuanYi Zen Hei",
+    ] {
+        if try_load(cjk_family, 400, false) {
+            break;
+        }
     }
     loaded
 }
@@ -590,6 +604,10 @@ mod tests {
             assert!(
                 faces.iter().any(|face| face.covers("↗")),
                 "expected at least one host fallback face covering U+2197"
+            );
+            assert!(
+                faces.iter().any(|face| face.covers("中")),
+                "expected at least one host CJK fallback face covering U+4E2D"
             );
         }
     }

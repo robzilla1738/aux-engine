@@ -1152,6 +1152,13 @@ fn solve_box(
         available_intrinsic,
     )
     .or_else(|| resolve_specified(&style.max_width, font, root, Some(basis)).px());
+    // Spec: CSS 2.2 §10.3.3 — over-constrained horizontal margins depend on the
+    // *containing block's* `direction`, not the element's own `direction`.
+    let cb_ltr = if ctx.role == Role::Root {
+        style.direction == ae_text::BaseDirection::Ltr
+    } else {
+        ctx.inherited.direction == ae_text::BaseDirection::Ltr
+    };
     let mut solved = solve_inline(&InlineSolve {
         containing: ctx.constraint.available_inline,
         width,
@@ -1164,7 +1171,7 @@ fn solve_box(
         max_content,
         shrink,
         float_box: matches!(ctx.role, Role::Float | Role::Atomic),
-        ltr: style.direction == ae_text::BaseDirection::Ltr,
+        ltr: cb_ltr,
     });
     if let Some(content) = ctx.forced_content_width {
         solved.content = content.max(0.0);

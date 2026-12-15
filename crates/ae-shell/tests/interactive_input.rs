@@ -936,6 +936,56 @@ fn click_honors_programmatic_location_navigation_without_reloading_stateful_push
     Ok(())
 }
 
+#[test]
+fn hit_testing_evaluates_container_queries_and_clips_overflow_hidden()
+-> Result<(), Box<dyn std::error::Error>> {
+    let html = r#"<!doctype html>
+<html><head><style>
+  body { margin: 0; }
+  .shell { container-type: inline-size; width: 600px; }
+  .desktop-nav { display: none; position: sticky; top: 0; z-index: 100; }
+  .desktop-nav a { position: relative; z-index: 1; display: inline-block; padding: 8px 12px; }
+  @container (min-width: 400px) {
+    .desktop-nav { display: block; height: 48px; }
+  }
+  .collapsed-drawer { position: fixed; left: 0; top: 0; width: 600px; height: 0; overflow: hidden; }
+  .drawer-body { width: 600px; height: 240px; }
+</style></head>
+<body>
+  <div class="shell">
+    <nav class="desktop-nav">
+      <a id="pricing" href="/pricing">Pricing</a>
+    </nav>
+    <div class="collapsed-drawer"><div class="drawer-body">Hidden drawer</div></div>
+  </div>
+</body></html>"#;
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 640,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://saas.example/",
+        html,
+    )?;
+    let (lx, ly, href, text) = browser
+        .visible_same_origin_link_center(&["https://saas.example".to_owned()])?
+        .ok_or_else(|| {
+            failure("@container desktop link must be hit-testable through overflow:hidden drawer")
+        })?;
+    assert_eq!(href, "https://saas.example/pricing");
+    assert_eq!(text, "Pricing");
+    let click = browser.click_at(lx, ly)?;
+    assert_eq!(
+        click.navigation,
+        Some(ClickNavigation::Load(
+            "https://saas.example/pricing".to_owned()
+        ))
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

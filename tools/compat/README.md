@@ -59,6 +59,9 @@ interactive usability while keeping all 100 sites in the denominator.
 - `evidence/compat-lab/journeys-100.json` pins 100 safe, non-destructive user journeys
   aligned 1:1 with `corpus-100.json`. Validate against Chrome for Testing with:
   `node tools/compat/journey-lab.ts --concurrency 6 --save-evidence evidence/compat-lab/journeys-100-chrome-validation-YYYY-MM-DD.json`
+- `tools/compat/native-report.ts` defines the `aux-engine/native-journey-report@1`
+  schema for real native window (`ae-shell`) journey results, ingested and displayed
+  separately from headless scores in `tools/compat/dashboard.ts`.
 - Run scoring and manifest verification tests with:
   `node --test tools/compat/compat-scoring.test.ts`
 

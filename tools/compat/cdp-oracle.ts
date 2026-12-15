@@ -742,6 +742,85 @@ export class ChromeOracle {
       }
     }
   }
+
+  async runPageJourney(
+    url: string,
+    width: number,
+    height: number,
+    timeoutMs: number,
+    journeyScript: string,
+  ): Promise<{ ok: boolean; value: string }> {
+    if (!this.browserSession) {
+      await this.start();
+    }
+    const browser = this.browserSession;
+    if (!browser) throw new Error("Chrome browser session missing");
+
+    let contextId = "";
+    let targetId = "";
+    let pageSession: CdpSession | null = null;
+    try {
+      const ctxRes = await browser.call("Target.createBrowserContext", { disposeOnDetach: true });
+      contextId = asString(ctxRes.browserContextId, "browserContextId");
+      const targetRes = await browser.call("Target.createTarget", {
+        url: "about:blank",
+        width,
+        height,
+        browserContextId: contextId,
+      });
+      targetId = asString(targetRes.targetId, "targetId");
+      const pageWs = `${this.browserWs.replace(/\/devtools\/browser\/.*$/, "")}/devtools/page/${targetId}`;
+      pageSession = await CdpSession.connect(pageWs);
+      await pageSession.call("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: width < 500,
+      });
+      await pageSession.call("Page.enable", {});
+      await pageSession.call("Runtime.enable", {});
+
+      let markLoadFired: (() => void) | null = null;
+      const waitForLoad = new Promise<void>((resolveLoad) => {
+        const timer = setTimeout(() => {
+          markLoadFired = null;
+          resolveLoad();
+        }, timeoutMs);
+        markLoadFired = () => {
+          clearTimeout(timer);
+          markLoadFired = null;
+          resolveLoad();
+        };
+      });
+      pageSession.on("Page.loadEventFired", () => {
+        if (markLoadFired) markLoadFired();
+      });
+      await pageSession.call("Page.navigate", { url }, timeoutMs);
+      await waitForLoad;
+      await sleep(300);
+
+      const evalRes = await pageSession.call(
+        "Runtime.evaluate",
+        { expression: journeyScript, awaitPromise: true, returnByValue: true },
+        10_000,
+      );
+      const resObj = evalRes.result ? asObject(evalRes.result, "eval.result") : {};
+      const val = resObj.value !== undefined && resObj.value !== null ? String(resObj.value) : "";
+      return { ok: true, value: val };
+    } catch (error) {
+      return { ok: false, value: error instanceof Error ? error.message : String(error) };
+    } finally {
+      if (pageSession) pageSession.close();
+      if (targetId && this.browserSession) {
+        await this.browserSession.call("Target.closeTarget", { targetId }).catch(() => {});
+      }
+      if (contextId && this.browserSession) {
+        await this.browserSession
+          .call("Target.disposeBrowserContext", { browserContextId: contextId })
+          .catch(() => {});
+      }
+    }
+  }
 }
 
 export function isChallengeFlagSet(capture: ChromePageCapture): boolean {

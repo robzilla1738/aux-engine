@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Interaction Fixture: Links</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; background: #fff; color: #111; }
+  nav { display: flex; gap: 16px; padding-bottom: 12px; border-bottom: 1px solid #d0d7de; }
+  a { color: #0969da; text-decoration: none; font-weight: 600; }
+  section { margin-top: 24px; padding: 16px; border: 1px solid #e5e7eb; border-radius: 6px; }
+  #spacer { height: 900px; }
+  #link-log { margin-top: 12px; padding: 8px 12px; background: #f3f4f6; border-radius: 6px; }
+</style>
+</head>
+<body>
+  <nav>
+    <a id="nav-overview" href="#overview">Overview</a>
+    <a id="nav-target" href="#target-section">Jump to Target</a>
+    <a id="nav-action" href="#action">Trigger Action</a>
+  </nav>
+  <div id="link-log">idle</div>
+  <section id="overview"><h2>Overview</h2><p>Initial anchor section.</p></section>
+  <div id="spacer"></div>
+  <section id="target-section"><h2>Target Section</h2><p>Reached target anchor.</p></section>
+  <script>
+    const log = document.getElementById("link-log");
+    document.getElementById("nav-target").addEventListener("click", () => {
+      log.textContent = "clicked:nav-target";
+    });
+    document.getElementById("nav-action").addEventListener("click", (e) => {
+      e.preventDefault();
+      log.textContent = "prevented:nav-action";
+      log.setAttribute("data-action", "ok");
+    });
+    window.addEventListener("hashchange", () => {
+      log.setAttribute("data-hash", location.hash);
+    });
+  </script>
+</body>
+</html>

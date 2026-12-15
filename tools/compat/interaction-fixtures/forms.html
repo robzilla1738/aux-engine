@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Interaction Fixture: Forms</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; background: #fff; color: #111; }
+  .card { max-width: 520px; border: 1px solid #d0d7de; border-radius: 8px; padding: 16px; }
+  label { display: block; margin-top: 10px; font-weight: 600; }
+  input[type="text"], select { width: 100%; padding: 8px; margin-top: 4px; border: 1px solid #8c959f; border-radius: 4px; box-sizing: border-box; }
+  .row { display: flex; gap: 12px; margin-top: 10px; align-items: center; }
+  button { margin-top: 14px; padding: 8px 16px; background: #0969da; color: #fff; border: 0; border-radius: 6px; cursor: pointer; }
+  #form-status { margin-top: 12px; padding: 10px; background: #f6f8fa; border-radius: 6px; font-size: 14px; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>Profile Form</h1>
+    <form id="profile-form">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" value="">
+      <label for="role">Role</label>
+      <select id="role" name="role">
+        <option value="reader">Reader</option>
+        <option value="editor">Editor</option>
+        <option value="admin">Admin</option>
+      </select>
+      <div class="row">
+        <label><input id="agree" type="checkbox"> Accept terms</label>
+        <label><input name="tier" type="radio" value="free" checked> Free</label>
+        <label><input id="tier-pro" name="tier" type="radio" value="pro"> Pro</label>
+      </div>
+      <button id="submit-btn" type="submit">Save Profile</button>
+    </form>
+    <div id="form-status">pending</div>
+  </main>
+  <script>
+    const form = document.getElementById("profile-form");
+    const status = document.getElementById("form-status");
+    const username = document.getElementById("username");
+    const role = document.getElementById("role");
+    const agree = document.getElementById("agree");
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const nameVal = username.value.trim() || "anonymous";
+      const tierEl = document.querySelector("input[name='tier']:checked");
+      const tierVal = tierEl ? tierEl.value : "none";
+      status.textContent = "submitted:" + nameVal + ":" + role.value + ":" + (agree.checked ? "yes" : "no") + ":" + tierVal;
+      status.setAttribute("data-submitted", "true");
+    });
+  </script>
+</body>
+</html>

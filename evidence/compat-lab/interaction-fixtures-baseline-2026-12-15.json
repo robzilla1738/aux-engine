@@ -1,0 +1,93 @@
+{
+  "schema": "aux-engine/interaction-fixtures-report@1",
+  "generatedAt": "2026-12-15T06:07:20.194Z",
+  "chromeVersion": "160.0.8195.7",
+  "summary": {
+    "totalFixtures": 5,
+    "chromeJourneysPassed": 5,
+    "auxInitialRenderOk": 5,
+    "auxZeroScriptErrors": 5
+  },
+  "fixtures": [
+    {
+      "id": "forms",
+      "file": "forms.html",
+      "chromeRenderOk": true,
+      "chromeJourneyPassed": true,
+      "chromeJourneyDetail": "submitted:alice:admin:yes:pro",
+      "auxRenderOk": true,
+      "auxElapsedMs": 831,
+      "auxScriptsExecuted": 1,
+      "auxScriptErrors": 0,
+      "auxDisplayItems": 24,
+      "auxGlyphRuns": 11,
+      "auxFidelityScore": 82.7,
+      "auxSsim": 0.8931,
+      "auxInteractionReplayStatus": "initial-dom-ready-awaiting-probe-flag"
+    },
+    {
+      "id": "links",
+      "file": "links.html",
+      "chromeRenderOk": true,
+      "chromeJourneyPassed": true,
+      "chromeJourneyDetail": "prevented:nav-action|ok",
+      "auxRenderOk": true,
+      "auxElapsedMs": 692,
+      "auxScriptsExecuted": 1,
+      "auxScriptErrors": 0,
+      "auxDisplayItems": 13,
+      "auxGlyphRuns": 8,
+      "auxFidelityScore": 86.9,
+      "auxSsim": 0.9292,
+      "auxInteractionReplayStatus": "initial-dom-ready-awaiting-probe-flag"
+    },
+    {
+      "id": "focus",
+      "file": "focus.html",
+      "chromeRenderOk": true,
+      "chromeJourneyPassed": true,
+      "chromeJourneyDetail": "third-box",
+      "auxRenderOk": true,
+      "auxElapsedMs": 603,
+      "auxScriptsExecuted": 1,
+      "auxScriptErrors": 0,
+      "auxDisplayItems": 13,
+      "auxGlyphRuns": 5,
+      "auxFidelityScore": 84.8,
+      "auxSsim": 0.9459,
+      "auxInteractionReplayStatus": "initial-dom-ready-awaiting-probe-flag"
+    },
+    {
+      "id": "scroll",
+      "file": "scroll.html",
+      "chromeRenderOk": true,
+      "chromeJourneyPassed": true,
+      "chromeJourneyDetail": "scroll-ok",
+      "auxRenderOk": true,
+      "auxElapsedMs": 484,
+      "auxScriptsExecuted": 1,
+      "auxScriptErrors": 0,
+      "auxDisplayItems": 7,
+      "auxGlyphRuns": 4,
+      "auxFidelityScore": 74.2,
+      "auxSsim": 0.951,
+      "auxInteractionReplayStatus": "initial-dom-ready-awaiting-probe-flag"
+    },
+    {
+      "id": "spa-state",
+      "file": "spa-state.html",
+      "chromeRenderOk": true,
+      "chromeJourneyPassed": true,
+      "chromeJourneyDetail": "total:3,active:2,filter:active|2",
+      "auxRenderOk": true,
+      "auxElapsedMs": 629,
+      "auxScriptsExecuted": 1,
+      "auxScriptErrors": 0,
+      "auxDisplayItems": 25,
+      "auxGlyphRuns": 10,
+      "auxFidelityScore": 82.9,
+      "auxSsim": 0.9458,
+      "auxInteractionReplayStatus": "initial-dom-ready-awaiting-probe-flag"
+    }
+  ]
+}

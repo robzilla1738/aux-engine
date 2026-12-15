@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Interaction Fixture: Focus</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; background: #fff; color: #111; }
+  .controls { display: flex; gap: 12px; margin-bottom: 16px; }
+  input, button, [tabindex] { padding: 8px 12px; border: 2px solid #cbd5e1; border-radius: 6px; }
+  :focus { outline: 3px solid #2563eb; border-color: #2563eb; }
+  #focus-log { padding: 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+</style>
+</head>
+<body>
+  <h1>Focus Order</h1>
+  <div class="controls">
+    <input id="first-input" type="text" placeholder="First">
+    <button id="second-btn" type="button">Second</button>
+    <div id="third-box" tabindex="0">Third (tabindex=0)</div>
+  </div>
+  <div id="focus-log">events:none</div>
+  <script>
+    const log = document.getElementById("focus-log");
+    const events = [];
+    for (const id of ["first-input", "second-btn", "third-box"]) {
+      const el = document.getElementById(id);
+      el.addEventListener("focus", () => {
+        events.push("focus:" + id);
+        log.textContent = events.join(",");
+        log.setAttribute("data-active", document.activeElement ? document.activeElement.id : "");
+      });
+      el.addEventListener("blur", () => {
+        events.push("blur:" + id);
+        log.textContent = events.join(",");
+      });
+    }
+  </script>
+</body>
+</html>

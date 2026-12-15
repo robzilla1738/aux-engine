@@ -763,6 +763,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "animation-direction"
         | "animation-fill-mode"
         | "animation-play-state"
+        | "animation-timeline"
         | "border-radius"
         | "border-top-left-radius"
         | "border-top-right-radius"
@@ -912,6 +913,9 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
         "animation-play-state" => ae_css::parse_animation_play_state(trimmed).is_ok(),
         "animation-iteration-count" => ae_css::parse_animation_iteration_count(trimmed).is_ok(),
         "animation-timing-function" => ae_css::parse_animation_timing_function(trimmed).is_ok(),
+        "animation-timeline" => {
+            crate::scroll_timeline::AnimationTimeline::parse_list(trimmed).is_ok()
+        }
         // CSS Transitions 2 §2.1: duration/delay longhands are `<time>#` lists
         // (negative durations invalid, negative delays valid).
         "transition-duration" => ae_css::transition::parse_transition_duration(trimmed).is_ok(),
@@ -998,7 +1002,7 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         // left (including `CssWideOnly`) only accepts those keywords.
         Grammar::BorderSpacing => is_border_spacing(trimmed),
         // SVG 2 §§13.2, 14.2 and Filter Effects 1 §9.13.
-        Grammar::Color if lname == "fill" => is_svg_fill(trimmed),
+        Grammar::Color if matches!(lname.as_str(), "fill" | "stroke") => is_svg_fill(trimmed),
         Grammar::Color => is_color(trimmed),
         Grammar::Keywords(keywords) => {
             // Multi-keyword grammars (display-outside/inside pairs etc.) validate as: every
@@ -1488,6 +1492,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "animation-direction",
     "animation-fill-mode",
     "animation-play-state",
+    "animation-timeline",
     "border-radius",
     "border-top-left-radius",
     "border-top-right-radius",

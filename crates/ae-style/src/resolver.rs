@@ -1442,7 +1442,7 @@ impl StyleResolver {
         }
         let parent_id = parent_style
             .as_ref()
-            .map_or(0, |arc| Arc::as_ptr(arc) as usize);
+            .map_or(0, |arc| Arc::as_ptr(arc).addr());
         let proximity_hash = Self::fnv(&profile_parts);
         let samples_hash = match (&sampled, &sampled_display) {
             (None, None) => 0,
@@ -1456,7 +1456,7 @@ impl StyleResolver {
             ),
         };
         let share_key = ShareKey {
-            path_id: std::rc::Rc::as_ptr(&path) as usize,
+            path_id: std::rc::Rc::as_ptr(&path).addr(),
             inline_hash,
             parent_id,
             proximity_hash,
@@ -1473,7 +1473,7 @@ impl StyleResolver {
                         && record
                             .parent
                             .as_ref()
-                            .map_or(0, |arc| Arc::as_ptr(arc) as usize)
+                            .map_or(0, |arc| Arc::as_ptr(arc).addr())
                             == parent_id
                 })
                 .map(|record| Arc::clone(&record.style))

@@ -15178,3 +15178,451 @@ fn aspect_ratio_transfers_across_definite_and_auto_axes() -> Result<(), String> 
     near("height from definite width", children[1].rect.height, 90.0)?;
     Ok(())
 }
+
+#[test]
+fn root_percentage_height_and_fixed_abs_use_viewport_icb_height() -> Result<(), String> {
+    // Spec: CSS 2.2 §9.6.1, §10.1 & §10.5 — `html { height: 100% }` and
+    // root-level `position: fixed`/`absolute` percentage heights resolve against
+    // the viewport initial containing block instead of collapsing to 0px.
+    let mut html_style = styles(&[("display", "block"), ("height", "100%")]);
+    html_style.viewport_width = Some(1280.0);
+    html_style.viewport_height = Some(800.0);
+    let mut body_style = styles(&[("display", "block"), ("height", "100%")]);
+    body_style.viewport_width = Some(1280.0);
+    body_style.viewport_height = Some(800.0);
+    let mut panel_style = styles(&[
+        ("display", "block"),
+        ("position", "fixed"),
+        ("left", "0px"),
+        ("width", "300px"),
+        ("height", "100%"),
+        ("overflow", "auto"),
+    ]);
+    panel_style.viewport_width = Some(1280.0);
+    panel_style.viewport_height = Some(800.0);
+    let mut viewer_style = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "300px"),
+        ("width", "980px"),
+        ("height", "100%"),
+        ("overflow", "auto"),
+    ]);
+    viewer_style.viewport_width = Some(1280.0);
+    viewer_style.viewport_height = Some(800.0);
+    let root = element(
+        &html_style,
+        vec![Node::Element(element(
+            &body_style,
+            vec![
+                Node::Element(element(&panel_style, Vec::new())),
+                Node::Element(element(&viewer_style, Vec::new())),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1280.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "html root height",
+        laid.fragment_tree.root.rect.height,
+        800.0,
+    )?;
+    // Out-of-flow boxes attach to the root fragment (`body` + `panel` + `viewer`).
+    let fixed_panel = laid
+        .fragment_tree
+        .root
+        .children
+        .iter()
+        .find(|f| (f.rect.width - 300.0).abs() < 0.5)
+        .ok_or("missing fixed panel fragment")?;
+    let abs_viewer = laid
+        .fragment_tree
+        .root
+        .children
+        .iter()
+        .find(|f| (f.rect.width - 980.0).abs() < 0.5)
+        .ok_or("missing absolute viewer fragment")?;
+    near("fixed panel height", fixed_panel.rect.height, 800.0)?;
+    near("absolute viewer height", abs_viewer.rect.height, 800.0)?;
+    Ok(())
+}
+
+#[test]
+fn viewport_units_resolve_against_computed_style_viewport() -> Result<(), String> {
+    // Spec: CSS Values 4 §5.1.2 — `svh`/`vh`/`vw` in min-height and clamp()
+    // resolve against the style's viewport dimensions, not a hardcoded 1280x720.
+    let mut root_style = styles(&[("display", "block"), ("width", "390px")]);
+    root_style.viewport_width = Some(390.0);
+    root_style.viewport_height = Some(844.0);
+    let mut hero_style = styles(&[
+        ("display", "block"),
+        ("min-height", "100svh"),
+        ("padding-top", "clamp(20px, 5vh, 60px)"),
+    ]);
+    hero_style.viewport_width = Some(390.0);
+    hero_style.viewport_height = Some(844.0);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&hero_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(390.0))
+        .map_err(|err| err.to_string())?;
+    let hero = &laid.fragment_tree.root.children[0];
+    // 100svh (content-box min-height) = 844 + padding-top 5% of 844 = 42.2 => 886.2
+    near("hero border-box height", hero.rect.height, 844.0 + 42.2)?;
+    Ok(())
+}
+
+#[test]
+fn grid_maximize_tracks_runs_before_flexible_tracks() -> Result<(), String> {
+    // Spec: CSS Grid 1 §12.5–§12.7 — Maximize Tracks distributes free space up to
+    // finite growth limits (`minmax(0, 768px)`) before Expand Flexible Tracks (`1fr`).
+    let grid_style = styles(&[
+        ("display", "grid"),
+        (
+            "grid-template-columns",
+            "minmax(240px, 1fr) 32px minmax(0, 768px) 32px minmax(240px, 1fr)",
+        ),
+    ]);
+    let item_left = styles(&[("grid-column", "1"), ("height", "20px")]);
+    let item_mid = styles(&[("grid-column", "3"), ("height", "20px")]);
+    let item_right = styles(&[("grid-column", "5"), ("height", "20px")]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(&item_left, Vec::new())),
+            Node::Element(element(&item_mid, Vec::new())),
+            Node::Element(element(&item_right, Vec::new())),
+        ],
+    );
+    // At 1120px: 576px free space goes to minmax(0, 768px) first -> [240, 32, 576, 32, 240].
+    let laid_1120 = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1120.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "left 1120",
+        laid_1120.fragment_tree.root.children[0].rect.width,
+        240.0,
+    )?;
+    near(
+        "mid 1120",
+        laid_1120.fragment_tree.root.children[1].rect.width,
+        576.0,
+    )?;
+    near(
+        "right 1120",
+        laid_1120.fragment_tree.root.children[2].rect.width,
+        240.0,
+    )?;
+    // At 1440px: mid caps at 768px, leftover 608px splits across 2fr -> [304, 32, 768, 32, 304].
+    let laid_1440 = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "left 1440",
+        laid_1440.fragment_tree.root.children[0].rect.width,
+        304.0,
+    )?;
+    near(
+        "mid 1440",
+        laid_1440.fragment_tree.root.children[1].rect.width,
+        768.0,
+    )?;
+    near(
+        "right 1440",
+        laid_1440.fragment_tree.root.children[2].rect.width,
+        304.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn grid_item_max_width_and_min_width_clamp_used_size() -> Result<(), String> {
+    // Spec: CSS Grid 1 §6.2 & CSS Box Sizing 3 §4.1 — grid item used inline and block
+    // sizes (stretch, fit-content, and definite) clamp against min-*/max-* bounds.
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("justify-items", "center"),
+        ("grid-template-columns", "1fr"),
+    ]);
+    let centered_para = styles(&[("font-size", "16px"), ("max-width", "32ch")]);
+    let stretched_box = styles(&[
+        ("justify-self", "stretch"),
+        ("max-width", "300px"),
+        ("height", "100px"),
+        ("max-height", "60px"),
+    ]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(
+                &centered_para,
+                vec![Node::Text(
+                    "Use Claude Code, Codex or your own API key in your signed-in tabs.",
+                )],
+            )),
+            Node::Element(element(&stretched_box, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1000.0))
+        .map_err(|err| err.to_string())?;
+    // 32ch at 16px = 256px (0.5em * 32).
+    near(
+        "centered max-width",
+        laid.fragment_tree.root.children[0].rect.width,
+        256.0,
+    )?;
+    near(
+        "stretched max-width",
+        laid.fragment_tree.root.children[1].rect.width,
+        300.0,
+    )?;
+    near(
+        "clamped max-height",
+        laid.fragment_tree.root.children[1].rect.height,
+        60.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn percentage_height_against_indefinite_container_uses_aspect_ratio() -> Result<(), String> {
+    // Spec: CSS 2.2 §10.5 & CSS Sizing 4 §5.1 — a percentage height against an
+    // indefinite containing block behaves as `auto`, so `aspect-ratio` transfers
+    // from the definite width (e.g. `<svg width="100%" height="100%" viewBox="...">`
+    // styled with `width: 112px` inside a `flex-direction: column` container).
+    let flex_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("align-items", "center"),
+    ]);
+    let svg_style = styles(&[
+        ("width", "112px"),
+        ("height", "100%"),
+        ("aspect-ratio", "21 / 18.9"),
+    ]);
+    let root = element(
+        &flex_style,
+        vec![Node::Element(element(&svg_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1280.0))
+        .map_err(|err| err.to_string())?;
+    let svg = &laid.fragment_tree.root.children[0];
+    near("svg width", svg.rect.width, 112.0)?;
+    near("svg height via aspect-ratio", svg.rect.height, 100.8)?;
+    Ok(())
+}
+
+#[test]
+fn flex_min_width_max_content_prevents_break_word_collapse() -> Result<(), String> {
+    // Spec: CSS Sizing 3 §5.2 & CSS Flexbox 1 §4.5 — `min-width: max-content`
+    // floors an element's min-content contribution at its max-content size,
+    // even when `word-break: break-word` (`overflow-wrap: anywhere`) would
+    // otherwise allow shrinking to a single character per line inside a nested
+    // row flex container.
+    let ul_style = styles(&[
+        ("display", "flex"),
+        ("overflow-x", "auto"),
+        ("width", "300px"),
+    ]);
+    let filler_style = styles(&[("display", "flex"), ("width", "260px")]);
+    let li_style = styles(&[("display", "flex"), ("word-break", "break-word")]);
+    let btn_style = styles(&[
+        ("display", "flex"),
+        ("min-width", "max-content"),
+        ("font-size", "16px"),
+        ("line-height", "20px"),
+    ]);
+    let root = element(
+        &ul_style,
+        vec![
+            Node::Element(element(&filler_style, Vec::new())),
+            Node::Element(element(
+                &li_style,
+                vec![Node::Element(element(
+                    &btn_style,
+                    vec![Node::Text("Jump to all articles")],
+                ))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    let li = &laid.fragment_tree.root.children[1];
+    // Must stay single-line (~20px tall) and wider than the remaining 40px.
+    if li.rect.height > 26.0 {
+        return Err(format!(
+            "min-width: max-content item wrapped vertically: height={}",
+            li.rect.height
+        ));
+    }
+    if li.rect.width < 100.0 {
+        return Err(format!(
+            "min-width: max-content item shrunk too narrow: width={}",
+            li.rect.width
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn intrinsic_contribution_clamps_wide_child_to_max_width() -> Result<(), String> {
+    // Spec: CSS Sizing 3 §5.2 — a box's intrinsic inline contributions clamp
+    // to its definite `max-width` (e.g. a wide SVG with `max-width: 16px`
+    // inside a wrapping flex button row, or a flex column with `max-width`).
+    let row_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap"),
+        ("width", "300px"),
+    ]);
+    let btn_style = styles(&[
+        ("display", "flex"),
+        ("box-sizing", "border-box"),
+        ("min-width", "36px"),
+        ("padding-left", "8px"),
+        ("padding-right", "8px"),
+    ]);
+    let wide_svg = styles(&[
+        ("display", "block"),
+        ("width", "1155px"),
+        ("max-width", "16px"),
+        ("height", "16px"),
+    ]);
+    let root = element(
+        &row_style,
+        vec![
+            Node::Element(element(
+                &btn_style,
+                vec![Node::Element(element(&wide_svg, Vec::new()))],
+            )),
+            Node::Element(element(
+                &btn_style,
+                vec![Node::Element(element(&wide_svg, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    let b0 = &laid.fragment_tree.root.children[0];
+    let b1 = &laid.fragment_tree.root.children[1];
+    // Each button's border-box min-width is 36px (content 16px + padding 16px = 32px -> 36px).
+    near("first button width", b0.rect.width, 36.0)?;
+    near("second button width", b1.rect.width, 36.0)?;
+    // Both buttons fit side-by-side on the first flex line instead of wrapping.
+    near("same flex line y", b1.rect.y, b0.rect.y)?;
+    Ok(())
+}
+
+#[test]
+fn flex_item_intrinsic_min_and_max_width_keywords() -> Result<(), String> {
+    // Spec: CSS Sizing 3 §4.1 & CSS Flexbox 1 §4.5 — row flex items resolve
+    // `min-width: max-content` and `max-width: min-content` directly.
+    let flex_style = styles(&[("display", "flex"), ("width", "100px")]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("min-width", "max-content"),
+        ("font-size", "16px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("flex-grow", "1"),
+        ("max-width", "min-content"),
+        ("font-size", "16px"),
+    ]);
+    let root = element(
+        &flex_style,
+        vec![
+            Node::Element(element(&a_style, vec![Node::Text("alpha beta gamma")])),
+            Node::Element(element(&b_style, vec![Node::Text("one two")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let a = &laid.fragment_tree.root.children[0];
+    let b = &laid.fragment_tree.root.children[1];
+    // `a` must not shrink below its single-line max-content width (> 100px).
+    if a.rect.width <= 100.0 {
+        return Err(format!("expected a.width > 100, got {}", a.rect.width));
+    }
+    // `b` is capped at min-content ("one" / "two"), strictly narrower than "one two".
+    let full = mono_run_widths(&["one two"])?[0];
+    if b.rect.width >= full {
+        return Err(format!(
+            "expected b.width < {full} (min-content cap), got {}",
+            b.rect.width
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn percentage_height_does_not_leak_through_indefinite_flex_and_grid_ancestors() -> Result<(), String>
+{
+    // Spec: CSS 2.2 §10.5 — when `html, body { height: 100%; }` gives the root
+    // a definite viewport height, an auto-height flex/grid container inside
+    // `body` has an indefinite height, so a descendant with `height: 100%`
+    // (e.g. Wikipedia Vector 2022 `.vector-header-container > .mw-header > .mw-logo`)
+    // resolves as `auto` instead of inflating to the viewport height.
+    let mut html_style = styles(&[("display", "block"), ("height", "100%")]);
+    html_style.viewport_width = Some(1280.0);
+    html_style.viewport_height = Some(682.0);
+    let body_style = styles(&[("display", "block"), ("height", "100%")]);
+    let header_wrap = styles(&[("display", "flex"), ("justify-content", "center")]);
+    let header_grid = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "200px 1fr"),
+        ("width", "100%"),
+    ]);
+    let logo_style = styles(&[
+        ("display", "flex"),
+        ("height", "100%"),
+        ("align-items", "center"),
+    ]);
+    let logo_inner = styles(&[("display", "block"), ("height", "40px"), ("width", "120px")]);
+    let main_body = styles(&[("display", "block"), ("height", "2000px")]);
+    let clipped_card = styles(&[
+        ("display", "block"),
+        ("height", "100px"),
+        ("overflow-x", "hidden"),
+        ("overflow-y", "hidden"),
+    ]);
+    let hidden_tall = styles(&[("display", "block"), ("height", "5000px")]);
+
+    let root = element(
+        &html_style,
+        vec![Node::Element(element(
+            &body_style,
+            vec![
+                Node::Element(element(
+                    &header_wrap,
+                    vec![Node::Element(element(
+                        &header_grid,
+                        vec![Node::Element(element(
+                            &logo_style,
+                            vec![Node::Element(element(&logo_inner, Vec::new()))],
+                        ))],
+                    ))],
+                )),
+                Node::Element(element(&main_body, Vec::new())),
+                Node::Element(element(
+                    &clipped_card,
+                    vec![Node::Element(element(&hidden_tall, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1280.0))
+        .map_err(|err| err.to_string())?;
+    let body = &laid.fragment_tree.root.children[0];
+    let header = &body.children[0];
+    let article = &body.children[1];
+    // Header stays 40px tall (NOT 682px!) and article starts immediately below at y=40.
+    near("header height", header.rect.height, 40.0)?;
+    near("article y", article.rect.y, 40.0)?;
+    // Scrollable overflow height includes overflowing flow children (40 + 2000 + 100 = 2140)
+    // and stops at the nested `overflow: hidden` clipped card (NOT 5000).
+    near(
+        "scrollable_overflow_height",
+        laid.fragment_tree.scrollable_overflow_height(),
+        2140.0,
+    )?;
+    Ok(())
+}

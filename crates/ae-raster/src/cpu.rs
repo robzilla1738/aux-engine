@@ -1893,6 +1893,23 @@ fn composite_srgb(src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinea
     if src.a <= 0.0 {
         return dst;
     }
+    if src.a >= 1.0 {
+        return PremulLinearColor {
+            r: src.r.clamp(0.0, 1.0),
+            g: src.g.clamp(0.0, 1.0),
+            b: src.b.clamp(0.0, 1.0),
+            a: 1.0,
+        };
+    }
+    if dst.a <= 0.0 {
+        let src_a = src.a.clamp(0.0, 1.0);
+        return PremulLinearColor {
+            r: src.r.clamp(0.0, src_a),
+            g: src.g.clamp(0.0, src_a),
+            b: src.b.clamp(0.0, src_a),
+            a: src_a,
+        };
+    }
     // Straighten both sides; a zero alpha carries no color by construction.
     let src_a = src.a.clamp(0.0, 1.0);
     let (sr, sg, sb) = if src_a <= 0.0 {

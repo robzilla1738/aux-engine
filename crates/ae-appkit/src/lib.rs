@@ -768,6 +768,16 @@ impl Window {
         platform::backing_scale_factor(&self.platform)
     }
 
+    /// The native `WindowServer` window number (`NSWindow windowNumber`),
+    /// usable with macOS `screencapture -l <id>`.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] if the platform borrow is held, or a
+    /// typed framework failure.
+    pub fn window_number(&self) -> Result<usize, AppKitError> {
+        platform::window_number(&self.platform)
+    }
+
     /// Queries the window's effective macOS appearance (`Light` or `Dark`).
     ///
     /// # Errors

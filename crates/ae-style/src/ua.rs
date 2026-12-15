@@ -115,7 +115,8 @@ button, input[type=button i], input[type=submit i], input[type=reset i], input[t
 input[type=file i] { border: none; padding: 0; background-color: transparent; }
 img { display: inline; }
 iframe { border: 2px solid #767676; }
-noscript { display: inline; }
+/* Spec: WHATWG HTML §15.3.1 — hidden when scripting is enabled. */
+noscript { display: none; }
 "#;
 
 /// Parses and returns the immutable UA stylesheet.
@@ -160,5 +161,23 @@ mod tests {
                 "missing UA rule for {element}"
             );
         }
+    }
+
+    #[test]
+    fn ua_sheet_hides_noscript_when_scripting_enabled() {
+        // Spec: WHATWG HTML §15.3.1 — `<noscript>` does not render when scripting is enabled.
+        let sheet = ua_stylesheet();
+        let rule = sheet
+            .style_rules
+            .iter()
+            .find(|rule| rule.selector_text.trim() == "noscript");
+        assert!(rule.is_some(), "expected UA rule for noscript");
+        assert!(
+            rule.is_some_and(|rule| rule.declarations.iter().any(|decl| {
+                decl.name == "display"
+                    && ae_css::parser::serialize_component_values(&decl.value).trim() == "none"
+            })),
+            "expected UA noscript rule to set display: none"
+        );
     }
 }

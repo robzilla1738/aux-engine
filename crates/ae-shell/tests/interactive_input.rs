@@ -461,6 +461,335 @@ fn tick_runs_timers_and_animation_frames_once_each() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn inline_anchor_link_is_clickable_and_reports_bounds() -> TestResult {
+    let html = "<!doctype html><html><body style=\"margin:0;font-size:16px\">\
+                <p>Read the <a id=\"inline-link\" href=\"/docs/guide\">documentation guide</a> now.</p>\
+                </body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://inline.test/home",
+        html,
+    )?;
+    let (vx, vy, href, text) = browser
+        .visible_link_center("documentation guide")?
+        .ok_or_else(|| failure("inline anchor was not found as visible clickable link"))?;
+    assert_eq!(href, "https://inline.test/docs/guide");
+    assert_eq!(text, "documentation guide");
+    let outcome = browser.click_at(vx, vy)?;
+    assert_eq!(outcome.hit.element_id.as_deref(), Some("inline-link"));
+    assert_eq!(
+        outcome.navigation,
+        Some(ClickNavigation::Load(
+            "https://inline.test/docs/guide".to_owned()
+        ))
+    );
+    let slot = browser
+        .with_root_document(|doc| doc.get_element_by_id("inline-link"))?
+        .map_err(failure)?
+        .ok_or_else(|| failure("inline-link missing"))?;
+    let bounds = browser
+        .node_bounds_in_root(slot)?
+        .ok_or_else(|| failure("inline-link bounds missing"))?;
+    assert!(bounds.width > 20.0 && bounds.height > 8.0, "{bounds:?}");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn scroll_to_and_back_navigation_restore_scroll_and_sync_hit_testing() -> TestResult {
+    let page_a = "<!doctype html><html><body style=\"margin:0\">\
+                  <div style=\"height:400px\">Top spacer</div>\
+                  <a id=\"lower-link\" href=\"https://scroll.test/b\" \
+                     style=\"display:block;width:240px;height:40px\">Go to B</a>\
+                  <div style=\"height:900px\">Bottom spacer</div>\
+                  </body></html>";
+    let page_b = "<!doctype html><html><body style=\"margin:0\">\
+                  <a id=\"top-b\" href=\"https://scroll.test/c\" \
+                     style=\"display:block;width:240px;height:40px\">Top of B</a>\
+                  </body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 400,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://scroll.test/a",
+        page_a,
+    )?;
+    let root = browser.root_frame();
+    browser.scroll_to(0, 380)?;
+    assert_eq!(browser.frame_scroll(root)?, (0, 380));
+    // Lower link sits at document y=400..440 -> viewport y=20..60 after scroll_to(0, 380).
+    let hit_a = browser.click_at(40.0, 35.0)?;
+    assert_eq!(hit_a.hit.element_id.as_deref(), Some("lower-link"));
+
+    // Navigate to B: scroll resets to 0 so top-b at y=0..40 is hit-testable at viewport y=20.
+    browser.navigate_root("https://scroll.test/b", page_b)?;
+    assert_eq!(browser.frame_scroll(root)?, (0, 0));
+    let hit_b = browser.click_at(40.0, 20.0)?;
+    assert_eq!(hit_b.hit.element_id.as_deref(), Some("top-b"));
+
+    // Go back to A: scroll restores to (0, 380) and lower-link is hit-testable at viewport y=35.
+    let (restored, _, _) = browser.go_back()?;
+    assert!(restored, "page A should restore from BFCache");
+    assert_eq!(browser.frame_scroll(root)?, (0, 380));
+    let hit_after_back = browser.click_at(40.0, 35.0)?;
+    assert_eq!(hit_after_back.hit.element_id.as_deref(), Some("lower-link"));
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn visible_text_skips_script_style_and_hidden_subtrees() -> TestResult {
+    let html = "<!doctype html><html><head><title>SecretTitle</title>\
+                <style>.hidden{content:'SecretStyle'}</style></head><body>\
+                <script>var secretScript = 1;</script>\
+                <div hidden>SecretHidden</div>\
+                <main><h1>Public Heading</h1><p>Visible content</p></main>\
+                </body></html>";
+    let browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 320,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://visible.test/",
+        html,
+    )?;
+    let text = browser.visible_text()?;
+    assert!(text.contains("Public Heading"), "{text}");
+    assert!(text.contains("Visible content"), "{text}");
+    assert!(!text.contains("SecretTitle"), "{text}");
+    assert!(!text.contains("SecretStyle"), "{text}");
+    assert!(!text.contains("secretScript"), "{text}");
+    assert!(!text.contains("SecretHidden"), "{text}");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn external_stylesheet_layout_controls_hit_testing() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("ae-ext-css-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("layout.css"),
+        "body { margin: 0; } #moved { display: block; margin-top: 120px; width: 180px; height: 40px; }",
+    )?;
+    let page_path = dir.join("index.html");
+    let html = "<!doctype html><html><head><link rel=\"stylesheet\" href=\"layout.css\"></head>\
+                <body><a id=\"moved\" href=\"target.html\">Moved Link</a></body></html>";
+    std::fs::write(&page_path, html)?;
+    let url = format!("file://{}", page_path.display());
+    let mut browser = InteractiveBrowser::open_with_base(
+        HostSurface::Headless {
+            width: 400,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        &url,
+        html,
+        Some(dir.clone()),
+    )?;
+    // External stylesheet moves #moved down to y=120..160.
+    let outcome = browser.click_at(30.0, 135.0)?;
+    assert_eq!(outcome.hit.element_id.as_deref(), Some("moved"));
+    let _ = std::fs::remove_dir_all(&dir);
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn internal_about_links_resolve_only_from_internal_pages() -> TestResult {
+    let internal_html = "<!doctype html><html><body style=\"margin:0\">\
+                         <a id=\"about\" href=\"about:aux\" style=\"display:block;width:160px;height:40px\">About</a>\
+                         </body></html>";
+    let mut internal = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 320,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "about:newtab",
+        internal_html,
+    )?;
+    let outcome = internal.click_at(20.0, 20.0)?;
+    assert_eq!(
+        outcome.navigation,
+        Some(ClickNavigation::Load("about:aux".to_owned()))
+    );
+    internal.shutdown()?;
+
+    let mut web = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 320,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://untrusted.example/",
+        internal_html,
+    )?;
+    let web_outcome = web.click_at(20.0, 20.0)?;
+    assert_eq!(
+        web_outcome.navigation, None,
+        "web origins must never navigate to internal about: routes"
+    );
+    web.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn visible_same_origin_link_and_text_input_targeting() -> TestResult {
+    let html = "<!doctype html><html><body style=\"margin:0;font-size:16px\">\
+                <a href=\"https://external.other/out\">External</a> \
+                <a href=\"/download/app.dmg\">Download</a> \
+                <a id=\"safe\" href=\"/docs/overview\">Overview</a>\
+                <div><input id=\"search\" type=\"search\" value=\"\"></div>\
+                </body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://app.test/",
+        html,
+    )?;
+    let (lx, ly, href, text) = browser
+        .visible_same_origin_link_center(&["https://app.test".to_owned()])?
+        .ok_or_else(|| failure("expected safe same-origin link"))?;
+    assert_eq!(href, "https://app.test/docs/overview");
+    assert_eq!(text, "Overview");
+    let link_click = browser.click_at(lx, ly)?;
+    assert_eq!(link_click.hit.element_id.as_deref(), Some("safe"));
+
+    let (ix, iy, label) = browser
+        .visible_text_input_center()?
+        .ok_or_else(|| failure("expected visible text input"))?;
+    assert_eq!(label, "search");
+    let _ = browser.click_at(ix, iy)?;
+    assert_eq!(browser.type_into_focused("aux engine")?, "aux engine");
+    assert_eq!(
+        browser.focused_control_value()?.as_deref(),
+        Some("aux engine")
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn same_document_fragment_navigation_scrolls_and_traverses_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    let html = r##"<!doctype html>
+<html><body style="margin:0;padding:16px">
+  <p><a id="jump" href="#section-two">Jump to Section Two</a></p>
+  <div style="height:900px">Spacer</div>
+  <h2 id="section-two">Section Two</h2>
+  <p style="height:600px">Content</p>
+</body></html>"##;
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://docs.example/guide",
+        html,
+    )?;
+    let root = browser.root_frame();
+    let (vx, vy, _, _) = browser
+        .visible_link_center("Jump")?
+        .ok_or_else(|| failure("jump link should be visible"))?;
+    let click = browser.click_at(vx, vy)?;
+    let Some(ClickNavigation::Fragment(target)) = click.navigation else {
+        return Err(failure(format!(
+            "expected Fragment navigation, got {:?}",
+            click.navigation
+        )));
+    };
+    assert_eq!(target, "https://docs.example/guide#section-two");
+
+    // Mutate DOM state before fragment navigation to prove no document reload occurs.
+    let _ = browser.evaluate_in_frame(root, "document.title = 'preserved-state'")?;
+    let _ = browser.navigate_fragment(&target)?;
+    assert_eq!(
+        browser.current_url(),
+        "https://docs.example/guide#section-two"
+    );
+    let (_, sy_after) = browser.frame_scroll(root)?;
+    assert!(
+        sy_after > 300,
+        "fragment navigation should scroll #section-two into view, got {sy_after}"
+    );
+    assert_eq!(
+        browser.evaluate_in_frame(root, "document.title")?,
+        "preserved-state",
+        "same-document fragment navigation must not reload the document"
+    );
+    assert!(browser.history().can_go_back());
+
+    let _ = browser.go_back()?;
+    assert_eq!(browser.current_url(), "https://docs.example/guide");
+    let (_, sy_back) = browser.frame_scroll(root)?;
+    assert_eq!(
+        sy_back, 0,
+        "going back from #fragment should restore top scroll"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn target_blank_link_requests_new_tab_and_non_text_input_refuses_typing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let html = r#"<!doctype html>
+<html><body style="margin:0;padding:16px">
+  <p><a href="/opened" target="_blank">Open External Tab</a></p>
+  <p><a href="about:crash" target="_blank">Blocked About Blank</a></p>
+  <p><input type="checkbox" id="cb" value="yes"></p>
+</body></html>"#;
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://site.example/index",
+        html,
+    )?;
+    let (vx, vy, _, _) = browser
+        .visible_link_center("Open External Tab")?
+        .ok_or_else(|| failure("target=_blank link should be visible"))?;
+    let click = browser.click_at(vx, vy)?;
+    assert_eq!(
+        click.navigation,
+        Some(ClickNavigation::NewTab(
+            "https://site.example/opened".to_owned()
+        ))
+    );
+
+    // Clicking a web-origin `<a href="about:crash" target="_blank">` must refuse navigation.
+    let blocked = browser.click_at(40.0, 56.0)?;
+    assert_eq!(blocked.navigation, None);
+
+    // Focus the checkbox and confirm text typing is refused (so Space can scroll).
+    let cb_hit = browser.visible_text_input_center()?;
+    assert!(cb_hit.is_none(), "checkbox is not a text input");
+    let _ = browser.tab_next()?; // link 1
+    let _ = browser.tab_next()?; // link 2
+    let _ = browser.tab_next()?; // checkbox
+    assert!(
+        browser.type_into_focused(" ").is_err(),
+        "typing space into a checkbox must be refused so Space scrolls the page"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

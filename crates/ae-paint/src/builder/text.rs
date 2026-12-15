@@ -274,7 +274,11 @@ pub(super) fn emit_text(
         diagnostics.unresolved_faces += 1;
         return;
     };
-    let Ok(mut color) = text_color(style) else {
+    let Ok(color) = text_color(style) else {
+        diagnostics.unresolved_colors += 1;
+        return;
+    };
+    let Ok(mut fill_color) = text_fill_color(style, color) else {
         diagnostics.unresolved_colors += 1;
         return;
     };
@@ -283,7 +287,7 @@ pub(super) fn emit_text(
     // keywords resolve to, not a second palette.
     let highlight = if selected { highlight_colors() } else { None };
     if let Some((_, foreground)) = highlight {
-        color = foreground;
+        fill_color = foreground;
     }
     let Some(bounds) = super::paint_rect(fragment.rect) else {
         diagnostics.invalid_geometry += 1;
@@ -307,7 +311,7 @@ pub(super) fn emit_text(
     };
     diagnostics.missing_glyphs += glyphs.iter().filter(|glyph| glyph.missing).count();
     let baseline = first.y;
-    let decorations = if let Ok(resolved) = decorations(style, color, face.size_px) {
+    let decorations = if let Ok(resolved) = decorations(style, fill_color, face.size_px) {
         resolved
     } else {
         diagnostics.unresolved_decorations += 1;
@@ -336,7 +340,7 @@ pub(super) fn emit_text(
         slot,
         bounds,
         &face,
-        color,
+        fill_color,
         baseline,
         &glyphs,
         &face_indices,
@@ -433,6 +437,27 @@ fn text_color(style: &ComputedStyle) -> Result<LinearColor, Unresolved> {
             style.current_color()
         }
         Some(_) => return Err(Unresolved),
+    };
+    linear(rgba)
+}
+
+/// Resolves `-webkit-text-fill-color`, falling back to `color` when unset or `currentcolor`.
+///
+/// Spec: W3C Compatibility Standard §4.2 (`-webkit-text-fill-color`).
+fn text_fill_color(
+    style: &ComputedStyle,
+    fallback_color: LinearColor,
+) -> Result<LinearColor, Unresolved> {
+    let Some(value) = style.get("-webkit-text-fill-color") else {
+        return Ok(fallback_color);
+    };
+    let rgba = match value {
+        PropertyValue::Color(rgba) => *rgba,
+        PropertyValue::DynamicColor(dynamic) => dynamic.resolve(style.current_color(), false),
+        PropertyValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("currentcolor") => {
+            return Ok(fallback_color);
+        }
+        _ => return Err(Unresolved),
     };
     linear(rgba)
 }
@@ -1626,6 +1651,42 @@ mod tests {
         };
         assert_eq!(first.face.face_index, Some(0));
         assert_eq!(second.face.face_index, Some(7));
+        Ok(())
+    }
+
+    #[test]
+    fn webkit_text_fill_color_overrides_glyph_color() -> TestResult {
+        use ae_style::computed::PropertyValue;
+        // Spec: W3C Compatibility Standard §4.2 — `-webkit-text-fill-color` overrides
+        // glyph fill color (e.g. `transparent` for gradient `background-clip: text`).
+        let mut style = ComputedStyle::default();
+        style.properties.insert(
+            "color".to_owned(),
+            PropertyValue::Color(Rgba::from_u8(20, 40, 60, 255)),
+        );
+        let fallback = super::text_color(&style).map_err(|_| "expected color".to_owned())?;
+        assert_eq!(
+            super::text_fill_color(&style, fallback).map_err(|_| "fallback failed".to_owned())?,
+            fallback
+        );
+
+        style.properties.insert(
+            "-webkit-text-fill-color".to_owned(),
+            PropertyValue::Color(Rgba::from_u8(0, 0, 0, 0)),
+        );
+        let transparent = super::text_fill_color(&style, fallback)
+            .map_err(|_| "transparent failed".to_owned())?;
+        assert!((transparent.a - 0.0).abs() < f32::EPSILON);
+
+        style.properties.insert(
+            "-webkit-text-fill-color".to_owned(),
+            PropertyValue::Keyword("currentcolor".to_owned()),
+        );
+        assert_eq!(
+            super::text_fill_color(&style, fallback)
+                .map_err(|_| "currentcolor failed".to_owned())?,
+            fallback
+        );
         Ok(())
     }
 }

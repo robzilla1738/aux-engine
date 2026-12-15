@@ -560,6 +560,8 @@ fn anonymous_box(parent: &ComputedStyle, display: &str) -> ComputedStyle {
     ComputedStyle {
         properties,
         had_invalid_var: false,
+        viewport_width: parent.viewport_width,
+        viewport_height: parent.viewport_height,
         ..ComputedStyle::default()
     }
 }
@@ -576,6 +578,49 @@ pub(crate) fn value_context(
         root_line_height: root_font_size * 1.2,
         percentage_basis: basis,
         ..ValueContext::default()
+    }
+}
+
+pub(crate) fn value_context_for(
+    style: &ComputedStyle,
+    font_size: f64,
+    root_font_size: f64,
+    basis: Option<f64>,
+) -> ValueContext {
+    let mut ctx = match (style.viewport_width, style.viewport_height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => ValueContext::with_viewport(w, h),
+        _ => ValueContext::default(),
+    };
+    ctx.font_size = font_size;
+    ctx.root_font_size = root_font_size;
+    ctx.line_height = font_size * 1.2;
+    ctx.root_line_height = root_font_size * 1.2;
+    ctx.percentage_basis = basis;
+    ctx
+}
+
+pub(crate) fn resolve_length_for(
+    style: &ComputedStyle,
+    length: &LengthPercentage,
+    font_size: f64,
+    root_font_size: f64,
+    basis: Option<f64>,
+) -> Option<f64> {
+    length.resolve(&value_context_for(style, font_size, root_font_size, basis))
+}
+
+pub(crate) fn absolutize_specified(style: &ComputedStyle, spec: Specified) -> Specified {
+    let (Some(w), Some(h)) = (style.viewport_width, style.viewport_height) else {
+        return spec;
+    };
+    if !(w > 0.0 && h > 0.0) {
+        return spec;
+    }
+    match spec {
+        Specified::Length(length) => {
+            Specified::Length(length.absolutize_viewport(&ValueContext::with_viewport(w, h)))
+        }
+        other => other,
     }
 }
 
@@ -659,7 +704,7 @@ pub(crate) fn gap_px(
         None => Ok(0.0),
         Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => Ok(0.0),
         Some(PropertyValue::LengthPercentage(length)) => {
-            Ok(resolve_length(length, font_size, root, basis)
+            Ok(resolve_length_for(style, length, font_size, root, basis)
                 .unwrap_or(0.0)
                 .max(0.0))
         }
@@ -802,7 +847,10 @@ fn read_size(
             Some(PropertyValue::Keyword(keyword)) => keyword_size(&keyword, allow_none, name),
             _ => Ok(Specified::Length(zero_len())),
         },
-        Some(value) => specified_from(value, allow_none, name),
+        Some(value) => Ok(absolutize_specified(
+            style,
+            specified_from(value, allow_none, name)?,
+        )),
     }
 }
 
@@ -882,7 +930,7 @@ fn border_width(
         Some(PropertyValue::Keyword(keyword)) if keyword == "medium" => Ok(3.0),
         Some(PropertyValue::Keyword(keyword)) if keyword == "thick" => Ok(5.0),
         Some(PropertyValue::LengthPercentage(length)) => {
-            Ok(resolve_length(length, font_size, root, None)
+            Ok(resolve_length_for(style, length, font_size, root, None)
                 .unwrap_or(3.0)
                 .max(0.0))
         }
@@ -1381,7 +1429,9 @@ fn column_width_of(
             "column-width",
             &format!("{value}%"),
         )),
-        Some(PropertyValue::LengthPercentage(length)) => definite_column_width(length, font, root),
+        Some(PropertyValue::LengthPercentage(length)) => {
+            definite_column_width(style, length, font, root)
+        }
         Some(PropertyValue::Tokens(tokens)) => {
             let length = LengthPercentage::parse(tokens).map_err(|_| {
                 LayoutError::unsupported(
@@ -1389,13 +1439,14 @@ fn column_width_of(
                     &PropertyValue::Tokens(tokens.clone()).serialize(),
                 )
             })?;
-            definite_column_width(&length, font, root)
+            definite_column_width(style, &length, font, root)
         }
         Some(other) => Err(LayoutError::unsupported("column-width", &other.serialize())),
     }
 }
 
 fn definite_column_width(
+    style: &ComputedStyle,
     length: &LengthPercentage,
     font: f64,
     root: f64,
@@ -1406,7 +1457,7 @@ fn definite_column_width(
             &format!("{value}%"),
         ));
     }
-    match resolve_length(length, font, root, None) {
+    match resolve_length_for(style, length, font, root, None) {
         Some(px) if px >= 0.0 => Ok(Some(px)),
         _ => Err(LayoutError::unsupported("column-width", "length")),
     }
@@ -1668,7 +1719,8 @@ fn resolve_font_size(style: &ComputedStyle, inherited: &Inherited) -> Result<f64
     };
     match value {
         PropertyValue::Keyword(keyword) => absolute_font_size(keyword, inherited.font_size),
-        PropertyValue::LengthPercentage(length) => Ok(resolve_length(
+        PropertyValue::LengthPercentage(length) => Ok(resolve_length_for(
+            style,
             length,
             inherited.font_size,
             inherited.root_font_size,
@@ -1833,7 +1885,8 @@ fn line_height_of(
         PropertyValue::Number(number) => font_size * number,
         PropertyValue::Percentage(percent) => font_size * percent / 100.0,
         PropertyValue::LengthPercentage(length) => {
-            resolve_length(length, font_size, root, Some(font_size)).unwrap_or(font_size * 1.2)
+            resolve_length_for(style, length, font_size, root, Some(font_size))
+                .unwrap_or(font_size * 1.2)
         }
         other => return Err(LayoutError::unsupported("line-height", &other.serialize())),
     }))
@@ -1867,7 +1920,7 @@ fn spacing(
     match value {
         PropertyValue::Keyword(keyword) if keyword == "normal" => Ok(0.0),
         PropertyValue::LengthPercentage(length) => {
-            Ok(resolve_length(length, font_size, root, Some(font_size)).unwrap_or(0.0))
+            Ok(resolve_length_for(style, length, font_size, root, Some(font_size)).unwrap_or(0.0))
         }
         PropertyValue::Number(number) if number.abs() <= f64::EPSILON => Ok(0.0),
         other => Err(LayoutError::unsupported(name, &other.serialize())),
@@ -1879,7 +1932,7 @@ fn tab_size_of(style: &ComputedStyle, font_size: f64, root: f64) -> Result<f64, 
         None => Ok(8.0),
         Some(PropertyValue::Number(number)) if *number >= 0.0 => Ok(*number),
         Some(PropertyValue::LengthPercentage(length)) => {
-            Ok(resolve_length(length, font_size, root, None)
+            Ok(resolve_length_for(style, length, font_size, root, None)
                 .unwrap_or(0.0)
                 .max(0.0))
         }

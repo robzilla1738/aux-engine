@@ -216,6 +216,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "text-decoration-style"
             | "text-decoration-thickness"
             | "text-emphasis-color"
+            | "-webkit-text-fill-color"
             | "text-indent"
             | "text-justify"
             | "text-shadow"
@@ -300,6 +301,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         | "border-left-color"
         | "outline-color"
         | "text-emphasis-color"
+        | "-webkit-text-fill-color"
         | "caret-color"
         | "column-rule-color" => {
             return Some(PropertyValue::Keyword("currentcolor".to_owned()));
@@ -470,6 +472,12 @@ pub struct ComputedStyle {
     pub root_font_size_px: Option<f64>,
     /// Root line height for resolving `rlh` in descendant font sizes (CSS Values 4 §6.1.1).
     pub root_line_height_px: Option<f64>,
+    /// Layout viewport width in CSS pixels from the resolving `MediaEnvironment`
+    /// (CSS Values 4 §5.1.2). `None` on detached or synthetic styles.
+    pub viewport_width: Option<f64>,
+    /// Layout viewport height in CSS pixels from the resolving `MediaEnvironment`
+    /// (CSS Values 4 §5.1.2). `None` on detached or synthetic styles.
+    pub viewport_height: Option<f64>,
 }
 
 /// Absolute `font-size` keywords as this engine sizes them, so paint and
@@ -1093,12 +1101,48 @@ fn value_vars_well_formed(value: &ComponentValue) -> bool {
         ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("var") => {
             split_var_invocation(args).is_ok() && args.iter().all(value_vars_well_formed)
         }
+        ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("env") => {
+            split_env_invocation(args).is_ok() && args.iter().all(value_vars_well_formed)
+        }
         ComponentValue::Function { value: args, .. }
         | ComponentValue::SimpleBlock { value: args, .. } => {
             args.iter().all(value_vars_well_formed)
         }
         ComponentValue::PreservedToken(_) => true,
     }
+}
+
+/// Splits `env()` arguments into the `<custom-ident>` name and optional fallback.
+///
+/// Spec: CSS Environment Variables Module Level 1 §2 (`env( <custom-ident> , <declaration-value>? )`).
+fn split_env_invocation(
+    args: &[ComponentValue],
+) -> Result<(&str, Option<&[ComponentValue]>), VarError> {
+    let mut name: Option<&str> = None;
+    for (index, value) in args.iter().enumerate() {
+        match value {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Comma) => {
+                let ident = name.ok_or(VarError::Invalid)?;
+                return Ok((ident, Some(&args[index + 1..])));
+            }
+            ComponentValue::PreservedToken(Token::Ident(ident)) if name.is_none() => {
+                if is_forbidden_env_ident(ident) {
+                    return Err(VarError::Invalid);
+                }
+                name = Some(ident.as_str());
+            }
+            _ => return Err(VarError::Invalid),
+        }
+    }
+    name.map(|ident| (ident, None)).ok_or(VarError::Invalid)
+}
+
+fn is_forbidden_env_ident(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule" | "default"
+    )
 }
 
 /// Splits `var()` arguments into the custom name and the fallback after the first comma.
@@ -1187,6 +1231,13 @@ fn substitute_walk(
                 }
                 out.extend(substituted);
             }
+            ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("env") => {
+                let (substituted, already_counted) = resolve_env(args, state)?;
+                if !already_counted {
+                    charge(state, component_count(&substituted))?;
+                }
+                out.extend(substituted);
+            }
             ComponentValue::Function { name, value: inner } => {
                 let (inner, already_counted) = substitute_inner(inner, state)?;
                 if !already_counted {
@@ -1268,6 +1319,47 @@ fn resolve_var(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Resolves a CSS `env()` reference (CSS Environment Variables Module Level 1 §2).
+///
+/// Desktop / rectangular viewports report `0px` for standard safe-area, titlebar-area,
+/// and virtual-keyboard inset variables; unrecognized names fall back to their optional
+/// fallback value or invalidate the declaration at computed-value time.
+fn resolve_env(
+    args: &[ComponentValue],
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    let (name, fallback) = split_env_invocation(args)?;
+    let is_zero_px = matches!(
+        name,
+        "safe-area-inset-top"
+            | "safe-area-inset-right"
+            | "safe-area-inset-bottom"
+            | "safe-area-inset-left"
+            | "titlebar-area-x"
+            | "titlebar-area-y"
+            | "titlebar-area-width"
+            | "titlebar-area-height"
+            | "keyboard-inset-top"
+            | "keyboard-inset-right"
+            | "keyboard-inset-bottom"
+            | "keyboard-inset-left"
+            | "keyboard-inset-width"
+            | "keyboard-inset-height"
+    );
+    if is_zero_px {
+        return Ok((
+            vec![ComponentValue::PreservedToken(Token::Dimension {
+                value: 0.0,
+                int_value: Some(0),
+                has_sign: false,
+                unit: "px".to_owned(),
+            })],
+            false,
+        ));
+    }
+    substitute_fallback(fallback, state)
 }
 
 fn substitute_fallback(
@@ -1430,6 +1522,7 @@ pub(crate) fn is_color_property(name: &str) -> bool {
             | "outline-color"
             | "text-decoration-color"
             | "text-emphasis-color"
+            | "-webkit-text-fill-color"
             | "caret-color"
             | "fill"
             | "stroke"

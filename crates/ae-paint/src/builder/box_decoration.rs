@@ -98,7 +98,7 @@ use ae_style::computed::PropertyValue;
 
 use super::BuildDiagnostics;
 use crate::display::{DisplayItem, DisplayItemKind};
-use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
+use crate::properties::{ClipShape, EffectNodeId, ScrollNodeId, TransformNodeId};
 
 /// Absolute tolerance for CSS pixel comparisons.
 const EPS: f64 = 1e-9;
@@ -187,7 +187,7 @@ impl SharedGridLines {
 
 /// Clip only the relevant graphics or decorations inside an element.
 pub(super) struct ItemClip {
-    pub bounds: Rect,
+    pub shape: ClipShape,
     pub items: std::ops::Range<usize>,
 }
 
@@ -298,13 +298,42 @@ pub(super) fn emit_box(
     ) {
         marker::paint(fragment, rect, computed, slot, diagnostics, items);
     }
-    emit_element_image(rect, fragment, slot, images, diagnostics, items);
-    emit_canvas_bitmap(fragment, rect, slot, images, diagnostics, items);
-    emit_frame_bitmap(fragment, rect, computed, slot, images, diagnostics, items);
+    emit_element_image(
+        rect,
+        corners,
+        fragment,
+        computed,
+        slot,
+        images,
+        diagnostics,
+        items,
+        &mut clips,
+    );
+    emit_canvas_bitmap(
+        fragment,
+        rect,
+        corners,
+        slot,
+        images,
+        diagnostics,
+        items,
+        &mut clips,
+    );
+    emit_frame_bitmap(
+        fragment,
+        rect,
+        corners,
+        computed,
+        slot,
+        images,
+        diagnostics,
+        items,
+        &mut clips,
+    );
     let svg_clip = fragment
         .node
         .and_then(|node| images?.svg.get(&node))
-        .and_then(|draws| emit_svg(rect, draws, slot, paint.text, diagnostics, items));
+        .and_then(|draws| emit_svg(rect, corners, draws, slot, paint.text, diagnostics, items));
     if let Some(clip) = svg_clip {
         clips.push(clip);
     }
@@ -387,7 +416,7 @@ fn clip_legend_gap(
             let from = items.len();
             items.extend_from_slice(&borders);
             clips.push(ItemClip {
-                bounds,
+                shape: ClipShape::Rect(bounds),
                 items: from..items.len(),
             });
         }
@@ -1327,17 +1356,108 @@ enum BackgroundColor {
 
 /// Emits the content image for a replaced box. Resources are keyed by
 /// DOM node, while emitted display items retain the fragment slot.
+/// Converts a raster rectangle and normalized corner radii into a [`ClipShape`].
 ///
-/// Spec: CSS Images 3 §5 (replaced content paints over the background but
-/// under borders/outlines in paint order; the caller emits backgrounds
-/// first). A fragment whose slot names no image paints nothing here.
+/// Spec: CSS Backgrounds 3 §5.3 (Corner Clipping).
+fn clip_shape_for_corners(rect: Rect, corners: Corners) -> ClipShape {
+    if corners.is_zero() {
+        return ClipShape::Rect(rect);
+    }
+    let tl = (corners.top_left.x as f32, corners.top_left.y as f32);
+    let tr = (corners.top_right.x as f32, corners.top_right.y as f32);
+    let br = (corners.bottom_right.x as f32, corners.bottom_right.y as f32);
+    let bl = (corners.bottom_left.x as f32, corners.bottom_left.y as f32);
+    if (tl.0 - tl.1).abs() <= f32::EPSILON && tl == tr && tl == br && tl == bl {
+        ClipShape::RoundedRect { rect, radius: tl.0 }
+    } else {
+        ClipShape::EllipticalRoundedRect {
+            rect,
+            radii: [tl, tr, br, bl],
+        }
+    }
+}
+
+/// Computes the content box and inner content-edge corner radii of a replaced element.
+///
+/// Spec: CSS Images 3 §4.3 & CSS Backgrounds 3 §5.3.
+fn content_box_and_corners(
+    rect: BoxRect,
+    corners: Corners,
+    fragment: &Fragment,
+    computed: &ComputedStyle,
+    ctx: &ValueContext,
+) -> (BoxRect, Corners) {
+    let pct_ctx = ValueContext {
+        percentage_basis: Some(rect.width()),
+        ..*ctx
+    };
+    let pad = |prop: &str| match computed.get(prop) {
+        Some(PropertyValue::LengthPercentage(lp)) => lp.resolve(&pct_ctx).unwrap_or(0.0).max(0.0),
+        Some(PropertyValue::Percentage(p)) => (rect.width() * p / 100.0).max(0.0),
+        _ => 0.0,
+    };
+    let inset = Edges {
+        top: fragment.border.top + pad("padding-top"),
+        right: fragment.border.right + pad("padding-right"),
+        bottom: fragment.border.bottom + pad("padding-bottom"),
+        left: fragment.border.left + pad("padding-left"),
+    };
+    let content = rect.inset(inset);
+    let content_corners = if corners.is_zero() || content.is_empty() {
+        Corners::default()
+    } else {
+        shrink_corners_by_edges(corners, inset).normalize(content.width(), content.height())
+    };
+    (content, content_corners)
+}
+
+/// Resolves the concrete object size under `object-fit`.
+///
+/// Spec: CSS Images 3 §4.5.2 (`object-fit`).
+fn object_fit_size(
+    computed: &ComputedStyle,
+    content_w: f64,
+    content_h: f64,
+    nat_w: f64,
+    nat_h: f64,
+) -> (f64, f64) {
+    let keyword = match computed.get("object-fit") {
+        Some(PropertyValue::Keyword(kw)) => kw.as_str(),
+        _ => "fill",
+    };
+    if keyword.eq_ignore_ascii_case("contain") {
+        let scale = (content_w / nat_w).min(content_h / nat_h);
+        (nat_w * scale, nat_h * scale)
+    } else if keyword.eq_ignore_ascii_case("cover") {
+        let scale = (content_w / nat_w).max(content_h / nat_h);
+        (nat_w * scale, nat_h * scale)
+    } else if keyword.eq_ignore_ascii_case("none") {
+        (nat_w, nat_h)
+    } else if keyword.eq_ignore_ascii_case("scale-down") {
+        let scale = (content_w / nat_w).min(content_h / nat_h).min(1.0);
+        (nat_w * scale, nat_h * scale)
+    } else {
+        (content_w, content_h)
+    }
+}
+
+/// Emits a replaced image (`<img>`) sized by `object-fit` / `object-position`
+/// and clipped to the content-box curve.
+///
+/// Spec: CSS Images 3 §4.5 (`object-fit`, `object-position`), §5 (paint order),
+/// and CSS Backgrounds 3 §5.3 (replaced content is always trimmed to the
+/// content edge `border-radius` curve).
+#[allow(clippy::too_many_arguments)]
 fn emit_element_image(
     rect: BoxRect,
+    corners: Corners,
     fragment: &Fragment,
+    computed: &ComputedStyle,
     slot: NodeSlot,
     images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
+    clips: &mut Vec<ItemClip>,
 ) {
     let Some(store) = images else {
         return;
@@ -1353,10 +1473,45 @@ fn emit_element_image(
         diagnostics.unresolved_images += 1;
         return;
     }
-    let Some(area) = rect.raster() else {
+    let ctx = gradient::gradient_value_context(computed);
+    let (content, content_corners) =
+        content_box_and_corners(rect, corners, fragment, computed, &ctx);
+    if content.is_empty() {
+        return;
+    }
+    let content_w = content.width();
+    let content_h = content.height();
+    let (dest_w, dest_h) = object_fit_size(
+        computed,
+        content_w,
+        content_h,
+        f64::from(image.width),
+        f64::from(image.height),
+    );
+    let default_pos = (0.5 * (content_w - dest_w), 0.5 * (content_h - dest_h));
+    let (pos_x, pos_y) = resolve_position_property(
+        computed,
+        "object-position",
+        0,
+        default_pos,
+        content_w,
+        content_h,
+        dest_w,
+        dest_h,
+        &ctx,
+    )
+    .unwrap_or(default_pos);
+    let dest = BoxRect {
+        x0: content.x0 + pos_x,
+        y0: content.y0 + pos_y,
+        x1: content.x0 + pos_x + dest_w,
+        y1: content.y0 + pos_y + dest_h,
+    };
+    let Some(area) = dest.raster() else {
         diagnostics.invalid_rects += 1;
         return;
     };
+    let idx = items.len();
     diagnostics.image_items += 1;
     items.push(DisplayItem {
         node: slot,
@@ -1369,13 +1524,27 @@ fn emit_element_image(
         effect: crate::properties::EffectNodeId::ROOT,
         scroll: crate::properties::ScrollNodeId::ROOT,
     });
+    let overflows = dest.x0 < content.x0 - 1e-3
+        || dest.y0 < content.y0 - 1e-3
+        || dest.x1 > content.x1 + 1e-3
+        || dest.y1 > content.y1 + 1e-3;
+    if (!content_corners.is_zero() || overflows)
+        && let Some(clip_bounds) = content.raster()
+    {
+        clips.push(ItemClip {
+            shape: clip_shape_for_corners(clip_bounds, content_corners),
+            items: idx..idx + 1,
+        });
+    }
 }
 
-/// Spec: SVG 2 §13.4 and CSS Masking 1 §5.1. Emit one nonzero path for
-/// each shape's clipped area. Paint order and opacity remain those of the
-/// viewport's existing display-list context.
+/// Spec: SVG 2 §13.4, CSS Masking 1 §5.1, and CSS Backgrounds 3 §5.3. Emit one
+/// nonzero path for each shape's clipped area and trim to `border-radius` when
+/// rounded. Paint order and opacity remain those of the viewport's existing
+/// display-list context.
 fn emit_svg(
     viewport: BoxRect,
+    corners: Corners,
     draws: &[ae_layout::SvgDraw],
     slot: NodeSlot,
     text: &mut super::text::TextDiagnostics,
@@ -1460,25 +1629,29 @@ fn emit_svg(
             diagnostics.image_items += 1;
         }
     }
-    (overflows && start < items.len()).then_some(ItemClip {
-        bounds,
+    ((overflows || !corners.is_zero()) && start < items.len()).then_some(ItemClip {
+        shape: clip_shape_for_corners(bounds, corners),
         items: start..items.len(),
     })
 }
 
-/// Emits an HTML `canvas` bitmap over its border box.
+/// Emits an HTML `canvas` bitmap over its border box, trimmed to `border-radius`.
 ///
-/// Spec: WHATWG HTML, the `canvas` element, and CSS Images 3 §5. The bitmap
-/// scales to the CSS border box. A canvas with no bitmap paints nothing here,
-/// which is the transparent-black initial contents. The caller assigns the
-/// box's effect node afterwards, so element opacity composites the bitmap.
+/// Spec: WHATWG HTML, the `canvas` element, CSS Images 3 §5, and CSS
+/// Backgrounds 3 §5.3. The bitmap scales to the CSS border box. A canvas with
+/// no bitmap paints nothing here, which is the transparent-black initial
+/// contents. The caller assigns the box's effect node afterwards, so element
+/// opacity composites the bitmap.
+#[allow(clippy::too_many_arguments)]
 fn emit_canvas_bitmap(
     fragment: &Fragment,
     rect: BoxRect,
+    corners: Corners,
     slot: NodeSlot,
     images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
+    clips: &mut Vec<ItemClip>,
 ) {
     let Some(store) = images else {
         return;
@@ -1496,6 +1669,7 @@ fn emit_canvas_bitmap(
         diagnostics.invalid_rects += 1;
         return;
     };
+    let idx = items.len();
     diagnostics.image_items += 1;
     items.push(DisplayItem {
         node: slot,
@@ -1508,19 +1682,29 @@ fn emit_canvas_bitmap(
         effect: crate::properties::EffectNodeId::ROOT,
         scroll: crate::properties::ScrollNodeId::ROOT,
     });
+    if !corners.is_zero() {
+        clips.push(ItemClip {
+            shape: clip_shape_for_corners(area, corners),
+            items: idx..idx + 1,
+        });
+    }
 }
 
 /// Emits a nested browsing context (`iframe` / `object`) viewport over the host content box.
 ///
-/// Spec: WHATWG HTML §4.8.5, §4.8.7, §15.4.2 and CSS 2.2 §10.3.2.
+/// Spec: WHATWG HTML §4.8.5, §4.8.7, §15.4.2, CSS 2.2 §10.3.2, and CSS
+/// Backgrounds 3 §5.3.
+#[allow(clippy::too_many_arguments)]
 fn emit_frame_bitmap(
     fragment: &Fragment,
     rect: BoxRect,
+    corners: Corners,
     computed: &ComputedStyle,
     slot: NodeSlot,
     images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
+    clips: &mut Vec<ItemClip>,
 ) {
     let Some(store) = images else {
         return;
@@ -1531,18 +1715,9 @@ fn emit_frame_bitmap(
     let Some(image) = store.frames.get(&node) else {
         return;
     };
-    let pad = |prop: &str| match computed.get(prop) {
-        Some(PropertyValue::LengthPercentage(LengthPercentage::Length(val, unit))) => {
-            unit.to_px_absolute(*val).unwrap_or(0.0).max(0.0)
-        }
-        _ => 0.0,
-    };
-    let content = BoxRect {
-        x0: rect.x0 + fragment.border.left + pad("padding-left"),
-        y0: rect.y0 + fragment.border.top + pad("padding-top"),
-        x1: rect.x1 - fragment.border.right - pad("padding-right"),
-        y1: rect.y1 - fragment.border.bottom - pad("padding-bottom"),
-    };
+    let ctx = gradient::gradient_value_context(computed);
+    let (content, content_corners) =
+        content_box_and_corners(rect, corners, fragment, computed, &ctx);
     if image.width == 0 || image.height == 0 || content.is_empty() {
         return;
     }
@@ -1550,6 +1725,7 @@ fn emit_frame_bitmap(
         diagnostics.invalid_rects += 1;
         return;
     };
+    let idx = items.len();
     diagnostics.image_items += 1;
     items.push(DisplayItem {
         node: slot,
@@ -1562,6 +1738,12 @@ fn emit_frame_bitmap(
         effect: crate::properties::EffectNodeId::ROOT,
         scroll: crate::properties::ScrollNodeId::ROOT,
     });
+    if !content_corners.is_zero() {
+        clips.push(ItemClip {
+            shape: clip_shape_for_corners(area, content_corners),
+            items: idx..idx + 1,
+        });
+    }
 }
 
 /// Whether `background-clip` (or `-webkit-background-clip`) selects `text`.
@@ -1708,6 +1890,7 @@ fn emit_background_image_inner(
                 layer_idx,
                 rect,
                 origin,
+                corners,
                 padding_box,
                 computed,
                 &ctx,
@@ -1917,9 +2100,37 @@ fn background_layer_position(
     tile_h: f64,
     ctx: &ValueContext,
 ) -> Option<(f64, f64)> {
-    let pct_pos = |pct: f64, area: f64, tile: f64| (area - tile) * (pct / 100.0);
-    let len_or_pct = |comp: &ComponentValue, area: f64, tile: f64| -> Option<f64> {
-        match comp {
+    resolve_position_property(
+        computed,
+        "background-position",
+        layer_idx,
+        (0.0, 0.0),
+        area_w,
+        area_h,
+        tile_w,
+        tile_h,
+        ctx,
+    )
+}
+
+/// Resolves a `<position>` property (`background-position` or `object-position`).
+///
+/// Spec: CSS Values 4 §4.2, CSS Backgrounds 3 §3.6, and CSS Images 3 §4.5.3.
+#[allow(clippy::too_many_arguments)]
+fn resolve_position_property(
+    computed: &ComputedStyle,
+    property: &str,
+    layer_idx: usize,
+    default_pos: (f64, f64),
+    area_w: f64,
+    area_h: f64,
+    tile_w: f64,
+    tile_h: f64,
+    ctx: &ValueContext,
+) -> Option<(f64, f64)> {
+    let pct_pos = |pct: f64, area: f64, tile: f64| (area - tile) * pct / 100.0;
+    let len_or_pct = |cv: &ComponentValue, area: f64, tile: f64| -> Option<f64> {
+        match cv {
             ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
                 Some(pct_pos(*value, area, tile))
             }
@@ -1957,8 +2168,8 @@ fn background_layer_position(
             None
         }
     };
-    let slice = match computed.get("background-position") {
-        None => return Some((0.0, 0.0)),
+    let slice = match computed.get(property) {
+        None => return Some(default_pos),
         Some(PropertyValue::Keyword(kw)) => {
             if let Some(x) = resolve_kw_x(kw) {
                 return Some((x, pct_pos(50.0, area_h, tile_h)));
@@ -1968,9 +2179,7 @@ fn background_layer_position(
             }
             return None;
         }
-        Some(PropertyValue::Tokens(_)) => {
-            property_layer_slice(computed, "background-position", layer_idx)?
-        }
+        Some(PropertyValue::Tokens(_)) => property_layer_slice(computed, property, layer_idx)?,
         Some(_) => return None,
     };
     let comps: Vec<&ComponentValue> = slice
@@ -1978,7 +2187,7 @@ fn background_layer_position(
         .filter(|t| !matches!(t, ComponentValue::PreservedToken(Token::Whitespace)))
         .collect();
     match comps.as_slice() {
-        [] => Some((0.0, 0.0)),
+        [] => Some(default_pos),
         [single] => {
             if let ComponentValue::PreservedToken(Token::Ident(kw)) = single {
                 if let Some(x) = resolve_kw_x(kw) {
@@ -2052,6 +2261,7 @@ fn emit_url_background_layer(
     layer_idx: usize,
     rect: BoxRect,
     origin: (f64, f64),
+    corners: Corners,
     padding_box: BoxRect,
     computed: &ComputedStyle,
     ctx: &ValueContext,
@@ -2143,6 +2353,7 @@ fn emit_url_background_layer(
         rect: tile,
         image: std::sync::Arc::clone(image),
     };
+    let start = items.len();
     match (repeat_x, repeat_y) {
         (true, true) => {
             diagnostics.image_items += 1;
@@ -2205,7 +2416,6 @@ fn emit_url_background_layer(
             });
         }
         (false, false) => {
-            let idx = items.len();
             diagnostics.image_items += 1;
             items.push(DisplayItem {
                 node: slot,
@@ -2215,16 +2425,20 @@ fn emit_url_background_layer(
                 effect: EffectNodeId::ROOT,
                 scroll: ScrollNodeId::ROOT,
             });
-            if tile.x0 < clip_area.x0
+        }
+    }
+    if items.len() > start {
+        let overflows = !repeat_x
+            && !repeat_y
+            && (tile.x0 < clip_area.x0
                 || tile.y0 < clip_area.y0
                 || tile.x1 > clip_area.x1
-                || tile.y1 > clip_area.y1
-            {
-                clips.push(ItemClip {
-                    bounds: clip_area,
-                    items: idx..idx + 1,
-                });
-            }
+                || tile.y1 > clip_area.y1);
+        if !corners.is_zero() || overflows {
+            clips.push(ItemClip {
+                shape: clip_shape_for_corners(clip_area, corners),
+                items: start..items.len(),
+            });
         }
     }
 }
@@ -4472,5 +4686,135 @@ mod tests {
             FillRule::NonZero
         ));
         assert_eq!(path.control_bounds(), Rect::new(0.0, 0.0, 10.0, 10.0).ok());
+    }
+
+    #[test]
+    fn replaced_image_border_radius_and_object_fit_clip_to_content_box() -> Result<(), String> {
+        // Spec: CSS Backgrounds 3 §5.3 & CSS Images 3 §4.5 — replaced `<img>`
+        // trims to its `border-radius` curve even when `overflow: visible`,
+        // and `object-fit: cover` / `contain` + `object-position` size and
+        // position the concrete image within the content box.
+        let slot = NodeSlot::new(7, 0);
+        let img = std::sync::Arc::new(
+            ae_raster::scene::Image::new(200, 100, vec![255; 200 * 100 * 4])
+                .map_err(|err| err.to_string())?,
+        );
+        let mut store = crate::display::ImagePaintStore::default();
+        store.by_slot.insert(slot, "img://avatar".to_owned());
+        store.by_url.insert("img://avatar".to_owned(), img);
+
+        let mut box_style = ComputedStyle::default();
+        box_style
+            .properties
+            .insert("display".to_owned(), value("display", "block"));
+        box_style
+            .properties
+            .insert("width".to_owned(), value("width", "80px"));
+        box_style
+            .properties
+            .insert("height".to_owned(), value("height", "80px"));
+        let el = ae_layout::ElementNode {
+            node: Some(slot),
+            first_line: None,
+            marker: None,
+            name: "img",
+            style: &box_style,
+            children: Vec::new(),
+        };
+        let laid = ae_layout::layout(
+            &el,
+            &ae_text::FontSet::new(Vec::new()),
+            &ae_layout::ConstraintSpace::horizontal(80.0),
+        )
+        .map_err(|err| err.to_string())?;
+        let fragment = &laid.fragment_tree.root;
+
+        // 1. `border-radius: 50%` + `object-fit: cover` on a 200x100 image in an 80x80 box:
+        //    scale = max(80/200, 80/100) = 0.8 -> 160x80 centered at (-40, 0)..(120, 80),
+        //    clipped to a circle of radius 40 on (0, 0, 80, 80).
+        let mut cover_style = ComputedStyle::default();
+        cover_style.properties.insert(
+            "border-top-left-radius".to_owned(),
+            value("border-top-left-radius", "50%"),
+        );
+        cover_style.properties.insert(
+            "border-top-right-radius".to_owned(),
+            value("border-top-right-radius", "50%"),
+        );
+        cover_style.properties.insert(
+            "border-bottom-right-radius".to_owned(),
+            value("border-bottom-right-radius", "50%"),
+        );
+        cover_style.properties.insert(
+            "border-bottom-left-radius".to_owned(),
+            value("border-bottom-left-radius", "50%"),
+        );
+        cover_style
+            .properties
+            .insert("object-fit".to_owned(), value("object-fit", "cover"));
+        let mut text = super::super::text::TextDiagnostics::default();
+        let mut paint = BoxPaint {
+            images: Some(&store),
+            text: &mut text,
+            canvas_source: None,
+        };
+        let mut diagnostics = BuildDiagnostics::default();
+        let mut items = Vec::new();
+        let (clips, _) = emit_box(
+            fragment,
+            None,
+            slot,
+            &cover_style,
+            &mut paint,
+            &mut diagnostics,
+            &mut items,
+        );
+        assert_eq!(items.len(), 1);
+        let DisplayItemKind::Image(tile) = &items[0].kind else {
+            return Err("expected image display item".to_owned());
+        };
+        assert!((tile.rect.x0 - (-40.0)).abs() < 1e-3);
+        assert!((tile.rect.x1 - 120.0).abs() < 1e-3);
+        assert!((tile.rect.y0 - 0.0).abs() < 1e-3);
+        assert!((tile.rect.y1 - 80.0).abs() < 1e-3);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(
+            clips[0].shape,
+            ClipShape::RoundedRect {
+                rect: Rect::new(0.0, 0.0, 80.0, 80.0).map_err(|err| err.to_string())?,
+                radius: 40.0,
+            }
+        );
+
+        // 2. `object-fit: contain; object-position: left top` on 200x100 in 80x80:
+        //    scale = min(80/200, 80/100) = 0.4 -> 80x40 at (0, 0)..(80, 40), no clip needed.
+        let mut contain_style = ComputedStyle::default();
+        contain_style
+            .properties
+            .insert("object-fit".to_owned(), value("object-fit", "contain"));
+        contain_style.properties.insert(
+            "object-position".to_owned(),
+            value("object-position", "left top"),
+        );
+        let mut items = Vec::new();
+        let (clips, _) = emit_box(
+            fragment,
+            None,
+            slot,
+            &contain_style,
+            &mut paint,
+            &mut diagnostics,
+            &mut items,
+        );
+        assert_eq!(items.len(), 1);
+        let DisplayItemKind::Image(tile) = &items[0].kind else {
+            return Err("expected image display item".to_owned());
+        };
+        assert!((tile.rect.x0 - 0.0).abs() < 1e-3);
+        assert!((tile.rect.x1 - 80.0).abs() < 1e-3);
+        assert!((tile.rect.y0 - 0.0).abs() < 1e-3);
+        assert!((tile.rect.y1 - 40.0).abs() < 1e-3);
+        assert!(clips.is_empty());
+        Ok(())
     }
 }

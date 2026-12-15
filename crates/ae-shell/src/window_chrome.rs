@@ -446,6 +446,114 @@ impl OmniboxEditState {
             self.anchor = None;
         }
     }
+
+    /// Moves caret one word left (`Option+Left`), optionally extending selection.
+    pub fn move_word_left(&mut self, extend: bool) {
+        if !extend && let Some((start, _)) = self.selection_range() {
+            self.caret = start;
+            self.anchor = None;
+            return;
+        }
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.caret);
+        }
+        self.caret = prev_word_boundary(&self.text, self.caret);
+        if !extend {
+            self.anchor = None;
+        }
+    }
+
+    /// Moves caret one word right (`Option+Right`), optionally extending selection.
+    pub fn move_word_right(&mut self, extend: bool) {
+        if !extend && let Some((_, end)) = self.selection_range() {
+            self.caret = end;
+            self.anchor = None;
+            return;
+        }
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.caret);
+        }
+        self.caret = next_word_boundary(&self.text, self.caret);
+        if !extend {
+            self.anchor = None;
+        }
+    }
+
+    /// Deletes from the previous word boundary to the caret (`Option+Backspace`).
+    pub fn delete_word_backward(&mut self) {
+        if self.delete_selection() || self.caret == 0 {
+            self.anchor = None;
+            return;
+        }
+        let target = prev_word_boundary(&self.text, self.caret);
+        let b0 = char_to_byte(&self.text, target);
+        let b1 = char_to_byte(&self.text, self.caret);
+        self.text.replace_range(b0..b1, "");
+        self.caret = target;
+        self.anchor = None;
+    }
+
+    /// Deletes from the caret to the next word boundary (`Option+ForwardDelete`).
+    pub fn delete_word_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let target = next_word_boundary(&self.text, self.caret);
+        if target <= self.caret {
+            return;
+        }
+        let b0 = char_to_byte(&self.text, self.caret);
+        let b1 = char_to_byte(&self.text, target);
+        self.text.replace_range(b0..b1, "");
+        self.anchor = None;
+    }
+
+    /// Deletes from the start of the buffer to the caret (`Cmd+Backspace`).
+    pub fn delete_to_start(&mut self) {
+        if self.delete_selection() || self.caret == 0 {
+            self.anchor = None;
+            return;
+        }
+        let b1 = char_to_byte(&self.text, self.caret);
+        self.text.replace_range(0..b1, "");
+        self.caret = 0;
+        self.anchor = None;
+    }
+
+    /// Deletes from the caret to the end of the buffer (`Ctrl+K`).
+    pub fn delete_to_end(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let b0 = char_to_byte(&self.text, self.caret);
+        self.text.truncate(b0);
+        self.anchor = None;
+    }
+}
+
+fn prev_word_boundary(text: &str, caret: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = caret.min(chars.len());
+    while i > 0 && !chars[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    while i > 0 && chars[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    i
+}
+
+fn next_word_boundary(text: &str, caret: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut i = caret.min(len);
+    while i < len && !chars[i].is_alphanumeric() {
+        i += 1;
+    }
+    while i < len && chars[i].is_alphanumeric() {
+        i += 1;
+    }
+    i
 }
 
 fn char_to_byte(text: &str, char_idx: usize) -> usize {
@@ -1056,10 +1164,8 @@ pub fn resolve_omnibox_input(input: &str) -> OmniboxAction {
     if lower.contains("://") {
         return OmniboxAction::Refuse("Unsupported URL scheme".to_owned());
     }
-    let looks_like_host = !trimmed.contains(char::is_whitespace)
-        && (trimmed.contains('.') || lower.starts_with("localhost:") || lower == "localhost");
-    if looks_like_host {
-        let candidate = format!("https://{trimmed}");
+    if let Some(scheme) = bare_host_default_scheme(trimmed) {
+        let candidate = format!("{scheme}://{trimmed}");
         return match ae_url::Url::parse(&candidate) {
             Ok(url) => OmniboxAction::Navigate(url.href()),
             Err(error) => OmniboxAction::Refuse(format!("Invalid URL: {error}")),
@@ -1069,6 +1175,63 @@ pub fn resolve_omnibox_input(input: &str) -> OmniboxAction {
         "https://duckduckgo.com/?q={}",
         percent_encode_query(trimmed)
     ))
+}
+
+fn bare_host_default_scheme(trimmed: &str) -> Option<&'static str> {
+    if trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if authority.starts_with('[') {
+        return Some("http");
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost" {
+        return Some("http");
+    }
+    if is_ipv4_host(&host_lower) {
+        return Some("http");
+    }
+    if !host_lower.contains('.')
+        || host_lower.starts_with('.')
+        || host_lower.ends_with('.')
+        || host_lower.contains("..")
+    {
+        return None;
+    }
+    let tld = host_lower.rsplit('.').next().unwrap_or("");
+    let valid_tld = (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (tld.starts_with("xn--") && tld.len() > 4);
+    if !valid_tld {
+        return None;
+    }
+    let valid_labels = host_lower.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+    });
+    valid_labels.then_some("https")
+}
+
+fn is_ipv4_host(host: &str) -> bool {
+    let mut parts = host.split('.');
+    let mut count = 0_usize;
+    for part in &mut parts {
+        if part.is_empty() || part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
 }
 
 fn percent_encode_query(query: &str) -> String {
@@ -1145,7 +1308,9 @@ fn tab_html(
     } else {
         pal.text_secondary
     };
-    let max_chars = f64_to_usize_clamped(((width - 46.0) / 7.2).floor(), 6, 80);
+    let show_close = state.tabs.len() > 1 && (active || hovered);
+    let text_reserve = if show_close { 54.0 } else { 38.0 };
+    let max_chars = f64_to_usize_clamped(((width - text_reserve) / 7.2).floor(), 5, 80);
     let title = escape_html(&truncate(&tab.title, max_chars));
     let mut html = String::new();
     let _ = write!(
@@ -1277,23 +1442,25 @@ fn render_address_content(
         return format!("<span style=\"color:{}\">{prompt}</span>", pal.text_muted);
     }
     let truncated = truncate(&state.address, max_chars);
-    if let Some(rest) = truncated.strip_prefix("https://") {
-        let (host, tail) = rest.split_once('/').map_or((rest, ""), |(h, t)| (h, t));
-        let tail_html = if tail.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "<span style=\"color:{}\">/{}</span>",
-                pal.text_secondary,
-                escape_html(tail)
-            )
-        };
-        return format!(
-            "<span style=\"color:{}\">https://</span><span style=\"color:{};font-weight:500\">{}</span>{tail_html}",
-            pal.text_muted,
-            pal.text,
-            escape_html(host),
-        );
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = truncated.strip_prefix(scheme) {
+            let (host, tail) = rest.split_once('/').map_or((rest, ""), |(h, t)| (h, t));
+            let tail_html = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<span style=\"color:{}\">/{}</span>",
+                    pal.text_secondary,
+                    escape_html(tail)
+                )
+            };
+            return format!(
+                "<span style=\"color:{}\">{scheme}</span><span style=\"color:{};font-weight:500\">{}</span>{tail_html}",
+                pal.text_muted,
+                pal.text,
+                escape_html(host),
+            );
+        }
     }
     escape_html(&truncated)
 }
@@ -1380,6 +1547,48 @@ fn render_nav_hovers_html(state: &ChromeState, dpr: f64, pal: &Palette) -> Strin
     )
 }
 
+fn render_find_bar_hovers(
+    state: &ChromeState,
+    rects: FindBarRects,
+    dpr: f64,
+    pal: &Palette,
+) -> String {
+    let has_matches = state.find.total_matches > 0;
+    let prev = if has_matches {
+        hover_pill_html(
+            state.hovered,
+            ChromeHit::FindPrev,
+            rects.prev,
+            6.0,
+            dpr,
+            pal.btn_hover_bg,
+        )
+    } else {
+        String::new()
+    };
+    let next = if has_matches {
+        hover_pill_html(
+            state.hovered,
+            ChromeHit::FindNext,
+            rects.next,
+            6.0,
+            dpr,
+            pal.btn_hover_bg,
+        )
+    } else {
+        String::new()
+    };
+    let close = hover_pill_html(
+        state.hovered,
+        ChromeHit::FindClose,
+        rects.close,
+        6.0,
+        dpr,
+        pal.btn_hover_bg,
+    );
+    format!("{prev}{next}{close}")
+}
+
 fn render_find_bar_html(state: &ChromeState, dpr: f64, pal: &Palette) -> String {
     if !state.find.open {
         return String::new();
@@ -1420,33 +1629,7 @@ fn render_find_bar_html(state: &ChromeState, dpr: f64, pal: &Palette) -> String 
     } else {
         format!("{:.1}px solid {}", (1.0 * dpr).max(1.0), pal.hairline)
     };
-    let btn_hovers = format!(
-        "{}{}{}",
-        hover_pill_html(
-            state.hovered,
-            ChromeHit::FindPrev,
-            rects.prev,
-            6.0,
-            dpr,
-            pal.btn_hover_bg
-        ),
-        hover_pill_html(
-            state.hovered,
-            ChromeHit::FindNext,
-            rects.next,
-            6.0,
-            dpr,
-            pal.btn_hover_bg
-        ),
-        hover_pill_html(
-            state.hovered,
-            ChromeHit::FindClose,
-            rects.close,
-            6.0,
-            dpr,
-            pal.btn_hover_bg
-        ),
-    );
+    let btn_hovers = render_find_bar_hovers(state, rects, dpr, pal);
     format!(
         "<div style=\"position:absolute;left:0;top:{ftop}px;width:{fw}px;height:{fh}px;\
          background:{fbg};border-top:1px solid {hl};border-bottom:1px solid {hl}\">\
@@ -1531,22 +1714,23 @@ fn render_toolbar_html(state: &ChromeState, dpr: f64, pal: &Palette) -> String {
     } else {
         String::new()
     };
-    let status_pill = if state.status.is_empty() {
+    let status_pill = if state.status.is_empty() || state.width < 520.0 {
         String::new()
     } else {
+        let max_status = f64_to_usize_clamped(((state.width - 360.0) / 7.2).floor(), 16, 60);
         format!(
             "<div style=\"position:absolute;right:{sr}px;top:{st}px;height:{sh}px;\
              padding-left:{sp}px;padding-right:{sp}px;border-radius:{srad}px;\
              background:{bg};border:1px solid {hl};color:{fg};font-size:{sfs}px;\
              line-height:{sh}px;white-space:nowrap\">{}</div>",
-            escape_html(&truncate(&state.status, 64)),
+            escape_html(&truncate(&state.status, max_status)),
             sr = px(52.0, dpr),
             st = px(ADDRESS_TOP + 4.0, dpr),
             sh = px(22.0, dpr),
             sp = px(8.0, dpr),
             srad = px(6.0, dpr),
-            bg = pal.badge_bg,
-            hl = pal.hairline,
+            bg = pal.toolbar_bg,
+            hl = pal.strong_hairline,
             fg = pal.text_secondary,
             sfs = px(11.0, dpr),
         )
@@ -1598,22 +1782,28 @@ pub fn chrome_html_scaled(state: &ChromeState, dpr: f64) -> String {
     ));
     if layout.has_overflow {
         let (lb, rb) = tab_overflow_rects(&layout, state.width);
-        tabs_html.push_str(&hover_pill_html(
-            state.hovered,
-            ChromeHit::TabScrollLeft,
-            lb,
-            6.0,
-            dpr,
-            pal.tab_hover_bg,
-        ));
-        tabs_html.push_str(&hover_pill_html(
-            state.hovered,
-            ChromeHit::TabScrollRight,
-            rb,
-            6.0,
-            dpr,
-            pal.tab_hover_bg,
-        ));
+        let can_left = layout.first_visible > 0;
+        let can_right = layout.first_visible + layout.visible_count < state.tabs.len();
+        if can_left {
+            tabs_html.push_str(&hover_pill_html(
+                state.hovered,
+                ChromeHit::TabScrollLeft,
+                lb,
+                6.0,
+                dpr,
+                pal.tab_hover_bg,
+            ));
+        }
+        if can_right {
+            tabs_html.push_str(&hover_pill_html(
+                state.hovered,
+                ChromeHit::TabScrollRight,
+                rb,
+                6.0,
+                dpr,
+                pal.tab_hover_bg,
+            ));
+        }
     }
 
     let toolbar_html = render_toolbar_html(state, dpr, &pal);
@@ -1842,12 +2032,23 @@ fn paint_toolbar_overlays(chrome: &mut Image, state: &ChromeState, dpr: f32, pal
     }
 
     if state.find.open {
-        paint_find_bar_overlays(chrome, state.width, dpr, pal);
+        paint_find_bar_overlays(chrome, state.width, state.find.total_matches > 0, dpr, pal);
     }
 }
 
-fn paint_find_bar_overlays(chrome: &mut Image, width: f64, dpr: f32, pal: &Palette) {
+fn paint_find_bar_overlays(
+    chrome: &mut Image,
+    width: f64,
+    has_matches: bool,
+    dpr: f32,
+    pal: &Palette,
+) {
     let rects = find_bar_rects(width);
+    let nav_color = if has_matches {
+        pal.icon_text
+    } else {
+        pal.icon_disabled
+    };
     draw_icon(
         chrome,
         IconKind::Search,
@@ -1862,7 +2063,7 @@ fn paint_find_bar_overlays(chrome: &mut Image, width: f64, dpr: f32, pal: &Palet
         (f64_to_f32(rects.prev.0) + 5.0) * dpr,
         (f64_to_f32(rects.prev.1) + 5.0) * dpr,
         14.0 * dpr,
-        pal.icon_text,
+        nav_color,
     );
     draw_icon(
         chrome,
@@ -1870,7 +2071,7 @@ fn paint_find_bar_overlays(chrome: &mut Image, width: f64, dpr: f32, pal: &Palet
         (f64_to_f32(rects.next.0) + 5.0) * dpr,
         (f64_to_f32(rects.next.1) + 5.0) * dpr,
         14.0 * dpr,
-        pal.icon_text,
+        nav_color,
     );
     draw_icon(
         chrome,
@@ -2007,7 +2208,7 @@ pub fn new_tab_html(theme: ThemeMode, _commit: &str) -> String {
              vertical-align:middle\">Research Preview</div>\
            </div>\
            <form action=\"https://duckduckgo.com/\" method=\"get\" style=\"margin:0 0 26px 0\">\
-             <input name=\"q\" type=\"text\" placeholder=\"Search the web or enter URL (Cmd+L)\" \
+             <input name=\"q\" type=\"text\" placeholder=\"Search the web with DuckDuckGo\" \
              style=\"width:100%;height:42px;padding:0 14px;line-height:40px;border-radius:11px;\
              border:1px solid {card_hover_border};background:{input_bg};color:{text};\
              font-size:14px\">\
@@ -2050,10 +2251,12 @@ pub fn error_page_html(url: &str, reason: &str, theme: ThemeMode) -> String {
     let r = escape_html(reason);
     format!(
         "<!doctype html><html><head><title>Page Load Error</title><style>\
+         *{{box-sizing:border-box}}\
          html,body{{margin:0;background:{bg};color:{text};\
          font-family:-apple-system,'SF Pro Text',system-ui,sans-serif}}\
          </style></head><body>\
-         <div style=\"width:520px;margin:96px auto 0 auto;padding:28px;background:{card_bg};\
+         <div style=\"max-width:560px;margin:72px auto 0 auto;padding:0 20px\">\
+         <div style=\"padding:28px;background:{card_bg};\
          border:1px solid {border};border-radius:14px\">\
            <div style=\"font-size:18px;font-weight:600;margin-bottom:8px\">This page could not be loaded</div>\
            <div style=\"font-size:12.5px;color:{muted};margin-bottom:14px;word-break:break-all\">{u}</div>\
@@ -2064,7 +2267,7 @@ pub fn error_page_html(url: &str, reason: &str, theme: ThemeMode) -> String {
            <a href=\"about:newtab\" style=\"display:inline-block;margin-left:10px;padding:8px 14px;\
            border-radius:8px;border:1px solid {border};color:{text};text-decoration:none;\
            font-size:13px\">New Tab</a>\
-         </div></body></html>"
+         </div></div></body></html>"
     )
 }
 
@@ -2095,13 +2298,15 @@ pub fn crash_page_html(url: &str, reason: &str, theme: ThemeMode) -> String {
     let r = escape_html(reason);
     format!(
         "<!doctype html><html><head><title>Tab Crashed</title><style>\
+         *{{box-sizing:border-box}}\
          html,body{{margin:0;background:{bg};color:{text};\
          font-family:-apple-system,'SF Pro Text',system-ui,sans-serif}}\
          </style></head><body>\
-         <div style=\"width:520px;margin:96px auto 0 auto;padding:28px;background:{card_bg};\
+         <div style=\"max-width:560px;margin:72px auto 0 auto;padding:0 20px\">\
+         <div style=\"padding:28px;background:{card_bg};\
          border:1px solid {border};border-radius:14px\">\
            <div style=\"font-size:18px;font-weight:600;margin-bottom:8px\">This tab's renderer stopped unexpectedly</div>\
-           <div style=\"font-size:12.5px;color:{muted};margin-bottom:14px\">{u}</div>\
+           <div style=\"font-size:12.5px;color:{muted};margin-bottom:14px;word-break:break-all\">{u}</div>\
            <div style=\"font-size:13px;padding:12px 14px;border-radius:9px;border:1px solid {border};\
            margin-bottom:20px;line-height:1.5\">{r}</div>\
            <a href=\"about:reload\" style=\"display:inline-block;padding:8px 16px;border-radius:8px;\
@@ -2109,7 +2314,7 @@ pub fn crash_page_html(url: &str, reason: &str, theme: ThemeMode) -> String {
            <a href=\"about:newtab\" style=\"display:inline-block;margin-left:10px;padding:8px 14px;\
            border-radius:8px;border:1px solid {border};color:{text};text-decoration:none;\
            font-size:13px\">New Tab</a>\
-         </div></body></html>"
+         </div></div></body></html>"
     )
 }
 
@@ -2140,16 +2345,18 @@ pub fn about_page_html(version: &str, commit: &str, theme: ThemeMode) -> String 
     let rev = escape_html(commit);
     format!(
         "<!doctype html><html><head><title>About Aux Engine Preview</title><style>\
+         *{{box-sizing:border-box}}\
          html,body{{margin:0;background:{bg};color:{text};\
          font-family:-apple-system,'SF Pro Text',system-ui,sans-serif}}\
          </style></head><body>\
-         <div style=\"width:560px;margin:80px auto 0 auto;padding:28px;background:{card_bg};\
+         <div style=\"max-width:600px;margin:64px auto 0 auto;padding:0 20px\">\
+         <div style=\"padding:28px;background:{card_bg};\
          border:1px solid {border};border-radius:14px\">\
            <div style=\"font-size:20px;font-weight:600;margin-bottom:6px\">Aux Engine Preview</div>\
            <span style=\"display:inline-block;padding:3px 10px;border-radius:999px;background:{pill_bg};\
            color:{pill_text};font-size:11px;font-weight:600;margin-bottom:18px\">Experimental Research Preview</span>\
            <div style=\"font-size:13px;line-height:1.65;color:{text};margin-bottom:14px\">\
-             Version {ver} ({rev}) · Standalone clean-room Rust web engine (`ae-*`) with \
+             Version {ver} ({rev}) · Standalone clean-room Rust web engine (ae-*) with \
              site-isolated sandboxed renderer processes, rustls TLS, and native macOS AppKit shell.\
            </div>\
            <div style=\"font-size:12.5px;line-height:1.6;color:{muted};padding:12px 14px;\
@@ -2159,7 +2366,7 @@ pub fn about_page_html(version: &str, commit: &str, theme: ThemeMode) -> String 
            </div>\
            <a href=\"about:newtab\" style=\"display:inline-block;padding:8px 16px;border-radius:8px;\
            border:1px solid {border};color:{text};text-decoration:none;font-size:13px\">Back to New Tab</a>\
-         </div></body></html>"
+         </div></div></body></html>"
     )
 }
 
@@ -2361,5 +2568,92 @@ mod tests {
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(truncate("0123456789", 6), "012...");
         assert_eq!(truncate("café", 4), "café");
+    }
+
+    #[test]
+    fn omnibox_word_jump_and_line_delete_handle_urls_and_unicode() {
+        let mut edit = OmniboxEditState::new("https://docs.rs/café-engine/latest");
+        edit.move_word_left(false);
+        assert_eq!(edit.caret, "https://docs.rs/café-engine/".chars().count());
+        edit.move_word_left(true);
+        assert_eq!(edit.selected_text().as_deref(), Some("engine/"));
+        edit.delete_word_backward();
+        assert_eq!(edit.text, "https://docs.rs/café-latest");
+        edit.move_word_left(false);
+        assert_eq!(edit.caret, "https://docs.rs/".chars().count());
+        edit.delete_word_forward();
+        assert_eq!(edit.text, "https://docs.rs/-latest");
+        edit.move_word_right(false);
+        assert_eq!(edit.caret, edit.text.chars().count());
+        edit.delete_word_backward();
+        assert_eq!(edit.text, "https://docs.rs/-");
+        edit.delete_to_start();
+        assert_eq!(edit.text, "");
+        assert_eq!(edit.caret, 0);
+
+        edit.insert_str("aux engine preview");
+        edit.move_home(false);
+        edit.move_word_right(false);
+        edit.delete_to_end();
+        assert_eq!(edit.text, "aux");
+    }
+
+    #[test]
+    fn omnibox_url_vs_search_detection_is_accurate() {
+        assert_eq!(
+            resolve_omnibox_input("localhost:3000"),
+            OmniboxAction::Navigate("http://localhost:3000/".to_owned())
+        );
+        assert_eq!(
+            resolve_omnibox_input("127.0.0.1:8080/health"),
+            OmniboxAction::Navigate("http://127.0.0.1:8080/health".to_owned())
+        );
+        assert_eq!(
+            resolve_omnibox_input("docs.rs/ae-shell"),
+            OmniboxAction::Navigate("https://docs.rs/ae-shell".to_owned())
+        );
+        assert_eq!(
+            resolve_omnibox_input("3.14"),
+            OmniboxAction::Navigate("https://duckduckgo.com/?q=3.14".to_owned())
+        );
+        assert_eq!(
+            resolve_omnibox_input("foo..bar"),
+            OmniboxAction::Navigate("https://duckduckgo.com/?q=foo..bar".to_owned())
+        );
+        assert_eq!(
+            resolve_omnibox_input("about:aux"),
+            OmniboxAction::Internal("about:aux".to_owned())
+        );
+        assert!(matches!(
+            resolve_omnibox_input("about:crash"),
+            OmniboxAction::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn disabled_states_and_narrow_responsive_chrome_render_cleanly() {
+        let mut s = state(0);
+        s.width = 440.0;
+        s.can_go_back = false;
+        s.can_go_forward = false;
+        s.status = "Transient status".to_owned();
+        s.find.open = true;
+        s.find.query = "missing".to_owned();
+        s.find.total_matches = 0;
+        s.hovered = Some(ChromeHit::FindNext);
+        let html = chrome_html_scaled(&s, 2.0);
+        assert!(html.contains("No matches"));
+        assert!(
+            !html.contains("Transient status"),
+            "status pill should stay hidden on narrow toolbars to avoid overlapping URLs"
+        );
+
+        let about = super::about_page_html("0.1.0", "abc1234", ThemeMode::Dark);
+        assert!(!about.contains("`ae-*`"));
+        assert!(about.contains("max-width:600px"));
+        let err = super::error_page_html("https://bad.test", "timeout", ThemeMode::Light);
+        assert!(err.contains("max-width:560px"));
+        let crash = super::crash_page_html("https://bad.test", "signal", ThemeMode::Dark);
+        assert!(crash.contains("max-width:560px"));
     }
 }

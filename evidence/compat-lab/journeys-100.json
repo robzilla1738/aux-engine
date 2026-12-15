@@ -1,0 +1,6125 @@
+{
+  "schema": "aux-engine/compat-journeys@1",
+  "version": "2026-12-15",
+  "corpusVersion": "2026-12-15",
+  "description": "Pinned 100-site material user-journey manifest aligned 1:1 with evidence/compat-lab/corpus-100.json. All 100 sites remain in the all-site denominator; matched-reachable is reported separately. Synthetic inputs only; never bypasses CAPTCHAs or auth walls.",
+  "totalSites": 100,
+  "journeys": [
+    {
+      "rank": 1,
+      "id": "withaux-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://withaux.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://withaux.com",
+        "https://www.withaux.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 2,
+      "id": "google-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://google.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://google.com",
+        "https://www.google.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 3,
+      "id": "wikipedia-org",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://wikipedia.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://wikipedia.org",
+        "https://www.wikipedia.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 4,
+      "id": "en-wikipedia-web-browser",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://en.wikipedia.org/wiki/Web_browser",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://en.wikipedia.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 5,
+      "id": "news-ycombinator-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://news.ycombinator.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://news.ycombinator.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 6,
+      "id": "github-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://github.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://github.com",
+        "https://www.github.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 7,
+      "id": "github-rust-lang-rust",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://github.com/rust-lang/rust",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://github.com",
+        "https://www.github.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 8,
+      "id": "reddit-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://reddit.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://reddit.com",
+        "https://www.reddit.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"
+      },
+      "input": {
+        "kind": "scroll-and-focus",
+        "selector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+        "scrollDeltaY": 360,
+        "description": "Dispatch viewport wheel scroll and focus primary visible interactive control"
+      },
+      "postcondition": {
+        "kind": "viewport-or-focus-changed",
+        "mustStayInAllowedOrigins": true,
+        "minScrollDeltaPx": 80,
+        "description": "Viewport scrolled by >=80px or interactive control acquired active focus within allowed origins"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 9,
+      "id": "youtube-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://youtube.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://youtube.com",
+        "https://www.youtube.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 10,
+      "id": "apple-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://apple.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://apple.com",
+        "https://www.apple.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 11,
+      "id": "stripe-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://stripe.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://stripe.com",
+        "https://www.stripe.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 12,
+      "id": "linear-app",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://linear.app",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://linear.app",
+        "https://www.linear.app"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 13,
+      "id": "vercel-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://vercel.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://vercel.com",
+        "https://www.vercel.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 14,
+      "id": "tailwindcss-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://tailwindcss.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://tailwindcss.com",
+        "https://www.tailwindcss.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 15,
+      "id": "react-dev",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://react.dev",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://react.dev",
+        "https://www.react.dev"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 16,
+      "id": "developer-mozilla-org",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://developer.mozilla.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://developer.mozilla.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 17,
+      "id": "openai-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://openai.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://openai.com",
+        "https://www.openai.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 18,
+      "id": "notion-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://notion.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://notion.com",
+        "https://www.notion.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 19,
+      "id": "figma-com",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://figma.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://figma.com",
+        "https://www.figma.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 20,
+      "id": "rust-lang-org",
+      "priority": true,
+      "category": "priority",
+      "initialUrl": "https://rust-lang.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://rust-lang.org",
+        "https://www.rust-lang.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 21,
+      "id": "example-com",
+      "priority": false,
+      "category": "static",
+      "initialUrl": "https://example.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://example.com",
+        "https://www.example.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"
+      },
+      "input": {
+        "kind": "scroll-and-focus",
+        "selector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+        "scrollDeltaY": 360,
+        "description": "Dispatch viewport wheel scroll and focus primary visible interactive control"
+      },
+      "postcondition": {
+        "kind": "viewport-or-focus-changed",
+        "mustStayInAllowedOrigins": true,
+        "minScrollDeltaPx": 80,
+        "description": "Viewport scrolled by >=80px or interactive control acquired active focus within allowed origins"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 22,
+      "id": "info-cern-ch",
+      "priority": false,
+      "category": "static",
+      "initialUrl": "https://info.cern.ch",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://info.cern.ch"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 23,
+      "id": "berkshirehathaway-com",
+      "priority": false,
+      "category": "static",
+      "initialUrl": "https://berkshirehathaway.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://berkshirehathaway.com",
+        "https://www.berkshirehathaway.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 24,
+      "id": "paulgraham-com",
+      "priority": false,
+      "category": "static",
+      "initialUrl": "https://paulgraham.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://paulgraham.com",
+        "https://www.paulgraham.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 25,
+      "id": "w3-org",
+      "priority": false,
+      "category": "static",
+      "initialUrl": "https://w3.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://w3.org",
+        "https://www.w3.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 26,
+      "id": "ietf-org",
+      "priority": false,
+      "category": "static",
+      "initialUrl": "https://ietf.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://ietf.org",
+        "https://www.ietf.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 27,
+      "id": "docs-rs",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://docs.rs",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://docs.rs",
+        "https://www.docs.rs"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 28,
+      "id": "doc-rust-lang-book",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://doc.rust-lang.org/book/",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://doc.rust-lang.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 29,
+      "id": "docs-python-org",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://docs.python.org/3/",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://docs.python.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 30,
+      "id": "nodejs-org",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://nodejs.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://nodejs.org",
+        "https://www.nodejs.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 31,
+      "id": "typescriptlang-org",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://typescriptlang.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://typescriptlang.org",
+        "https://www.typescriptlang.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 32,
+      "id": "go-dev",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://go.dev",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://go.dev",
+        "https://www.go.dev"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 33,
+      "id": "kubernetes-io",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://kubernetes.io",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://kubernetes.io",
+        "https://www.kubernetes.io"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 34,
+      "id": "postgresql-org",
+      "priority": false,
+      "category": "docs",
+      "initialUrl": "https://postgresql.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://postgresql.org",
+        "https://www.postgresql.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 35,
+      "id": "bbc-com",
+      "priority": false,
+      "category": "news",
+      "initialUrl": "https://bbc.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://bbc.com",
+        "https://www.bbc.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 36,
+      "id": "apnews-com",
+      "priority": false,
+      "category": "news",
+      "initialUrl": "https://apnews.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://apnews.com",
+        "https://www.apnews.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 37,
+      "id": "npr-org",
+      "priority": false,
+      "category": "news",
+      "initialUrl": "https://npr.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://npr.org",
+        "https://www.npr.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 38,
+      "id": "arstechnica-com",
+      "priority": false,
+      "category": "news",
+      "initialUrl": "https://arstechnica.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://arstechnica.com",
+        "https://www.arstechnica.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 39,
+      "id": "theverge-com",
+      "priority": false,
+      "category": "news",
+      "initialUrl": "https://theverge.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://theverge.com",
+        "https://www.theverge.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 40,
+      "id": "lobste-rs",
+      "priority": false,
+      "category": "news",
+      "initialUrl": "https://lobste.rs",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://lobste.rs",
+        "https://www.lobste.rs"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 41,
+      "id": "lwn-net",
+      "priority": false,
+      "category": "news",
+      "initialUrl": "https://lwn.net",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://lwn.net",
+        "https://www.lwn.net"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 42,
+      "id": "duckduckgo-com",
+      "priority": false,
+      "category": "search",
+      "initialUrl": "https://duckduckgo.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://duckduckgo.com",
+        "https://www.duckduckgo.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 43,
+      "id": "bing-com",
+      "priority": false,
+      "category": "search",
+      "initialUrl": "https://bing.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://bing.com",
+        "https://www.bing.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 44,
+      "id": "search-brave-com",
+      "priority": false,
+      "category": "search",
+      "initialUrl": "https://search.brave.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://search.brave.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 45,
+      "id": "archive-org",
+      "priority": false,
+      "category": "search",
+      "initialUrl": "https://archive.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://archive.org",
+        "https://www.archive.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "body"
+      },
+      "input": {
+        "kind": "scroll-and-focus",
+        "selector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+        "scrollDeltaY": 360,
+        "description": "Dispatch viewport wheel scroll on Shadow DOM portal page"
+      },
+      "postcondition": {
+        "kind": "viewport-or-focus-changed",
+        "mustStayInAllowedOrigins": true,
+        "minScrollDeltaPx": 80,
+        "description": "Viewport scrolled by >=80px within allowed origins"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 46,
+      "id": "wolframalpha-com",
+      "priority": false,
+      "category": "search",
+      "initialUrl": "https://wolframalpha.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://wolframalpha.com",
+        "https://www.wolframalpha.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 47,
+      "id": "amazon-com",
+      "priority": false,
+      "category": "e-commerce",
+      "initialUrl": "https://amazon.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://amazon.com",
+        "https://www.amazon.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 48,
+      "id": "ebay-com",
+      "priority": false,
+      "category": "e-commerce",
+      "initialUrl": "https://ebay.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://ebay.com",
+        "https://www.ebay.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 49,
+      "id": "etsy-com",
+      "priority": false,
+      "category": "e-commerce",
+      "initialUrl": "https://etsy.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://etsy.com",
+        "https://www.etsy.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 50,
+      "id": "shopify-com",
+      "priority": false,
+      "category": "e-commerce",
+      "initialUrl": "https://shopify.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://shopify.com",
+        "https://www.shopify.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 51,
+      "id": "crates-io",
+      "priority": false,
+      "category": "e-commerce",
+      "initialUrl": "https://crates.io",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://crates.io",
+        "https://www.crates.io"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 52,
+      "id": "npmjs-com",
+      "priority": false,
+      "category": "e-commerce",
+      "initialUrl": "https://npmjs.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://npmjs.com",
+        "https://www.npmjs.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 53,
+      "id": "pypi-org",
+      "priority": false,
+      "category": "e-commerce",
+      "initialUrl": "https://pypi.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://pypi.org",
+        "https://www.pypi.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 54,
+      "id": "cloudflare-com",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://cloudflare.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://cloudflare.com",
+        "https://www.cloudflare.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 55,
+      "id": "supabase-com",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://supabase.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://supabase.com",
+        "https://www.supabase.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 56,
+      "id": "netlify-com",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://netlify.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://netlify.com",
+        "https://www.netlify.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 57,
+      "id": "fly-io",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://fly.io",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://fly.io",
+        "https://www.fly.io"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 58,
+      "id": "railway-com",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://railway.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://railway.com",
+        "https://www.railway.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 59,
+      "id": "posthog-com",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://posthog.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://posthog.com",
+        "https://www.posthog.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 60,
+      "id": "sentry-io",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://sentry.io",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://sentry.io",
+        "https://www.sentry.io"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 61,
+      "id": "raycast-com",
+      "priority": false,
+      "category": "saas",
+      "initialUrl": "https://raycast.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://raycast.com",
+        "https://www.raycast.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 62,
+      "id": "nextjs-org",
+      "priority": false,
+      "category": "framework",
+      "initialUrl": "https://nextjs.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://nextjs.org",
+        "https://www.nextjs.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 63,
+      "id": "vuejs-org",
+      "priority": false,
+      "category": "framework",
+      "initialUrl": "https://vuejs.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://vuejs.org",
+        "https://www.vuejs.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 64,
+      "id": "nuxt-com",
+      "priority": false,
+      "category": "framework",
+      "initialUrl": "https://nuxt.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://nuxt.com",
+        "https://www.nuxt.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 65,
+      "id": "svelte-dev",
+      "priority": false,
+      "category": "framework",
+      "initialUrl": "https://svelte.dev",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://svelte.dev",
+        "https://www.svelte.dev"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 66,
+      "id": "vite-dev",
+      "priority": false,
+      "category": "framework",
+      "initialUrl": "https://vite.dev",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://vite.dev",
+        "https://www.vite.dev"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 67,
+      "id": "astro-build",
+      "priority": false,
+      "category": "framework",
+      "initialUrl": "https://astro.build",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://astro.build",
+        "https://www.astro.build"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 68,
+      "id": "angular-dev",
+      "priority": false,
+      "category": "framework",
+      "initialUrl": "https://angular.dev",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://angular.dev",
+        "https://www.angular.dev"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 69,
+      "id": "lucide-dev",
+      "priority": false,
+      "category": "svg-heavy",
+      "initialUrl": "https://lucide.dev",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://lucide.dev",
+        "https://www.lucide.dev"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 70,
+      "id": "heroicons-com",
+      "priority": false,
+      "category": "svg-heavy",
+      "initialUrl": "https://heroicons.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://heroicons.com",
+        "https://www.heroicons.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 71,
+      "id": "simpleicons-org",
+      "priority": false,
+      "category": "svg-heavy",
+      "initialUrl": "https://simpleicons.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://simpleicons.org",
+        "https://www.simpleicons.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 72,
+      "id": "excalidraw-com",
+      "priority": false,
+      "category": "svg-heavy",
+      "initialUrl": "https://excalidraw.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://excalidraw.com",
+        "https://www.excalidraw.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"
+      },
+      "input": {
+        "kind": "scroll-and-focus",
+        "selector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+        "scrollDeltaY": 360,
+        "description": "Dispatch viewport wheel scroll and focus primary visible interactive control"
+      },
+      "postcondition": {
+        "kind": "viewport-or-focus-changed",
+        "mustStayInAllowedOrigins": true,
+        "minScrollDeltaPx": 80,
+        "description": "Viewport scrolled by >=80px or interactive control acquired active focus within allowed origins"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 73,
+      "id": "svgrepo-com",
+      "priority": false,
+      "category": "svg-heavy",
+      "initialUrl": "https://svgrepo.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://svgrepo.com",
+        "https://www.svgrepo.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 74,
+      "id": "smashingmagazine-com",
+      "priority": false,
+      "category": "typography-heavy",
+      "initialUrl": "https://smashingmagazine.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://smashingmagazine.com",
+        "https://www.smashingmagazine.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 75,
+      "id": "css-tricks-com",
+      "priority": false,
+      "category": "typography-heavy",
+      "initialUrl": "https://css-tricks.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://css-tricks.com",
+        "https://www.css-tricks.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 76,
+      "id": "alistapart-com",
+      "priority": false,
+      "category": "typography-heavy",
+      "initialUrl": "https://alistapart.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://alistapart.com",
+        "https://www.alistapart.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 77,
+      "id": "gwern-net",
+      "priority": false,
+      "category": "typography-heavy",
+      "initialUrl": "https://gwern.net",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://gwern.net",
+        "https://www.gwern.net"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 78,
+      "id": "medium-com",
+      "priority": false,
+      "category": "typography-heavy",
+      "initialUrl": "https://medium.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://medium.com",
+        "https://www.medium.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 79,
+      "id": "substack-com",
+      "priority": false,
+      "category": "typography-heavy",
+      "initialUrl": "https://substack.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://substack.com",
+        "https://www.substack.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 80,
+      "id": "unsplash-com",
+      "priority": false,
+      "category": "image-heavy",
+      "initialUrl": "https://unsplash.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://unsplash.com",
+        "https://www.unsplash.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 81,
+      "id": "pexels-com",
+      "priority": false,
+      "category": "image-heavy",
+      "initialUrl": "https://pexels.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://pexels.com",
+        "https://www.pexels.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 82,
+      "id": "nasa-gov",
+      "priority": false,
+      "category": "image-heavy",
+      "initialUrl": "https://nasa.gov",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://nasa.gov",
+        "https://www.nasa.gov"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 83,
+      "id": "flickr-com",
+      "priority": false,
+      "category": "image-heavy",
+      "initialUrl": "https://flickr.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://flickr.com",
+        "https://www.flickr.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 84,
+      "id": "wikimedia-org",
+      "priority": false,
+      "category": "image-heavy",
+      "initialUrl": "https://wikimedia.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://wikimedia.org",
+        "https://www.wikimedia.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"
+      },
+      "input": {
+        "kind": "scroll-and-focus",
+        "selector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+        "scrollDeltaY": 360,
+        "description": "Dispatch viewport wheel scroll and focus primary visible interactive control"
+      },
+      "postcondition": {
+        "kind": "viewport-or-focus-changed",
+        "mustStayInAllowedOrigins": true,
+        "minScrollDeltaPx": 80,
+        "description": "Viewport scrolled by >=80px or interactive control acquired active focus within allowed origins"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 85,
+      "id": "getbootstrap-com",
+      "priority": false,
+      "category": "responsive",
+      "initialUrl": "https://getbootstrap.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://getbootstrap.com",
+        "https://www.getbootstrap.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 86,
+      "id": "picocss-com",
+      "priority": false,
+      "category": "responsive",
+      "initialUrl": "https://picocss.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://picocss.com",
+        "https://www.picocss.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 87,
+      "id": "radix-ui-com",
+      "priority": false,
+      "category": "responsive",
+      "initialUrl": "https://radix-ui.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://radix-ui.com",
+        "https://www.radix-ui.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 88,
+      "id": "ui-shadcn-com",
+      "priority": false,
+      "category": "responsive",
+      "initialUrl": "https://ui.shadcn.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://ui.shadcn.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 89,
+      "id": "httpbin-forms-post",
+      "priority": false,
+      "category": "forms",
+      "initialUrl": "https://httpbin.org/forms/post",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://httpbin.org",
+        "https://www.httpbin.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 90,
+      "id": "codepen-io",
+      "priority": false,
+      "category": "forms",
+      "initialUrl": "https://codepen.io",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://codepen.io",
+        "https://www.codepen.io"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 91,
+      "id": "pastebin-com",
+      "priority": false,
+      "category": "forms",
+      "initialUrl": "https://pastebin.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://pastebin.com",
+        "https://www.pastebin.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])"
+      },
+      "input": {
+        "kind": "text-input",
+        "selector": "input[type=\"search\"]:not([disabled]), input[type=\"text\"]:not([disabled]), input:not([type]):not([disabled]), textarea:not([disabled])",
+        "textValue": "aux engine",
+        "description": "Focus visible text/search input and type synthetic query without mutating remote state"
+      },
+      "postcondition": {
+        "kind": "input-value-updated",
+        "mustStayInAllowedOrigins": true,
+        "expectedTextFragment": "aux engine",
+        "description": "Target input value reflects typed synthetic text and origin remains allowed"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 92,
+      "id": "regex101-com",
+      "priority": false,
+      "category": "forms",
+      "initialUrl": "https://regex101.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://regex101.com",
+        "https://www.regex101.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 93,
+      "id": "gsap-com",
+      "priority": false,
+      "category": "animations",
+      "initialUrl": "https://gsap.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://gsap.com",
+        "https://www.gsap.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 94,
+      "id": "framer-com",
+      "priority": false,
+      "category": "animations",
+      "initialUrl": "https://framer.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://framer.com",
+        "https://www.framer.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 95,
+      "id": "threejs-org",
+      "priority": false,
+      "category": "animations",
+      "initialUrl": "https://threejs.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://threejs.org",
+        "https://www.threejs.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"
+      },
+      "input": {
+        "kind": "scroll-and-focus",
+        "selector": "a[href], button:not([disabled]), input:not([type=\"hidden\"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+        "scrollDeltaY": 360,
+        "description": "Dispatch viewport wheel scroll and focus primary visible interactive control"
+      },
+      "postcondition": {
+        "kind": "viewport-or-focus-changed",
+        "mustStayInAllowedOrigins": true,
+        "minScrollDeltaPx": 80,
+        "description": "Viewport scrolled by >=80px or interactive control acquired active focus within allowed origins"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 96,
+      "id": "lottiefiles-com",
+      "priority": false,
+      "category": "animations",
+      "initialUrl": "https://lottiefiles.com",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://lottiefiles.com",
+        "https://www.lottiefiles.com"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 97,
+      "id": "ja-wikipedia-org",
+      "priority": false,
+      "category": "multilingual",
+      "initialUrl": "https://ja.wikipedia.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://ja.wikipedia.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 98,
+      "id": "ar-wikipedia-org",
+      "priority": false,
+      "category": "multilingual",
+      "initialUrl": "https://ar.wikipedia.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://ar.wikipedia.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 99,
+      "id": "zh-wikipedia-org",
+      "priority": false,
+      "category": "multilingual",
+      "initialUrl": "https://zh.wikipedia.org",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://zh.wikipedia.org"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    },
+    {
+      "rank": 100,
+      "id": "lemonde-fr",
+      "priority": false,
+      "category": "multilingual",
+      "initialUrl": "https://lemonde.fr",
+      "viewport": {
+        "name": "desktop",
+        "width": 1280,
+        "height": 800,
+        "dpr": 1
+      },
+      "allowedOrigins": [
+        "https://lemonde.fr",
+        "https://www.lemonde.fr"
+      ],
+      "precondition": {
+        "httpStatusMin": 200,
+        "httpStatusMax": 399,
+        "rejectChallengeOrAuthWall": true,
+        "minVisibleWords": 10,
+        "requiredSelector": "a[href]"
+      },
+      "input": {
+        "kind": "navigate-same-origin-link",
+        "selector": "a[href]",
+        "description": "Click first visible safe public same-origin navigation link"
+      },
+      "postcondition": {
+        "kind": "same-origin-navigation",
+        "mustStayInAllowedOrigins": true,
+        "minDestinationWords": 10,
+        "description": "URL changes within allowed origins and destination renders >=10 visible words"
+      },
+      "reset": {
+        "strategy": "dispose-browser-context",
+        "clearStorageAndCookies": true,
+        "disposableProfile": true
+      },
+      "timeoutMs": 25000,
+      "evidence": {
+        "requiredFields": [
+          "engineSha",
+          "chromeVersion",
+          "initialUrl",
+          "loadedUrl",
+          "finalUrl",
+          "httpStatus",
+          "originAllowed",
+          "preconditionMet",
+          "inputApplied",
+          "postconditionMet",
+          "postconditionDetail",
+          "jsExceptionsBefore",
+          "jsExceptionsAfter",
+          "resetCompleted",
+          "elapsedMs"
+        ],
+        "captureBeforeAfterScreenshots": true
+      }
+    }
+  ]
+}

@@ -1183,83 +1183,23 @@ fn row_sizes_content(ctx: &GridCtx<'_>, tracks: &[Track], measured: &Measured) -
 }
 
 fn resolve_tracks(tracks: &[Track], limit: Option<f64>, gap: f64) -> Vec<f64> {
-    let gaps = gap * unit_px(tracks.len().saturating_sub(1));
-    let mut sizes = Vec::with_capacity(tracks.len());
-    let mut fr = 0.0;
-    for track in tracks {
-        match *track {
-            Track::Px(px) => sizes.push(px.max(0.0)),
-            Track::Fr { min, share } => {
-                sizes.push(fixed_sizing(min).unwrap_or(0.0));
-                fr += share.max(0.0);
-            }
-            Track::Fit { min, .. } => sizes.push(min.max(0.0)),
-            Track::Content { min, .. } => sizes.push(fixed_sizing(min).unwrap_or(0.0)),
+    // Spec: CSS Grid 1 §12.5–§12.7 — Maximize Tracks (§12.6) distributes free
+    // space up to finite growth limits (such as `minmax(0, 48rem)`) before
+    // Expand Flexible Tracks (§12.7) assigns remaining space to `fr` tracks.
+    let mut limits: Vec<TrackLimit> = tracks.iter().copied().map(track_limit).collect();
+    for limit in &mut limits {
+        if limit.growth.is_none() {
+            limit.growth = Some(limit.base);
         }
     }
-    let Some(limit) = limit else {
+    let mut sizes: Vec<f64> = limits.iter().map(|limit| limit.base.max(0.0)).collect();
+    let Some(space) = limit else {
         return sizes;
     };
-    let free = (limit - gaps - sizes.iter().sum::<f64>()).max(0.0);
-    if fr > flow::EPS {
-        let each = free / fr;
-        for (size, track) in sizes.iter_mut().zip(tracks) {
-            if let Track::Fr { min, share } = *track {
-                *size = fixed_sizing(min).unwrap_or(0.0) + each * share.max(0.0);
-            }
-        }
-        return sizes;
-    }
-    grow_minmax(&mut sizes, tracks, free);
+    let free = axis_free(&sizes, space, gap);
+    grow_finite(&mut sizes, &limits, free);
+    expand_flexible(&mut sizes, &limits, space, gap);
     sizes
-}
-
-fn grow_minmax(sizes: &mut [f64], tracks: &[Track], mut free: f64) {
-    if free <= flow::EPS {
-        return;
-    }
-    let mut open = vec![true; tracks.len()];
-    loop {
-        let mut count = 0_usize;
-        for (index, track) in tracks.iter().enumerate() {
-            let Track::Fit { max, .. } = *track else {
-                open[index] = false;
-                continue;
-            };
-            if sizes[index] + flow::EPS >= max.max(0.0) {
-                open[index] = false;
-            }
-            if open[index] {
-                count += 1;
-            }
-        }
-        if count == 0 || free <= flow::EPS {
-            return;
-        }
-        let share = free / unit_px(count);
-        let mut consumed = 0.0;
-        let mut frozen = false;
-        for (index, track) in tracks.iter().enumerate() {
-            if !open[index] {
-                continue;
-            }
-            let Track::Fit { max, .. } = *track else {
-                continue;
-            };
-            let room = (max.max(0.0) - sizes[index]).max(0.0);
-            let add = share.min(room);
-            sizes[index] += add;
-            consumed += add;
-            if add + flow::EPS < share {
-                frozen = true;
-                open[index] = false;
-            }
-        }
-        free -= consumed;
-        if consumed <= flow::EPS || !frozen {
-            return;
-        }
-    }
 }
 
 fn grow_tracks(sizes: &mut [f64], limit: Option<f64>, gap: f64, stretch: bool) {
@@ -1791,8 +1731,11 @@ fn element_contribution(
 
 /// Computes `(min, max)` outer inline-axis contribution of a grid item.
 ///
-/// Spec: CSS Grid 1 §6.6 & §11.5 — a scroll container (`overflow` `hidden`/`scroll`/`auto`)
-/// with `min-width: auto` has automatic minimum contribution 0 instead of content min.
+/// Spec: CSS Grid 1 §6.6 & §11.5 and CSS Sizing 3 §5.2 — a scroll container
+/// (`overflow` `hidden`/`scroll`/`auto`) with `min-width: auto` has automatic
+/// minimum contribution 0 instead of content min; explicit `width`,
+/// `min-width`, and `max-width` (definite or intrinsic keywords) clamp both
+/// contributions in content-box space.
 fn grid_item_inline_contribution(
     element: &ElementNode<'_>,
     used: &UsedStyle,
@@ -1800,15 +1743,39 @@ fn grid_item_inline_contribution(
     inherited: &crate::used::Inherited,
     cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
+    let mut cached_inner = None;
+    let mut inner = || -> Result<(f64, f64), LayoutError> {
+        if let Some(pair) = cached_inner {
+            return Ok(pair);
+        }
+        let pair = crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?;
+        cached_inner = Some(pair);
+        Ok(pair)
+    };
     let (raw_min, raw_max) = if let Some(content) = block::definite_content_width(used, None) {
         (content, content)
     } else {
-        crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?
+        let (lo, hi) = inner()?;
+        match used.width {
+            used::Specified::MinContent => (lo, lo),
+            used::Specified::MaxContent => (hi, hi),
+            used::Specified::Auto
+            | used::Specified::None
+            | used::Specified::FitContent
+            | used::Specified::Length(_) => (lo, hi),
+        }
     };
     let scroll_zero = matches!(used.min_width, used::Specified::Auto)
         && crate::flex::establishes_scroll_container(element.style);
-    let min = clamp_inline(if scroll_zero { 0.0 } else { raw_min }, used);
-    let max = clamp_inline(raw_max, used).max(min);
+    let (min_bound, max_bound) = block::resolve_intrinsic_inline_bounds(used, &mut inner)?;
+    let mut min = if scroll_zero { 0.0 } else { raw_min };
+    let mut max = raw_max;
+    if let Some(max_w) = max_bound {
+        min = min.min(max_w);
+        max = max.min(max_w);
+    }
+    min = min.max(min_bound).max(0.0);
+    max = max.max(min_bound).max(min).max(0.0);
     Ok(outer_inline(used, min, max))
 }
 
@@ -2281,19 +2248,6 @@ fn block_outer(
         },
     )?;
     Ok((laid.fragment.rect.height + margin).max(0.0))
-}
-
-fn clamp_inline(content: f64, used: &UsedStyle) -> f64 {
-    let font = used.font_size;
-    let root = used.root_font_size;
-    let min = match used::resolve_specified(&used.min_width, font, root, None) {
-        used::SpecifiedPx::Px(value) => value.max(0.0),
-        used::SpecifiedPx::Auto | used::SpecifiedPx::None => 0.0,
-    };
-    match used::resolve_specified(&used.max_width, font, root, None) {
-        used::SpecifiedPx::Px(max) => content.max(0.0).clamp(min, max.max(min)),
-        used::SpecifiedPx::Auto | used::SpecifiedPx::None => content.max(min),
-    }
 }
 
 fn outer_inline(used: &UsedStyle, min: f64, max: f64) -> (f64, f64) {
@@ -3232,11 +3186,40 @@ fn text_inline_size(
     Ok(Some(fit.max(0.0)))
 }
 
+/// Clamps a grid item's used content size against its `min-*`/`max-*` bounds.
+///
+/// Spec: CSS Grid 1 §6.2 & CSS Box Sizing 3 §4.1.
+fn clamp_content_range(
+    content: f64,
+    min_spec: &used::Specified,
+    max_spec: &used::Specified,
+    used: &UsedStyle,
+    basis: Option<f64>,
+    extra: f64,
+) -> f64 {
+    let min = content_width_spec(
+        resolve_specified(min_spec, used.font_size, used.root_font_size, basis),
+        used.box_sizing,
+        extra,
+    )
+    .unwrap_or(0.0);
+    let clamped = match content_width_spec(
+        resolve_specified(max_spec, used.font_size, used.root_font_size, basis),
+        used.box_sizing,
+        extra,
+    ) {
+        Some(max) => content.min(max),
+        None => content,
+    };
+    clamped.max(min).max(0.0)
+}
+
 /// Resolves the automatic inline size of a grid item.
 ///
 /// Spec: CSS Grid 1 §6.2 and CSS Box Alignment 3 §6.1. `stretch` fills the
 /// grid area only when neither inline margin is `auto`; otherwise an automatic
-/// size uses fit-content sizing. Definite sizes are unchanged.
+/// size uses fit-content sizing. Definite sizes are clamped by `min-width` and
+/// `max-width`.
 fn force_width(
     element: &ElementNode<'_>,
     used: &UsedStyle,
@@ -3249,22 +3232,29 @@ fn force_width(
     if establishes_subgrid(element.style, "grid-template-columns") {
         return Ok(Some(fill_content(area, used, area, false, margins)));
     }
-    if let Some(content) = block::definite_content_width(used, Some(area)) {
-        return Ok(Some(content.max(0.0)));
-    }
-    if align == ItemAlign::Stretch && !margins.left.auto && !margins.right.auto {
-        return Ok(Some(fill_content(area, used, area, false, margins)));
-    }
-    let (min, max) = crate::flex::inline_intrinsic_cached(
-        element,
-        ctx.env.ctx.fonts,
-        &ctx.inherited,
-        Some(ctx.env.ctx.cache.as_ref()),
-    )?;
-    let available =
-        (area - margins.left.fixed - margins.right.fixed - edge_sum(used, false, area)).max(0.0);
-    let fit = min.max(available).min(max.max(min));
-    Ok(Some(fit.max(0.0)))
+    let extra = edge_sum(used, false, area);
+    let raw = if let Some(content) = block::definite_content_width(used, Some(area)) {
+        content.max(0.0)
+    } else if align == ItemAlign::Stretch && !margins.left.auto && !margins.right.auto {
+        fill_content(area, used, area, false, margins)
+    } else {
+        let (min, max) = crate::flex::inline_intrinsic_cached(
+            element,
+            ctx.env.ctx.fonts,
+            &ctx.inherited,
+            Some(ctx.env.ctx.cache.as_ref()),
+        )?;
+        let available = (area - margins.left.fixed - margins.right.fixed - extra).max(0.0);
+        min.max(available).min(max.max(min)).max(0.0)
+    };
+    Ok(Some(clamp_content_range(
+        raw,
+        &used.min_width,
+        &used.max_width,
+        used,
+        Some(area),
+        extra,
+    )))
 }
 
 /// Resolves the automatic block size of a grid item.
@@ -3289,13 +3279,21 @@ fn force_height(
         Some(area),
     );
     let extra = edge_sum(used, true, inline_basis);
-    if let Some(content) = content_width_spec(spec, used.box_sizing, extra) {
-        return Some(content.max(0.0));
-    }
-    if align == ItemAlign::Stretch && !margins.top.auto && !margins.bottom.auto {
-        return Some(fill_content(area, used, inline_basis, true, margins));
-    }
-    None
+    let raw = if let Some(content) = content_width_spec(spec, used.box_sizing, extra) {
+        content.max(0.0)
+    } else if align == ItemAlign::Stretch && !margins.top.auto && !margins.bottom.auto {
+        fill_content(area, used, inline_basis, true, margins)
+    } else {
+        return None;
+    };
+    Some(clamp_content_range(
+        raw,
+        &used.min_height,
+        &used.max_height,
+        used,
+        Some(area),
+        extra,
+    ))
 }
 
 fn fill_content(
@@ -4144,7 +4142,7 @@ fn parse_tracks(parse: &TrackParse<'_>) -> Result<ParsedTracks, LayoutError> {
             None => Err(LayoutError::unsupported(parse.name, keyword)),
         },
         Some(PropertyValue::LengthPercentage(length)) => Ok(plain_tracks(vec![Track::Px(
-            length_px(length, parse.font, parse.root, parse.basis),
+            length_px(parse.style, length, parse.font, parse.root, parse.basis),
         )])),
         Some(PropertyValue::Percentage(percent)) => Ok(plain_tracks(vec![Track::Px(
             parse
@@ -4272,6 +4270,7 @@ fn push_track(
             let length = LengthPercentage::parse(std::slice::from_ref(value))
                 .map_err(|_| LayoutError::unsupported(parse.name, name))?;
             tracks.push(Track::Px(length_px(
+                parse.style,
                 &length,
                 parse.font,
                 parse.root,
@@ -4294,6 +4293,7 @@ fn push_track(
             let unit = LengthUnit::from_ident(unit)
                 .ok_or_else(|| LayoutError::unsupported(parse.name, unit))?;
             tracks.push(Track::Px(length_px(
+                parse.style,
                 &LengthPercentage::Length(*value, unit),
                 parse.font,
                 parse.root,
@@ -4650,6 +4650,7 @@ fn track_sizing(
             let length = LengthPercentage::parse(std::slice::from_ref(value))
                 .map_err(|_| LayoutError::unsupported(parse.name, name))?;
             Ok(TrackSizing::Fixed(length_px(
+                parse.style,
                 &length,
                 parse.font,
                 parse.root,
@@ -4665,6 +4666,7 @@ fn track_sizing(
             let unit = LengthUnit::from_ident(unit)
                 .ok_or_else(|| LayoutError::unsupported(parse.name, unit))?;
             Ok(TrackSizing::Fixed(length_px(
+                parse.style,
                 &LengthPercentage::Length(*value, unit),
                 parse.font,
                 parse.root,
@@ -4752,12 +4754,18 @@ fn skip_space(args: &[ComponentValue], index: &mut usize) {
     }
 }
 
-fn length_px(length: &LengthPercentage, font: f64, root: f64, basis: Option<f64>) -> f64 {
+fn length_px(
+    style: &ComputedStyle,
+    length: &LengthPercentage,
+    font: f64,
+    root: f64,
+    basis: Option<f64>,
+) -> f64 {
     match length {
         LengthPercentage::Percentage(percent) => {
             basis.map_or(0.0, |width| width * percent / 100.0).max(0.0)
         }
-        _ => used::resolve_length(length, font, root, basis)
+        _ => used::resolve_length_for(style, length, font, root, basis)
             .unwrap_or(0.0)
             .max(0.0),
     }

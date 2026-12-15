@@ -306,14 +306,16 @@ pub(crate) fn resolve(
 fn style_value_context(style: &ComputedStyle, percentage_basis: Option<f64>) -> ValueContext {
     let font_size = style.font_size_px().unwrap_or(16.0);
     let root_font_size = style.root_font_size_px.unwrap_or(16.0);
-    ValueContext {
-        font_size,
-        root_font_size,
-        line_height: font_size * 1.2,
-        root_line_height: root_font_size * 1.2,
-        percentage_basis,
-        ..ValueContext::default()
-    }
+    let mut ctx = match (style.viewport_width, style.viewport_height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => ValueContext::with_viewport(w, h),
+        _ => ValueContext::default(),
+    };
+    ctx.font_size = font_size;
+    ctx.root_font_size = root_font_size;
+    ctx.line_height = font_size * 1.2;
+    ctx.root_line_height = root_font_size * 1.2;
+    ctx.percentage_basis = percentage_basis;
+    ctx
 }
 
 /// Inserts the property nodes this box introduces and reports the resulting contexts.

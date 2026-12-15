@@ -56,7 +56,9 @@ pub fn contains_var_reference_pub(values: &[ComponentValue]) -> bool {
 fn contains_var_reference(values: &[ComponentValue]) -> bool {
     values.iter().any(|value| match value {
         ComponentValue::Function { name, value } => {
-            name.eq_ignore_ascii_case("var") || contains_var_reference(value)
+            name.eq_ignore_ascii_case("var")
+                || name.eq_ignore_ascii_case("env")
+                || contains_var_reference(value)
         }
         ComponentValue::SimpleBlock { value, .. } => contains_var_reference(value),
         ComponentValue::PreservedToken(_) => false,
@@ -339,6 +341,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "outline-color"
         | "text-decoration-color"
         | "text-emphasis-color"
+        | "-webkit-text-fill-color"
         | "caret-color"
         | "fill"
         | "stroke"
@@ -686,6 +689,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "object-position" => (Structural, structural),
         "aspect-ratio" => (Structural, structural),
         "contain" => (Structural, full),
+        "container" => (Structural, full),
         "container-type" => (
             Keywords(&["normal", "size", "inline-size", "scroll-state"]),
             full,
@@ -732,6 +736,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "background-repeat"
         | "background-attachment"
         | "background-clip"
+        | "-webkit-background-clip"
         | "background-origin"
         | "font"
         | "font-family"
@@ -826,7 +831,6 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "descent-override"
         | "line-gap-override"
         | "unicode-range"
-        | "container"
         | "line-clamp"
         | "border-inline"
         | "border-block"
@@ -897,14 +901,8 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
             ],
         ),
         "contain" => validate_contain(trimmed),
-        "container-name" => trimmed.iter().all(|token| match token {
-            ComponentValue::PreservedToken(Token::Whitespace) => true,
-            ComponentValue::PreservedToken(Token::Ident(name)) => {
-                (trimmed.len() == 1 && name.eq_ignore_ascii_case("none"))
-                    || ae_css::conditional::is_container_name(name)
-            }
-            _ => false,
-        }),
+        "container" => validate_container(trimmed),
+        "container-name" => validate_container_name(trimmed),
         "animation" => ae_css::parse_animation_shorthand(trimmed).is_ok(),
         "animation-name" => ae_css::parse_animation_name(trimmed).is_ok(),
         "animation-delay" => ae_css::parse_animation_delay(trimmed).is_ok(),
@@ -1028,6 +1026,44 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         }
         Grammar::Structural => true,
         _ => false,
+    }
+}
+
+fn validate_container_name(trimmed: &[ComponentValue]) -> bool {
+    !trimmed.is_empty()
+        && trimmed.iter().all(|token| match token {
+            ComponentValue::PreservedToken(Token::Whitespace) => true,
+            ComponentValue::PreservedToken(Token::Ident(name)) => {
+                (trimmed.len() == 1 && name.eq_ignore_ascii_case("none"))
+                    || ae_css::conditional::is_container_name(name)
+            }
+            _ => false,
+        })
+}
+
+/// Validates `container: <'container-name'> [ / <'container-type'> ]?`
+/// (CSS Conditional Rules Level 5 §5.1.2).
+fn validate_container(trimmed: &[ComponentValue]) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut slash_pos = None;
+    for (idx, item) in trimmed.iter().enumerate() {
+        if matches!(item, ComponentValue::PreservedToken(Token::Delim('/'))) {
+            if slash_pos.is_some() {
+                return false;
+            }
+            slash_pos = Some(idx);
+        }
+    }
+    match slash_pos {
+        Some(pos) => {
+            let left = trim_whitespace_slice(&trimmed[..pos]);
+            let right = trim_whitespace_slice(&trimmed[pos + 1..]);
+            validate_container_name(left)
+                && is_single_ident_in(right, &["normal", "size", "inline-size", "scroll-state"])
+        }
+        None => validate_container_name(trimmed),
     }
 }
 
@@ -1190,7 +1226,9 @@ fn validate_structural(name: &str, values: &[ComponentValue]) -> bool {
             .is_empty();
         }
         "background-attachment" => &["scroll", "fixed", "local"],
-        "background-clip" => &["border-box", "padding-box", "content-box", "text"],
+        "background-clip" | "-webkit-background-clip" => {
+            &["border-box", "padding-box", "content-box", "text"]
+        }
         "background-origin" => &["padding-box", "border-box", "content-box"],
         "background-position" => &["center", "top", "bottom", "left", "right"],
         "background-size" => &["auto", "cover", "contain"],
@@ -1427,6 +1465,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "object-position",
     "aspect-ratio",
     "contain",
+    "container",
     "container-type",
     "container-name",
     "will-change",
@@ -1521,6 +1560,8 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "filter",
     "backdrop-filter",
     "-webkit-backdrop-filter",
+    "-webkit-background-clip",
+    "-webkit-text-fill-color",
     "mask",
     "-webkit-mask",
     "mask-image",

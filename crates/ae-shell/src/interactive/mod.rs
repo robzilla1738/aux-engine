@@ -4,7 +4,7 @@
 mod geometry;
 mod replay;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -266,6 +266,14 @@ pub struct InteractiveBrowser {
     scripts_executed: usize,
     /// Script failures so far, in load order.
     script_errors: Vec<String>,
+    /// Cached external stylesheets for styled hit-testing and geometry queries.
+    stylesheets: geometry::StylesheetCache,
+    /// Whether layout queries include host system fonts (matches headed renderer).
+    system_fonts: bool,
+    /// When `true`, the embedder rasterizes frames directly via
+    /// `render_live_document_view` and `composite_frame` skips duplicate CPU
+    /// rasterization.
+    external_presenter: bool,
 }
 
 impl InteractiveBrowser {
@@ -297,8 +305,60 @@ impl InteractiveBrowser {
         initial_html: &str,
         base_dir: Option<PathBuf>,
     ) -> Result<Self, InteractionError> {
-        let started = Instant::now();
         let viewport = surface_dimensions(&surface);
+        Self::open_configured(
+            surface,
+            launcher,
+            initial_url,
+            initial_html,
+            base_dir,
+            viewport,
+            false,
+            false,
+        )
+    }
+
+    /// Opens an interactive browser sized for a headed window whose host
+    /// presents Retina frames directly via `render_live_document_view`.
+    ///
+    /// Enables host system fonts for layout/hit-testing parity with the headed
+    /// painter and skips duplicate unstyled CPU rasterization inside
+    /// `composite_frame`.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_for_window(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        initial_url: &str,
+        initial_html: &str,
+        base_dir: Option<PathBuf>,
+        viewport: (u32, u32),
+    ) -> Result<Self, InteractionError> {
+        Self::open_configured(
+            surface,
+            launcher,
+            initial_url,
+            initial_html,
+            base_dir,
+            (viewport.0.max(1), viewport.1.max(1)),
+            true,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_configured(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        initial_url: &str,
+        initial_html: &str,
+        base_dir: Option<PathBuf>,
+        viewport: (u32, u32),
+        system_fonts: bool,
+        external_presenter: bool,
+    ) -> Result<Self, InteractionError> {
+        let started = Instant::now();
         let mut engine = Engine::new(EngineConfig::default())?;
         let partition = engine.partition(PartitionSpec::ephemeral("interactive-shell"));
         let partition_id = StoragePartitionId::new(partition.id().saturating_add(1));
@@ -382,6 +442,9 @@ impl InteractiveBrowser {
             base_dir,
             scripts_executed: script_report.executed,
             script_errors: script_report.errors,
+            stylesheets: Arc::new(Mutex::new(HashMap::new())),
+            system_fonts,
+            external_presenter,
         };
         let _ = browser.composite_frame(root_frame)?;
         browser.startup_us = elapsed_us(started);
@@ -512,6 +575,7 @@ impl InteractiveBrowser {
             &document,
             f64::from(frame.viewport_width),
             f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
         )?;
         let element = geometry::hit_test_element(
             &laid,
@@ -670,14 +734,18 @@ impl InteractiveBrowser {
         if let Some(submission) = submission {
             return Ok(Some(submission_navigation(submission)?));
         }
-        let href = frame
+        let link = frame
             .view
             .embed_mut()
-            .with_document_mut(|document| link_href_at(document, element))?;
-        let Some(href) = href else {
+            .with_document_mut(|document| link_target_at(document, element))?;
+        let Some((href, target)) = link else {
             return Ok(None);
         };
-        Ok(resolve_link(&frame_url, &href).map(ClickNavigation::Load))
+        Ok(resolve_click_navigation(
+            &frame_url,
+            &href,
+            target.as_deref(),
+        ))
     }
 
     /// Runs the implicit submission algorithm for the focused field
@@ -715,7 +783,8 @@ impl InteractiveBrowser {
         navigation: ClickNavigation,
     ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
         match navigation {
-            ClickNavigation::Load(url) => self.navigate_to_url(&url),
+            ClickNavigation::Load(url) | ClickNavigation::NewTab(url) => self.navigate_to_url(&url),
+            ClickNavigation::Fragment(url) => self.navigate_fragment(&url),
             ClickNavigation::Post {
                 url,
                 body,
@@ -727,6 +796,61 @@ impl InteractiveBrowser {
                 self.navigate_root(&fetched.final_url, &fetched.html)
             }
         }
+    }
+
+    /// Performs a same-document `#fragment` navigation on the root frame:
+    /// updates session history without reloading the document and scrolls the
+    /// indicated element into view (WHATWG HTML §7.4.2.2 / §7.4.6.3).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if history update, layout, or compositing fails.
+    pub fn navigate_fragment(
+        &mut self,
+        target_url: &str,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        let root = self.root_frame();
+        if target_url != self.current_url() {
+            self.refresh_active_history_snapshot()?;
+            let _ = self
+                .history
+                .navigate(target_url, NavigateDisposition::Allow)?;
+        }
+        let current = self.history.current().url;
+        self.frame_mut(root)?.url.clone_from(&current);
+        let _ = self.scroll_to_url_fragment(&current)?;
+        let pid = self.kernel.root_process()?;
+        let receipt = self.composite_frame(root)?;
+        Ok((pid, receipt))
+    }
+
+    /// Scrolls the root frame to the `#fragment` target encoded in `url`
+    /// (`id` attribute, `<a name="...">`, or top of document for empty/`#top`).
+    ///
+    /// Spec: WHATWG HTML §7.4.6.3 ("Scrolling to a fragment").
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when layout or scrolling fails.
+    pub fn scroll_to_url_fragment(&mut self, url: &str) -> Result<bool, InteractionError> {
+        let Some((_, raw_fragment)) = url.split_once('#') else {
+            self.scroll_to(0, 0)?;
+            return Ok(false);
+        };
+        let decoded = ae_url::percent_decode_str(raw_fragment);
+        if decoded.is_empty() || decoded.eq_ignore_ascii_case("top") {
+            self.scroll_to(0, 0)?;
+            return Ok(true);
+        }
+        let target_slot = self.with_root_document(|doc| find_fragment_target(doc, &decoded))??;
+        let Some(slot) = target_slot else {
+            return Ok(false);
+        };
+        if let Some(bounds) = self.node_bounds_in_root(slot)? {
+            #[allow(clippy::cast_possible_truncation)]
+            let target_y = bounds.y.max(0.0).round() as i32;
+            self.scroll_to(0, target_y)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Navigates the root frame to `url`, fetching `http`/`https` documents
@@ -812,8 +936,7 @@ impl InteractiveBrowser {
             let Some(slot) = document.focused_element() else {
                 return Err(DomError::InvalidState);
             };
-            let tag = document.element_local_name(slot)?.to_owned();
-            if matches!(tag.as_str(), "input" | "textarea") {
+            if is_text_entry_control(document, slot)? {
                 let mut value = document.control_value(slot)?;
                 value.push_str(text);
                 document.set_control_value_from_user(slot, &value)?;
@@ -854,8 +977,7 @@ impl InteractiveBrowser {
             let Some(slot) = document.focused_element() else {
                 return Err(DomError::InvalidState);
             };
-            let tag = document.element_local_name(slot)?.to_owned();
-            if matches!(tag.as_str(), "input" | "textarea") {
+            if is_text_entry_control(document, slot)? {
                 let mut value = document.control_value(slot)?;
                 if value.pop().is_none() {
                     return Ok(value);
@@ -938,21 +1060,25 @@ impl InteractiveBrowser {
         dy: f32,
     ) -> Result<FrameId, InteractionError> {
         let hit = self.kernel.scroll_frame_at(root_x, root_y, dx, dy)?;
-        let frame = self.frame_mut(hit.frame_id)?;
-        frame.view.embed_mut().with_document_mut(|document| {
-            let (cur_x, cur_y) = document.scroll_offset();
-            #[allow(clippy::cast_possible_truncation)]
-            let delta_x = dx as i32;
-            #[allow(clippy::cast_possible_truncation)]
-            let delta_y = dy as i32;
-            // A negative offset is outside the scrollable region (CSS Overflow
-            // 3 §3): the paint also clamps the upper bound to the content.
-            document.set_scroll_offset(
-                cur_x.saturating_add(delta_x).max(0),
-                cur_y.saturating_add(delta_y).max(0),
-            );
-            Ok(())
-        })?;
+        let (clamped_x, clamped_y) = {
+            let frame = self.frame_mut(hit.frame_id)?;
+            frame.view.embed_mut().with_document_mut(|document| {
+                let (cur_x, cur_y) = document.scroll_offset();
+                #[allow(clippy::cast_possible_truncation)]
+                let delta_x = dx as i32;
+                #[allow(clippy::cast_possible_truncation)]
+                let delta_y = dy as i32;
+                // A negative offset is outside the scrollable region (CSS Overflow
+                // 3 §3): the paint also clamps the upper bound to the content.
+                let next_x = cur_x.saturating_add(delta_x).max(0);
+                let next_y = cur_y.saturating_add(delta_y).max(0);
+                document.set_scroll_offset(next_x, next_y);
+                Ok((next_x, next_y))
+            })?
+        };
+        #[allow(clippy::cast_precision_loss)]
+        self.kernel
+            .set_scroll(hit.frame_id, clamped_x as f32, clamped_y as f32)?;
         Ok(hit.frame_id)
     }
 
@@ -966,16 +1092,194 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] when the root frame has no live document
     /// or re-compositing fails.
     pub fn scroll_to(&mut self, x: i32, y: i32) -> Result<(), InteractionError> {
+        self.sync_root_scroll(x, y)?;
         let root = self.root_frame();
+        let _ = self.composite_frame(root)?;
+        Ok(())
+    }
+
+    /// Synchronizes the root document and kernel scroll offsets without
+    /// triggering a full composite pass (used when clamping to painted extent).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the root frame is unknown or has no
+    /// live document.
+    pub fn sync_root_scroll(&mut self, x: i32, y: i32) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        let (cx, cy) = (x.max(0), y.max(0));
         {
             let frame = self.frame_mut(root)?;
             frame.view.embed_mut().with_document_mut(|document| {
-                document.set_scroll_offset(x.max(0), y.max(0));
+                document.set_scroll_offset(cx, cy);
                 Ok(())
             })?;
         }
-        let _ = self.composite_frame(root)?;
+        #[allow(clippy::cast_precision_loss)]
+        self.kernel.set_scroll(root, cx as f32, cy as f32)?;
         Ok(())
+    }
+
+    /// Clears the cached external stylesheets used for styled hit-testing.
+    pub fn clear_stylesheet_cache(&self) {
+        if let Ok(mut guard) = self.stylesheets.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Computes the CSS-pixel bounding box of `slot` in root-document content
+    /// coordinates (before viewport scroll).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout fails or the root document is missing.
+    pub fn node_bounds_in_root(
+        &self,
+        slot: NodeSlot,
+    ) -> Result<Option<A11yBounds>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible `<a href>` whose text or resolved URL matches `query`
+    /// (case-insensitive). Returns `(vx, vy, resolved_href, link_text)`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_link_center(
+        &self,
+        query: &str,
+    ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::find_visible_link_point(
+            &laid,
+            &document,
+            &frame.url,
+            (frame.viewport_width, frame.viewport_height),
+            document.scroll_offset(),
+            query,
+        )
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible safe `<a href>` navigating to a different URL within
+    /// `allowed_origins` (or the current document's origin when empty).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_same_origin_link_center(
+        &self,
+        allowed_origins: &[String],
+    ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::find_visible_same_origin_link_point(
+            &laid,
+            &document,
+            &frame.url,
+            (frame.viewport_width, frame.viewport_height),
+            document.scroll_offset(),
+            allowed_origins,
+        )
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible enabled text/search `<input>` or `<textarea>` control.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_text_input_center(
+        &self,
+    ) -> Result<Option<(f32, f32, String)>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::find_visible_text_input_point(
+            &laid,
+            &document,
+            (frame.viewport_width, frame.viewport_height),
+            document.scroll_offset(),
+        )
+    }
+
+    /// Returns the currently focused control's value or text in the root document,
+    /// or `None` when no element has DOM focus.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the root document is missing.
+    pub fn focused_control_value(&mut self) -> Result<Option<String>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_mut(root)?;
+        let value = frame.view.embed_mut().with_document_mut(|document| {
+            let Some(slot) = document.focused_element() else {
+                return Ok(None);
+            };
+            if let Ok(val) = document.control_value(slot) {
+                return Ok(Some(val));
+            }
+            Ok(Some(collect_element_text(document, slot)?))
+        })?;
+        Ok(value)
+    }
+
+    /// Collects visible text from the root document, skipping non-rendered
+    /// subtrees (`head`, `script`, `style`, `noscript`, `template`, `title`,
+    /// and `hidden` elements).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the root document is missing or unreadable.
+    pub fn visible_text(&self) -> Result<String, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        Ok(geometry::collect_visible_text(&document)?)
+    }
+
+    fn layout_context<'a>(&'a self, frame_url: &'a str) -> geometry::LayoutContext<'a> {
+        geometry::LayoutContext {
+            document_url: Some(frame_url),
+            base_dir: self.base_dir.as_deref(),
+            system_fonts: self.system_fonts,
+            stylesheets: Some(&self.stylesheets),
+        }
     }
 
     /// Advances every frame's timers and animation-frame callbacks to
@@ -1143,6 +1447,7 @@ impl InteractiveBrowser {
                 &document,
                 f64::from(frame.viewport_width),
                 f64::from(frame.viewport_height),
+                &self.layout_context(&frame.url),
             )?;
             let mut frame_nodes = geometry::flatten_frame_a11y(
                 frame_id,
@@ -1420,6 +1725,9 @@ impl InteractiveBrowser {
                 "root navigation aborted".to_owned(),
             )),
             HistoryOutcome::SameDocument { .. } => {
+                let current = self.history.current().url;
+                self.frame_mut(root)?.url.clone_from(&current);
+                let _ = self.scroll_to_url_fragment(&current)?;
                 let pid = self.kernel.root_process()?;
                 let receipt = self.composite_frame(root)?;
                 Ok((pid, receipt))
@@ -1446,6 +1754,7 @@ impl InteractiveBrowser {
                 let focus_map = collect_focusables(&view)?;
                 let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
                 self.kernel.set_focusables(root, &stops)?;
+                self.kernel.set_scroll(root, 0.0, 0.0)?;
 
                 let snapshot = DocumentSnapshot {
                     body: snapshot_html(&view)?,
@@ -1471,6 +1780,9 @@ impl InteractiveBrowser {
                     },
                 );
                 let receipt = self.composite_frame(root)?;
+                if url.contains('#') {
+                    let _ = self.scroll_to_url_fragment(url);
+                }
                 Ok((new_pid, receipt))
             }
         }
@@ -1582,13 +1894,15 @@ impl InteractiveBrowser {
                 Ok((true, pid, receipt))
             }
             HistoryOutcome::SameDocument { .. } => {
+                let root = self.root_frame();
+                self.frame_mut(root)?.url.clone_from(&target_url);
+                let _ = self.scroll_to_url_fragment(&target_url)?;
                 let pid = self.kernel.root_process()?;
-                let receipt = self.composite_frame(self.root_frame())?;
+                let receipt = self.composite_frame(root)?;
                 Ok((false, pid, receipt))
             }
             HistoryOutcome::Load { url, .. } => {
-                let (pid, receipt) =
-                    self.navigate_root(&url, "<!doctype html><html><body></body></html>")?;
+                let (pid, receipt) = self.navigate_to_url(&url)?;
                 Ok((false, pid, receipt))
             }
             HistoryOutcome::Aborted => Err(InteractionError::InvalidState(
@@ -1680,6 +1994,33 @@ impl InteractiveBrowser {
     ) -> Result<FrameRenderReceipt, InteractionError> {
         let started = Instant::now();
         let process_id = self.kernel.frame_process(frame_id)?;
+        if self.external_presenter {
+            let (width, height) = {
+                let frame = self.frame_ref(frame_id)?;
+                (frame.viewport_width, frame.viewport_height)
+            };
+            let _ticket = self.schedule.begin_frame(self.clock_ns)?;
+            self.clock_ns = self.clock_ns.saturating_add(8_333_333);
+            let render_us = elapsed_us(started);
+            self.frame_times_us.push(render_us);
+            let receipt = FrameRenderReceipt {
+                frame_id,
+                process_id,
+                width,
+                height,
+                png_bytes: 0,
+                non_background_pixels: 0,
+                display_items: 0,
+                selected_fragments: 0,
+                ready_tiles: 1,
+                gpu_presented: false,
+                render_us,
+            };
+            if let Some(frame) = self.frames.get_mut(&frame_id) {
+                frame.last_render = Some(receipt.clone());
+            }
+            return Ok(receipt);
+        }
         let (width, height, paint) = {
             let frame = self.frame_ref(frame_id)?;
             let document = frame.view.embed().document().ok_or_else(|| {
@@ -1689,6 +2030,7 @@ impl InteractiveBrowser {
                 &document,
                 f64::from(frame.viewport_width),
                 f64::from(frame.viewport_height),
+                &self.layout_context(&frame.url),
             )?;
             let metrics = geometry::paint_live_document(
                 &document,
@@ -2017,22 +2359,69 @@ fn submission_navigation(
     }
 }
 
-/// Resolves a link `href` against the frame URL, refused for schemes this
-/// shell does not follow and for same-document fragments (not scrolled yet).
-fn resolve_link(frame_url: &str, href: &str) -> Option<String> {
+/// Resolves a link `href` and optional `target` against the frame URL.
+///
+/// Spec: WHATWG HTML §4.5.1 (`a`), §7.1.2 (`target="_blank"`), §7.4.2.2
+/// (same-document fragment navigation).
+///
+/// Internal shell surfaces (`about:newtab`, `about:aux`, `about:error`,
+/// `about:crash`) may link to built-in `about:newtab`/`about:aux`/`about:reload`
+/// routes; untrusted web origins are never allowed to navigate to `about:`.
+fn resolve_click_navigation(
+    frame_url: &str,
+    href: &str,
+    target_attr: Option<&str>,
+) -> Option<ClickNavigation> {
     let trimmed = href.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    let open_new_tab = target_attr.is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
+    if frame_url.starts_with("about:") {
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "about:newtab" | "about:aux" | "about:reload"
+        ) {
+            return Some(if open_new_tab && lower != "about:reload" {
+                ClickNavigation::NewTab(lower)
+            } else {
+                ClickNavigation::Load(lower)
+            });
+        }
     }
     let base = Url::parse(frame_url).ok()?;
     let target = base.join(trimmed).ok()?;
     if !matches!(target.protocol().as_str(), "http:" | "https:" | "file:") {
         return None;
     }
-    if target.href().split('#').next() == frame_url.split('#').next() && !target.hash().is_empty() {
-        return None;
+    let resolved = target.href();
+    if open_new_tab {
+        return Some(ClickNavigation::NewTab(resolved));
     }
-    Some(target.href())
+    if resolved.split('#').next() == frame_url.split('#').next()
+        && (resolved.contains('#') || trimmed.starts_with('#'))
+    {
+        return Some(ClickNavigation::Fragment(resolved));
+    }
+    Some(ClickNavigation::Load(resolved))
+}
+
+fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
+    let tag = document.element_local_name(element)?;
+    if tag == "textarea" {
+        return Ok(true);
+    }
+    if tag != "input" {
+        return Ok(false);
+    }
+    let input_type = document
+        .attribute(element, "type")?
+        .map_or_else(|| "text".to_owned(), str::to_ascii_lowercase);
+    Ok(matches!(
+        input_type.as_str(),
+        "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
+    ))
 }
 
 /// Runs the click activation behavior for form controls at `element`.
@@ -2071,11 +2460,15 @@ fn check_radio(document: &mut Document, element: NodeSlot) -> Result<(), DomErro
     Ok(())
 }
 
-/// The nearest ancestor-or-self `a`/`area` with an `href` attribute.
+/// The nearest ancestor-or-self `a`/`area` with an `href` attribute and its
+/// optional `target` attribute.
 ///
 /// Spec: WHATWG HTML §4.5.1 (`a`), §4.8.14 (`area`). The walk stops at the
 /// document root.
-fn link_href_at(document: &Document, element: NodeSlot) -> Result<Option<String>, DomError> {
+fn link_target_at(
+    document: &Document,
+    element: NodeSlot,
+) -> Result<Option<(String, Option<String>)>, DomError> {
     let mut current = Some(element);
     let mut steps = 0_usize;
     while let Some(node) = current {
@@ -2085,12 +2478,43 @@ fn link_href_at(document: &Document, element: NodeSlot) -> Result<Option<String>
             if matches!(name, "a" | "area")
                 && let Some(href) = document.attribute(node, "href")?
             {
-                return Ok(Some(href.to_owned()));
+                let target = document.attribute(node, "target")?.map(str::to_owned);
+                return Ok(Some((href.to_owned(), target)));
             }
         }
         current = document.parent(node)?;
         if steps > 16_384 {
             return Err(DomError::InvalidState);
+        }
+    }
+    Ok(None)
+}
+
+/// Finds the indicated element for a `#fragment` per WHATWG HTML §7.4.6.3:
+/// first element with `id == decoded`, falling back to first `<a name="decoded">`.
+fn find_fragment_target(
+    document: &Document,
+    decoded_fragment: &str,
+) -> Result<Option<NodeSlot>, DomError> {
+    if let Some(by_id) = find_element_by_id(document, decoded_fragment)? {
+        return Ok(Some(by_id));
+    }
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1
+            && document.element_local_name(slot)? == "a"
+            && document.attribute(slot, "name")? == Some(decoded_fragment)
+        {
+            return Ok(Some(slot));
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
         }
     }
     Ok(None)

@@ -276,6 +276,31 @@ impl FragmentTree {
     pub fn translate(&mut self, dx: f64, dy: f64) {
         translate(&mut self.root, dx, dy);
     }
+
+    /// Scrollable overflow bottom edge of the document in CSS pixels.
+    ///
+    /// Spec: CSS Overflow 3 §2.2 & CSSOM View §6 (`scrollHeight`) — includes
+    /// overflowing descendants of boxes with visible overflow (such as
+    /// `html, body { height: 100%; }` whose children extend past the viewport),
+    /// while clipping traversal at non-root scroll containers (`scrollport`).
+    #[must_use]
+    pub fn scrollable_overflow_height(&self) -> f64 {
+        fn visit(frag: &Fragment, is_root: bool, max_y: &mut f64) {
+            let bottom = frag.rect.y + frag.rect.height;
+            if bottom.is_finite() && bottom > *max_y {
+                *max_y = bottom;
+            }
+            if !is_root && frag.scrollport {
+                return;
+            }
+            for child in &frag.children {
+                visit(child, false, max_y);
+            }
+        }
+        let mut max_y = (self.root.rect.y + self.root.rect.height).max(0.0);
+        visit(&self.root, true, &mut max_y);
+        max_y
+    }
 }
 
 pub(crate) fn translate(fragment: &mut Fragment, dx: f64, dy: f64) {

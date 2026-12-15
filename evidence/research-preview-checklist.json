@@ -3,13 +3,13 @@
   "mission": "Aux Engine Public Research Preview",
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
-  "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T11:58:00Z",
+  "baseline_commit": "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
+  "updated_utc": "2026-12-15T13:02:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "6bcfca25e",
+        "commit": "e1548168a",
         "workspace_suites": 220,
         "workspace_passed": 4260,
         "workspace_failed": 0,
@@ -18,32 +18,37 @@
         "unsafe_ledger_violations": 0,
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
+        "oxlint_files": 41,
         "wpt_exclusions": "pass",
-        "note": "6bcfca25e passed (4260 passed, 220 suites); running final cargo xtask verify after merging compat-lab Wave 5 (7aa6eb7b3), docs-release (a6238a15f), and miri-layout-cache (c3e25adfa)"
+        "compat_scoring_tests": "8/8",
+        "note": "Verified on main after merging Wave 6 compat-lab (d57b1fcfe + dcd773cfd) on top of ee95990b3; exact pushed commit re-verified via cargo xtask verify before push"
       },
       "github_actions": {
-        "ci_run_id": 49526268354,
-        "perf_lab_run_id": 49523009760,
-        "commit": "ae2ac00ce / aec08e091",
+        "ci_run_id": 49537380815,
+        "ci_url": "https://github.com/robzilla1738/aux-engine/actions/runs/49537380815",
+        "perf_lab_run_id": 49537380672,
+        "perf_lab_url": "https://github.com/robzilla1738/aux-engine/actions/runs/49537380672",
+        "commit": "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
         "verify_macos_arm64": "success",
         "verify_linux_x86_64": "success",
         "verify_linux_arm64": "success",
         "corpora_oracles_macos_arm64": "success",
         "corpora_oracles_linux_x86_64": "success",
         "perf_lab": "success",
-        "miri_strict_provenance": "fixed_on_main_c3e25adfa_awaiting_final_ci_push"
+        "miri_strict_provenance": "success"
       },
       "miri_strict_provenance_ci": {
-        "status": "pass_locally_merged",
-        "ci_run_id": 49484664139,
+        "status": "pass",
+        "ci_run_id": 49537380815,
         "source_branch": "preview/miri-layout-cache",
         "merged_commit": "c3e25adfa",
+        "verified_on_main_commit": "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
         "ae_base_passed": 4,
         "ae_ipc_schema_passed": 4,
         "ae_testing_miri_passed": 117,
         "xtask_miri_passed": 5,
         "ae_layout_cache_miri_passed": 1,
-        "note": "c3e25adfa replaced 4 pointer-to-usize casts in ae-layout/src/cache.rs with .addr(); local nightly -D implicit_provenance_casts & Miri pass; GH CI runs on final push"
+        "note": "CI Miri Strict Provenance job passed green on main @ ee95990b3 (run 49537380815)"
       },
       "security_review": {
         "status": "approved_for_research_preview",
@@ -106,6 +111,26 @@
       }
     },
     "real_world_compatibility": {
+      "wave6_journey_manifest_and_dual_scoring": {
+        "status": "verified",
+        "source_branch": "swarm-compat-lab-616f263c",
+        "merged_commits": ["d57b1fcfeef8261536f132a52810083a2e24cdf2", "dcd773cfd9906345cdf006d4a67441ec1b597c60"],
+        "manifest": "evidence/compat-lab/journeys-100.json",
+        "chrome_validation_report": "evidence/compat-lab/journeys-100-chrome-validation-2026-12-15.json",
+        "engine_sha_labeled": "d57b1fcfe",
+        "chrome_version": "160.0.8195.7",
+        "all_sites_total": 100,
+        "chrome_passed_all": 88,
+        "chrome_failed_all": 0,
+        "chrome_blocked_external": 12,
+        "chrome_matched_reachable": "88/88",
+        "chrome_priority_all": "18/20",
+        "chrome_priority_reachable": "18/18",
+        "scoring_versions": ["v1-legacy", "v2-task-based"],
+        "native_report_schema": "aux-engine/native-journey-report@1",
+        "compat_tests_passed": "8/8",
+        "note": "Legacy v1 scoring preserved verbatim; v2 task-based series distinguishes functional probes (W4 65/100 -> W5 63/100) from strict zero-error readiness (W4 40/100 -> W5 26/100); Aux Wave 6 engine re-measurement pending Wave 6 runtime/render/shell landings"
+      },
       "wave5_100": {
         "status": "measured",
         "source_branch": "preview/compat-lab",

@@ -387,6 +387,68 @@ impl Document {
         Ok(())
     }
 
+    /// Replaces `target_node`'s (`Element` or `ShadowRoot`) children with the
+    /// parsed `html` fragment while allowing declarative shadow roots.
+    ///
+    /// Spec: WHATWG HTML §13.2.6.4 (`Element.setHTMLUnsafe` / `ShadowRoot.setHTMLUnsafe`).
+    ///
+    /// # Errors
+    /// Returns [`DomError`] if `target_node` is not an `Element` or `ShadowRoot`, or if
+    /// arena capacity is exceeded while importing parsed nodes.
+    pub fn set_html_unsafe(&mut self, target_node: NodeSlot, html: &str) -> Result<(), DomError> {
+        let index = self.must(target_node)?;
+        let context_element = match self.columns.kind[index] {
+            NodeKind::Element => target_node,
+            NodeKind::ShadowRoot => self.columns.host[index].ok_or(DomError::InvalidNode)?,
+            _ => return Err(DomError::TypeMismatch),
+        };
+        let ctx_index = self.require_element(context_element)?;
+        let namespace = match self.columns.namespace[ctx_index] {
+            Some(Namespace::Html) => FragmentNamespace::Html,
+            Some(Namespace::Svg) => FragmentNamespace::Svg,
+            Some(Namespace::MathMl) => FragmentNamespace::MathMl,
+            None => FragmentNamespace::Other(self.columns.namespace_uri[ctx_index].as_deref()),
+        };
+        let context_tag = self.columns.local_name[ctx_index]
+            .clone()
+            .ok_or(DomError::InvalidNode)?;
+        let context_attributes = self.attribute_pairs(context_element)?;
+        let attribute_refs: Vec<(&str, &str)> = context_attributes
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let context = FragmentContext {
+            namespace,
+            tag: &context_tag,
+            attributes: &attribute_refs,
+        };
+        let unsafe_options = HtmlParserOptions {
+            scripting_enabled: true,
+            iframe_srcdoc: false,
+            allow_declarative_shadow_roots: true,
+        };
+        let parsed = parse_fragment_context_with_options(context, html, unsafe_options)
+            .map_err(|_| DomError::Capacity)?;
+        let imported = import_children(&parsed.document, parsed.document.root(), self, false)?;
+        let target = if self.columns.kind[index] == NodeKind::Element {
+            self.columns
+                .template
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(target_node)
+        } else {
+            target_node
+        };
+        while let Some(child) = self.first_child(target)? {
+            self.remove_child(target, child)?;
+        }
+        for node in imported {
+            self.append_child(target, node)?;
+        }
+        Ok(())
+    }
+
     /// Serializes `element`'s children as HTML.
     ///
     /// Text escapes `&`, U+00A0 (as `&nbsp;`), `<`, and `>`. Attribute values escape
@@ -434,7 +496,11 @@ impl Document {
             NodeKind::Document | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
                 self.serialize_into(&self.children(node), &mut out)?;
             }
-            NodeKind::Text | NodeKind::Comment | NodeKind::DocumentType | NodeKind::Vacant => {
+            NodeKind::Text
+            | NodeKind::ProcessingInstruction
+            | NodeKind::Comment
+            | NodeKind::DocumentType
+            | NodeKind::Vacant => {
                 return Err(DomError::TypeMismatch);
             }
         }
@@ -486,6 +552,19 @@ impl Document {
                 } else {
                     escape_text(data, out);
                 }
+            }
+            NodeKind::ProcessingInstruction => {
+                let target = self.columns.local_name[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                let data = self.columns.comment[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                out.push_str("<?");
+                out.push_str(target);
+                out.push(' ');
+                out.push_str(data);
+                out.push('>');
             }
             NodeKind::Comment => {
                 let data = self.columns.comment[index]

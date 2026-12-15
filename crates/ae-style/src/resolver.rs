@@ -1589,12 +1589,13 @@ impl StyleResolver {
             had_invalid_var: false,
             ..ComputedStyle::default()
         };
+        let mut effective_winners: Vec<(String, CascadeInput)> = Vec::with_capacity(cascaded.len());
         for winner in &cascaded {
             let name = winner.input.declaration.name.to_ascii_lowercase();
             if winner.input.declaration.name.starts_with("--") {
                 continue;
             }
-            Self::resolve_property_with_rollback(
+            if let Some(effective) = Self::resolve_property_with_rollback(
                 &mut style,
                 &name,
                 inputs,
@@ -1603,7 +1604,9 @@ impl StyleResolver {
                 &mut had_invalid_var,
                 (&self.markers, inner, outer),
                 tree_counts,
-            );
+            ) {
+                effective_winners.push((name, effective));
+            }
         }
 
         // Spec: CSS Color Level 4 §4.4 — `color: currentcolor` behaves as `color: inherit`.
@@ -1636,7 +1639,7 @@ impl StyleResolver {
         }
         self.markers
             .animate(&mut style, &cascaded, inner, outer, self.animation_time_ms);
-        project_logical_padding(&mut style, &cascaded);
+        project_logical_box_properties(&mut style, &effective_winners);
         // CSS Color 5 §7 and CSS Color Adjustment 1 §3.1. Select the
         // image before inheritance by descendants. Honor the user's
         // preference if the element supports both schemes.
@@ -1893,7 +1896,7 @@ impl StyleResolver {
             &[Option<&markers::MarkerScope>],
         ),
         tree_counts: (i64, i64),
-    ) {
+    ) -> Option<CascadeInput> {
         let mut current = winner.clone();
         let mut remaining: Option<Vec<CascadeInput>> = None;
 
@@ -1908,7 +1911,7 @@ impl StyleResolver {
                 *had_invalid_var = true;
                 Self::inherit_or_initial(style, name, parent_style, false);
                 Self::note_specified(style, name, name == "color");
-                return;
+                return Some(current);
             };
             if tokens_contain_tree_counting(&resolved_tokens) {
                 resolved_tokens =
@@ -1920,14 +1923,14 @@ impl StyleResolver {
                     "inherit" => {
                         Self::inherit_or_initial(style, name, parent_style, true);
                         Self::note_specified(style, name, name == "color");
-                        return;
+                        return Some(current);
                     }
                     "initial" => {
                         if let Some(value) = initial_value(name) {
                             style.properties.insert(name.to_owned(), value);
                         }
                         Self::note_specified(style, name, false);
-                        return;
+                        return Some(current);
                     }
                     "revert" => {
                         let pool = remaining.get_or_insert_with(|| {
@@ -1947,7 +1950,7 @@ impl StyleResolver {
                             continue;
                         }
                         Self::inherit_or_initial(style, name, parent_style, false);
-                        return;
+                        return None;
                     }
                     "revert-layer" => {
                         let pool = remaining.get_or_insert_with(|| {
@@ -1967,7 +1970,7 @@ impl StyleResolver {
                             continue;
                         }
                         Self::inherit_or_initial(style, name, parent_style, false);
-                        return;
+                        return None;
                     }
                     "revert-rule" => {
                         let pool = remaining.get_or_insert_with(|| {
@@ -1987,7 +1990,7 @@ impl StyleResolver {
                             continue;
                         }
                         Self::inherit_or_initial(style, name, parent_style, false);
-                        return;
+                        return None;
                     }
                     // `unset` (Cascade 5 §7.3.2). `trim_keyword` only yields CSS-wide keywords.
                     _ => {
@@ -1997,7 +2000,7 @@ impl StyleResolver {
                             name,
                             name == "color" && is_inherited_property(name),
                         );
-                        return;
+                        return Some(current);
                     }
                 }
             }
@@ -2010,7 +2013,7 @@ impl StyleResolver {
                 *had_invalid_var = true;
                 Self::inherit_or_initial(style, name, parent_style, false);
                 Self::note_specified(style, name, name == "color" && is_inherited_property(name));
-                return;
+                return Some(current);
             }
             let value = compute_value(name, &resolved_tokens);
             style.properties.insert(name.to_owned(), value);
@@ -2031,7 +2034,7 @@ impl StyleResolver {
                     .bind_font_family(style);
             }
             Self::note_specified(style, name, false);
-            return;
+            return Some(current);
         }
     }
 
@@ -2171,36 +2174,78 @@ fn substitute_tree_counting(
     out
 }
 
-/// Spec: CSS Logical 1 §4.2, CSS Writing Modes 4 §6.4. The element's own
-/// computed flow maps each padding longhand. Compare the winning declarations
-/// *before* copying the value so author resets beat logical UA defaults.
-fn project_logical_padding(style: &mut ComputedStyle, winners: &[CascadedProperty]) {
-    use crate::logical::{Flow, LogicalEdge, LogicalLonghand};
+/// Spec: CSS Logical Properties and Values Level 1 §4.1–§4.4, CSS Writing Modes Level 4 §6.4 & §7.2.
+/// The element's own computed flow maps every logical box longhand (`margin-*`, `padding-*`,
+/// `inset-*`, and `*-size`) onto its paired physical longhand so both names share the computed
+/// value of whichever declaration won the cascade.
+pub(crate) fn project_logical_box_properties(
+    style: &mut ComputedStyle,
+    winners: &[(String, CascadeInput)],
+) {
+    use crate::logical::{Flow, LogicalAxis, LogicalEdge, LogicalLonghand, SizeBound};
+
+    const ALL_LOGICAL_LONGHANDS: [LogicalLonghand; 18] = [
+        LogicalLonghand::Margin(LogicalEdge::InlineStart),
+        LogicalLonghand::Margin(LogicalEdge::InlineEnd),
+        LogicalLonghand::Margin(LogicalEdge::BlockStart),
+        LogicalLonghand::Margin(LogicalEdge::BlockEnd),
+        LogicalLonghand::Padding(LogicalEdge::InlineStart),
+        LogicalLonghand::Padding(LogicalEdge::InlineEnd),
+        LogicalLonghand::Padding(LogicalEdge::BlockStart),
+        LogicalLonghand::Padding(LogicalEdge::BlockEnd),
+        LogicalLonghand::Inset(LogicalEdge::InlineStart),
+        LogicalLonghand::Inset(LogicalEdge::InlineEnd),
+        LogicalLonghand::Inset(LogicalEdge::BlockStart),
+        LogicalLonghand::Inset(LogicalEdge::BlockEnd),
+        LogicalLonghand::Size {
+            axis: LogicalAxis::Inline,
+            bound: SizeBound::Preferred,
+        },
+        LogicalLonghand::Size {
+            axis: LogicalAxis::Block,
+            bound: SizeBound::Preferred,
+        },
+        LogicalLonghand::Size {
+            axis: LogicalAxis::Inline,
+            bound: SizeBound::Minimum,
+        },
+        LogicalLonghand::Size {
+            axis: LogicalAxis::Block,
+            bound: SizeBound::Minimum,
+        },
+        LogicalLonghand::Size {
+            axis: LogicalAxis::Inline,
+            bound: SizeBound::Maximum,
+        },
+        LogicalLonghand::Size {
+            axis: LogicalAxis::Block,
+            bound: SizeBound::Maximum,
+        },
+    ];
 
     let flow = Flow::from_style(style);
-    for edge in [
-        LogicalEdge::InlineStart,
-        LogicalEdge::InlineEnd,
-        LogicalEdge::BlockStart,
-        LogicalEdge::BlockEnd,
-    ] {
-        let longhand = LogicalLonghand::Padding(edge);
+    for longhand in ALL_LOGICAL_LONGHANDS {
         let logical = longhand.name();
-        let Some(source) = winners
-            .iter()
-            .find(|p| p.input.declaration.name.eq_ignore_ascii_case(logical))
-        else {
-            continue;
-        };
         let physical = longhand.physical(flow).name();
-        let physical_wins = winners.iter().any(|p| {
-            p.input.declaration.name.eq_ignore_ascii_case(physical)
-                && p.input.compare_precedence(&source.input).is_gt()
-        });
-        let (winner, alias) = if physical_wins {
-            (physical, logical)
-        } else {
-            (logical, physical)
+        let logical_source = winners
+            .iter()
+            .find(|(name, _)| name == logical)
+            .map(|(_, input)| input);
+        let physical_source = winners
+            .iter()
+            .find(|(name, _)| name == physical)
+            .map(|(_, input)| input);
+        let (winner, alias) = match (logical_source, physical_source) {
+            (Some(l), Some(p)) => {
+                if p.compare_precedence(l).is_gt() {
+                    (physical, logical)
+                } else {
+                    (logical, physical)
+                }
+            }
+            (Some(_), None) => (logical, physical),
+            (None, Some(_)) => (physical, logical),
+            (None, None) => continue,
         };
         if let Some(value) = style.get(winner).cloned() {
             style.properties.insert(alias.to_owned(), value);

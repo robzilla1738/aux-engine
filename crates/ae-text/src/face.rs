@@ -394,8 +394,33 @@ impl GenericFamily {
 
     fn matches_names(self, names: &str) -> bool {
         match self {
-            Self::Serif | Self::UiSerif => names.contains("serif") && !names.contains("sans"),
-            Self::SansSerif | Self::UiSansSerif => names.contains("sans"),
+            Self::Serif | Self::UiSerif => {
+                (names.contains("serif") && !names.contains("sans"))
+                    || names == "times"
+                    || names.starts_with("times ")
+                    || names.starts_with("times-")
+                    || names.contains("times new roman")
+                    || names.contains("georgia")
+                    || names.contains("palatino")
+                    || names.contains("baskerville")
+                    || names.contains("garamond")
+                    || names.contains("charter")
+                    || names.contains("cambria")
+            }
+            Self::SansSerif | Self::UiSansSerif => {
+                (names.contains("sans") && !names.contains("comic"))
+                    || names == "helvetica"
+                    || names.starts_with("helvetica ")
+                    || names.starts_with("helvetica-")
+                    || names == "arial"
+                    || names.starts_with("arial ")
+                    || names.starts_with("arial-")
+                    || names.contains("verdana")
+                    || names.contains("tahoma")
+                    || names.contains("trebuchet")
+                    || names.contains("avenir")
+                    || names.contains("futura")
+            }
             Self::Monospace | Self::UiMonospace => {
                 names.contains("mono")
                     || names.contains("courier")
@@ -411,6 +436,7 @@ impl GenericFamily {
                     || names.contains("script")
                     || names.contains("hand")
                     || names.contains("brush")
+                    || names.contains("comic sans")
             }
             Self::Fantasy => {
                 names.contains("fantasy")

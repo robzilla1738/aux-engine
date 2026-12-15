@@ -80,6 +80,9 @@ const COMPUTED_SHORTHAND_PROPERTIES: &[&str] = &[
 pub(crate) struct StyleDecl {
     pub(crate) name: String,
     pub(crate) value: String,
+    // Specified CSSOM serialization can round channels and erase powerless hues.
+    // Keep the authored color for subsequent cascade and interpolation.
+    authored_color: Option<String>,
     pub(crate) important: bool,
 }
 
@@ -242,10 +245,19 @@ fn specified_opacity_value(values: &[ComponentValue]) -> Option<String> {
 pub(crate) fn from_raw(decl: &RawDeclaration) -> StyleDecl {
     let name = canonical_property(&decl.name);
     let serialized = serialize_component_values(&decl.value).trim().to_owned();
+    let mut authored_color = None;
     let value = if name == "display" {
         ae_css::canonical_display_value(&decl.value).unwrap_or(serialized)
     } else if name == "opacity" {
         specified_opacity_value(&decl.value).unwrap_or(serialized)
+    } else if ae_css::color::is_css_color_property(&name) {
+        match ae_css::color::canonical_specified_color_value(&decl.value) {
+            Some(specified) if specified != serialized => {
+                authored_color = Some(serialized);
+                specified
+            }
+            _ => serialized,
+        }
     } else if matches!(name.as_str(), "display-visibility" | "reading-flow") {
         match ae_css::parser::trim_whitespace_slice(&decl.value) {
             [
@@ -261,6 +273,7 @@ pub(crate) fn from_raw(decl: &RawDeclaration) -> StyleDecl {
     StyleDecl {
         name,
         value,
+        authored_color,
         important: decl.important,
     }
 }
@@ -270,13 +283,19 @@ pub(crate) fn parse_block(text: &str) -> Vec<StyleDecl> {
 }
 
 pub(crate) fn serialize_block(decls: &[StyleDecl]) -> String {
+    format_block(decls, |decl| {
+        decl.authored_color.as_deref().unwrap_or(&decl.value)
+    })
+}
+
+fn format_block(decls: &[StyleDecl], value: impl Fn(&StyleDecl) -> &str) -> String {
     decls
         .iter()
         .map(|decl| {
             if decl.important {
-                format!("{}: {} !important", decl.name, decl.value)
+                format!("{}: {} !important", decl.name, value(decl))
             } else {
-                format!("{}: {}", decl.name, decl.value)
+                format!("{}: {}", decl.name, value(decl))
             }
         })
         .collect::<Vec<_>>()
@@ -701,7 +720,7 @@ impl<'gc> Interp<'gc> {
             return self.new_string("");
         }
         let decls = self.read_style(cell)?;
-        self.new_string(&serialize_block(&decls))
+        self.new_string(&format_block(&decls, |decl| &decl.value))
     }
 
     pub(crate) fn style_set_css_text(
@@ -956,6 +975,14 @@ mod tests {
         parse_declaration_list(declaration)
             .first()
             .map(|decl| from_raw(decl).value)
+    }
+
+    #[test]
+    fn style_storage_preserves_color_components_before_interpolation() {
+        let source = "color: hsl(from hsl(180 0.001% 50%) h calc(s * 1000) l)";
+        let decls = parse_block(source);
+        assert_eq!(serialize_block(&decls), source);
+        assert_ne!(format_block(&decls, |decl| &decl.value), source);
     }
 
     #[test]

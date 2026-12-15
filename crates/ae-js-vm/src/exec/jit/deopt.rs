@@ -236,6 +236,31 @@ pub enum Guard {
         /// `DECL_LET` or `DECL_CONST` from `ae-js-bytecode`.
         kind: u8,
     },
+    /// `source` must resolve without side effects or getters to the exact
+    /// JavaScript value `undefined`.
+    IsUndefined {
+        /// The value the guard inspects.
+        source: ValueSource,
+    },
+    /// `source` must resolve without side effects or getters to a JavaScript
+    /// Number (`f64`, including non-finite `Infinity` and `NaN`), feeding its
+    /// IEEE-754 bit pattern into `arg`.
+    Float64 {
+        /// The value the guard inspects.
+        source: ValueSource,
+        /// Leaf argument position fed by this guard.
+        arg: u32,
+    },
+    /// `source` must be an object whose own *data* property `key` holds a
+    /// JavaScript Boolean primitive (`false` -> `0`, `true` -> `1`).
+    OwnBooleanProperty {
+        /// The value the guard inspects (it must be an object).
+        source: ValueSource,
+        /// Property name.
+        key: String,
+        /// Leaf argument position fed by this guard.
+        arg: u32,
+    },
 }
 
 /// How a compiled region encodes its result in `x0`.
@@ -251,6 +276,10 @@ pub enum LeafResult {
     /// the frame register receives `undefined` on completion, exactly as
     /// Tier 0's `LoadUndef` would have written it.
     Undefined,
+    /// The JavaScript value `null`. The leaf's `x0` word is ignored.
+    Null,
+    /// A constant-pool string literal (rebased with `constant_base`).
+    ConstantString(u32),
 }
 
 /// One register value at a safepoint.
@@ -484,6 +513,21 @@ pub enum BailoutReason {
         /// Identifier text.
         name: String,
     },
+    /// An `IsUndefined` guard saw a value other than `undefined`.
+    NotUndefined {
+        /// The value source.
+        source: ValueSource,
+    },
+    /// A `Float64` guard saw a non-Number value.
+    NotNumber {
+        /// The value source.
+        source: ValueSource,
+    },
+    /// An `OwnBooleanProperty` guard saw a non-Boolean own data property.
+    PropertyNotBoolean {
+        /// Property name.
+        key: String,
+    },
     /// A test forced the safepoint (see [`Tier1Options::force_deopt_at`]).
     Forced,
 }
@@ -511,6 +555,9 @@ impl fmt::Display for BailoutReason {
             Self::PropertyNotInt32 { key } => {
                 write!(formatter, "property {key:?} is not an int32")
             }
+            Self::PropertyNotBoolean { key } => {
+                write!(formatter, "property {key:?} is not a boolean")
+            }
             Self::PropertyNotWritable { key } => {
                 write!(formatter, "property {key:?} is not writable")
             }
@@ -535,6 +582,8 @@ impl fmt::Display for BailoutReason {
             Self::BindingAlreadyDeclared { name } => {
                 write!(formatter, "binding {name:?} already declared")
             }
+            Self::NotUndefined { source } => write!(formatter, "{source} is not undefined"),
+            Self::NotNumber { source } => write!(formatter, "{source} is not a number"),
             Self::Forced => write!(formatter, "forced safepoint bailout"),
         }
     }
@@ -1138,6 +1187,11 @@ impl Tier1Region {
             .function
             .checked_add(function_base)
             .ok_or_else(|| VmError::Host("tier-1 function index overflows".to_owned()))?;
+        if let LeafResult::ConstantString(idx) = &mut self.result {
+            *idx = idx.checked_add(constant_base).ok_or_else(|| {
+                VmError::Host("tier-1 string constant index overflows".to_owned())
+            })?;
+        }
         for site in &mut self.guards {
             let source = match &mut site.guard {
                 Guard::DeclareBinding { name, .. } => {
@@ -1148,6 +1202,9 @@ impl Tier1Region {
                 }
                 Guard::Int32 { source, .. }
                 | Guard::OwnInt32Property { source, .. }
+                | Guard::OwnBooleanProperty { source, .. }
+                | Guard::IsUndefined { source }
+                | Guard::Float64 { source, .. }
                 | Guard::Function { source, .. }
                 | Guard::ToBoolean { source, .. } => source,
                 Guard::StrictEquality { left, right, .. } => {
@@ -1323,6 +1380,20 @@ impl<'gc> Interp<'gc> {
                 _ => return Err(host("compiled Boolean result is outside 0..=1")),
             },
             LeafResult::Undefined => Val::undef(),
+            LeafResult::Null => Val::null(),
+            LeafResult::ConstantString(idx) => {
+                let constant = self
+                    .program
+                    .constants
+                    .get(value::u32_as_usize(idx))
+                    .cloned()
+                    .ok_or_else(|| host("bad tier-1 string constant"))?;
+                match constant {
+                    ae_js_bytecode::Constant::String(text) => self.new_string(&text)?,
+                    ae_js_bytecode::Constant::Wtf16(units) => self.new_string_units(&units)?,
+                    _ => return Err(host("tier-1 ConstantString does not index a string")),
+                }
+            }
         };
         for site in &plan.stores {
             let index = usize::try_from(site.guard).unwrap_or(usize::MAX);
@@ -1615,6 +1686,57 @@ impl<'gc> Interp<'gc> {
                     value,
                     GuardArgs::One(*arg, i64::from(integer).cast_unsigned()),
                 )))
+            }
+            Guard::IsUndefined { source } => {
+                let value = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                if !self.is_undefined(value) {
+                    return Ok(Err(BailoutReason::NotUndefined { source: *source }));
+                }
+                Ok(Ok((value, GuardArgs::None)))
+            }
+            Guard::Float64 { source, arg } => {
+                let value = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let Some(number) = self.as_number(value) else {
+                    return Ok(Err(BailoutReason::NotNumber { source: *source }));
+                };
+                Ok(Ok((value, GuardArgs::One(*arg, number.to_bits()))))
+            }
+            Guard::OwnBooleanProperty { source, key, arg } => {
+                let object = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let Some(cell) = self.receiver(object)? else {
+                    return Ok(Err(BailoutReason::NotAnObject));
+                };
+                let kind = self.kind(cell)?;
+                let value = match self.probe_exotic_own_property(cell, kind, key)? {
+                    Some(Ok(value)) => value,
+                    Some(Err(reason)) => return Ok(Err(reason)),
+                    None => match self.probe_property(cache, cell, key, PropertySiteKind::Load) {
+                        Ok(Ok((_, value))) => value,
+                        Ok(Err(reason)) => return Ok(Err(reason)),
+                        Err(fail) => return Err(fail),
+                    },
+                };
+                let bit = if value.cell.is_none() {
+                    match value::tag_of(value.raw_bits()) {
+                        Some(value::TAG_FALSE) => 0_u64,
+                        Some(value::TAG_TRUE) => 1_u64,
+                        _ => {
+                            return Ok(Err(BailoutReason::PropertyNotBoolean { key: key.clone() }));
+                        }
+                    }
+                } else {
+                    return Ok(Err(BailoutReason::PropertyNotBoolean { key: key.clone() }));
+                };
+                Ok(Ok((value, GuardArgs::One(*arg, bit))))
             }
             Guard::WritableOwnProperty { source, key } => {
                 let Some(object) = self.source_value(*source) else {
@@ -2196,9 +2318,13 @@ enum GuardArgs {
 /// plan has one.
 fn property_site(guard: &Guard) -> Option<(PropertySiteKind, Option<&str>)> {
     match guard {
-        Guard::OwnInt32Property { key, .. } => Some((PropertySiteKind::Load, Some(key.as_str()))),
+        Guard::OwnInt32Property { key, .. } | Guard::OwnBooleanProperty { key, .. } => {
+            Some((PropertySiteKind::Load, Some(key.as_str())))
+        }
         Guard::WritableOwnProperty { .. } => Some((PropertySiteKind::Store, None)),
         Guard::Int32 { .. }
+        | Guard::IsUndefined { .. }
+        | Guard::Float64 { .. }
         | Guard::StrictEquality { .. }
         | Guard::Function { .. }
         | Guard::ToBoolean { .. }

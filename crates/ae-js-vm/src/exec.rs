@@ -485,6 +485,15 @@ impl Realm {
             .register_named_root(native::DOM_COMMENT_PROTO_ROOT, &installed.comment_proto)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(native::DOM_PI_PROTO_ROOT, &installed.pi_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_ANIMATION_EVENT_PROTO_ROOT,
+                &installed.animation_event_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_DOCTYPE_PROTO_ROOT, &installed.doctype_proto)
             .map_err(host_gc)?;
         self.heap
@@ -2092,6 +2101,7 @@ mod safepoint;
 pub(crate) use safepoint::{NativeCell, NativeRoot};
 mod selection;
 mod shadow;
+pub(crate) mod streams_blob;
 mod structured_clone;
 mod subtle_agree;
 pub(crate) mod subtle_crypto;

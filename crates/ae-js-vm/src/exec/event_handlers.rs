@@ -122,8 +122,24 @@ pub(crate) const GLOBAL_EVENT_HANDLERS: &[&str] = &[
     "ontransitionend",
     "ontransitionrun",
     "ontransitionstart",
+    "onwebkitanimationend",
+    "onwebkitanimationiteration",
+    "onwebkitanimationstart",
+    "onwebkittransitionend",
     "onwheel",
 ];
+
+/// Maps an IDL/content handler attribute name (`on...`) to its canonical event
+/// type, preserving camelCase for legacy `onwebkit*` handlers (WHATWG HTML §8.1.7.2).
+pub(crate) fn handler_attr_to_event_type(attr_name: &str) -> &str {
+    match attr_name {
+        "onwebkitanimationend" => "webkitAnimationEnd",
+        "onwebkitanimationiteration" => "webkitAnimationIteration",
+        "onwebkitanimationstart" => "webkitAnimationStart",
+        "onwebkittransitionend" => "webkitTransitionEnd",
+        _ => attr_name.strip_prefix("on").unwrap_or(attr_name),
+    }
+}
 
 /// Standard `WindowEventHandlers` IDL attributes (WHATWG HTML §8.1.7.2).
 ///
@@ -553,7 +569,7 @@ impl<'gc> Interp<'gc> {
         attr_name: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (target_key, element_handle) = self.idl_global_handler_target(this)?;
-        let type_name = attr_name.strip_prefix("on").unwrap_or(attr_name);
+        let type_name = handler_attr_to_event_type(attr_name);
         if let Some(record) = self.dom_find_active_idl_handler(&target_key, type_name)? {
             let cb = self.get_str(record, "2")?;
             if self.is_callable(cb)? {
@@ -577,7 +593,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (target_key, _) = self.idl_global_handler_target(this)?;
-        let type_name = attr_name.strip_prefix("on").unwrap_or(attr_name);
+        let type_name = handler_attr_to_event_type(attr_name);
         self.dom_mark_idl_handler_overridden(&target_key, type_name)?;
         if self.is_callable(value)? {
             self.dom_activate_or_update_idl_handler(&target_key, type_name, value)?;

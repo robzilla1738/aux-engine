@@ -25,6 +25,7 @@ pub(crate) struct Inherited {
     pub font_size: f64,
     pub font_weight: u16,
     pub root_font_size: f64,
+    pub is_root: bool,
 }
 
 impl Inherited {
@@ -33,6 +34,16 @@ impl Inherited {
             font_size: 16.0,
             font_weight: 400,
             root_font_size: 16.0,
+            is_root: true,
+        }
+    }
+
+    pub(crate) fn detached() -> Self {
+        Self {
+            font_size: 16.0,
+            font_weight: 400,
+            root_font_size: 16.0,
+            is_root: false,
         }
     }
 
@@ -40,7 +51,12 @@ impl Inherited {
         Self {
             font_size: style.font.size_px,
             font_weight: style.font.weight,
-            root_font_size: self.root_font_size,
+            root_font_size: if self.is_root {
+                style.root_font_size
+            } else {
+                self.root_font_size
+            },
+            is_root: false,
         }
     }
 }
@@ -306,6 +322,11 @@ pub(crate) fn resolve(
 ) -> Result<UsedStyle, LayoutError> {
     reject_unimplemented(style)?;
     let font_size = resolve_font_size(style, inherited)?;
+    let root_font_size = if inherited.is_root {
+        font_size
+    } else {
+        style.root_font_size_px.unwrap_or(inherited.root_font_size)
+    };
     let weight = resolve_weight(style, inherited.font_weight)?;
     let font = FontQuery {
         families: font_families(style),
@@ -344,19 +365,19 @@ pub(crate) fn resolve(
             left: read_padding(style, "padding-left")?,
         },
         border: Edges {
-            top: border_width(style, "top", font_size, inherited.root_font_size)?,
-            right: border_width(style, "right", font_size, inherited.root_font_size)?,
-            bottom: border_width(style, "bottom", font_size, inherited.root_font_size)?,
-            left: border_width(style, "left", font_size, inherited.root_font_size)?,
+            top: border_width(style, "top", font_size, root_font_size)?,
+            right: border_width(style, "right", font_size, root_font_size)?,
+            bottom: border_width(style, "bottom", font_size, root_font_size)?,
+            left: border_width(style, "left", font_size, root_font_size)?,
         },
-        line_height: line_height_of(style, font_size, inherited.root_font_size)?,
+        line_height: line_height_of(style, font_size, root_font_size)?,
         white_space: white_space_of(style)?,
         word_break: word_break_of(style)?,
         overflow_wrap: overflow_wrap_of(style)?,
         text_align: text_align_of(style)?,
         text_transform: text_transform_of(style)?,
-        letter_spacing: spacing(style, "letter-spacing", font_size, inherited.root_font_size)?,
-        word_spacing: spacing(style, "word-spacing", font_size, inherited.root_font_size)?,
+        letter_spacing: spacing(style, "letter-spacing", font_size, root_font_size)?,
+        word_spacing: spacing(style, "word-spacing", font_size, root_font_size)?,
         text_indent: read_padding(style, "text-indent")?,
         inset: Edges {
             top: read_size(style, "top", false)?,
@@ -370,14 +391,14 @@ pub(crate) fn resolve(
         break_inside: break_mode(style, "break-inside", "page-break-inside")?,
         orphans: line_count(style, "orphans")?,
         widows: line_count(style, "widows")?,
-        tab_size: tab_size_of(style, font_size, inherited.root_font_size)?,
+        tab_size: tab_size_of(style, font_size, root_font_size)?,
         container: container_kind_of(style)?,
         container_names: container_names_of(style)?,
-        columns: columns_of(style, font_size, inherited.root_font_size)?,
+        columns: columns_of(style, font_size, root_font_size)?,
         font,
         features: font_features(style)?,
         font_size,
-        root_font_size: inherited.root_font_size,
+        root_font_size,
     })
 }
 

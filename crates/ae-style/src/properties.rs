@@ -695,7 +695,11 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "speak" => (Keywords(&["auto", "none", "normal"]), full),
         // Complex shorthands and multi-value properties: structural validation only.
         "margin"
+        | "margin-inline"
+        | "margin-block"
         | "padding"
+        | "padding-inline"
+        | "padding-block"
         | "inset"
         | "inset-inline"
         | "inset-block"
@@ -806,10 +810,6 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "text-wrap-mode"
         | "text-wrap-style"
         | "line-clamp"
-        | "margin-inline"
-        | "margin-block"
-        | "padding-inline"
-        | "padding-block"
         | "border-inline"
         | "border-block"
         | "border-inline-width"

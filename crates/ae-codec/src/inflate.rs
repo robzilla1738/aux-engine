@@ -93,6 +93,14 @@ impl Reader<'_> {
         }
         Ok(u32::from_be_bytes(bytes))
     }
+
+    fn read_u32_le(&mut self) -> Result<u32, CodecError> {
+        let mut bytes = [0_u8; 4];
+        for slot in &mut bytes {
+            *slot = self.read_byte()?;
+        }
+        Ok(u32::from_le_bytes(bytes))
+    }
 }
 
 struct Huffman {
@@ -489,6 +497,136 @@ pub fn inflate_zlib(input: &[u8], max_out: usize) -> Result<Vec<u8>, CodecError>
     Ok(out)
 }
 
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    crc
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, data)
+}
+
+/// Inflates a raw RFC 1951 DEFLATE stream, stopping before `max_out`.
+///
+/// # Errors
+/// Returns [`CodecError`] for truncation, malformed blocks, trailing bytes, or
+/// output exceeding `max_out`.
+pub fn inflate_raw(input: &[u8], max_out: usize) -> Result<Vec<u8>, CodecError> {
+    let mut reader = Reader { input, bit_pos: 0 };
+    let out = inflate_blocks(&mut reader, max_out)?;
+    reader.align_byte()?;
+    let end_bits = input
+        .len()
+        .checked_mul(8)
+        .ok_or(CodecError::Invalid("trailing deflate bytes"))?;
+    if reader.bit_pos != end_bits {
+        return Err(CodecError::Invalid("trailing deflate bytes"));
+    }
+    Ok(out)
+}
+
+/// Inflates an HTTP `Content-Encoding: deflate` payload (RFC 9110 §8.4.1.2),
+/// accepting standard zlib-wrapped DEFLATE and falling back to raw RFC 1951
+/// DEFLATE for non-conformant origin servers.
+///
+/// # Errors
+/// Returns [`CodecError`] when neither representation decodes within `max_out`.
+pub fn inflate_http_deflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, CodecError> {
+    match inflate_zlib(input, max_out) {
+        Ok(out) => Ok(out),
+        Err(CodecError::OversizedOutput) => Err(CodecError::OversizedOutput),
+        Err(_) => inflate_raw(input, max_out),
+    }
+}
+
+fn skip_gzip_header(reader: &mut Reader<'_>, member_start: usize) -> Result<(), CodecError> {
+    let id1 = reader.read_byte()?;
+    let id2 = reader.read_byte()?;
+    if id1 != 0x1f || id2 != 0x8b {
+        return Err(CodecError::Invalid("gzip magic"));
+    }
+    let method = reader.read_byte()?;
+    if method != 8 {
+        return Err(CodecError::Unsupported("gzip method"));
+    }
+    let flags = reader.read_byte()?;
+    if flags & 0xe0 != 0 {
+        return Err(CodecError::Invalid("gzip flags"));
+    }
+    for _ in 0..6 {
+        let _ = reader.read_byte()?;
+    }
+    if flags & 0x04 != 0 {
+        let xlen = reader.read_u16_le()?;
+        for _ in 0..xlen {
+            let _ = reader.read_byte()?;
+        }
+    }
+    if flags & 0x08 != 0 {
+        while reader.read_byte()? != 0 {}
+    }
+    if flags & 0x10 != 0 {
+        while reader.read_byte()? != 0 {}
+    }
+    if flags & 0x02 != 0 {
+        let header_end = reader.bit_pos / 8;
+        let header_slice = reader
+            .input
+            .get(member_start..header_end)
+            .ok_or(CodecError::Truncated)?;
+        let expected = u16::try_from(crc32_ieee(header_slice) & 0xffff).unwrap_or(0);
+        if reader.read_u16_le()? != expected {
+            return Err(CodecError::BadChecksum);
+        }
+    }
+    Ok(())
+}
+
+/// Inflates an RFC 1952 `gzip` stream (including concatenated members),
+/// stopping before total output grows past `max_out`.
+///
+/// # Errors
+/// Returns [`CodecError`] for truncation, bad magic/flags/CRC32/ISIZE, unknown
+/// compression method, or output exceeding `max_out`.
+pub fn inflate_gzip(input: &[u8], max_out: usize) -> Result<Vec<u8>, CodecError> {
+    if input.is_empty() {
+        return Err(CodecError::Truncated);
+    }
+    let end_bits = input
+        .len()
+        .checked_mul(8)
+        .ok_or(CodecError::Invalid("gzip length"))?;
+    let mut reader = Reader { input, bit_pos: 0 };
+    let mut total = Vec::new();
+    while reader.bit_pos < end_bits {
+        let member_start = reader.bit_pos / 8;
+        skip_gzip_header(&mut reader, member_start)?;
+        let remaining = max_out
+            .checked_sub(total.len())
+            .ok_or(CodecError::OversizedOutput)?;
+        let member = inflate_blocks(&mut reader, remaining)?;
+        reader.align_byte()?;
+        let crc = reader.read_u32_le()?;
+        let isize_expected = reader.read_u32_le()?;
+        if crc != crc32_ieee(&member) {
+            return Err(CodecError::BadChecksum);
+        }
+        let actual_mod =
+            u32::try_from(member.len() & 0xffff_ffff).map_err(|_| CodecError::BadChecksum)?;
+        if isize_expected != actual_mod {
+            return Err(CodecError::BadChecksum);
+        }
+        total.extend_from_slice(&member);
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +689,32 @@ mod tests {
             inflate_zlib(&[0x78, 0x01, 0x01], 16),
             Err(CodecError::Truncated)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inflates_raw_http_deflate_and_gzip_streams() -> Result<(), CodecError> {
+        let raw_hello = decode_hex("f348cdc9c90700")?;
+        assert_eq!(inflate_raw(&raw_hello, 16)?, b"Hello");
+        assert_eq!(inflate_http_deflate(&raw_hello, 16)?, b"Hello");
+
+        let zlib_hello = decode_hex("789cf348cdc9c90700058c01f5")?;
+        assert_eq!(inflate_http_deflate(&zlib_hello, 16)?, b"Hello");
+
+        let gzip_hello = decode_hex("1f8b0800000000000003f348cdc9c907008289d1f705000000")?;
+        assert_eq!(inflate_gzip(&gzip_hello, 16)?, b"Hello");
+
+        let mut concat = gzip_hello.clone();
+        concat.extend_from_slice(&gzip_hello);
+        assert_eq!(inflate_gzip(&concat, 16)?, b"HelloHello");
+        assert_eq!(inflate_gzip(&concat, 8), Err(CodecError::OversizedOutput));
+
+        let mut bad_crc = gzip_hello;
+        let crc_idx = bad_crc.len() - 5;
+        if let Some(slot) = bad_crc.get_mut(crc_idx) {
+            *slot ^= 0xff;
+        }
+        assert_eq!(inflate_gzip(&bad_crc, 16), Err(CodecError::BadChecksum));
         Ok(())
     }
 }

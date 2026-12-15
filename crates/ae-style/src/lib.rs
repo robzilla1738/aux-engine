@@ -48,6 +48,7 @@ pub use logical::{
     Flow, LogicalAxis, LogicalBoxStyle, LogicalEdge, LogicalLonghand, PhysicalLonghand, SizeBound,
     physical_longhands,
 };
+pub use marker_animation::resolved_animation_timings;
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
 pub use resolver::{
     StyleResolver, SupportsEvaluator, supports_condition_text, supports_declaration_text,

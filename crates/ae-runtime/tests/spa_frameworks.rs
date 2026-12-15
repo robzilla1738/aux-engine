@@ -456,26 +456,57 @@ fn navigation_and_fetch_keep_the_document_origin() -> TestResult {
     window.install_dom()?;
     window.set_url_base("https://app.example.test/start")?;
     window.set_fetch_handler(|request| {
-        assert_eq!(request.url, "https://app.example.test/redirect");
+        if request.url == "https://other.example.test/cors-allowed" {
+            return Ok(HostFetchResponse {
+                status: 200,
+                status_text: "OK".to_owned(),
+                url: request.url.clone(),
+                headers: vec![
+                    (
+                        "access-control-allow-origin".to_owned(),
+                        "https://app.example.test".to_owned(),
+                    ),
+                    ("content-type".to_owned(), "text/plain".to_owned()),
+                ],
+                body: b"allowed-cors".to_vec(),
+                redirected: false,
+            });
+        }
+        let target_url = if request.url == "https://app.example.test/redirect" {
+            "https://other.example.test/end"
+        } else {
+            request.url.as_str()
+        };
         Ok(HostFetchResponse {
             status: 200,
             status_text: "OK".to_owned(),
-            url: "https://other.example.test/end".to_owned(),
+            url: target_url.to_owned(),
             headers: Vec::new(),
             body: b"private".to_vec(),
-            redirected: true,
+            redirected: request.url == "https://app.example.test/redirect",
         })
     });
     window.eval(
         r#"
         var denied = [];
+        var outcomes = [];
         var foreign = "https://other.example.test/";
         try { location.assign(foreign); } catch (e) { denied.push(e.name); }
         try { history.pushState({}, "", foreign); } catch (e) { denied.push(e.name); }
         function rejected(e) { denied.push(e.name); }
+        fetch(foreign, { mode: "same-origin" }).catch(rejected);
         fetch(foreign).catch(rejected);
-        fetch(foreign, { mode: "no-cors" }).catch(rejected);
         fetch("/redirect").catch(rejected);
+        fetch(foreign, { mode: "no-cors" }).then(function (r) {
+            return r.text().then(function (t) {
+                outcomes.push(r.type + ":" + r.status + ":" + t.length);
+            });
+        });
+        fetch("https://other.example.test/cors-allowed").then(function (r) {
+            return r.text().then(function (t) {
+                outcomes.push(r.type + ":" + r.status + ":" + t);
+            });
+        });
         "#,
     )?;
     assert_eq!(
@@ -483,8 +514,67 @@ fn navigation_and_fetch_keep_the_document_origin() -> TestResult {
         "SecurityError,SecurityError,TypeError,TypeError,TypeError"
     );
     assert_eq!(
+        window.eval("outcomes.join('|')")?.value,
+        "opaque:0:0|cors:200:allowed-cors"
+    );
+    assert_eq!(
         window.eval("location.href")?.value,
         "https://app.example.test/start"
     );
+    Ok(())
+}
+
+#[test]
+fn cross_origin_redirect_rechecks_credentials_and_preflight() -> TestResult {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_url_base("https://app.example.test/")?;
+    window.set_fetch_handler(|req| {
+        assert_eq!(
+            req.redirect,
+            if req.method == "OPTIONS" {
+                "error"
+            } else {
+                "manual"
+            }
+        );
+        let mut response = HostFetchResponse {
+            status: 200,
+            status_text: String::new(),
+            url: req.url.clone(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            redirected: false,
+        };
+        if req.url == "https://app.example.test/start" {
+            response.status = 307;
+            response
+                .headers
+                .push(("location".into(), "https://api.example.test/end".into()));
+        } else {
+            assert_eq!(req.url, "https://api.example.test/end");
+            assert_eq!(req.credentials, "omit");
+            assert!(!req.headers.iter().any(|(k, _)| k == "authorization"));
+            response.headers.push((
+                "access-control-allow-origin".into(),
+                "https://app.example.test".into(),
+            ));
+            if req.method == "OPTIONS" {
+                response
+                    .headers
+                    .push(("access-control-allow-methods".into(), "PUT".into()));
+            } else {
+                assert_eq!(req.method, "PUT");
+                assert_eq!(req.body, b"data");
+            }
+        }
+        Ok(response)
+    });
+    window.eval(
+        r"fetch('/start', {method:'PUT', headers:{Authorization:'test'}, body:'data'})
+        .then(r => { window.result = r.type + ':' + r.redirected; })",
+    )?;
+    assert_eq!(window.eval("window.result")?.value, "cors:true");
     Ok(())
 }

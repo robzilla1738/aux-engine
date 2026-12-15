@@ -41,8 +41,9 @@ mod types;
 pub use canvas::{CanvasBitmap, CanvasColorSpace, CanvasFill, CanvasPutPixels};
 pub use dialog::dialog_command_valid;
 pub use document::{
-    ActiveDisplayTransition, ActiveOpacityTransition, AttributeValue, Document, ElementTransitions,
-    PendingTransitionEnd,
+    ActiveCssAnimation, ActiveDisplayTransition, ActiveOpacityTransition, ActivePropertyTransition,
+    AnimationEventKind, AttributeValue, Document, ElementTransitions, PendingAnimationEvent,
+    PendingTransitionEnd, PendingTransitionLifecycle, TransitionLifecycleKind,
 };
 pub use editing::{
     BoundaryPoint, CollapseTo, CompareHow, ContentEditableState, DragOperation, EffectAllowed,

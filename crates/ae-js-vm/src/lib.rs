@@ -282,6 +282,71 @@ impl ElementOffsets {
     };
 }
 
+/// Detailed untransformed box-model and overflow geometry for one element, in CSS pixels.
+///
+/// Spec: CSSOM View §7 (`client*`, `scroll*`), Resize Observer 1 §3, and Intersection Observer §2.2.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutBoxMetrics {
+    /// Whether the element generates at least one rendered layout fragment.
+    pub has_box: bool,
+    /// Whether the element's principal box is a non-replaced inline box.
+    pub is_inline: bool,
+    /// Whether the element is `document.documentElement`.
+    pub is_root_element: bool,
+    /// Whether the element is in the SVG namespace.
+    pub is_svg: bool,
+    /// Whether `overflow-x` or `overflow-y` establishes an overflow clip (`!= visible`).
+    pub clips_overflow: bool,
+    /// Whether `writing-mode` has a vertical block flow (`vertical-*` / `sideways-*`).
+    pub vertical_writing_mode: bool,
+    /// Untransformed layout border box.
+    pub border_box: ClientRect,
+    /// Top border width in CSS pixels.
+    pub border_top: f64,
+    /// Right border width in CSS pixels.
+    pub border_right: f64,
+    /// Bottom border width in CSS pixels.
+    pub border_bottom: f64,
+    /// Left border width in CSS pixels.
+    pub border_left: f64,
+    /// Resolved top padding width in CSS pixels.
+    pub padding_top: f64,
+    /// Resolved right padding width in CSS pixels.
+    pub padding_right: f64,
+    /// Resolved bottom padding width in CSS pixels.
+    pub padding_bottom: f64,
+    /// Resolved left padding width in CSS pixels.
+    pub padding_left: f64,
+    /// Scrollable overflow width inside the padding box.
+    pub scroll_width: f64,
+    /// Scrollable overflow height inside the padding box.
+    pub scroll_height: f64,
+}
+
+impl LayoutBoxMetrics {
+    /// Empty metrics for disconnected or boxless elements.
+    pub const EMPTY: Self = Self {
+        has_box: false,
+        is_inline: false,
+        is_root_element: false,
+        is_svg: false,
+        clips_overflow: false,
+        vertical_writing_mode: false,
+        border_box: ClientRect::EMPTY,
+        border_top: 0.0,
+        border_right: 0.0,
+        border_bottom: 0.0,
+        border_left: 0.0,
+        padding_top: 0.0,
+        padding_right: 0.0,
+        padding_bottom: 0.0,
+        padding_left: 0.0,
+        scroll_width: 0.0,
+        scroll_height: 0.0,
+    };
+}
+
 /// One attribute's namespace-qualified identity.
 ///
 /// Spec: WHATWG DOM §4.9 (`Attr.name`, `Attr.localName`, `Attr.prefix`,
@@ -550,6 +615,37 @@ pub trait DomHost {
     /// `Document.createComment(data)` on `document`, WHATWG DOM §4.14.
     fn create_comment_in(&mut self, _document: u64, data: &str) -> Result<u64, DomHostError> {
         self.create_comment(data)
+    }
+
+    /// `Document.createProcessingInstruction(target, data)` on `document`, WHATWG DOM §4.5.
+    fn create_processing_instruction_in(
+        &mut self,
+        _document: u64,
+        _target: &str,
+        _data: &str,
+    ) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "processing instructions are not supported by this host".to_owned(),
+        ))
+    }
+
+    /// `ProcessingInstruction.target` (WHATWG DOM §4.15).
+    fn processing_instruction_target(&mut self, _handle: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "processing instructions are not supported by this host".to_owned(),
+        ))
+    }
+
+    /// `Element.setHTMLUnsafe(html)` / `ShadowRoot.setHTMLUnsafe(html)` (WHATWG HTML §13.2.6.4).
+    fn set_html_unsafe(&mut self, _handle: u64, _html: &str) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "setHTMLUnsafe is not supported by this host".to_owned(),
+        ))
+    }
+
+    /// Drains queued `<details>` toggle tasks `(handle, old_state, new_state)`.
+    fn drain_details_toggles(&mut self) -> Result<Vec<(u64, String, String)>, DomHostError> {
+        Ok(Vec::new())
     }
 
     /// `Document.createDocumentType(name, publicId, systemId)` on `document`,
@@ -1783,6 +1879,41 @@ pub trait DomHost {
     /// cannot be built. The default implementation does not fail.
     fn bounding_client_rect(&mut self, _element: u64) -> Result<ClientRect, DomHostError> {
         Ok(ClientRect::EMPTY)
+    }
+
+    /// Detailed untransformed box-model and overflow geometry for CSSOM View §7 and ResizeObserver.
+    ///
+    /// # Errors
+    /// Returns a host error when layout fails.
+    fn layout_box_metrics(&mut self, element: u64) -> Result<LayoutBoxMetrics, DomHostError> {
+        let border_box = self.bounding_client_rect(element)?;
+        let has_box = border_box != ClientRect::EMPTY;
+        Ok(LayoutBoxMetrics {
+            has_box,
+            border_box,
+            scroll_width: border_box.width,
+            scroll_height: border_box.height,
+            ..LayoutBoxMetrics::EMPTY
+        })
+    }
+
+    /// Computes the intermediate containing-block overflow clip rectangle between `target` and `root`
+    /// (`None` for the implicit viewport root), returning `Ok(None)` when `target` is not a
+    /// containing-block descendant of `root` (Intersection Observer §3.2.2).
+    ///
+    /// # Errors
+    /// Returns a host error when style or layout resolution fails.
+    fn intersection_clip_rect(
+        &mut self,
+        _root: Option<u64>,
+        _target: u64,
+    ) -> Result<Option<ClientRect>, DomHostError> {
+        Ok(Some(ClientRect {
+            x: -1.0e18,
+            y: -1.0e18,
+            width: 2.0e18,
+            height: 2.0e18,
+        }))
     }
 
     /// Resolved CSSOM property value for `Window.getComputedStyle(element, pseudoElt)` (CSSOM §6.5).

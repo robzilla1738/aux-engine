@@ -49,6 +49,7 @@
     single: null,
     singleDone: false,
     cleanups: [],
+    completionCallbacks: [],
     // The test whose body is currently running, for the global add_cleanup.
     // Deterministic test queue: `{ entry, object, func }` in registration order.
     // `entry` is null for the global `step_timeout()`, which belongs to no test.
@@ -1205,6 +1206,58 @@
     assert(threw, "assert_throws_dom", description, "${func} did not throw", { func: func });
   }
 
+  function promise_rejects_dom(
+    test_object,
+    type,
+    promise_or_constructor,
+    description_or_promise,
+    maybe_description
+  ) {
+    var constructor_arg = null;
+    var promise;
+    var description;
+    if (
+      typeof promise_or_constructor === "function" &&
+      promise_or_constructor.name === "DOMException"
+    ) {
+      constructor_arg = promise_or_constructor;
+      promise = description_or_promise;
+      description = maybe_description;
+    } else {
+      promise = promise_or_constructor;
+      description = description_or_promise;
+    }
+    return promise.then(
+      test_object.unreached_func("Should have rejected: " + (description || "")),
+      function (error) {
+        if (constructor_arg) {
+          assert_throws_dom(
+            type,
+            constructor_arg,
+            function () {
+              throw error;
+            },
+            description
+          );
+        } else {
+          assert_throws_dom(
+            type,
+            function () {
+              throw error;
+            },
+            description
+          );
+        }
+      }
+    );
+  }
+
+  function add_completion_callback(callback) {
+    if (typeof callback === "function") {
+      state.completionCallbacks.push(callback);
+    }
+  }
+
   function assert_unreached(description) {
     assert(false, "assert_unreached", description, "reached unreachable code");
   }
@@ -1691,11 +1744,30 @@
           }
         }
       }
-      if (target.click !== undefined && target.click !== null) {
-        target.click();
+      if (typeof target.matches === "function") {
+        try {
+          if (target.matches(":disabled")) {
+            return undefined;
+          }
+        } catch (_err) {}
+      }
+      if (typeof target.dispatchEvent === "function") {
+        var pointerInit = { bubbles: true, cancelable: true, composed: true, view: window, detail: 1 };
+        try {
+          target.dispatchEvent(new MouseEvent("pointerup", pointerInit));
+        } catch (_err) {
+          target.dispatchEvent(new Event("pointerup", { bubbles: true, cancelable: true, composed: true }));
+        }
+        try {
+          target.dispatchEvent(new MouseEvent("click", pointerInit));
+        } catch (_err) {
+          target.dispatchEvent(new Event("click", { bubbles: true, cancelable: true, composed: true }));
+        }
         return undefined;
       }
-      target.dispatchEvent(new Event("click", { bubbles: true, cancelable: true, composed: true }));
+      if (target.click !== undefined && target.click !== null) {
+        target.click();
+      }
       return undefined;
     },
     get_computed_label: function (element) {
@@ -1716,12 +1788,16 @@
           throw unsupported_hook("action_sequence");
         }
         var steps = seq.actions || [];
+        var lastX = 0;
+        var lastY = 0;
+        var hasPoint = false;
+        var downTarget = null;
         for (var j = 0; j < steps.length; j++) {
           var step = steps[j];
           if (!step) {
             continue;
           }
-          if (step.type === "pointerMove" && typeof window.__aeSetPointer === "function") {
+          if (step.type === "pointerMove") {
             var px = Number(step.x) || 0;
             var py = Number(step.y) || 0;
             var origin = step.origin;
@@ -1729,9 +1805,71 @@
               var rect = origin.getBoundingClientRect();
               px += rect.left + rect.width / 2;
               py += rect.top + rect.height / 2;
+              downTarget = origin;
             }
-            window.__aeSetPointer(px, py);
-          } else if (step.type !== "pause" && step.type !== "pointerMove") {
+            lastX = px;
+            lastY = py;
+            hasPoint = true;
+            if (typeof window.__aeSetPointer === "function") {
+              window.__aeSetPointer(px, py);
+            }
+            var moveTarget = downTarget;
+            if (hasPoint && typeof document.elementFromPoint === "function") {
+              var hitMove = document.elementFromPoint(lastX, lastY);
+              if (hitMove) {
+                moveTarget = hitMove;
+              }
+            }
+            if (moveTarget && typeof moveTarget.dispatchEvent === "function") {
+              moveTarget.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY }));
+              moveTarget.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY }));
+            }
+          } else if (step.type === "pointerDown") {
+            var hitDown = downTarget;
+            if (hasPoint && typeof document.elementFromPoint === "function") {
+              var elDown = document.elementFromPoint(lastX, lastY);
+              if (elDown) {
+                hitDown = elDown;
+              }
+            }
+            if (!hitDown) {
+              hitDown = document.body || document.documentElement || document;
+            }
+            downTarget = hitDown;
+            var btnDown = typeof step.button === "number" ? step.button : 0;
+            if (hitDown && typeof hitDown.dispatchEvent === "function") {
+              hitDown.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY, button: btnDown, buttons: 1 }));
+              hitDown.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY, button: btnDown, buttons: 1 }));
+            }
+          } else if (step.type === "pointerUp") {
+            var hitUp = downTarget;
+            if (hasPoint && typeof document.elementFromPoint === "function") {
+              var elUp = document.elementFromPoint(lastX, lastY);
+              if (elUp) {
+                hitUp = elUp;
+              }
+            }
+            if (!hitUp) {
+              hitUp = document.body || document.documentElement || document;
+            }
+            var btnUp = typeof step.button === "number" ? step.button : 0;
+            if (hitUp && typeof hitUp.dispatchEvent === "function") {
+              hitUp.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY, button: btnUp, buttons: 0 }));
+              hitUp.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY, button: btnUp, buttons: 0 }));
+              if (btnUp === 0 && (!downTarget || downTarget === hitUp || (downTarget.contains && downTarget.contains(hitUp)) || (hitUp.contains && hitUp.contains(downTarget)))) {
+                var disabled = false;
+                if (typeof hitUp.matches === "function") {
+                  try {
+                    disabled = hitUp.matches(":disabled");
+                  } catch (_err2) {}
+                }
+                if (!disabled) {
+                  hitUp.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY, button: 0, detail: 1 }));
+                }
+              }
+            }
+            downTarget = null;
+          } else if (step.type !== "pause") {
             throw unsupported_hook("action_sequence");
           }
         }
@@ -1852,52 +1990,66 @@
       index += 1;
     }
     state.cleanups = [];
+    index = 0;
+    while (index < state.completionCallbacks.length) {
+      try {
+        state.completionCallbacks[index](state.results, { status: 0 });
+      } catch (_ignore) {}
+      index += 1;
+    }
+    state.completionCallbacks = [];
     return state.results.length;
   };
 
   // Browser testharness.js installs these as global properties so test files can
-  // shadow them with their own lexical declarations.
+  // shadow them with their own lexical declarations. Non-testharness HTML files
+  // (reftests/crashtests executed without `--testharness-only`) keep `__wpt` for
+  // reporting without shadowing named element globals such as `<div id="test">`.
   window.__wpt = state;
-  window.add_cleanup = add_cleanup;
-  window.test = test;
-  window.async_test = async_test;
-  window.promise_test = promise_test;
-  window.setup = setup;
-  window.promise_setup = promise_setup;
-  window.done = done;
-  window.step_timeout = step_timeout;
-  window.format_value = format_value;
-  window.same_value = same_value;
-  window.assert_true = assert_true;
-  window.assert_false = assert_false;
-  window.assert_equals = assert_equals;
-  window.assert_not_equals = assert_not_equals;
-  window.assert_array_equals = assert_array_equals;
-  window.assert_in_array = assert_in_array;
-  window.assert_approx_equals = assert_approx_equals;
-  window.assert_array_approx_equals = assert_array_approx_equals;
-  window.assert_greater_than = assert_greater_than;
-  window.assert_less_than = assert_less_than;
-  window.assert_greater_than_equal = assert_greater_than_equal;
-  window.assert_less_than_equal = assert_less_than_equal;
-  window.assert_between_inclusive = assert_between_inclusive;
-  window.assert_between_exclusive = assert_between_exclusive;
-  window.assert_regexp_match = assert_regexp_match;
-  window.assert_own_property = assert_own_property;
-  window.assert_not_own_property = assert_not_own_property;
-  window.assert_class_string = assert_class_string;
-  window.assert_exists = assert_exists;
-  window.assert_inherits = assert_inherits;
-  window.assert_idl_attribute = assert_idl_attribute;
-  window.assert_readonly = assert_readonly;
-  window.assert_throws_js = assert_throws_js;
-  window.assert_throws_exactly = assert_throws_exactly;
-  window.promise_rejects_js = promise_rejects_js;
-  window.promise_rejects_exactly = promise_rejects_exactly;
-  window.assert_throws_dom = assert_throws_dom;
-  window.assert_unreached = assert_unreached;
-  window.assert_implements = assert_implements;
-  window.assert_implements_optional = assert_implements_optional;
-  window.test_driver_internal = test_driver_internal;
-  window.test_driver = test_driver;
+  if (window.__wpt_install_globals !== false) {
+    window.add_cleanup = add_cleanup;
+    window.add_completion_callback = add_completion_callback;
+    window.test = test;
+    window.async_test = async_test;
+    window.promise_test = promise_test;
+    window.setup = setup;
+    window.promise_setup = promise_setup;
+    window.done = done;
+    window.step_timeout = step_timeout;
+    window.format_value = format_value;
+    window.same_value = same_value;
+    window.assert_true = assert_true;
+    window.assert_false = assert_false;
+    window.assert_equals = assert_equals;
+    window.assert_not_equals = assert_not_equals;
+    window.assert_array_equals = assert_array_equals;
+    window.assert_in_array = assert_in_array;
+    window.assert_approx_equals = assert_approx_equals;
+    window.assert_array_approx_equals = assert_array_approx_equals;
+    window.assert_greater_than = assert_greater_than;
+    window.assert_less_than = assert_less_than;
+    window.assert_greater_than_equal = assert_greater_than_equal;
+    window.assert_less_than_equal = assert_less_than_equal;
+    window.assert_between_inclusive = assert_between_inclusive;
+    window.assert_between_exclusive = assert_between_exclusive;
+    window.assert_regexp_match = assert_regexp_match;
+    window.assert_own_property = assert_own_property;
+    window.assert_not_own_property = assert_not_own_property;
+    window.assert_class_string = assert_class_string;
+    window.assert_exists = assert_exists;
+    window.assert_inherits = assert_inherits;
+    window.assert_idl_attribute = assert_idl_attribute;
+    window.assert_readonly = assert_readonly;
+    window.assert_throws_js = assert_throws_js;
+    window.assert_throws_exactly = assert_throws_exactly;
+    window.promise_rejects_js = promise_rejects_js;
+    window.promise_rejects_exactly = promise_rejects_exactly;
+    window.promise_rejects_dom = promise_rejects_dom;
+    window.assert_throws_dom = assert_throws_dom;
+    window.assert_unreached = assert_unreached;
+    window.assert_implements = assert_implements;
+    window.assert_implements_optional = assert_implements_optional;
+    window.test_driver_internal = test_driver_internal;
+    window.test_driver = test_driver;
+  }
 })();

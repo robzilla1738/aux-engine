@@ -667,6 +667,10 @@ fn walk_classic_scripts(
     let mut child = document.first_child(node)?;
     while let Some(current) = child {
         // An HTML `<template>` element's contents run only when it is cloned.
+        // A declarative `<template shadowrootmode=...>` was already converted
+        // into a live shadow root on its host element during HTML parsing, and
+        // classic `<script>` elements inside that shadow tree execute in
+        // shadow-including tree order (WHATWG HTML §13.2.6.4.4).
         if document.node_type(current)? == 1 && !is_html(document, current, "template")? {
             if is_html(document, current, "script")? {
                 match classic_source(document, current)? {
@@ -674,6 +678,9 @@ fn walk_classic_scripts(
                     PreparedScript::Skipped => collected.skipped.push(current),
                     PreparedScript::Empty => {}
                 }
+            }
+            if let Some(shadow_root) = document.shadow_root_for_rendering(current)? {
+                walk_classic_scripts(document, shadow_root, collected)?;
             }
             walk_classic_scripts(document, current, collected)?;
         }

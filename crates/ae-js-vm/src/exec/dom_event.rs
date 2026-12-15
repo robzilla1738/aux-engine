@@ -36,8 +36,9 @@ use super::window_event::WINDOW_TARGET_KEY;
 use super::{CallMode, Fail, Interp, NativeRoot, PKey, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT};
 use crate::native::{
-    DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DOCUMENT_ROOT, DOM_EVENT_HANDLER_ROOT, DOM_EVENT_PROTO_ROOT,
-    DOM_LAST_ERROR_ROOT, DOM_LISTENERS_ROOT, DOM_TRANSITION_EVENT_PROTO_ROOT, apply_new_target,
+    DOM_ANIMATION_EVENT_PROTO_ROOT, DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DOCUMENT_ROOT,
+    DOM_ERROR_EVENT_PROTO_ROOT, DOM_EVENT_HANDLER_ROOT, DOM_EVENT_PROTO_ROOT, DOM_LAST_ERROR_ROOT,
+    DOM_LISTENERS_ROOT, DOM_TRANSITION_EVENT_PROTO_ROOT, apply_new_target,
 };
 use crate::value;
 
@@ -72,10 +73,29 @@ const FLAG_INITIALIZED: u32 = 1 << 10;
 const FLAG_IN_PASSIVE: u32 = 1 << 11;
 const FLAG_MOUSE_EVENT: u32 = 1 << 12;
 
-struct CheckableActivation {
-    handle: u64,
-    checked: bool,
-    previous_radio: Option<u64>,
+enum ActivationTarget {
+    Checkable {
+        handle: u64,
+        checked: bool,
+        previous_radio: Option<u64>,
+    },
+    FormSubmit {
+        submitter: u64,
+    },
+    FormReset {
+        control: u64,
+    },
+    ButtonNoop,
+    Hyperlink {
+        handle: u64,
+    },
+    Summary {
+        details: u64,
+    },
+    Label {
+        label: u64,
+        click_target: u64,
+    },
 }
 
 /// Listener record flag: the callback runs during capture.
@@ -328,18 +348,7 @@ impl<'gc> Interp<'gc> {
     /// `timeStamp`, which is what `Event-constructors` requires while staying
     /// reproducible across runs.
     fn dom_event_next_time_stamp(&mut self) -> Result<f64, Fail<'gc>> {
-        let cache = self.dom_cache_value()?;
-        let raw = self.get_str(cache, "event.timeStamp")?;
-        let next = self
-            .primitive_string(raw)?
-            .and_then(|text| text.parse::<u64>().ok())
-            .unwrap_or(0);
-        let following = next
-            .checked_add(1)
-            .ok_or_else(|| host("Event timestamp counter exhausted"))?;
-        let stored = self.new_string(&following.to_string())?;
-        self.set_str(cache, "event.timeStamp", stored, true)?;
-        Ok(following as f64)
+        Ok((self.performance.now_ms() * 200.0).floor() / 200.0)
     }
 
     /// Gives one event its own `isTrusted` accessor.
@@ -517,31 +526,135 @@ impl<'gc> Interp<'gc> {
         if !self.dom_event_flag(cell, FLAG_DISPATCHING)? {
             return Ok(array);
         }
-        let key = self.dom_event_target_key(cell, 0)?;
+        let orig_val = self.get_str(Val::from_cell(cell), "\0origTargetKey")?;
+        let key = if let Some(s) = self.primitive_string(orig_val)? {
+            s
+        } else {
+            self.dom_event_target_key(cell, 0)?
+        };
         if key.is_empty() {
             return Ok(array);
         }
         let type_name = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-        let keys = self.dom_event_dispatch_keys(&key, &type_name)?;
-        for (index, key) in keys.iter().enumerate() {
-            let Some(value) = self.dom_event_key_value(key)? else {
+        let composed = self.dom_event_flag(cell, FLAG_COMPOSED)?;
+        let keys = self.dom_event_dispatch_keys_composed(&key, &type_name, composed)?;
+        let current_key = self.dom_event_target_key(cell, 1)?;
+        let current_closed_root = self.dom_closed_shadow_filter_root(&current_key)?;
+        let mut out_idx = 0usize;
+        for path_key in &keys {
+            if let Some(allowed_handle) = current_closed_root
+                && let Ok(h) = path_key.parse::<u64>()
+                && self.dom_hidden_inside_closed_tree(h, allowed_handle)?
+            {
+                continue;
+            }
+            let Some(value) = self.dom_event_key_value(path_key)? else {
                 return Err(host("DOM event path holds an empty key"));
             };
-            self.set_str(array, &index.to_string(), value, true)?;
+            self.set_str(array, &out_idx.to_string(), value, true)?;
+            out_idx += 1;
         }
         Ok(array)
     }
 
-    /// The full dispatch path for one target key, target first.
-    ///
-    /// A `Window` target is its own path. An author-created `EventTarget` is
-    /// also alone. A node walks `parentNode` to its root, and the realm global
-    /// joins the path when that root is the realm document and the event is not
-    /// a `load` event (WHATWG DOM §4.5, a document's get-the-parent algorithm).
+    fn dom_uncomposed_root(&mut self, mut node: u64) -> Result<u64, Fail<'gc>> {
+        while let Some(parent) = self.dom_host_call(|h| h.parent(node))? {
+            node = parent;
+        }
+        Ok(node)
+    }
+
+    fn dom_key_in_shadow_tree(&mut self, key: &str) -> Result<bool, Fail<'gc>> {
+        let Ok(handle) = key.parse::<u64>() else {
+            return Ok(false);
+        };
+        let root = self.dom_uncomposed_root(handle)?;
+        Ok(self.dom_host_call(|h| h.shadow_root_info(root))?.is_some())
+    }
+
+    fn dom_is_shadow_including_inclusive_ancestor(
+        &mut self,
+        ancestor: u64,
+        mut node: u64,
+    ) -> Result<bool, Fail<'gc>> {
+        loop {
+            if node == ancestor {
+                return Ok(true);
+            }
+            if let Some(parent) = self.dom_host_call(|h| h.parent(node))? {
+                node = parent;
+                continue;
+            }
+            if let Some(info) = self.dom_host_call(|h| h.shadow_root_info(node))? {
+                node = info.host;
+                continue;
+            }
+            return Ok(false);
+        }
+    }
+
+    /// WHATWG DOM §2.8: retarget `a` against `b_key`.
+    fn dom_retarget_handle(&mut self, mut a: u64, b_key: Option<&str>) -> Result<u64, Fail<'gc>> {
+        let b_handle = b_key.and_then(|k| k.parse::<u64>().ok());
+        loop {
+            let root = self.dom_uncomposed_root(a)?;
+            let Some(info) = self.dom_host_call(|h| h.shadow_root_info(root))? else {
+                return Ok(a);
+            };
+            if let Some(b) = b_handle
+                && self.dom_is_shadow_including_inclusive_ancestor(root, b)?
+            {
+                return Ok(a);
+            }
+            a = info.host;
+        }
+    }
+
+    fn dom_closed_shadow_filter_root(
+        &mut self,
+        current_key: &str,
+    ) -> Result<Option<u64>, Fail<'gc>> {
+        if current_key.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(current_key.parse::<u64>().unwrap_or(u64::MAX)))
+    }
+
+    fn dom_hidden_inside_closed_tree(
+        &mut self,
+        mut candidate: u64,
+        current_handle: u64,
+    ) -> Result<bool, Fail<'gc>> {
+        loop {
+            let root = self.dom_uncomposed_root(candidate)?;
+            let Some(info) = self.dom_host_call(|h| h.shadow_root_info(root))? else {
+                return Ok(false);
+            };
+            if current_handle != u64::MAX
+                && self.dom_is_shadow_including_inclusive_ancestor(root, current_handle)?
+            {
+                return Ok(false);
+            }
+            if info.mode == "closed" {
+                return Ok(true);
+            }
+            candidate = info.host;
+        }
+    }
+
     pub(crate) fn dom_event_dispatch_keys(
         &mut self,
         target_key: &str,
         type_name: &str,
+    ) -> Result<Vec<String>, Fail<'gc>> {
+        self.dom_event_dispatch_keys_composed(target_key, type_name, false)
+    }
+
+    pub(crate) fn dom_event_dispatch_keys_composed(
+        &mut self,
+        target_key: &str,
+        type_name: &str,
+        composed: bool,
     ) -> Result<Vec<String>, Fail<'gc>> {
         let single = target_key == WINDOW_TARGET_KEY
             || super::dom_events_target::dom_key_is_event_target(target_key);
@@ -551,7 +664,20 @@ impl<'gc> Interp<'gc> {
         let target = target_key
             .parse::<u64>()
             .map_err(|_| host("DOM event holds a corrupt handle"))?;
-        let handles = self.dom_ancestor_path(target)?;
+        let mut handles = Vec::new();
+        let mut cur = target;
+        loop {
+            handles.push(cur);
+            if let Some(parent) = self.dom_host_call(|h| h.parent(cur))? {
+                cur = parent;
+                continue;
+            }
+            if composed && let Some(info) = self.dom_host_call(|h| h.shadow_root_info(cur))? {
+                cur = info.host;
+                continue;
+            }
+            break;
+        }
         let append_window = type_name != "load"
             && handles.last().copied() == Some(self.dom_primary_document_handle()?);
         let mut keys: Vec<String> = handles
@@ -890,7 +1016,9 @@ impl<'gc> Interp<'gc> {
         let target = self.dom_handle(this)?;
         let event_cell = self.dom_event_argument(event)?;
         let type_name = self.scope.get(event_cell).map_err(fail_gc)?.text.clone();
-        let path = self.dom_event_dispatch_keys(&target.to_string(), &type_name)?;
+        let composed = self.dom_event_flag(event_cell, FLAG_COMPOSED)?;
+        let path =
+            self.dom_event_dispatch_keys_composed(&target.to_string(), &type_name, composed)?;
         self.dom_dispatch_path(event, &path)
     }
 
@@ -930,17 +1058,28 @@ impl<'gc> Interp<'gc> {
             let event = vm.root_native(event);
             let window = vm.window_object()?;
             let window = vm.root_native(window);
-            let previous = vm.get_str(window.get(vm), "event")?;
+            let previous = vm.get_str(window.get(vm), "\0currentEvent")?;
             let previous = vm.root_native(previous);
-            let track = vm.is_undefined(previous.get(vm));
-            if track {
-                vm.set_str(window.get(vm), "event", event.get(vm), true)?;
+            if let Some(win_cell) = window.get(vm).cell {
+                vm.def_val(
+                    win_cell,
+                    &PKey::Str("\0currentEvent".to_owned()),
+                    event.get(vm),
+                    true,
+                    false,
+                    true,
+                )?;
             }
             let result = vm.dom_dispatch_path_inner(event.get(vm), path, keep_trusted);
-            if track {
-                // Restore even when dispatch threw: a failing listener must not
-                // leak the event onto the window.
-                let restore = vm.set_str(window.get(vm), "event", previous.get(vm), true);
+            if let Some(win_cell) = window.get(vm).cell {
+                let restore = vm.def_val(
+                    win_cell,
+                    &PKey::Str("\0currentEvent".to_owned()),
+                    previous.get(vm),
+                    true,
+                    false,
+                    true,
+                );
                 match (result, restore) {
                     (Ok(value), Ok(())) => Ok(value),
                     (Err(fail), _) => Err(fail),
@@ -990,26 +1129,107 @@ impl<'gc> Interp<'gc> {
                 flags &= !FLAG_TRUSTED;
             }
             vm.dom_event_set_flags(event_cell, flags)?;
+            let orig_target_key = path.first().cloned().unwrap_or_default();
+            let orig_target_str = vm.new_string(&orig_target_key)?;
+            vm.def_val(
+                event_cell,
+                &PKey::Str("\0origTargetKey".to_owned()),
+                orig_target_str,
+                true,
+                false,
+                true,
+            )?;
             vm.dom_event_set_target_key(event_cell, 0, path.first().map(String::as_str))?;
             vm.dom_event_set_target_key(event_cell, 1, None)?;
 
+            let orig_related_val = vm.dom_ui_load(event.get(vm), H_RELATED)?;
+            let orig_related_root = vm.root_native(orig_related_val);
+            let orig_related_handle = if let Some(rel_cell) = orig_related_val.cell
+                && vm.kind(rel_cell)? == crate::cell::KIND_DOM_NODE
+            {
+                Some(vm.dom_cell_handle(rel_cell)?)
+            } else {
+                None
+            };
+            let orig_target_handle = orig_target_key.parse::<u64>().ok();
+
+            if let (Some(th), Some(rh)) = (orig_target_handle, orig_related_handle) {
+                let rt = vm.dom_retarget_handle(rh, Some(&orig_target_key))?;
+                if rt == th {
+                    let event_cell = vm.dom_event_argument(event.get(vm))?;
+                    let mut clean = vm.dom_event_flags(event_cell)?;
+                    clean &= !(FLAG_DISPATCHING
+                        | PHASE_MASK
+                        | FLAG_STOP
+                        | FLAG_STOP_IMMEDIATE
+                        | FLAG_IN_PASSIVE);
+                    vm.dom_event_set_flags(event_cell, clean)?;
+                    vm.dom_event_set_target_key(event_cell, 0, None)?;
+                    vm.dom_event_set_target_key(event_cell, 1, None)?;
+                    return Ok(Val::bool(clean & FLAG_DEFAULT_PREVENTED == 0));
+                }
+            }
+
             // Trusted pointer activation belongs to the embedder. Script-generated
-            // clicks run legacy pre-activation before the first capture listener.
+            // clicks run WHATWG DOM §2.9 single-activation-target selection.
             let activation =
                 if !keep_trusted && type_name == "click" && flags & FLAG_MOUSE_EVENT != 0 {
-                    vm.pre_activate_checkable(path, flags & FLAG_BUBBLES != 0)?
+                    vm.select_and_pre_activate(path, flags & FLAG_BUBBLES != 0)?
                 } else {
                     None
                 };
 
-            // Capture phase: root -> target's parent. `invoke` checks the stop
-            // flag on entry, so stopPropagation during capture also skips the
-            // target passes, exactly as the spec's inner invoke does.
+            let prepare_item = |vm: &mut Interp<'gc>, key: &str| -> Result<bool, Fail<'gc>> {
+                let ec = vm.dom_event_argument(event.get(vm))?;
+                let retargeted_t = if let Some(th) = orig_target_handle {
+                    Some(vm.dom_retarget_handle(th, Some(key))?)
+                } else {
+                    None
+                };
+                if let Some(rt_h) = retargeted_t {
+                    vm.dom_event_set_target_key(ec, 0, Some(&rt_h.to_string()))?;
+                } else {
+                    vm.dom_event_set_target_key(ec, 0, Some(&orig_target_key))?;
+                }
+                if let Some(rh) = orig_related_handle {
+                    let rt_r = vm.dom_retarget_handle(rh, Some(key))?;
+                    if retargeted_t == Some(rt_r) && orig_target_handle != Some(rh) {
+                        return Ok(false);
+                    }
+                    let wrapped = if vm.dom_host_call(|h| h.shadow_root_info(rt_r))?.is_some() {
+                        vm.dom_shadow_wrap(rt_r)?
+                    } else {
+                        vm.dom_wrap(rt_r)?
+                    };
+                    let ec = vm.dom_event_argument(event.get(vm))?;
+                    vm.dom_ui_store(ec, H_RELATED, wrapped)?;
+                }
+                Ok(true)
+            };
+
+            // Capture phase: root -> target's parent.
             for key in path.iter().skip(1).rev() {
-                vm.dom_invoke_path_item(event, key, ListenerPhase::Capturing, 1, &type_name)?;
+                if prepare_item(vm, key)? {
+                    let phase = if orig_target_handle.is_some_and(|th| {
+                        key.parse::<u64>().ok() == vm.dom_retarget_handle(th, Some(key)).ok()
+                    }) {
+                        PHASE_AT_TARGET
+                    } else {
+                        1
+                    };
+                    vm.dom_invoke_path_item(
+                        event,
+                        key,
+                        ListenerPhase::Capturing,
+                        phase,
+                        &type_name,
+                    )?;
+                }
             }
             // Target: capture listeners, then bubble listeners, both AT_TARGET.
-            if let Some(key) = path.first() {
+            if let Some(key) = path.first()
+                && prepare_item(vm, key)?
+            {
                 vm.dom_invoke_path_item(
                     event,
                     key,
@@ -1029,11 +1249,34 @@ impl<'gc> Interp<'gc> {
             let event_cell = vm.dom_event_argument(event.get(vm))?;
             if vm.dom_event_flag(event_cell, FLAG_BUBBLES)? {
                 for key in path.iter().skip(1) {
-                    vm.dom_invoke_path_item(event, key, ListenerPhase::Bubbling, 3, &type_name)?;
+                    if prepare_item(vm, key)? {
+                        let phase = if orig_target_handle.is_some_and(|th| {
+                            key.parse::<u64>().ok() == vm.dom_retarget_handle(th, Some(key)).ok()
+                        }) {
+                            PHASE_AT_TARGET
+                        } else {
+                            3
+                        };
+                        vm.dom_invoke_path_item(
+                            event,
+                            key,
+                            ListenerPhase::Bubbling,
+                            phase,
+                            &type_name,
+                        )?;
+                    }
                 }
             }
 
+            let post_target_key = if let Some(th) = orig_target_handle {
+                vm.dom_retarget_handle(th, None)?.to_string()
+            } else {
+                orig_target_key
+            };
             let event_cell = vm.dom_event_argument(event.get(vm))?;
+            if orig_related_handle.is_some() {
+                vm.dom_ui_store(event_cell, H_RELATED, orig_related_root.get(vm))?;
+            }
             let mut final_flags = vm.dom_event_flags(event_cell)?;
             final_flags &= !FLAG_DISPATCHING;
             final_flags &= !PHASE_MASK;
@@ -1041,64 +1284,134 @@ impl<'gc> Interp<'gc> {
             final_flags &= !FLAG_STOP;
             final_flags &= !FLAG_IN_PASSIVE;
             vm.dom_event_set_flags(event_cell, final_flags)?;
+            vm.dom_event_set_target_key(event_cell, 0, Some(&post_target_key))?;
             vm.dom_event_set_target_key(event_cell, 1, None)?;
             let accepted = final_flags & FLAG_DEFAULT_PREVENTED == 0;
             if let Some(activation) = activation {
-                vm.finish_checkable_activation(activation, accepted)?;
+                vm.finish_activation(activation, accepted)?;
             }
             Ok(Val::bool(accepted))
         })
     }
 
-    /// Spec: WHATWG DOM §2.9 dispatch and HTML §4.10.5 legacy-pre-activation.
-    fn pre_activate_checkable(
+    /// Spec: WHATWG DOM §2.9 dispatch single-activation-target selection + legacy pre-activation.
+    fn select_and_pre_activate(
         &mut self,
         path: &[String],
         bubbles: bool,
-    ) -> Result<Option<CheckableActivation>, Fail<'gc>> {
+    ) -> Result<Option<ActivationTarget>, Fail<'gc>> {
+        let click_target = path.first().and_then(|k| k.parse::<u64>().ok());
         for (index, key) in path.iter().enumerate() {
             if index != 0 && !bubbles {
                 break;
             }
             let Ok(handle) = key.parse::<u64>() else {
-                break;
+                continue;
             };
             if self.dom_host_call(|h| h.node_type(handle))? != NODE_TYPE_ELEMENT {
                 continue;
             }
-            let local = self.dom_host_call(|h| h.local_name(handle))?;
-            if local == "button"
-                || (local == "a"
-                    && self
-                        .dom_host_call(|h| h.get_attribute(handle, "href"))?
-                        .is_some())
+            if self.dom_host_call(|h| h.namespace_uri(handle))?.as_deref()
+                != Some(super::dom::HTML_NAMESPACE_URI)
             {
-                break;
-            }
-            if local != "input" {
                 continue;
             }
-            let kind = self
-                .dom_host_call(|h| h.get_attribute(handle, "type"))?
-                .unwrap_or_default();
-            let radio = kind.eq_ignore_ascii_case("radio");
-            if !radio && !kind.eq_ignore_ascii_case("checkbox") {
-                break;
+            let local = self.dom_host_call(|h| h.local_name(handle))?;
+            match local.as_str() {
+                "input" => {
+                    let kind = self
+                        .dom_host_call(|h| h.get_attribute(handle, "type"))?
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    match kind.as_str() {
+                        "checkbox" | "radio" => {
+                            let radio = kind == "radio";
+                            let checked = self.dom_host_call(|h| h.control_checked(handle))?;
+                            let previous_radio = if radio && !checked {
+                                self.checked_radio_peer(handle)?
+                            } else {
+                                None
+                            };
+                            self.dom_host_call(|h| {
+                                h.set_control_checked(handle, radio || !checked)
+                            })?;
+                            return Ok(Some(ActivationTarget::Checkable {
+                                handle,
+                                checked,
+                                previous_radio,
+                            }));
+                        }
+                        "submit" | "image" => {
+                            return Ok(Some(ActivationTarget::FormSubmit { submitter: handle }));
+                        }
+                        "reset" => {
+                            return Ok(Some(ActivationTarget::FormReset { control: handle }));
+                        }
+                        "button" | "color" | "file" => {
+                            return Ok(Some(ActivationTarget::ButtonNoop));
+                        }
+                        _ => {}
+                    }
+                }
+                "button" => {
+                    let kind = self
+                        .dom_host_call(|h| h.get_attribute(handle, "type"))?
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    match kind.as_str() {
+                        "reset" => {
+                            return Ok(Some(ActivationTarget::FormReset { control: handle }));
+                        }
+                        "button" => {
+                            return Ok(Some(ActivationTarget::ButtonNoop));
+                        }
+                        _ => {
+                            return Ok(Some(ActivationTarget::FormSubmit { submitter: handle }));
+                        }
+                    }
+                }
+                "a" | "area" => {
+                    if self.dom_host_call(|h| h.has_attribute_ns(handle, None, "href"))? {
+                        return Ok(Some(ActivationTarget::Hyperlink { handle }));
+                    }
+                }
+                "summary" => {
+                    if let Some(parent) = self.dom_host_call(|h| h.parent(handle))?
+                        && self.dom_host_call(|h| h.node_type(parent))? == NODE_TYPE_ELEMENT
+                        && self.dom_host_call(|h| h.local_name(parent))? == "details"
+                        && self.dom_host_call(|h| h.namespace_uri(parent))?.as_deref()
+                            == Some(super::dom::HTML_NAMESPACE_URI)
+                        && self.is_first_summary_child(parent, handle)?
+                    {
+                        return Ok(Some(ActivationTarget::Summary { details: parent }));
+                    }
+                }
+                "label" => {
+                    if let Some(ct) = click_target {
+                        return Ok(Some(ActivationTarget::Label {
+                            label: handle,
+                            click_target: ct,
+                        }));
+                    }
+                }
+                _ => {}
             }
-            let checked = self.dom_host_call(|h| h.control_checked(handle))?;
-            let previous_radio = if radio && !checked {
-                self.checked_radio_peer(handle)?
-            } else {
-                None
-            };
-            self.dom_host_call(|h| h.set_control_checked(handle, radio || !checked))?;
-            return Ok(Some(CheckableActivation {
-                handle,
-                checked,
-                previous_radio,
-            }));
         }
         Ok(None)
+    }
+
+    fn is_first_summary_child(&mut self, details: u64, summary: u64) -> Result<bool, Fail<'gc>> {
+        let mut child = self.dom_host_call(|h| h.first_element_child(details))?;
+        while let Some(c) = child {
+            if self.dom_host_call(|h| h.local_name(c))? == "summary"
+                && self.dom_host_call(|h| h.namespace_uri(c))?.as_deref()
+                    == Some(super::dom::HTML_NAMESPACE_URI)
+            {
+                return Ok(c == summary);
+            }
+            child = self.dom_host_call(|h| h.next_element_sibling(c))?;
+        }
+        Ok(false)
     }
 
     /// Spec: WHATWG HTML §4.10.5.1.16 radio button group.
@@ -1133,36 +1446,243 @@ impl<'gc> Interp<'gc> {
         Ok(None)
     }
 
-    /// Spec: WHATWG HTML §4.10.5.1.15–16 legacy-canceled-activation and input events.
-    fn finish_checkable_activation(
+    fn finish_activation(
         &mut self,
-        activation: CheckableActivation,
+        activation: ActivationTarget,
         accepted: bool,
     ) -> Result<(), Fail<'gc>> {
-        let CheckableActivation {
-            handle,
-            checked,
-            previous_radio,
-        } = activation;
-        if !accepted {
-            self.dom_host_call(|h| h.set_control_checked(handle, checked))?;
-            if let Some(peer) = previous_radio {
-                self.dom_host_call(|h| h.set_control_checked(peer, true))?;
+        match activation {
+            ActivationTarget::Checkable {
+                handle,
+                checked,
+                previous_radio,
+            } => {
+                if !accepted {
+                    self.dom_host_call(|h| h.set_control_checked(handle, checked))?;
+                    if let Some(peer) = previous_radio {
+                        self.dom_host_call(|h| h.set_control_checked(peer, true))?;
+                    }
+                } else if self.is_connected_to_document(handle)? {
+                    for name in ["input", "change"] {
+                        let (_, event) = self.dom_ui_alloc(
+                            name,
+                            true,
+                            false,
+                            name == "input",
+                            crate::native::DOM_EVENT_PROTO_ROOT,
+                        )?;
+                        let path = self.dom_event_dispatch_keys_composed(
+                            &handle.to_string(),
+                            name,
+                            name == "input",
+                        )?;
+                        self.dom_dispatch_path_host_trusted(event, &path)?;
+                    }
+                }
             }
-        } else if self.is_connected_to_document(handle)? {
-            for name in ["input", "change"] {
-                let (_, event) = self.dom_ui_alloc(
-                    name,
-                    true,
-                    false,
-                    name == "input",
-                    crate::native::DOM_EVENT_PROTO_ROOT,
-                )?;
-                let path = self.dom_event_dispatch_keys(&handle.to_string(), name)?;
-                self.dom_dispatch_path_host_trusted(event, &path)?;
+            ActivationTarget::ButtonNoop => {}
+            ActivationTarget::FormSubmit { submitter } => {
+                if accepted
+                    && self.is_connected_to_document(submitter)?
+                    && !self.dom_host_call(|h| h.control_disabled(submitter))?
+                    && let Some(form) = self.dom_host_call(|h| h.form_owner(submitter))?
+                    && self.is_connected_to_document(form)?
+                {
+                    let form_val = self.dom_wrap(form)?;
+                    let sub_val = self.dom_wrap(submitter)?;
+                    let _ = self.dom_form_request_submit(form_val, sub_val)?;
+                }
+            }
+            ActivationTarget::FormReset { control } => {
+                if accepted
+                    && self.is_connected_to_document(control)?
+                    && !self.dom_host_call(|h| h.control_disabled(control))?
+                    && let Some(form) = self.dom_host_call(|h| h.form_owner(control))?
+                    && self.is_connected_to_document(form)?
+                {
+                    let form_val = self.dom_wrap(form)?;
+                    let _ = self.dom_form_reset(form_val)?;
+                }
+            }
+            ActivationTarget::Summary { details } => {
+                if accepted {
+                    let is_open =
+                        self.dom_host_call(|h| h.has_attribute_ns(details, None, "open"))?;
+                    if is_open {
+                        self.dom_host_call(|h| h.remove_attribute_ns(details, None, "open"))?;
+                    } else {
+                        self.dom_host_call(|h| h.set_attribute_ns(details, None, "open", ""))?;
+                    }
+                }
+            }
+            ActivationTarget::Hyperlink { handle } => {
+                if accepted && self.is_connected_to_document(handle)? {
+                    self.activate_hyperlink(handle)?;
+                }
+            }
+            ActivationTarget::Label {
+                label,
+                click_target,
+            } => {
+                if accepted {
+                    self.activate_label(label, click_target)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn activate_hyperlink(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
+        let Some(raw) = self.dom_host_call(|h| h.get_attribute_ns(handle, None, "href"))? else {
+            return Ok(());
+        };
+        let doc = self.dom_document_of(handle)?;
+        let base = self.dom_document_base_url(doc, false)?;
+        let Ok(url) = ae_url::Url::parse_with_base(&raw, Some(&base)) else {
+            return Ok(());
+        };
+        if url.scheme() == "javascript" {
+            let full = url.href();
+            let encoded = full.strip_prefix("javascript:").unwrap_or("");
+            let script = ae_url::percent_decode_str(encoded);
+            if !script.is_empty() {
+                match self.eval_global_source(&script) {
+                    Ok(_) => {}
+                    Err(Fail::Throw(err)) => self.dom_record_listener_error(err)?,
+                    Err(fail) => return Err(fail),
+                }
+            }
+            return Ok(());
+        }
+        let _ = self.nav_apply_url_navigation(&url.href(), false);
+        Ok(())
+    }
+
+    fn eval_global_source(&mut self, source: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        let win = self.window_object()?;
+        let eval_fn = self.get_str(win, "eval")?;
+        let code = self.new_string(source)?;
+        self.call_value(eval_fn, Val::undef(), &[code], CallMode::Call)
+    }
+
+    fn is_interactive_content(&mut self, el: u64) -> Result<bool, Fail<'gc>> {
+        if self.dom_host_call(|h| h.node_type(el))? != NODE_TYPE_ELEMENT {
+            return Ok(false);
+        }
+        if self.dom_host_call(|h| h.namespace_uri(el))?.as_deref()
+            != Some(super::dom::HTML_NAMESPACE_URI)
+        {
+            return Ok(false);
+        }
+        let local = self.dom_host_call(|h| h.local_name(el))?;
+        let interactive = match local.as_str() {
+            "button" | "details" | "embed" | "iframe" | "label" | "select" | "textarea" => true,
+            "a" => self.dom_host_call(|h| h.has_attribute_ns(el, None, "href"))?,
+            "audio" | "video" => {
+                self.dom_host_call(|h| h.has_attribute_ns(el, None, "controls"))?
+            }
+            "img" | "object" => self.dom_host_call(|h| h.has_attribute_ns(el, None, "usemap"))?,
+            "input" => !self
+                .dom_host_call(|h| h.get_attribute(el, "type"))?
+                .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+            _ => false,
+        };
+        Ok(interactive)
+    }
+
+    fn find_labeled_control(&mut self, label: u64) -> Result<Option<u64>, Fail<'gc>> {
+        let is_labelable = |vm: &mut Self, el: u64| -> Result<bool, Fail<'gc>> {
+            if vm.dom_host_call(|h| h.namespace_uri(el))?.as_deref()
+                != Some(super::dom::HTML_NAMESPACE_URI)
+            {
+                return Ok(false);
+            }
+            let local = vm.dom_host_call(|h| h.local_name(el))?;
+            Ok(match local.as_str() {
+                "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+                "input" => !vm
+                    .dom_host_call(|h| h.get_attribute(el, "type"))?
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+                _ => false,
+            })
+        };
+        if let Some(for_id) = self.dom_host_call(|h| h.get_attribute_ns(label, None, "for"))? {
+            if for_id.is_empty() {
+                return Ok(None);
+            }
+            let root = self.dom_uncomposed_root(label)?;
+            if let Some(found) = self.dom_host_call(|h| h.get_element_by_id_in(root, &for_id))?
+                && is_labelable(self, found)?
+            {
+                return Ok(Some(found));
+            }
+            return Ok(None);
+        }
+        for el in self.dom_host_call(|h| h.get_elements_by_tag_name(label, "*"))? {
+            if is_labelable(self, el)? {
+                return Ok(Some(el));
+            }
+        }
+        Ok(None)
+    }
+
+    fn activate_label(&mut self, label: u64, click_target: u64) -> Result<(), Fail<'gc>> {
+        let mut cur = click_target;
+        while cur != label {
+            if self.is_interactive_content(cur)? {
+                return Ok(());
+            }
+            let Some(parent) = self.dom_host_call(|h| h.parent(cur))? else {
+                break;
+            };
+            cur = parent;
+        }
+        let Some(control) = self.find_labeled_control(label)? else {
+            return Ok(());
+        };
+        if click_target == control
+            || self.dom_is_shadow_including_inclusive_ancestor(control, click_target)?
+        {
+            return Ok(());
+        }
+        let wrapped = self.dom_wrap(control)?;
+        let _ = self.dom_click(wrapped)?;
+        Ok(())
+    }
+
+    fn legacy_webkit_event_type(type_name: &str) -> Option<&'static str> {
+        match type_name {
+            "animationstart" => Some("webkitAnimationStart"),
+            "animationiteration" => Some("webkitAnimationIteration"),
+            "animationend" => Some("webkitAnimationEnd"),
+            "transitionend" => Some("webkitTransitionEnd"),
+            _ => None,
+        }
+    }
+
+    fn dom_target_has_any_listener_or_attr(
+        &mut self,
+        key: &str,
+        type_name: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        let records = self.dom_listener_snapshot(key, type_name)?;
+        for rec in records {
+            if rec.cell.is_some() && self.dom_record_flags(rec)? & LISTENER_REMOVED == 0 {
+                return Ok(true);
+            }
+        }
+        if let Ok(handle) = key.parse::<u64>()
+            && self.dom_host_call_raw(|h| h.node_type(handle))? == NODE_TYPE_ELEMENT
+        {
+            let attr = format!("on{}", type_name.to_ascii_lowercase());
+            if self
+                .dom_host_call_raw(|h| h.get_attribute(handle, &attr))?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Invokes one path step's listeners for `mode` and `phase`.
@@ -1174,36 +1694,102 @@ impl<'gc> Interp<'gc> {
         phase: u32,
         type_name: &str,
     ) -> Result<(), Fail<'gc>> {
+        let hide_win_ev = self.dom_key_in_shadow_tree(key)?;
+        let saved_win_ev = if hide_win_ev {
+            let win = self.window_object()?;
+            let prev = self.get_str(win, "\0currentEvent")?;
+            if let Some(wc) = win.cell {
+                self.def_val(
+                    wc,
+                    &PKey::Str("\0currentEvent".to_owned()),
+                    Val::undef(),
+                    true,
+                    false,
+                    true,
+                )?;
+            }
+            Some(prev)
+        } else {
+            None
+        };
+        let res = self.dom_invoke_path_item_inner(event, key, mode, phase, type_name);
+        if let Some(prev) = saved_win_ev {
+            let win = self.window_object()?;
+            if let Some(wc) = win.cell {
+                let _ = self.def_val(
+                    wc,
+                    &PKey::Str("\0currentEvent".to_owned()),
+                    prev,
+                    true,
+                    false,
+                    true,
+                );
+            }
+        }
+        res
+    }
+
+    fn dom_invoke_path_item_inner(
+        &mut self,
+        event: NativeRoot<'gc>,
+        key: &str,
+        mode: ListenerPhase,
+        phase: u32,
+        type_name: &str,
+    ) -> Result<(), Fail<'gc>> {
         self.with_native_roots(|vm| {
             let event_cell = vm.dom_event_argument(event.get(vm))?;
-            // Spec: WHATWG DOM §2.9, inner invoke step 1.
             if vm.dom_event_flag(event_cell, FLAG_STOP)? {
                 return Ok(());
+            }
+            let is_trusted = vm.dom_event_flag(event_cell, FLAG_TRUSTED)?;
+            let mut effective_type = type_name;
+            let mut rewrote_type = false;
+            if is_trusted
+                && let Some(legacy_type) = Self::legacy_webkit_event_type(type_name)
+                && !vm.dom_target_has_any_listener_or_attr(key, type_name)?
+                && vm.dom_target_has_any_listener_or_attr(key, legacy_type)?
+            {
+                effective_type = legacy_type;
+                rewrote_type = true;
+                let ec = vm.dom_event_argument(event.get(vm))?;
+                vm.scope
+                    .mutate_cell(ec, |c, _| legacy_type.clone_into(&mut c.text))
+                    .map_err(fail_gc)?;
             }
             let current = vm
                 .dom_event_target_value(key)?
                 .ok_or_else(|| host("DOM event path holds an empty key"))?;
             let current = vm.root_native(current);
+            let event_cell = vm.dom_event_argument(event.get(vm))?;
             vm.dom_event_set_target_key(event_cell, 1, Some(key))?;
             vm.dom_event_set_phase(event_cell, phase)?;
-            // Spec: WHATWG HTML §8.1.8.1 (event handler content attributes) and
-            // the event handler processing model: a target's `on<type>` handler
-            // takes part in the bubble pass only (never capture), runs before
-            // the listener registrations on that target, and receives `this` =
-            // the target with the event as its only argument. A window target is
-            // skipped: its `on*` slots are the six window-linked attributes,
-            // which the load path and the embedder's load script drive.
             if mode == ListenerPhase::Bubbling {
-                vm.dom_event_invoke_handler(event.get(vm), key, current.get(vm), type_name)?;
-                // `stopImmediatePropagation` from the handler suppresses the
-                // listener registrations on the same target; `stopPropagation`
-                // alone still lets them run (WHATWG DOM §2.9).
+                let handler_res = vm.dom_event_invoke_handler(
+                    event.get(vm),
+                    key,
+                    current.get(vm),
+                    effective_type,
+                );
+                if let Err(err) = handler_res {
+                    if rewrote_type && let Ok(ec) = vm.dom_event_argument(event.get(vm)) {
+                        let _ = vm
+                            .scope
+                            .mutate_cell(ec, |c, _| type_name.clone_into(&mut c.text));
+                    }
+                    return Err(err);
+                }
                 let event_cell = vm.dom_event_argument(event.get(vm))?;
                 if vm.dom_event_flag(event_cell, FLAG_STOP_IMMEDIATE)? {
+                    if rewrote_type {
+                        vm.scope
+                            .mutate_cell(event_cell, |c, _| type_name.clone_into(&mut c.text))
+                            .map_err(fail_gc)?;
+                    }
                     return Ok(());
                 }
             }
-            let records = vm.dom_listener_snapshot(key, type_name)?;
+            let records = vm.dom_listener_snapshot(key, effective_type)?;
             let records: Vec<NativeRoot<'gc>> = records
                 .iter()
                 .map(|record| vm.root_native(*record))
@@ -1236,35 +1822,60 @@ impl<'gc> Interp<'gc> {
                 }
                 let callback = vm.get_str(record.get(vm), "2")?;
                 let callback = vm.root_native(callback);
+                let is_win_onerror = flags & LISTENER_IDL_HANDLER != 0
+                    && key == WINDOW_TARGET_KEY
+                    && effective_type == "error"
+                    && vm.dom_is_error_event(event.get(vm))?;
                 let called = if vm.is_callable(callback.get(vm))? {
-                    vm.call_value(
-                        callback.get(vm),
-                        current.get(vm),
-                        &[event.get(vm)],
-                        CallMode::Call,
-                    )
-                } else {
-                    let method = vm.get_str(callback.get(vm), "handleEvent")?;
-                    if vm.is_callable(method)? {
-                        let method = vm.root_native(method);
+                    if is_win_onerror {
+                        let msg = vm.dom_err_message(event.get(vm))?;
+                        let fname = vm.dom_err_filename(event.get(vm))?;
+                        let lineno = vm.dom_err_lineno(event.get(vm))?;
+                        let colno = vm.dom_err_colno(event.get(vm))?;
+                        let err_obj = vm.dom_err_error(event.get(vm))?;
                         vm.call_value(
-                            method.get(vm),
                             callback.get(vm),
-                            &[event.get(vm)],
+                            current.get(vm),
+                            &[msg, fname, lineno, colno, err_obj],
                             CallMode::Call,
                         )
                     } else {
-                        // Spec: WHATWG DOM §2.9 inner invoke step 13, "call a user
-                        // object's operation": a non-callable `handleEvent` is a
-                        // TypeError reported for the callback's realm, not a throw
-                        // into the dispatcher.
-                        let fail = vm.type_error("The provided value is not a function");
-                        match fail {
-                            Fail::Throw(value) => {
-                                vm.dom_record_listener_error(value)?;
-                                Ok(Val::undef())
+                        vm.call_value(
+                            callback.get(vm),
+                            current.get(vm),
+                            &[event.get(vm)],
+                            CallMode::Call,
+                        )
+                    }
+                } else {
+                    match vm.get_str(callback.get(vm), "handleEvent") {
+                        Ok(method) if vm.is_callable(method)? => {
+                            let method = vm.root_native(method);
+                            vm.call_value(
+                                method.get(vm),
+                                callback.get(vm),
+                                &[event.get(vm)],
+                                CallMode::Call,
+                            )
+                        }
+                        Err(Fail::Throw(value)) => {
+                            vm.dom_record_listener_error(value)?;
+                            Ok(Val::undef())
+                        }
+                        Err(fail) => return Err(fail),
+                        Ok(_) => {
+                            // Spec: WHATWG DOM §2.9 inner invoke step 13, "call a user
+                            // object's operation": a non-callable `handleEvent` is a
+                            // TypeError reported for the callback's realm, not a throw
+                            // into the dispatcher.
+                            let fail = vm.type_error("The provided value is not a function");
+                            match fail {
+                                Fail::Throw(value) => {
+                                    vm.dom_record_listener_error(value)?;
+                                    Ok(Val::undef())
+                                }
+                                fail => return Err(fail),
                             }
-                            fail => return Err(fail),
                         }
                     }
                 };
@@ -1286,25 +1897,128 @@ impl<'gc> Interp<'gc> {
                         }
                     }
                     Err(Fail::Throw(value)) => vm.dom_record_listener_error(value)?,
-                    Err(fail) => return Err(fail),
+                    Err(fail) => {
+                        if rewrote_type && let Ok(ec) = vm.dom_event_argument(event.get(vm)) {
+                            let _ = vm
+                                .scope
+                                .mutate_cell(ec, |c, _| type_name.clone_into(&mut c.text));
+                        }
+                        return Err(fail);
+                    }
                 }
+            }
+            if rewrote_type {
+                let ec = vm.dom_event_argument(event.get(vm))?;
+                vm.scope
+                    .mutate_cell(ec, |c, _| type_name.clone_into(&mut c.text))
+                    .map_err(fail_gc)?;
             }
             Ok(())
         })
     }
 
-    /// Records a listener exception as data and lets dispatch continue.
+    fn dom_is_error_event(&mut self, event: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Ok(err_proto) = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_ERROR_EVENT_PROTO_ROOT)
+        else {
+            return Ok(false);
+        };
+        let mut cur = event.cell;
+        while let Some(c) = cur {
+            if c == err_proto {
+                return Ok(true);
+            }
+            cur = self
+                .scope
+                .read_field(c, |cell| &cell.proto)
+                .map_err(fail_gc)?;
+        }
+        Ok(false)
+    }
+
+    /// Records a listener exception as data and reports it via `ErrorEvent("error")` on `Window`.
     ///
     /// The realm has no global `error` handler in this tier, so the most
     /// recent value is retained at `web.dom.lastError[0]`. This is the same
     /// choice `ae_dom::DispatchOutcome` makes for listener effects: an
     /// invocation is recorded, not rethrown into the dispatcher.
     fn dom_record_listener_error(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let root = self
-            .scope
-            .handle_from_named_root::<JsCell>(DOM_LAST_ERROR_ROOT)
-            .map_err(fail_gc)?;
-        self.set_str(Val::from_cell(root), "0", value, true)
+        self.with_native_roots(|vm| {
+            let val_root = vm.root_native(value);
+            let root = vm
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_LAST_ERROR_ROOT)
+                .map_err(fail_gc)?;
+            vm.set_str(Val::from_cell(root), "0", val_root.get(vm), true)?;
+            let Ok(cache) = vm.dom_cache_value() else {
+                return Ok(());
+            };
+            let cache_root = vm.root_native(cache);
+            let reporting = vm.get_str(cache_root.get(vm), "\0reportingError")?;
+            if vm.as_bool(reporting) == Some(true) {
+                return Ok(());
+            }
+            vm.set_str(
+                cache_root.get(vm),
+                "\0reportingError",
+                Val::bool(true),
+                true,
+            )?;
+            let report_res = (|| -> Result<(), Fail<'gc>> {
+                let Ok(proto) = vm
+                    .scope
+                    .handle_from_named_root::<JsCell>(DOM_ERROR_EVENT_PROTO_ROOT)
+                else {
+                    return Ok(());
+                };
+                let time_stamp = vm.dom_event_next_time_stamp()?;
+                let cell = vm.alloc_with(|token| {
+                    let mut obj = JsCell::blank(KIND_DOM_EVENT);
+                    obj.proto = token.field(proto);
+                    obj.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_CANCELABLE;
+                    "error".clone_into(&mut obj.text);
+                    obj.number = time_stamp;
+                    obj
+                })?;
+                let err_ev = Val::from_cell(cell);
+                let err_ev_root = vm.root_native(err_ev);
+                vm.dom_event_attach_own_is_trusted(err_ev_root.get(vm))?;
+                let msg_text = if vm.is_object(val_root.get(vm))? {
+                    let m = vm.get_str(val_root.get(vm), "message")?;
+                    if vm.is_undefined(m) {
+                        "Uncaught Error".to_owned()
+                    } else {
+                        vm.to_string(m)
+                            .unwrap_or_else(|_| "Uncaught Error".to_owned())
+                    }
+                } else {
+                    vm.to_string(val_root.get(vm))
+                        .unwrap_or_else(|_| "Uncaught Error".to_owned())
+                };
+                let msg_val = vm.new_string(&msg_text)?;
+                let empty_val = vm.new_string("")?;
+                let cell = vm.dom_event_argument(err_ev_root.get(vm))?;
+                vm.dom_ui_store(cell, H_MESSAGE, msg_val)?;
+                vm.dom_ui_store(cell, H_FILENAME, empty_val)?;
+                vm.dom_ui_store(cell, H_LINENO, Val::number(0.0))?;
+                vm.dom_ui_store(cell, H_COLNO, Val::number(0.0))?;
+                vm.dom_ui_store(cell, H_ERROR, val_root.get(vm))?;
+                let _ = vm.dom_dispatch_path_host_trusted(
+                    err_ev_root.get(vm),
+                    &[WINDOW_TARGET_KEY.to_owned()],
+                );
+                Ok(())
+            })();
+            let _ = vm.set_str(
+                cache_root.get(vm),
+                "\0reportingError",
+                Val::bool(false),
+                true,
+            );
+            let _ = report_res;
+            Ok(())
+        })
     }
 
     /// The hidden map of compiled `on<type>` content attributes.
@@ -1404,7 +2118,7 @@ impl<'gc> Interp<'gc> {
         {
             return Ok(());
         }
-        let attr_name = format!("on{type_name}");
+        let attr_name = format!("on{}", type_name.to_ascii_lowercase());
         let Some(handler) = self.dom_event_handler_content(handle, type_name, &attr_name)? else {
             return Ok(());
         };
@@ -2595,6 +3309,184 @@ impl<'gc> Interp<'gc> {
         self.dom_ui_text(this, H_TRANS_PSEUDO)
     }
 
+    /// `new AnimationEvent(type, animationEventInitDict)` (CSS Animations Level 1 §4.2).
+    pub(crate) fn dom_animation_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor AnimationEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let animation_name = self.dom_ui_string(probe, has_dictionary, "animationName", "")?;
+        let elapsed_time = self.dom_ui_number(dictionary, "elapsedTime", 0.0)?;
+        let pseudo_element = self.dom_ui_string(probe, has_dictionary, "pseudoElement", "")?;
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            DOM_ANIMATION_EVENT_PROTO_ROOT,
+        )?;
+        let anim_value = self.new_string(&animation_name)?;
+        let pseudo_value = self.new_string(&pseudo_element)?;
+        self.dom_ui_store(cell, "\0animName", anim_value)?;
+        self.dom_ui_store(cell, H_TRANS_ELAPSED, Val::number(elapsed_time))?;
+        self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_value)?;
+        apply_new_target(self, event, new_target)
+    }
+
+    pub(crate) fn dom_anim_animation_name(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, "\0animName")
+    }
+
+    pub(crate) fn dom_anim_elapsed_time(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_TRANS_ELAPSED)
+    }
+
+    pub(crate) fn dom_anim_pseudo_element(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_TRANS_PSEUDO)
+    }
+
+    pub(crate) fn fire_animation_event_internal(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        animation_name: &str,
+        elapsed_s: f64,
+        pseudo_element: &str,
+    ) -> Result<(), Fail<'gc>> {
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_ANIMATION_EVENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let time_stamp = self.dom_event_next_time_stamp()?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES;
+            type_name.clone_into(&mut object.text);
+            object.number = time_stamp;
+            object
+        })?;
+        let event = Val::from_cell(cell);
+        self.dom_event_attach_own_is_trusted(event)?;
+        let anim_val = self.new_string(animation_name)?;
+        let pseudo_val = self.new_string(pseudo_element)?;
+        let elapsed = if elapsed_s.is_finite() {
+            elapsed_s
+        } else {
+            0.0
+        };
+        self.dom_ui_store(cell, "\0animName", anim_val)?;
+        self.dom_ui_store(cell, H_TRANS_ELAPSED, Val::number(elapsed))?;
+        self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_val)?;
+        let path = self.dom_event_dispatch_keys(&handle.to_string(), type_name)?;
+        self.dom_dispatch_path_host_trusted(event, &path)?;
+        self.drain_microtasks()?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_details_toggles_internal(&mut self) -> Result<usize, Fail<'gc>> {
+        let toggles = self.dom_host_call(|host| host.drain_details_toggles())?;
+        let count = toggles.len();
+        for (handle, old_state, new_state) in toggles {
+            let proto = self
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
+                .map_err(fail_gc)?;
+            let time_stamp = self.dom_event_next_time_stamp()?;
+            let cell = self.alloc_with(|token| {
+                let mut object = JsCell::blank(KIND_DOM_EVENT);
+                object.proto = token.field(proto);
+                object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
+                "toggle".clone_into(&mut object.text);
+                object.number = time_stamp;
+                object
+            })?;
+            let event = Val::from_cell(cell);
+            self.dom_event_attach_own_is_trusted(event)?;
+            let old_v = self.new_string(&old_state)?;
+            let new_v = self.new_string(&new_state)?;
+            self.def_val(
+                cell,
+                &PKey::Str("oldState".to_owned()),
+                old_v,
+                false,
+                true,
+                true,
+            )?;
+            self.def_val(
+                cell,
+                &PKey::Str("newState".to_owned()),
+                new_v,
+                false,
+                true,
+                true,
+            )?;
+            let path = vec![handle.to_string()];
+            self.dom_dispatch_path_host_trusted(event, &path)?;
+            self.drain_microtasks()?;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn fire_dom_content_loaded_and_window_load_internal(
+        &mut self,
+    ) -> Result<(), Fail<'gc>> {
+        let doc_handle = self.dom_primary_document_handle()?;
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let ts1 = self.dom_event_next_time_stamp()?;
+        let dcl_cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES;
+            "DOMContentLoaded".clone_into(&mut object.text);
+            object.number = ts1;
+            object
+        })?;
+        let dcl = Val::from_cell(dcl_cell);
+        self.dom_event_attach_own_is_trusted(dcl)?;
+        let dcl_path = self.dom_event_dispatch_keys(&doc_handle.to_string(), "DOMContentLoaded")?;
+        self.dom_dispatch_path_host_trusted(dcl, &dcl_path)?;
+        self.drain_microtasks()?;
+
+        let ts2 = self.dom_event_next_time_stamp()?;
+        let load_cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
+            "load".clone_into(&mut object.text);
+            object.number = ts2;
+            object
+        })?;
+        let load_ev = Val::from_cell(load_cell);
+        self.dom_event_attach_own_is_trusted(load_ev)?;
+        self.dom_dispatch_path_host_trusted(load_ev, &[WINDOW_TARGET_KEY.to_owned()])?;
+        self.drain_microtasks()?;
+        Ok(())
+    }
+
     /// Shared legacy-init guard: a no-op while the event is dispatching (WHATWG
     /// DOM §2.2), otherwise delegates to `update`.
     fn dom_ui_init_guard(
@@ -3003,6 +3895,23 @@ impl<'gc> Interp<'gc> {
         elapsed_s: f64,
         pseudo_element: &str,
     ) -> Result<(), Fail<'gc>> {
+        self.fire_transition_event_internal(
+            handle,
+            "transitionend",
+            property,
+            elapsed_s,
+            pseudo_element,
+        )
+    }
+
+    pub(crate) fn fire_transition_event_internal(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        property: &str,
+        elapsed_s: f64,
+        pseudo_element: &str,
+    ) -> Result<(), Fail<'gc>> {
         let proto = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_TRANSITION_EVENT_PROTO_ROOT)
@@ -3012,7 +3921,7 @@ impl<'gc> Interp<'gc> {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
             object.proto = token.field(proto);
             object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED | FLAG_BUBBLES | FLAG_COMPOSED;
-            "transitionend".clone_into(&mut object.text);
+            type_name.clone_into(&mut object.text);
             object.number = time_stamp;
             object
         })?;
@@ -3030,22 +3939,23 @@ impl<'gc> Interp<'gc> {
         self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_value)?;
         // See `fire_element_load`: a content attribute, when present, owns the
         // handler and the dispatch step runs it.
-        if !self.dom_event_handler_attribute_present(handle, "ontransitionend")?
-            && !self.dom_has_active_idl_handler(&handle.to_string(), "transitionend")?
+        let handler_attr = format!("on{type_name}");
+        if !self.dom_event_handler_attribute_present(handle, &handler_attr)?
+            && !self.dom_has_active_idl_handler(&handle.to_string(), type_name)?
         {
             let target = self.dom_wrap(handle)?;
-            let on_transitionend = self.get_str(target, "ontransitionend")?;
-            if self.is_callable(on_transitionend)? {
+            let on_handler = self.get_str(target, &handler_attr)?;
+            if self.is_callable(on_handler)? {
                 self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
                 self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
                 self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
-                let call_res = self.call_value(on_transitionend, target, &[event], CallMode::Call);
+                let call_res = self.call_value(on_handler, target, &[event], CallMode::Call);
                 self.dom_event_set_target_key(cell, 1, None)?;
                 self.dom_event_set_phase(cell, 0)?;
                 call_res?;
             }
         }
-        let path = self.dom_event_dispatch_keys(&handle.to_string(), "transitionend")?;
+        let path = self.dom_event_dispatch_keys_composed(&handle.to_string(), type_name, true)?;
         self.dom_dispatch_path_host_trusted(event, &path)?;
         self.drain_microtasks()?;
         Ok(())
@@ -3171,6 +4081,78 @@ impl crate::Realm {
     ) -> Result<(), crate::VmError> {
         self.with_interp(|vm| {
             vm.fire_transition_end_event(handle, property, elapsed_s, pseudo_element)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted `TransitionEvent` (`transitionrun`, `transitionstart`,
+    /// `transitioncancel`, `transitionend`) at `handle` (CSS Transitions Level 2 §4).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_transition_event(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        property: &str,
+        elapsed_s: f64,
+        pseudo_element: &str,
+    ) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_transition_event_internal(
+                handle,
+                type_name,
+                property,
+                elapsed_s,
+                pseudo_element,
+            )
+            .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires a trusted CSS `AnimationEvent` (`animationstart`, `animationiteration`,
+    /// `animationend`, `animationcancel`) at `handle` (CSS Animations Level 1 §4.2).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_animation_event(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        animation_name: &str,
+        elapsed_s: f64,
+        pseudo_element: &str,
+    ) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_animation_event_internal(
+                handle,
+                type_name,
+                animation_name,
+                elapsed_s,
+                pseudo_element,
+            )
+            .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Drains pending `<details>` toggle tasks and dispatches trusted `toggle` events.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn flush_details_toggles(&mut self) -> Result<usize, crate::VmError> {
+        self.with_interp(|vm| {
+            vm.flush_details_toggles_internal()
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires trusted `DOMContentLoaded` on `document` and trusted `load` on `window`.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_dom_content_loaded_and_window_load(&mut self) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_dom_content_loaded_and_window_load_internal()
                 .map_err(|fail| vm.fail_to_vm(fail))
         })
     }

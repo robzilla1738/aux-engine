@@ -179,3 +179,49 @@ fn is_pcen(character: char) -> bool {
             | 0x10000..=0xEFFFF
     )
 }
+
+/// `true` when `name` matches the XML 1.0 Fifth Edition `Name` production.
+///
+/// Spec: XML 1.0 §2.3 `[5] Name ::= NameStartChar (NameChar)*`, used by WHATWG
+/// DOM §4.5 `Document.createProcessingInstruction`.
+#[must_use]
+pub(crate) fn valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start_char(first) && chars.all(is_xml_name_char)
+}
+
+fn is_xml_name_start_char(character: char) -> bool {
+    if character.is_ascii_alphabetic() || matches!(character, ':' | '_') {
+        return true;
+    }
+    let code = u32::from(character);
+    matches!(
+        code,
+        0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x02FF
+            | 0x0370..=0x037D
+            | 0x037F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
+}
+
+fn is_xml_name_char(character: char) -> bool {
+    if is_xml_name_start_char(character)
+        || character.is_ascii_digit()
+        || matches!(character, '-' | '.' | '\u{00B7}')
+    {
+        return true;
+    }
+    let code = u32::from(character);
+    matches!(code, 0x0300..=0x036F | 0x203F..=0x2040)
+}

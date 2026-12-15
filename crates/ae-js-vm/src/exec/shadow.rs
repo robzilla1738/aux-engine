@@ -33,7 +33,7 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG DOM §4.8. The wrapper is a normal node wrapper whose
     /// prototype is `ShadowRoot.prototype`, and it shares the node-wrapper cache
     /// key so every path to the same root returns the same object.
-    fn dom_shadow_wrap(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn dom_shadow_wrap(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
         let cache_cell = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
@@ -384,5 +384,40 @@ impl<'gc> Interp<'gc> {
             self.dom_host_call(|host| host.set_attribute_ns(element, None, "slot", &slot))?;
         }
         Ok(Val::undef())
+    }
+
+    /// `Element.prototype.setHTMLUnsafe(html)` and
+    /// `ShadowRoot.prototype.setHTMLUnsafe(html)` (WHATWG HTML §13.2.6.4).
+    pub(crate) fn dom_set_html_unsafe(
+        &mut self,
+        this: Val<'gc>,
+        html: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let target = if let Ok((root, _)) = self.dom_shadow_receiver(this) {
+            root
+        } else {
+            self.dom_shadow_element(this)?
+        };
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let markup = self.to_string(html)?;
+        self.dom_host_call(|host| host.set_html_unsafe(target, &markup))?;
+        Ok(Val::undef())
+    }
+
+    /// `Document.parseHTMLUnsafe(html)` (WHATWG HTML §13.2.6.3).
+    pub(crate) fn dom_parse_html_unsafe(
+        &mut self,
+        html: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let markup = self.to_string(html)?;
+        let handle = self.dom_host_call(|host| host.parse_html_document(&markup))?;
+        self.dom_wrap(handle)
     }
 }

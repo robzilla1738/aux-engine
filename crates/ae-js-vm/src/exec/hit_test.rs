@@ -8,15 +8,21 @@ use super::{Fail, Interp, PKey, Val, fail_gc, host};
 use crate::ClientRect;
 use crate::cell::{JsCell, KIND_DOM_RECT_LIST};
 use crate::native::{
-    DOM_RECT_LIST_PROTO_ROOT, N_DOM_ELEMENT_FROM_POINT, N_DOM_ELEMENTS_FROM_POINT,
+    DOM_RECT_LIST_PROTO_ROOT, N_DOM_CLIENT_HEIGHT, N_DOM_CLIENT_LEFT, N_DOM_CLIENT_TOP,
+    N_DOM_CLIENT_WIDTH, N_DOM_ELEMENT_FROM_POINT, N_DOM_ELEMENTS_FROM_POINT,
     N_DOM_GET_BOUNDING_CLIENT_RECT, N_DOM_GET_CLIENT_RECTS, N_DOM_OFFSET_HEIGHT, N_DOM_OFFSET_LEFT,
     N_DOM_OFFSET_PARENT, N_DOM_OFFSET_TOP, N_DOM_OFFSET_WIDTH, N_DOM_RECT_LIST_ITEM,
-    N_DOM_RECT_LIST_LENGTH, N_WINDOW_INNER_HEIGHT, N_WINDOW_INNER_WIDTH,
+    N_DOM_RECT_LIST_LENGTH, N_DOM_SCROLL_HEIGHT, N_DOM_SCROLL_LEFT, N_DOM_SCROLL_LEFT_SET,
+    N_DOM_SCROLL_TOP, N_DOM_SCROLL_TOP_SET, N_DOM_SCROLL_WIDTH, N_WINDOW_INNER_HEIGHT,
+    N_WINDOW_INNER_WIDTH,
 };
 
 /// Whether `id` is a hit-testing native.
 pub(crate) fn owns(id: u32) -> bool {
-    matches!(id, N_DOM_ELEMENT_FROM_POINT..=N_WINDOW_INNER_HEIGHT)
+    matches!(
+        id,
+        N_DOM_ELEMENT_FROM_POINT..=N_WINDOW_INNER_HEIGHT | N_DOM_CLIENT_TOP..=N_DOM_SCROLL_LEFT_SET
+    )
 }
 
 /// Dispatches the hit-testing natives.
@@ -37,6 +43,9 @@ pub(crate) fn call<'gc>(
         N_DOM_RECT_LIST_LENGTH => vm.rect_list_length(this).map(Val::number),
         N_DOM_RECT_LIST_ITEM => vm.rect_list_item(this, args.first().copied()),
         N_DOM_OFFSET_PARENT..=N_DOM_OFFSET_HEIGHT => vm.html_offset_member(this, id),
+        N_DOM_CLIENT_TOP..=N_DOM_SCROLL_HEIGHT => vm.element_client_scroll_member(this, id),
+        N_DOM_SCROLL_TOP_SET => vm.element_scroll_offset_set(this, arg(0), true),
+        N_DOM_SCROLL_LEFT_SET => vm.element_scroll_offset_set(this, arg(0), false),
         _ => Err(host("unknown hit-test native")),
     }
 }
@@ -59,6 +68,124 @@ impl<'gc> Interp<'gc> {
             _ => return Err(host("unknown HTML offset member")),
         };
         Ok(Val::number(value.round() + 0.0))
+    }
+
+    /// CSSOM View §7 (`clientTop`, `clientLeft`, `clientWidth`, `clientHeight`,
+    /// `scrollTop`, `scrollLeft`, `scrollWidth`, `scrollHeight`).
+    fn element_client_scroll_member(
+        &mut self,
+        this: Val<'gc>,
+        id: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let metrics = self.dom_host_call(|host| host.layout_box_metrics(element))?;
+        if matches!(id, N_DOM_SCROLL_TOP | N_DOM_SCROLL_LEFT) {
+            if !metrics.has_box || metrics.is_inline {
+                return Ok(Val::number(0.0));
+            }
+            let key = if id == N_DOM_SCROLL_TOP {
+                "\0scrollTop"
+            } else {
+                "\0scrollLeft"
+            };
+            let stored = self.get_str(this, key)?;
+            let raw = if self.is_undefined(stored) {
+                0.0
+            } else {
+                self.to_number(stored)?
+            };
+            let max_scroll = if id == N_DOM_SCROLL_TOP {
+                let ch = (metrics.border_box.height - metrics.border_top - metrics.border_bottom)
+                    .max(0.0);
+                (metrics.scroll_height - ch).max(0.0)
+            } else {
+                let cw = (metrics.border_box.width - metrics.border_left - metrics.border_right)
+                    .max(0.0);
+                (metrics.scroll_width - cw).max(0.0)
+            };
+            return Ok(Val::number(raw.clamp(0.0, max_scroll) + 0.0));
+        }
+        if !metrics.has_box {
+            return Ok(Val::number(0.0));
+        }
+        if metrics.is_root_element {
+            let (vw, vh) = self.dom_host_call(|host| {
+                let size = host.viewport_size();
+                Ok::<(f64, f64), crate::DomHostError>(size)
+            })?;
+            let value = match id {
+                N_DOM_CLIENT_TOP | N_DOM_CLIENT_LEFT => 0.0,
+                N_DOM_CLIENT_WIDTH => vw,
+                N_DOM_CLIENT_HEIGHT => vh,
+                N_DOM_SCROLL_WIDTH => vw.max(metrics.scroll_width),
+                N_DOM_SCROLL_HEIGHT => vh.max(metrics.scroll_height),
+                _ => 0.0,
+            };
+            return Ok(Val::number(value.round() + 0.0));
+        }
+        if metrics.is_inline {
+            return Ok(Val::number(0.0));
+        }
+        let pad_w =
+            (metrics.border_box.width - metrics.border_left - metrics.border_right).max(0.0);
+        let pad_h =
+            (metrics.border_box.height - metrics.border_top - metrics.border_bottom).max(0.0);
+        let value = match id {
+            N_DOM_CLIENT_TOP => metrics.border_top,
+            N_DOM_CLIENT_LEFT => metrics.border_left,
+            N_DOM_CLIENT_WIDTH => pad_w,
+            N_DOM_CLIENT_HEIGHT => pad_h,
+            N_DOM_SCROLL_WIDTH => metrics.scroll_width.max(pad_w),
+            N_DOM_SCROLL_HEIGHT => metrics.scroll_height.max(pad_h),
+            _ => 0.0,
+        };
+        Ok(Val::number(value.round() + 0.0))
+    }
+
+    fn element_scroll_offset_set(
+        &mut self,
+        this: Val<'gc>,
+        val: Val<'gc>,
+        is_top: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let n = self.to_number(val)?;
+        if !n.is_finite() {
+            return Ok(Val::undef());
+        }
+        let metrics = self.dom_host_call(|host| host.layout_box_metrics(element))?;
+        if !metrics.has_box
+            || metrics.is_inline
+            || (!metrics.clips_overflow && !metrics.is_root_element)
+        {
+            return Ok(Val::undef());
+        }
+        let max_scroll = if is_top {
+            let ch =
+                (metrics.border_box.height - metrics.border_top - metrics.border_bottom).max(0.0);
+            (metrics.scroll_height - ch).max(0.0)
+        } else {
+            let cw =
+                (metrics.border_box.width - metrics.border_left - metrics.border_right).max(0.0);
+            (metrics.scroll_width - cw).max(0.0)
+        };
+        let clamped = n.clamp(0.0, max_scroll) + 0.0;
+        let key = if is_top {
+            "\0scrollTop"
+        } else {
+            "\0scrollLeft"
+        };
+        if let Some(cell) = this.cell {
+            self.def_val(
+                cell,
+                &PKey::Str(key.to_owned()),
+                Val::number(clamped),
+                true,
+                false,
+                true,
+            )?;
+        }
+        Ok(Val::undef())
     }
 
     /// `Document.elementFromPoint(x, y)`, CSSOM View §5.

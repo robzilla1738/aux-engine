@@ -337,6 +337,9 @@ impl LayoutArena {
         };
         let style = builder.style(root_slot)?;
         let mut root = builder.element(root_slot, style)?;
+        if let Some(propagated) = viewport_overflow_source(document, styles) {
+            clear_used_overflow(&mut root, propagated);
+        }
         insert_inside_markers(&mut root);
         apply_run_in_layout(&mut root);
         let mut slots = Vec::new();
@@ -2474,6 +2477,110 @@ fn push_boxless_run(
         data: text,
         inline: Some((slot, inline)),
     }));
+}
+
+/// Identifies the element whose `overflow` propagates to the viewport.
+///
+/// Spec: CSS Overflow Level 3 §3.2 and CSS Containment Level 2 §4.2. The root
+/// element propagates a non-`visible` overflow unless layout/paint/size
+/// containment suppresses propagation. When the root is an HTML `html` element
+/// whose overflow is `visible` in both axes and uncontained, the first direct
+/// HTML `body` child whose `display` is neither `none` nor `contents` and is
+/// uncontained propagates its non-`visible` overflow instead. The element from
+/// which overflow is propagated then has a used `overflow` value of `visible`
+/// on its own box while keeping its computed CSSOM value.
+#[must_use]
+pub fn viewport_overflow_source(document: &Document, styles: &StyleMap) -> Option<NodeSlot> {
+    const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+    let root = document_element(document).ok()?;
+    let root_style = styles.style(root)?;
+    if style_blocks_viewport_propagation(root_style) {
+        return None;
+    }
+    if !style_overflow_is_visible(root_style) {
+        return Some(root);
+    }
+    let is_html = document.element_namespace_uri(root).ok().flatten() == Some(HTML_NS)
+        && document
+            .element_local_name(root)
+            .is_ok_and(|name| name == "html");
+    if !is_html {
+        return None;
+    }
+    let mut child = document.first_child(root).ok().flatten();
+    while let Some(node) = child {
+        let next = document.next_sibling(node).ok().flatten();
+        if document.node_type(node).ok() == Some(1)
+            && document.element_namespace_uri(node).ok().flatten() == Some(HTML_NS)
+            && document
+                .element_local_name(node)
+                .is_ok_and(|name| name == "body")
+        {
+            let body_style = styles.style(node)?;
+            let display = match body_style.get("display") {
+                Some(PropertyValue::Keyword(kw)) => kw.as_str(),
+                _ => "block",
+            };
+            if display == "none" {
+                child = next;
+                continue;
+            }
+            if display == "contents" || style_blocks_viewport_propagation(body_style) {
+                return None;
+            }
+            return (!style_overflow_is_visible(body_style)).then_some(node);
+        }
+        child = next;
+    }
+    None
+}
+
+fn style_overflow_is_visible(style: &ComputedStyle) -> bool {
+    ["overflow-x", "overflow-y"].into_iter().all(|axis| {
+        !matches!(
+            style.get(axis),
+            Some(PropertyValue::Keyword(kw)) if !kw.eq_ignore_ascii_case("visible")
+        )
+    })
+}
+
+fn style_blocks_viewport_propagation(style: &ComputedStyle) -> bool {
+    let contain_blocks = style.get("contain").is_some_and(|val| {
+        val.serialize()
+            .to_ascii_lowercase()
+            .split_ascii_whitespace()
+            .any(|token| {
+                matches!(
+                    token,
+                    "layout" | "paint" | "size" | "inline-size" | "content" | "strict"
+                )
+            })
+    });
+    let container_blocks = matches!(
+        style.get("container-type"),
+        Some(PropertyValue::Keyword(kw))
+            if kw.eq_ignore_ascii_case("size") || kw.eq_ignore_ascii_case("inline-size")
+    );
+    contain_blocks || container_blocks
+}
+
+fn clear_used_overflow(root: &mut OwnedElement, target: NodeSlot) {
+    if root.node == target {
+        let style = Arc::make_mut(&mut root.style);
+        style.properties.remove("overflow-x");
+        style.properties.remove("overflow-y");
+        return;
+    }
+    for child in &mut root.children {
+        if let OwnedNode::Element(el) = child
+            && el.node == target
+        {
+            let style = Arc::make_mut(&mut el.style);
+            style.properties.remove("overflow-x");
+            style.properties.remove("overflow-y");
+            return;
+        }
+    }
 }
 
 /// A typed gap: `property` is the longhand or feature, `value` the offending value.

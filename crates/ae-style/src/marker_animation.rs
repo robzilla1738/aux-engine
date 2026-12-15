@@ -161,6 +161,7 @@ impl MarkerAnimation {
     /// `animation-fill-mode` keeps an end frame.
     fn declarations_at_time(
         &self,
+        style: &ComputedStyle,
         timing: &AnimationTiming,
         time_ms: f64,
     ) -> Vec<ae_css::parser::RawDeclaration> {
@@ -192,30 +193,37 @@ impl MarkerAnimation {
         };
         let frame = if e < 0.5 { a } else { b };
         let mut declarations = frame.declarations.clone();
-        // Spec: Web Animations 1 §6.1. A property declared with a number on
-        // both sides of the interval blends across it; every other pair keeps
-        // the discrete ½ choice above. Only the properties this tier paints as
-        // a continuously varying scalar blend here — lengths, colors, and
-        // transforms still switch discretely.
+        // Spec: Web Animations 1 §6.1, CSS Color 4 §12, and CSS Backgrounds 3 §7.4.
+        // Interpolate scalar numbers, premultiplied sRGB colors, and `box-shadow`
+        // lists across the keyframe interval; non-interpolable pairs keep the
+        // discrete ½ switch above.
         if e > 0.0 && e < 1.0 {
-            declarations.extend(
-                b.declarations
+            declarations.extend(b.declarations.iter().filter_map(|decl| {
+                let start = a
+                    .declarations
                     .iter()
-                    .filter(|decl| blends(decl.name.as_str()))
-                    .filter_map(|decl| {
-                        let start = a
-                            .declarations
-                            .iter()
-                            .rev()
-                            .find(|other| other.name.eq_ignore_ascii_case(&decl.name))?;
-                        let text = blend_numbers(&start.value, &decl.value, e)?;
-                        Some(ae_css::parser::RawDeclaration {
-                            name: decl.name.clone(),
-                            value: ae_css::parser::parse_component_values_str(&text),
-                            important: false,
-                        })
-                    }),
-            );
+                    .rev()
+                    .find(|other| other.name.eq_ignore_ascii_case(&decl.name))?;
+                let start_tokens =
+                    crate::substitute_var(&start.value, &style.custom_properties).ok()?;
+                let end_tokens =
+                    crate::substitute_var(&decl.value, &style.custom_properties).ok()?;
+                let lower = decl.name.to_ascii_lowercase();
+                let text = if blends(&lower) {
+                    blend_numbers(&start_tokens, &end_tokens, e)
+                } else if crate::computed::is_color_property(&lower) {
+                    blend_color_tokens(&start_tokens, &end_tokens, style, e)
+                } else if lower == "box-shadow" {
+                    blend_box_shadow_tokens(&start_tokens, &end_tokens, style, e)
+                } else {
+                    None
+                }?;
+                Some(ae_css::parser::RawDeclaration {
+                    name: decl.name.clone(),
+                    value: ae_css::parser::parse_component_values_str(&text),
+                    important: false,
+                })
+            }));
         }
         // CSS Display 3 §2.7. Display interpolation is per-property, not
         // per-keyframe: a `none` endpoint yields the non-`none` value for the
@@ -248,8 +256,7 @@ impl MarkerAnimation {
 }
 
 /// Spec: Web Animations 1 §6.1. The properties whose keyframe values blend
-/// continuously between two numbers. Every other property keeps the discrete
-/// keyframe switch at eased progress ½.
+/// continuously between two numbers.
 fn blends(name: &str) -> bool {
     name.eq_ignore_ascii_case("opacity")
         || name.eq_ignore_ascii_case("fill-opacity")
@@ -271,6 +278,227 @@ fn blend_numbers(from: &[ComponentValue], to: &[ComponentValue], progress: f64) 
     let (start, end) = (single_number(from)?, single_number(to)?);
     let blended = start + (end - start) * progress;
     blended.is_finite().then(|| format!("{blended}"))
+}
+
+/// Spec: CSS Color 4 §12. Interpolate two resolved colors in premultiplied sRGB.
+fn interpolate_premultiplied_srgb(
+    from: ae_css::color::Rgba,
+    to: ae_css::color::Rgba,
+    progress: f64,
+) -> ae_css::color::Rgba {
+    let fa = f64::from(from.a).clamp(0.0, 1.0);
+    let ta = f64::from(to.a).clamp(0.0, 1.0);
+    let lerp = |a: f64, b: f64| a + (b - a) * progress;
+    let a = lerp(fa, ta).clamp(0.0, 1.0);
+    if a <= 1e-7 {
+        return ae_css::color::Rgba::TRANSPARENT;
+    }
+    let pr = lerp(f64::from(from.r) * fa, f64::from(to.r) * ta) / a;
+    let pg = lerp(f64::from(from.g) * fa, f64::from(to.g) * ta) / a;
+    let pb = lerp(f64::from(from.b) * fa, f64::from(to.b) * ta) / a;
+    #[allow(clippy::cast_possible_truncation)]
+    ae_css::color::Rgba::new(
+        pr.clamp(0.0, 1.0) as f32,
+        pg.clamp(0.0, 1.0) as f32,
+        pb.clamp(0.0, 1.0) as f32,
+        a as f32,
+    )
+}
+
+fn blend_color_tokens(
+    from: &[ComponentValue],
+    to: &[ComponentValue],
+    style: &ComputedStyle,
+    progress: f64,
+) -> Option<String> {
+    let current = style.current_color();
+    let dark = style.dark_color_scheme;
+    let c1 = ae_css::color::parse_color_from_values(from)
+        .ok()?
+        .resolve(current, dark);
+    let c2 = ae_css::color::parse_color_from_values(to)
+        .ok()?
+        .resolve(current, dark);
+    let blended = interpolate_premultiplied_srgb(c1, c2, progress);
+    Some(ae_css::color::serialize_cssom_rgba(blended))
+}
+
+#[derive(Clone, Copy)]
+struct AnimShadow {
+    inset: bool,
+    ox: f64,
+    oy: f64,
+    blur: f64,
+    spread: f64,
+    color: ae_css::color::Rgba,
+}
+
+fn parse_anim_shadows(values: &[ComponentValue], style: &ComputedStyle) -> Option<Vec<AnimShadow>> {
+    let trimmed = trim_whitespace_slice(values);
+    if let [ComponentValue::PreservedToken(Token::Ident(kw))] = trimmed
+        && kw.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
+    }
+    let font_size = style.font_size_px().unwrap_or(16.0);
+    let root_font_size = style.root_font_size_px.unwrap_or(16.0);
+    let ctx = ae_css::ValueContext {
+        font_size,
+        root_font_size,
+        line_height: font_size * 1.2,
+        root_line_height: root_font_size * 1.2,
+        percentage_basis: None,
+        ..ae_css::ValueContext::default()
+    };
+    let current = style.current_color();
+    let dark = style.dark_color_scheme;
+    let mut out = Vec::new();
+    for item in ae_css::parser::split_top_level_commas(trimmed) {
+        out.push(parse_anim_shadow_item(item, &ctx, current, dark)?);
+    }
+    Some(out)
+}
+
+fn parse_anim_shadow_item(
+    tokens: &[ComponentValue],
+    ctx: &ae_css::ValueContext,
+    current: ae_css::color::Rgba,
+    dark: bool,
+) -> Option<AnimShadow> {
+    let trimmed = trim_whitespace_slice(tokens);
+    let mut groups: Vec<&[ComponentValue]> = Vec::new();
+    let mut start = 0;
+    for (idx, val) in trimmed.iter().enumerate() {
+        if matches!(val, ComponentValue::PreservedToken(Token::Whitespace)) {
+            if idx > start {
+                groups.push(&trimmed[start..idx]);
+            }
+            start = idx + 1;
+        }
+    }
+    if start < trimmed.len() {
+        groups.push(&trimmed[start..]);
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let parse_len = |g: &[ComponentValue]| -> Option<f64> {
+        let lp = ae_css::LengthPercentage::parse(g).ok()?;
+        if matches!(lp, ae_css::LengthPercentage::Percentage(_)) {
+            return None;
+        }
+        lp.resolve(ctx).filter(|px| px.is_finite())
+    };
+    let mut inset = false;
+    let mut color = None;
+    let mut lengths = None;
+    let mut idx = 0;
+    while idx < groups.len() {
+        let group = groups[idx];
+        if let [ComponentValue::PreservedToken(Token::Ident(ident))] = group
+            && ident.eq_ignore_ascii_case("inset")
+        {
+            if inset {
+                return None;
+            }
+            inset = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(px) = parse_len(group) {
+            if lengths.is_some() {
+                return None;
+            }
+            let mut run = vec![px];
+            idx += 1;
+            while idx < groups.len() && run.len() < 4 {
+                if let Some(next_px) = parse_len(groups[idx]) {
+                    run.push(next_px);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if run.len() < 2 {
+                return None;
+            }
+            lengths = Some(run);
+            continue;
+        }
+        if color.is_none()
+            && let Ok(parsed) = ae_css::color::parse_color_from_values(group)
+        {
+            color = Some(parsed.resolve(current, dark));
+            idx += 1;
+            continue;
+        }
+        return None;
+    }
+    let lengths = lengths?;
+    let blur = lengths.get(2).copied().unwrap_or(0.0);
+    if blur < 0.0 {
+        return None;
+    }
+    let spread = lengths.get(3).copied().unwrap_or(0.0);
+    Some(AnimShadow {
+        inset,
+        ox: lengths[0],
+        oy: lengths[1],
+        blur,
+        spread,
+        color: color.unwrap_or(current),
+    })
+}
+
+/// Spec: CSS Backgrounds 3 §7.4. Interpolate two `box-shadow` lists item-by-item,
+/// padding the shorter list with `0px 0px 0px 0px transparent` of matching `inset`.
+fn blend_box_shadow_tokens(
+    from: &[ComponentValue],
+    to: &[ComponentValue],
+    style: &ComputedStyle,
+    progress: f64,
+) -> Option<String> {
+    let list_a = parse_anim_shadows(from, style)?;
+    let list_b = parse_anim_shadows(to, style)?;
+    let len = list_a.len().max(list_b.len());
+    if len == 0 {
+        return Some("none".to_owned());
+    }
+    let zero_matching = |inset: bool| AnimShadow {
+        inset,
+        ox: 0.0,
+        oy: 0.0,
+        blur: 0.0,
+        spread: 0.0,
+        color: ae_css::color::Rgba::TRANSPARENT,
+    };
+    let lerp = |a: f64, b: f64| a + (b - a) * progress;
+    let mut parts = Vec::with_capacity(len);
+    for idx in 0..len {
+        let (sa, sb) = match (list_a.get(idx).copied(), list_b.get(idx).copied()) {
+            (Some(a), Some(b)) => {
+                if a.inset != b.inset {
+                    return None;
+                }
+                (a, b)
+            }
+            (Some(a), None) => (a, zero_matching(a.inset)),
+            (None, Some(b)) => (zero_matching(b.inset), b),
+            (None, None) => return None,
+        };
+        let color_str = ae_css::color::serialize_cssom_rgba(interpolate_premultiplied_srgb(
+            sa.color, sb.color, progress,
+        ));
+        let ox = lerp(sa.ox, sb.ox);
+        let oy = lerp(sa.oy, sb.oy);
+        let blur = lerp(sa.blur, sb.blur).max(0.0);
+        let spread = lerp(sa.spread, sb.spread);
+        let inset_prefix = if sa.inset { "inset " } else { "" };
+        parts.push(format!(
+            "{inset_prefix}{color_str} {ox}px {oy}px {blur}px {spread}px"
+        ));
+    }
+    Some(parts.join(", "))
 }
 
 /// Spec: CSS Lists 3 §3.3 and CSS Counter Styles 3 §2.1. A string is a
@@ -365,6 +593,11 @@ fn apply<T: Clone>(
 
 /// Spec: CSS Animations 1 §§4.1–4.9. The name list sets the number of
 /// animations. Repeat shorter longhand lists and ignore surplus entries.
+#[must_use]
+pub fn resolved_animation_timings(style: &ComputedStyle) -> Vec<AnimationTiming> {
+    timings(style)
+}
+
 fn timings(style: &ComputedStyle) -> Vec<AnimationTiming> {
     let initial = AnimationTiming::default();
     let mut items = parsed(
@@ -502,7 +735,7 @@ pub(crate) fn evaluate_active<'a>(
             continue;
         };
         names.push(name.as_str().to_owned());
-        decls.extend(anim.declarations_at_time(&timing, time_ms));
+        decls.extend(anim.declarations_at_time(style, &timing, time_ms));
     }
     (names, decls)
 }

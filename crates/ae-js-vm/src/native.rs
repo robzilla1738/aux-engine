@@ -10,7 +10,7 @@ use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
     KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE, KIND_ENV, KIND_ERROR,
-    KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop, Slot,
+    KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
 use crate::exec::NativeRoot;
@@ -1065,6 +1065,17 @@ pub(crate) const N_DOM_ELEMENTS_FROM_POINT: u32 = 3030;
 pub(crate) const N_WINDOW_INNER_WIDTH: u32 = 3031;
 /// `Window.innerHeight`, CSSOM View §4.
 pub(crate) const N_WINDOW_INNER_HEIGHT: u32 = 3032;
+/// Element client and scroll box metrics, CSSOM View §7.
+pub(crate) const N_DOM_CLIENT_TOP: u32 = 4046;
+pub(crate) const N_DOM_CLIENT_LEFT: u32 = 4047;
+pub(crate) const N_DOM_CLIENT_WIDTH: u32 = 4048;
+pub(crate) const N_DOM_CLIENT_HEIGHT: u32 = 4049;
+pub(crate) const N_DOM_SCROLL_TOP: u32 = 4050;
+pub(crate) const N_DOM_SCROLL_LEFT: u32 = 4051;
+pub(crate) const N_DOM_SCROLL_WIDTH: u32 = 4052;
+pub(crate) const N_DOM_SCROLL_HEIGHT: u32 = 4053;
+pub(crate) const N_DOM_SCROLL_TOP_SET: u32 = 4054;
+pub(crate) const N_DOM_SCROLL_LEFT_SET: u32 = 4055;
 /// `Selection.anchorNode`.
 pub(crate) const N_DOM_SELECTION_ANCHOR_NODE: u32 = 2501;
 /// `Selection.anchorOffset`.
@@ -1399,6 +1410,19 @@ pub(crate) const N_TRANS_EVENT_PROPERTY_NAME: u32 = 3151;
 pub(crate) const N_TRANS_EVENT_ELAPSED_TIME: u32 = 3152;
 /// `TransitionEvent.pseudoElement` getter (CSS Transitions Level 2 §4).
 pub(crate) const N_TRANS_EVENT_PSEUDO_ELEMENT: u32 = 3153;
+pub(crate) const N_DOM_CREATE_PROCESSING_INSTRUCTION: u32 = 3950;
+pub(crate) const N_DOM_PI_TARGET: u32 = 3951;
+pub(crate) const N_DOM_SET_HTML_UNSAFE: u32 = 3952;
+pub(crate) const N_DOM_PARSE_HTML_UNSAFE: u32 = 3953;
+pub(crate) const N_DOM_HYPERLINK_HREF: u32 = 3954;
+pub(crate) const N_DOM_HYPERLINK_HREF_SET: u32 = 3955;
+pub(crate) const N_ANIMATION_EVENT: u32 = 3956;
+pub(crate) const N_ANIM_EVENT_NAME: u32 = 3957;
+pub(crate) const N_ANIM_EVENT_ELAPSED: u32 = 3958;
+pub(crate) const N_ANIM_EVENT_PSEUDO: u32 = 3959;
+pub(crate) const N_WINDOW_EVENT_GET: u32 = 3960;
+pub(crate) const N_WINDOW_EVENT_SET: u32 = 3961;
+pub(crate) const N_FILE_READER_CTOR: u32 = 3962;
 /// `AbortController` constructor (WHATWG DOM §3.2.1).
 pub(crate) const N_ABORT_CONTROLLER_CTOR: u32 = 850;
 /// `AbortController.prototype.signal` getter.
@@ -1634,6 +1658,8 @@ pub(crate) const DOM_TOUCH_EVENT_PROTO_ROOT: &str = "web.dom.touchEvent.proto";
 /// Hidden root of the `TransitionEvent.prototype` object (CSS Transitions
 /// Level 2 §4).
 pub(crate) const DOM_TRANSITION_EVENT_PROTO_ROOT: &str = "web.dom.transitionEvent.proto";
+pub(crate) const DOM_PI_PROTO_ROOT: &str = "web.dom.processingInstruction.proto";
+pub(crate) const DOM_ANIMATION_EVENT_PROTO_ROOT: &str = "web.dom.animationEvent.proto";
 /// Hidden root of the `BeforeUnloadEvent.prototype` object (HTML §7.5.1, legacy
 /// `createEvent` alias).
 pub(crate) const DOM_BEFORE_UNLOAD_PROTO_ROOT: &str = "web.dom.beforeUnload.proto";
@@ -5056,7 +5082,10 @@ pub(crate) fn call<'gc>(
             crate::exec::navigation::call(vm, id, this, args, new_target, construct)
         }
         id if crate::exec::fetch_api::owns(id) => {
-            crate::exec::fetch_api::call(vm, id, this, args, new_target, construct)
+            crate::exec::fetch_api::call(vm, id, callee, this, args, new_target, construct)
+        }
+        id if crate::exec::streams_blob::owns(id) => {
+            crate::exec::streams_blob::call(vm, id, callee, this, args, new_target, construct)
         }
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
             vm,
@@ -6030,12 +6059,12 @@ pub(crate) fn call<'gc>(
         N_DOM_OPTION_SELECTED_SET => vm.dom_set_option_selected(this, arg(0)),
         N_DOM_OPTION_INDEX => vm.dom_option_index(this),
         N_FORM_DATA => vm.dom_form_data_constructor(arg(0), new_target, construct, args.len()),
-        N_FORM_DATA_APPEND => vm.dom_form_data_append(this, arg(0), arg(1)),
+        N_FORM_DATA_APPEND => vm.dom_form_data_append(this, arg(0), arg(1), arg(2), args.len()),
         N_FORM_DATA_DELETE => vm.dom_form_data_delete(this, arg(0)),
         N_FORM_DATA_GET => vm.dom_form_data_get(this, arg(0)),
         N_FORM_DATA_GET_ALL => vm.dom_form_data_get_all(this, arg(0)),
         N_FORM_DATA_HAS => vm.dom_form_data_has(this, arg(0)),
-        N_FORM_DATA_SET => vm.dom_form_data_set(this, arg(0), arg(1)),
+        N_FORM_DATA_SET => vm.dom_form_data_set(this, arg(0), arg(1), arg(2), args.len()),
         N_FORM_DATA_FOR_EACH => vm.dom_form_data_for_each(this, arg(0), arg(1)),
         N_FORM_DATA_ITERATOR | N_FORM_DATA_ENTRIES => vm.dom_form_data_iterator(this, "entries"),
         N_FORM_DATA_KEYS => vm.dom_form_data_iterator(this, "keys"),
@@ -6431,6 +6460,23 @@ pub(crate) fn call<'gc>(
         N_TRANSITION_EVENT => {
             vm.dom_transition_event_constructor(arg(0), arg(1), new_target, construct, args.len())
         }
+        N_ANIMATION_EVENT => {
+            vm.dom_animation_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_ANIM_EVENT_NAME => vm.dom_anim_animation_name(this),
+        N_ANIM_EVENT_ELAPSED => vm.dom_anim_elapsed_time(this),
+        N_ANIM_EVENT_PSEUDO => vm.dom_anim_pseudo_element(this),
+        N_DOM_CREATE_PROCESSING_INSTRUCTION => {
+            vm.dom_create_processing_instruction(this, arg(0), arg(1), args.len())
+        }
+        N_DOM_PI_TARGET => vm.dom_pi_target(this),
+        N_DOM_SET_HTML_UNSAFE => vm.dom_set_html_unsafe(this, arg(0), args.len()),
+        N_DOM_PARSE_HTML_UNSAFE => vm.dom_parse_html_unsafe(arg(0), args.len()),
+        N_DOM_HYPERLINK_HREF => vm.dom_hyperlink_href(this),
+        N_DOM_HYPERLINK_HREF_SET => vm.dom_set_hyperlink_href(this, arg(0)),
+        N_WINDOW_EVENT_GET => vm.window_event_get(this),
+        N_WINDOW_EVENT_SET => vm.window_event_set(this, arg(0)),
+        N_FILE_READER_CTOR => vm.dom_file_reader_constructor(new_target, construct),
         N_UI_VIEW => vm.dom_ui_view_value(this),
         N_UI_DETAIL => vm.dom_ui_detail_value(this),
         N_FOCUS_RELATED => vm.dom_focus_related_value(this),
@@ -13151,7 +13197,18 @@ pub(crate) fn install_web_url<'gc>(
     let url_proto = ordinary(scope)?;
     set_proto(scope, url_proto, object_proto)?;
     let url_ctor = ctor(scope, "URL", 1, N_URL, function_proto, url_proto)?;
-    for (name, id) in [("canParse", N_URL_CAN_PARSE), ("parse", N_URL_PARSE)] {
+    for (name, id) in [
+        ("canParse", N_URL_CAN_PARSE),
+        ("parse", N_URL_PARSE),
+        (
+            "createObjectURL",
+            crate::exec::streams_blob::N_URL_CREATE_OBJECT_URL,
+        ),
+        (
+            "revokeObjectURL",
+            crate::exec::streams_blob::N_URL_REVOKE_OBJECT_URL,
+        ),
+    ] {
         let func = make_fn(scope, name, 1, id, function_proto, false)?;
         def_gc(scope, url_ctor, name, func, true, false, true)?;
     }
@@ -13767,7 +13824,9 @@ pub(crate) struct InstalledDom {
     pub input_event_proto: Root<JsCell>,
     pub error_event_proto: Root<JsCell>,
     pub touch_event_proto: Root<JsCell>,
+    pub pi_proto: Root<JsCell>,
     pub transition_event_proto: Root<JsCell>,
+    pub animation_event_proto: Root<JsCell>,
     pub before_unload_proto: Root<JsCell>,
     pub drag_event_proto: Root<JsCell>,
     pub hash_change_proto: Root<JsCell>,
@@ -14522,6 +14581,11 @@ pub(crate) fn install_dom(
                 id: N_DOM_ATTACH_SHADOW,
                 length: 1,
             },
+            Method {
+                name: "setHTMLUnsafe",
+                id: N_DOM_SET_HTML_UNSAFE,
+                length: 1,
+            },
             // Engine extension: WHATWG DOM §4.5 scope-limits `getElementById` to
             // `NonElementParentNode`, but element-scoped lookup through the bridge is
             // requested by the selectors lane and behaves like a descendant-only search.
@@ -14654,12 +14718,20 @@ pub(crate) fn install_dom(
         ("outerHTML", N_DOM_OUTER_HTML),
         ("attributes", N_DOM_ATTRIBUTES),
         ("shadowRoot", N_DOM_SHADOW_ROOT),
+        ("clientTop", N_DOM_CLIENT_TOP),
+        ("clientLeft", N_DOM_CLIENT_LEFT),
+        ("clientWidth", N_DOM_CLIENT_WIDTH),
+        ("clientHeight", N_DOM_CLIENT_HEIGHT),
+        ("scrollWidth", N_DOM_SCROLL_WIDTH),
+        ("scrollHeight", N_DOM_SCROLL_HEIGHT),
     ] {
         def_accessor(scope, element_proto, key, id, function_proto)?;
     }
     for (key, id, setter_id) in [
         ("innerHTML", N_DOM_INNER_HTML, N_DOM_INNER_HTML_SET),
         ("className", N_DOM_CLASS_NAME, N_DOM_CLASS_NAME_SET),
+        ("scrollTop", N_DOM_SCROLL_TOP, N_DOM_SCROLL_TOP_SET),
+        ("scrollLeft", N_DOM_SCROLL_LEFT, N_DOM_SCROLL_LEFT_SET),
     ] {
         let getter = make_fn(scope, &format!("get {key}"), 0, id, function_proto, false)?;
         let setter = make_fn(
@@ -14768,7 +14840,7 @@ pub(crate) fn install_dom(
                 function_proto,
             )?);
         }
-        if interface.name == "HTMLDialogElement" {
+        if matches!(interface.name, "HTMLDialogElement" | "HTMLDetailsElement") {
             let getter = make_fn(
                 scope,
                 "get open",
@@ -14786,6 +14858,28 @@ pub(crate) fn install_dom(
                 false,
             )?;
             def_accessor_pair(scope, proto, "open", Some(getter), Some(setter))?;
+        }
+        if matches!(
+            interface.name,
+            "HTMLAnchorElement" | "HTMLAreaElement" | "HTMLLinkElement" | "HTMLBaseElement"
+        ) {
+            let getter = make_fn(
+                scope,
+                "get href",
+                0,
+                N_DOM_HYPERLINK_HREF,
+                function_proto,
+                false,
+            )?;
+            let setter = make_fn(
+                scope,
+                "set href",
+                1,
+                N_DOM_HYPERLINK_HREF_SET,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "href", Some(getter), Some(setter))?;
         }
         if interface.name == "HTMLImageElement" {
             // WHATWG HTML §4.8.4: `src` is URL reflection, `alt`/`srcset` are
@@ -14930,6 +15024,23 @@ pub(crate) fn install_dom(
         function_proto,
         Some(node_ctor),
     )?;
+    let parse_html_unsafe_fn = make_fn(
+        scope,
+        "parseHTMLUnsafe",
+        1,
+        N_DOM_PARSE_HTML_UNSAFE,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        document_ctor,
+        "parseHTMLUnsafe",
+        parse_html_unsafe_fn,
+        true,
+        false,
+        true,
+    )?;
     install(
         scope,
         document_proto,
@@ -14961,6 +15072,11 @@ pub(crate) fn install_dom(
                 name: "createComment",
                 id: N_DOM_CREATE_COMMENT,
                 length: 1,
+            },
+            Method {
+                name: "createProcessingInstruction",
+                id: N_DOM_CREATE_PROCESSING_INSTRUCTION,
+                length: 2,
             },
             Method {
                 name: "createDocumentType",
@@ -15172,6 +15288,11 @@ pub(crate) fn install_dom(
                 id: N_DOM_GET_BY_ID_IN,
                 length: 1,
             },
+            Method {
+                name: "setHTMLUnsafe",
+                id: N_DOM_SET_HTML_UNSAFE,
+                length: 1,
+            },
         ],
     )?;
     for (key, id) in [
@@ -15317,6 +15438,17 @@ pub(crate) fn install_dom(
         0,
         N_DOM_COMMENT_CTOR,
         comment_proto,
+        function_proto,
+        Some(character_data_ctor),
+    )?;
+    let pi_proto = ordinary(scope)?;
+    set_proto(scope, pi_proto, character_data_proto)?;
+    def_accessor(scope, pi_proto, "target", N_DOM_PI_TARGET, function_proto)?;
+    def_brand(scope, pi_proto, string_proto, "ProcessingInstruction")?;
+    let pi_ctor = def_interface(
+        scope,
+        "ProcessingInstruction",
+        pi_proto,
         function_proto,
         Some(character_data_ctor),
     )?;
@@ -17250,6 +17382,25 @@ pub(crate) fn install_dom(
         function_proto,
         Some(ui_event_ctor),
     )?;
+    let animation_event_proto = ordinary(scope)?;
+    set_proto(scope, animation_event_proto, event_proto)?;
+    for (key, id) in [
+        ("animationName", N_ANIM_EVENT_NAME),
+        ("elapsedTime", N_ANIM_EVENT_ELAPSED),
+        ("pseudoElement", N_ANIM_EVENT_PSEUDO),
+    ] {
+        def_accessor(scope, animation_event_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, animation_event_proto, string_proto, "AnimationEvent")?;
+    let animation_event_ctor = def_constructible_interface(
+        scope,
+        "AnimationEvent",
+        1,
+        N_ANIMATION_EVENT,
+        animation_event_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
 
     // Legacy `document.createEvent` aliases that name real event interfaces.
     // Each reuses the plain `Event` cell with the aliased prototype; only the
@@ -17377,6 +17528,7 @@ pub(crate) fn install_dom(
         ("ErrorEvent", error_event_ctor),
         ("TouchEvent", touch_event_ctor),
         ("TransitionEvent", transition_event_ctor),
+        ("AnimationEvent", animation_event_ctor),
         ("BeforeUnloadEvent", before_unload_ctor),
         ("DragEvent", drag_event_ctor),
         ("HashChangeEvent", hash_change_ctor),
@@ -17425,10 +17577,59 @@ pub(crate) fn install_dom(
     // `AbortSignal` is an `EventTarget` and its abort event is a real DOM
     // `Event`, so the abort interfaces are installed with the document's
     // platform objects (WHATWG DOM §3.2–§3.3).
+    let event_target_proto = ordinary(scope)?;
+    set_proto(scope, event_target_proto, object_proto)?;
+    def_brand(scope, event_target_proto, string_proto, "EventTarget")?;
+    let event_target_ctor = def_constructible_interface(
+        scope,
+        "EventTarget",
+        0,
+        N_EVENT_TARGET_CTOR,
+        event_target_proto,
+        function_proto,
+        None,
+    )?;
+    install(
+        scope,
+        event_target_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "addEventListener",
+                id: N_EVENT_TARGET_ADD_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "removeEventListener",
+                id: N_EVENT_TARGET_REMOVE_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "dispatchEvent",
+                id: N_EVENT_TARGET_DISPATCH_EVENT,
+                length: 1,
+            },
+        ],
+    )?;
+    def_gc(
+        scope,
+        global,
+        "EventTarget",
+        event_target_ctor,
+        true,
+        false,
+        true,
+    )?;
+    set_proto(scope, node_proto, event_target_proto)?;
+    set_proto(scope, node_ctor, event_target_ctor)?;
     install_abort(
         scope,
         global,
         event_proto,
+        event_target_proto,
+        event_target_ctor,
         object_proto,
         string_proto,
         function_proto,
@@ -17486,54 +17687,41 @@ pub(crate) fn install_dom(
     )?;
     crate::exec::web_animation::install_prototypes(scope, cache, object_proto, function_proto)?;
 
-    // `EventTarget` (WHATWG DOM §2.7). An author-created target has no tree
-    // position, so it dispatches on a one-entry path; its listener records live
-    // in the same shared registry under the opaque key in its cell `text`.
-    let event_target_proto = ordinary(scope)?;
-    set_proto(scope, event_target_proto, object_proto)?;
-    def_brand(scope, event_target_proto, string_proto, "EventTarget")?;
-    let event_target_ctor = def_constructible_interface(
+    let file_reader_proto = ordinary(scope)?;
+    set_proto(scope, file_reader_proto, event_target_proto)?;
+    def_brand(scope, file_reader_proto, string_proto, "FileReader")?;
+    let file_reader_ctor = def_constructible_interface(
         scope,
-        "EventTarget",
+        "FileReader",
         0,
-        N_EVENT_TARGET_CTOR,
-        event_target_proto,
+        N_FILE_READER_CTOR,
+        file_reader_proto,
         function_proto,
-        None,
+        Some(event_target_ctor),
     )?;
-    install(
+    def_gc(
         scope,
-        event_target_proto,
-        object_proto,
-        string_proto,
-        function_proto,
-        &[
-            Method {
-                name: "addEventListener",
-                id: N_EVENT_TARGET_ADD_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "removeEventListener",
-                id: N_EVENT_TARGET_REMOVE_LISTENER,
-                length: 2,
-            },
-            Method {
-                name: "dispatchEvent",
-                id: N_EVENT_TARGET_DISPATCH_EVENT,
-                length: 1,
-            },
-        ],
+        cache,
+        "fileReader.proto",
+        file_reader_proto,
+        false,
+        false,
+        false,
     )?;
     def_gc(
         scope,
         global,
-        "EventTarget",
-        event_target_ctor,
+        "FileReader",
+        file_reader_ctor,
         true,
         false,
         true,
     )?;
+    if let Ok(perf_obj) = scope.handle_from_named_root::<JsCell>(PERF_OBJECT_ROOT)
+        && let Some(perf_proto) = scope.read_field(perf_obj, |cell| &cell.proto)?
+    {
+        set_proto(scope, perf_proto, event_target_proto)?;
+    }
     // WHATWG HTML §7.3 and Web IDL §3.7.1: the realm global is the `Window`
     // platform object. Its prototype chain passes through `Window.prototype`
     // and then `EventTarget.prototype`, and the non-constructible interface
@@ -17778,17 +17966,30 @@ pub(crate) fn install_dom(
     // conventional aliases point at it directly (WHATWG HTML §7.3).
     def_gc(scope, global, "window", global, false, true, false)?;
     def_gc(scope, global, "self", global, false, true, false)?;
-    // `window.event` (WHATWG HTML §7.3, `[Replaceable] readonly any event`):
-    // an own data property, initially `undefined`, replaced by author script
-    // and refreshed only from `undefined` by `dom_dispatch_path`.
-    scope.mutate_cell(global, |cell, _token| {
-        let mut prop = Prop::data(Key::Str("event".to_owned()), Slot::undef().imm);
-        prop.accessor = false;
-        prop.writable = true;
-        prop.enumerable = true;
-        prop.configurable = true;
-        cell.props.push(prop);
-    })?;
+    // `Window.prototype.event` (WHATWG HTML §7.3, `[Replaceable] readonly attribute any event`).
+    let win_event_get = make_fn(
+        scope,
+        "get event",
+        0,
+        N_WINDOW_EVENT_GET,
+        function_proto,
+        false,
+    )?;
+    let win_event_set = make_fn(
+        scope,
+        "set event",
+        1,
+        N_WINDOW_EVENT_SET,
+        function_proto,
+        false,
+    )?;
+    def_enumerable_accessor_pair(
+        scope,
+        global,
+        "event",
+        Some(win_event_get),
+        Some(win_event_set),
+    )?;
     // `Window` is an `EventTarget` (WHATWG HTML §7.3, WHATWG DOM §2.7). The
     // global has no host handle, so these register in the shared listener
     // registry under `window_event::WINDOW_TARGET_KEY`.
@@ -17883,6 +18084,7 @@ pub(crate) fn install_dom(
         ("CharacterData", character_data_ctor),
         ("Text", text_ctor),
         ("Comment", comment_ctor),
+        ("ProcessingInstruction", pi_ctor),
         ("Document", document_ctor),
         ("XMLDocument", xml_document_ctor),
         ("DocumentFragment", fragment_ctor),
@@ -17988,6 +18190,15 @@ pub(crate) fn install_dom(
         string_proto,
         function_proto,
     )?;
+    crate::exec::streams_blob::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        array_proto,
+        string_proto,
+        function_proto,
+    )?;
     crate::exec::fetch_api::install(
         scope,
         global,
@@ -18055,7 +18266,9 @@ pub(crate) fn install_dom(
         input_event_proto: scope.root(input_event_proto)?,
         error_event_proto: scope.root(error_event_proto)?,
         touch_event_proto: scope.root(touch_event_proto)?,
+        pi_proto: scope.root(pi_proto)?,
         transition_event_proto: scope.root(transition_event_proto)?,
+        animation_event_proto: scope.root(animation_event_proto)?,
         before_unload_proto: scope.root(before_unload_proto)?,
         drag_event_proto: scope.root(drag_event_proto)?,
         hash_change_proto: scope.root(hash_change_proto)?,
@@ -18129,12 +18342,14 @@ fn install_abort<'gc>(
     scope: &mut GcScope<'gc>,
     global: Gc<'gc, JsCell>,
     event_proto: Gc<'gc, JsCell>,
+    event_target_proto: Gc<'gc, JsCell>,
+    event_target_ctor: Gc<'gc, JsCell>,
     object_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
     let signal_proto = ordinary(scope)?;
-    set_proto(scope, signal_proto, object_proto)?;
+    set_proto(scope, signal_proto, event_target_proto)?;
     for (key, id) in [
         ("aborted", N_ABORT_SIGNAL_ABORTED),
         ("reason", N_ABORT_SIGNAL_REASON),
@@ -18206,6 +18421,7 @@ fn install_abort<'gc>(
         function_proto,
         true,
     )?;
+    set_proto(scope, signal_ctor, event_target_ctor)?;
     def_gc(
         scope,
         signal_ctor,

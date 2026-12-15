@@ -12,17 +12,19 @@ use std::sync::Arc;
 use ae_base::NodeSlot;
 use ae_css::font_face::{FontFaceSource, UnicodeRange};
 use ae_css::media::MediaEnvironment;
+use ae_css::parser::ComponentValue;
+use ae_css::stylesheet::{RuleCondition, Stylesheet};
+use ae_css::tokenizer::Token;
+use ae_css::values::{LengthPercentage, ValueContext, parse_angle};
 use ae_dom::{Document, DomError, Namespace, SlotAssignments};
-use ae_js_vm::{ClientRect, DomHostError, ElementOffsets};
+use ae_js_vm::{ClientRect, DomHostError, ElementOffsets, LayoutBoxMetrics};
 use ae_layout::{ConstraintSpace, ElementNode, Fragment, FragmentKind, Node, PhysicalRect};
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_style::PropertyValue;
-use ae_style::computed::BoxPseudo;
+use ae_style::computed::{BoxPseudo, ComputedStyle};
 use ae_text::{Face, FontSet};
 
 use std::collections::HashMap;
-
-use ae_css::stylesheet::{RuleCondition, Stylesheet};
 
 use super::dom_host_error;
 use super::layout_tree::LayoutArena;
@@ -261,8 +263,8 @@ pub(super) fn elements_from_point(
     Ok(out)
 }
 
-/// CSSOM View §6. Snapshot all fragments in content order before deriving
-/// the bounding box. Zero-area fragments belong in the list.
+/// CSSOM View §6. Snapshot all fragments in content order (including CSS 2D
+/// transforms along the fragment ancestry) before deriving the bounding box.
 pub(super) fn boxes(
     view: &dyn DocumentView,
     document: &Document,
@@ -273,10 +275,102 @@ pub(super) fn boxes(
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(Vec::new());
     }
+    let viewport = view.viewport();
     let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
+    let root_font_px = root_font_size_px(document, &styles, viewport);
     let mut boxes = Vec::new();
-    collect_element_boxes(&root, &styles, element, &mut boxes);
+    collect_element_boxes_transformed(&root, &styles, element, viewport, root_font_px, &mut boxes);
     Ok(boxes)
+}
+
+/// CSSOM View §7 (`client*`, `scroll*`) and Resize Observer 1 §3 untransformed box metrics.
+pub(super) fn box_metrics(
+    view: &dyn DocumentView,
+    document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    element: NodeSlot,
+) -> Result<LayoutBoxMetrics, DomHostError> {
+    if !document.is_connected(element).map_err(dom_host_error)? {
+        return Ok(LayoutBoxMetrics::EMPTY);
+    }
+    let is_root_element =
+        document.parent(element).map_err(dom_host_error)? == Some(document.root());
+    let is_svg = document
+        .element_namespace(element)
+        .map_err(dom_host_error)?
+        == Namespace::Svg;
+    let viewport = view.viewport();
+    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
+    let Some(style) = styles.style(element) else {
+        return Ok(LayoutBoxMetrics {
+            is_root_element,
+            is_svg,
+            ..LayoutBoxMetrics::EMPTY
+        });
+    };
+    if is_boxless_display(style) || has_display_none_ancestor(document, &styles, element) {
+        return Ok(LayoutBoxMetrics {
+            is_root_element,
+            is_svg,
+            ..LayoutBoxMetrics::EMPTY
+        });
+    }
+    Ok(compute_box_metrics(
+        document,
+        &styles,
+        &root,
+        element,
+        style,
+        is_root_element,
+        is_svg,
+        viewport,
+    ))
+}
+
+/// Intersection Observer §3.2.2 containing-block chain check and intermediate overflow clip.
+pub(super) fn intersection_clip_rect(
+    view: &dyn DocumentView,
+    document: &Document,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    root_opt: Option<NodeSlot>,
+    target: NodeSlot,
+) -> Result<Option<ClientRect>, DomHostError> {
+    if !document.is_connected(target).map_err(dom_host_error)? {
+        return Ok(None);
+    }
+    let viewport = view.viewport();
+    let (styles, frag_root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
+    if styles.style(target).is_none_or(|s| is_boxless_display(s))
+        || has_display_none_ancestor(document, &styles, target)
+    {
+        return Ok(None);
+    }
+    let stop_root = match root_opt {
+        None => None,
+        Some(slot) if slot == document.root() => None,
+        Some(slot) => {
+            if !document.is_connected(slot).map_err(dom_host_error)?
+                || styles.style(slot).is_none_or(|s| is_boxless_display(s))
+                || has_display_none_ancestor(document, &styles, slot)
+            {
+                return Ok(None);
+            }
+            Some(slot)
+        }
+    };
+    let root_font_px = root_font_size_px(document, &styles, viewport);
+    walk_intersection_clip(
+        document,
+        &styles,
+        &frag_root,
+        target,
+        stop_root,
+        viewport,
+        root_font_px,
+    )
+    .map_err(dom_host_error)
 }
 
 /// CSSOM §7.2. Resolve against the latest cascade on each property read.
@@ -933,5 +1027,836 @@ pub(super) fn client_rect(rect: PhysicalRect) -> ClientRect {
         y: rect.y,
         width: rect.width,
         height: rect.height,
+    }
+}
+
+fn root_font_size_px(document: &Document, styles: &StyleMap, viewport: (f64, f64)) -> f64 {
+    super::element_child(document, document.root())
+        .ok()
+        .flatten()
+        .and_then(|root_el| styles.style(root_el))
+        .map_or(16.0, |rs| rs.computed_font_size_px(16.0, viewport))
+}
+
+fn is_boxless_display(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("display"),
+        Some(PropertyValue::Keyword(kw))
+            if kw.eq_ignore_ascii_case("none") || kw.eq_ignore_ascii_case("contents")
+    )
+}
+
+fn has_display_none_ancestor(document: &Document, styles: &StyleMap, element: NodeSlot) -> bool {
+    let Ok(slots) = SlotAssignments::collect(document, element) else {
+        return false;
+    };
+    let mut cursor = element;
+    let mut guard = 0usize;
+    while let Some(parent) = slots
+        .assigned_slot(cursor)
+        .or_else(|| document.parent(cursor).ok().flatten())
+    {
+        guard += 1;
+        if guard > 512 || parent == document.root() {
+            break;
+        }
+        let anc = document
+            .shadow_host(parent)
+            .ok()
+            .flatten()
+            .unwrap_or(parent);
+        cursor = anc;
+        let Some(anc_style) = styles.style(anc) else {
+            return true;
+        };
+        if matches!(
+            anc_style.get("display"),
+            Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("none")
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Spec: CSS Overflow 3 §3.1. A visible axis stays visible alongside
+/// clip, but computes to auto alongside scrollable overflow.
+fn overflow_clip_axes(style: &ComputedStyle) -> (bool, bool) {
+    let axis = |prop| match style.get(prop).or_else(|| style.get("overflow")) {
+        Some(PropertyValue::Keyword(kw)) => kw.as_str(),
+        _ => "visible",
+    };
+    let x = axis("overflow-x");
+    let y = axis("overflow-y");
+    let clips =
+        |value: &str, other: &str| value != "visible" || !matches!(other, "visible" | "clip");
+    (clips(x, y), clips(y, x))
+}
+
+fn style_clips_overflow(style: &ComputedStyle) -> bool {
+    overflow_clip_axes(style) != (false, false)
+}
+
+fn style_vertical_writing_mode(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("writing-mode"),
+        Some(PropertyValue::Keyword(kw))
+            if matches!(
+                kw.to_ascii_lowercase().as_str(),
+                "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+            )
+    )
+}
+
+fn resolve_padding_side(style: &ComputedStyle, name: &str, ctx: &ValueContext) -> f64 {
+    match style.get(name) {
+        Some(PropertyValue::LengthPercentage(lp)) => lp.resolve(ctx).unwrap_or(0.0).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn parent_content_width(
+    root: &Fragment,
+    element: NodeSlot,
+    styles: &StyleMap,
+    viewport: (f64, f64),
+    root_font_px: f64,
+) -> f64 {
+    let Some(parent_frag) = find_parent_box(root, element) else {
+        return viewport.0;
+    };
+    let mut w =
+        (parent_frag.rect.width - parent_frag.border.left - parent_frag.border.right).max(0.0);
+    if let Some(p_node) = parent_frag.node
+        && let Some(p_style) = styles.style(p_node)
+    {
+        let mut p_ctx = ValueContext::with_viewport(viewport.0, viewport.1);
+        p_ctx.root_font_size = root_font_px;
+        p_ctx.font_size = p_style.computed_font_size_px(root_font_px, viewport);
+        p_ctx.percentage_basis = Some(viewport.0);
+        let pl = resolve_padding_side(p_style, "padding-left", &p_ctx);
+        let pr = resolve_padding_side(p_style, "padding-right", &p_ctx);
+        w = (w - pl - pr).max(0.0);
+    }
+    w
+}
+
+fn find_parent_box(fragment: &Fragment, target: NodeSlot) -> Option<&Fragment> {
+    for child in &fragment.children {
+        if border_box(child) == Some(target) {
+            return border_box(fragment).map(|_| fragment);
+        }
+        if let Some(found) = find_parent_box(child, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_box_metrics(
+    document: &Document,
+    styles: &StyleMap,
+    root: &Fragment,
+    element: NodeSlot,
+    style: &ComputedStyle,
+    is_root_element: bool,
+    is_svg: bool,
+    viewport: (f64, f64),
+) -> LayoutBoxMetrics {
+    let root_font_px = root_font_size_px(document, styles, viewport);
+    let mut raw_boxes = Vec::new();
+    collect_element_boxes(root, styles, element, &mut raw_boxes);
+    let principal = first_box(root, element);
+    let clips_overflow = style_clips_overflow(style);
+    let vertical_writing_mode = style_vertical_writing_mode(style);
+    let Some(frag) = principal else {
+        let rect = union_border_boxes(&raw_boxes);
+        return LayoutBoxMetrics {
+            has_box: true,
+            is_inline: !is_svg,
+            is_root_element,
+            is_svg,
+            clips_overflow,
+            vertical_writing_mode,
+            border_box: rect,
+            scroll_width: if is_svg { rect.width } else { 0.0 },
+            scroll_height: if is_svg { rect.height } else { 0.0 },
+            ..LayoutBoxMetrics::EMPTY
+        };
+    };
+    let rect = union_border_boxes(&raw_boxes);
+    let basis = parent_content_width(root, element, styles, viewport, root_font_px);
+    let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
+    ctx.root_font_size = root_font_px;
+    ctx.font_size = style.computed_font_size_px(root_font_px, viewport);
+    ctx.percentage_basis = Some(basis);
+    ctx.is_vertical_writing_mode = vertical_writing_mode;
+    let padding_top = resolve_padding_side(style, "padding-top", &ctx);
+    let padding_right = resolve_padding_side(style, "padding-right", &ctx);
+    let padding_bottom = resolve_padding_side(style, "padding-bottom", &ctx);
+    let padding_left = resolve_padding_side(style, "padding-left", &ctx);
+    let pad_w = (rect.width - frag.border.left - frag.border.right).max(0.0);
+    let pad_h = (rect.height - frag.border.top - frag.border.bottom).max(0.0);
+    let (pad_x, pad_y) = frag.padding_origin();
+    let (mut scroll_w, mut scroll_h) = (pad_w, pad_h);
+    accumulate_scroll_overflow(frag, styles, pad_x, pad_y, &mut scroll_w, &mut scroll_h);
+    LayoutBoxMetrics {
+        has_box: true,
+        is_inline: false,
+        is_root_element,
+        is_svg,
+        clips_overflow,
+        vertical_writing_mode,
+        border_box: rect,
+        border_top: frag.border.top,
+        border_right: frag.border.right,
+        border_bottom: frag.border.bottom,
+        border_left: frag.border.left,
+        padding_top,
+        padding_right,
+        padding_bottom,
+        padding_left,
+        scroll_width: scroll_w,
+        scroll_height: scroll_h,
+    }
+}
+
+fn accumulate_scroll_overflow(
+    frag: &Fragment,
+    styles: &StyleMap,
+    pad_x: f64,
+    pad_y: f64,
+    max_w: &mut f64,
+    max_h: &mut f64,
+) {
+    for child in &frag.children {
+        if child.rect.width > 0.0 || child.rect.height > 0.0 {
+            *max_w = max_w.max(child.rect.x + child.rect.width - pad_x);
+            *max_h = max_h.max(child.rect.y + child.rect.height - pad_y);
+        }
+        let child_clips = child
+            .node
+            .and_then(|n| styles.style(n))
+            .is_some_and(|s| style_clips_overflow(s));
+        if !child_clips {
+            accumulate_scroll_overflow(child, styles, pad_x, pad_y, max_w, max_h);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_intersection_clip(
+    document: &Document,
+    styles: &StyleMap,
+    frag_root: &Fragment,
+    target: NodeSlot,
+    stop_root: Option<NodeSlot>,
+    viewport: (f64, f64),
+    root_font_px: f64,
+) -> Result<Option<ClientRect>, DomError> {
+    let mut clip = ClientRect {
+        x: -1.0e18,
+        y: -1.0e18,
+        width: 2.0e18,
+        height: 2.0e18,
+    };
+    let slots = SlotAssignments::collect(document, target)?;
+    let mut cur = target;
+    let mut reached_stop = stop_root.is_none();
+    let mut guard = 0usize;
+    while let Some(cb) = next_containing_block(document, styles, &slots, cur)? {
+        guard += 1;
+        if guard > 512 {
+            break;
+        }
+        if Some(cb) == stop_root {
+            reached_stop = true;
+            break;
+        }
+        let is_doc_root_el = document.parent(cb)? == Some(document.root());
+        if !is_doc_root_el
+            && let Some(style) = styles.style(cb)
+            && style_clips_overflow(style)
+            && let Some(mut pad_rect) =
+                transformed_padding_rect(frag_root, styles, cb, viewport, root_font_px)
+        {
+            let (clip_x, clip_y) = overflow_clip_axes(style);
+            if !clip_x {
+                pad_rect.x = clip.x;
+                pad_rect.width = clip.width;
+            }
+            if !clip_y {
+                pad_rect.y = clip.y;
+                pad_rect.height = clip.height;
+            }
+            let Some(next_clip) = intersect_client_rects(clip, pad_rect) else {
+                return Ok(None);
+            };
+            clip = next_clip;
+        }
+        cur = cb;
+    }
+    if !reached_stop {
+        return Ok(None);
+    }
+    Ok(Some(clip))
+}
+
+fn intersect_client_rects(a: ClientRect, b: ClientRect) -> Option<ClientRect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 < x0 || y1 < y0 {
+        None
+    } else {
+        Some(ClientRect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        })
+    }
+}
+
+fn next_containing_block(
+    document: &Document,
+    styles: &StyleMap,
+    slots: &SlotAssignments,
+    element: NodeSlot,
+) -> Result<Option<NodeSlot>, DomError> {
+    let pos = styles
+        .style(element)
+        .and_then(|s| match s.get("position") {
+            Some(PropertyValue::Keyword(k)) => Some(k.as_str()),
+            _ => None,
+        })
+        .unwrap_or("static");
+    let is_fixed = pos.eq_ignore_ascii_case("fixed");
+    let is_abs = pos.eq_ignore_ascii_case("absolute");
+    let mut cursor = element;
+    while let Some(parent) = slots.assigned_slot(cursor).or(document.parent(cursor)?) {
+        if parent == document.root() {
+            return Ok(None);
+        }
+        let anc = document.shadow_host(parent)?.unwrap_or(parent);
+        cursor = anc;
+        let Some(anc_style) = styles.style(anc) else {
+            continue;
+        };
+        if matches!(
+            anc_style.get("display"),
+            Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("contents")
+        ) {
+            continue;
+        }
+        let forms_fixed = ae_layout::forms_fixed_containing_block(anc_style);
+        if is_fixed {
+            if forms_fixed {
+                return Ok(Some(anc));
+            }
+        } else if is_abs {
+            let anc_pos = match anc_style.get("position") {
+                Some(PropertyValue::Keyword(k)) => k.as_str(),
+                _ => "static",
+            };
+            if !anc_pos.eq_ignore_ascii_case("static") || forms_fixed {
+                return Ok(Some(anc));
+            }
+        } else {
+            return Ok(Some(anc));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Affine2D {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+impl Affine2D {
+    const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    fn translation(tx: f64, ty: f64) -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: tx,
+            f: ty,
+        }
+    }
+
+    fn scale(sx: f64, sy: f64) -> Self {
+        Self {
+            a: sx,
+            b: 0.0,
+            c: 0.0,
+            d: sy,
+            e: 0.0,
+            f: 0.0,
+        }
+    }
+
+    fn multiply(self, rhs: Self) -> Self {
+        Self {
+            a: self.a * rhs.a + self.c * rhs.b,
+            b: self.b * rhs.a + self.d * rhs.b,
+            c: self.a * rhs.c + self.c * rhs.d,
+            d: self.b * rhs.c + self.d * rhs.d,
+            e: self.a * rhs.e + self.c * rhs.f + self.e,
+            f: self.b * rhs.e + self.d * rhs.f + self.f,
+        }
+    }
+
+    fn map_point(self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+
+    fn map_rect(self, rect: PhysicalRect) -> PhysicalRect {
+        let corners = [
+            self.map_point(rect.x, rect.y),
+            self.map_point(rect.x + rect.width, rect.y),
+            self.map_point(rect.x, rect.y + rect.height),
+            self.map_point(rect.x + rect.width, rect.y + rect.height),
+        ];
+        let mut min_x = corners[0].0;
+        let mut max_x = corners[0].0;
+        let mut min_y = corners[0].1;
+        let mut max_y = corners[0].1;
+        for &(cx, cy) in &corners[1..] {
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_y = min_y.min(cy);
+            max_y = max_y.max(cy);
+        }
+        PhysicalRect {
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).max(0.0),
+            height: (max_y - min_y).max(0.0),
+        }
+    }
+}
+
+fn collect_element_boxes_transformed(
+    root: &Fragment,
+    styles: &StyleMap,
+    element: NodeSlot,
+    viewport: (f64, f64),
+    root_font_px: f64,
+    boxes: &mut Vec<PhysicalRect>,
+) {
+    collect_transformed(
+        root,
+        styles,
+        element,
+        viewport,
+        root_font_px,
+        Affine2D::IDENTITY,
+        boxes,
+    );
+    if boxes.is_empty() && !styles.style(element).is_some_and(|s| is_boxless_display(s)) {
+        collect_inline_text_transformed(
+            root,
+            styles,
+            element,
+            viewport,
+            root_font_px,
+            Affine2D::IDENTITY,
+            boxes,
+        );
+    }
+}
+
+fn collect_transformed(
+    fragment: &Fragment,
+    styles: &StyleMap,
+    element: NodeSlot,
+    viewport: (f64, f64),
+    root_font_px: f64,
+    parent_affine: Affine2D,
+    boxes: &mut Vec<PhysicalRect>,
+) {
+    let own_affine = if let Some(node) = border_box(fragment) {
+        parent_affine.multiply(fragment_local_affine(
+            styles,
+            node,
+            fragment.rect,
+            viewport,
+            root_font_px,
+        ))
+    } else {
+        parent_affine
+    };
+    if border_box(fragment) == Some(element) {
+        boxes.push(own_affine.map_rect(fragment.rect));
+    }
+    for child in &fragment.children {
+        collect_transformed(
+            child,
+            styles,
+            element,
+            viewport,
+            root_font_px,
+            own_affine,
+            boxes,
+        );
+    }
+}
+
+fn collect_inline_text_transformed(
+    fragment: &Fragment,
+    styles: &StyleMap,
+    element: NodeSlot,
+    viewport: (f64, f64),
+    root_font_px: f64,
+    parent_affine: Affine2D,
+    boxes: &mut Vec<PhysicalRect>,
+) {
+    let own_affine = if let Some(node) = border_box(fragment) {
+        parent_affine.multiply(fragment_local_affine(
+            styles,
+            node,
+            fragment.rect,
+            viewport,
+            root_font_px,
+        ))
+    } else {
+        parent_affine
+    };
+    if fragment.kind == FragmentKind::Text
+        && fragment.box_pseudo.is_none()
+        && fragment.node == Some(element)
+    {
+        boxes.push(own_affine.map_rect(fragment.rect));
+    }
+    for child in &fragment.children {
+        collect_inline_text_transformed(
+            child,
+            styles,
+            element,
+            viewport,
+            root_font_px,
+            own_affine,
+            boxes,
+        );
+    }
+}
+
+fn transformed_padding_rect(
+    root: &Fragment,
+    styles: &StyleMap,
+    element: NodeSlot,
+    viewport: (f64, f64),
+    root_font_px: f64,
+) -> Option<ClientRect> {
+    find_transformed_padding(
+        root,
+        styles,
+        element,
+        viewport,
+        root_font_px,
+        Affine2D::IDENTITY,
+    )
+}
+
+fn find_transformed_padding(
+    fragment: &Fragment,
+    styles: &StyleMap,
+    element: NodeSlot,
+    viewport: (f64, f64),
+    root_font_px: f64,
+    parent_affine: Affine2D,
+) -> Option<ClientRect> {
+    let own_affine = if let Some(node) = border_box(fragment) {
+        parent_affine.multiply(fragment_local_affine(
+            styles,
+            node,
+            fragment.rect,
+            viewport,
+            root_font_px,
+        ))
+    } else {
+        parent_affine
+    };
+    if border_box(fragment) == Some(element) {
+        let pad = PhysicalRect {
+            x: fragment.rect.x + fragment.border.left,
+            y: fragment.rect.y + fragment.border.top,
+            width: (fragment.rect.width - fragment.border.left - fragment.border.right).max(0.0),
+            height: (fragment.rect.height - fragment.border.top - fragment.border.bottom).max(0.0),
+        };
+        return Some(client_rect(own_affine.map_rect(pad)));
+    }
+    for child in &fragment.children {
+        if let Some(found) =
+            find_transformed_padding(child, styles, element, viewport, root_font_px, own_affine)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn fragment_local_affine(
+    styles: &StyleMap,
+    node: NodeSlot,
+    rect: PhysicalRect,
+    viewport: (f64, f64),
+    root_font_px: f64,
+) -> Affine2D {
+    let Some(style) = styles.style(node) else {
+        return Affine2D::IDENTITY;
+    };
+    let Some(PropertyValue::Tokens(tokens)) = style.get("transform") else {
+        return Affine2D::IDENTITY;
+    };
+    let mut ctx = ValueContext::with_viewport(viewport.0, viewport.1);
+    ctx.root_font_size = root_font_px;
+    ctx.font_size = style.computed_font_size_px(root_font_px, viewport);
+    let Some(matrix) = parse_transform_list(tokens, rect, &ctx) else {
+        return Affine2D::IDENTITY;
+    };
+    let (ox, oy) = resolve_transform_origin(style, rect, &ctx);
+    Affine2D::translation(ox, oy)
+        .multiply(matrix)
+        .multiply(Affine2D::translation(-ox, -oy))
+}
+
+fn resolve_transform_origin(
+    style: &ComputedStyle,
+    rect: PhysicalRect,
+    ctx: &ValueContext,
+) -> (f64, f64) {
+    let default_origin = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+    let Some(PropertyValue::Tokens(tokens)) = style.get("transform-origin") else {
+        return default_origin;
+    };
+    let parts: Vec<&ComponentValue> = tokens
+        .iter()
+        .filter(|cv| !matches!(cv, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    if parts.is_empty() {
+        return default_origin;
+    }
+    let resolve_axis = |cv: &ComponentValue, size: f64, is_y: bool| -> Option<f64> {
+        if let ComponentValue::PreservedToken(Token::Ident(kw)) = cv {
+            return match kw.to_ascii_lowercase().as_str() {
+                "left" if !is_y => Some(0.0),
+                "right" if !is_y => Some(size),
+                "top" if is_y => Some(0.0),
+                "bottom" if is_y => Some(size),
+                "center" => Some(size * 0.5),
+                _ => None,
+            };
+        }
+        let mut axis_ctx = *ctx;
+        axis_ctx.percentage_basis = Some(size);
+        LengthPercentage::parse(std::slice::from_ref(cv))
+            .ok()
+            .and_then(|lp| lp.resolve(&axis_ctx))
+    };
+    if parts.len() == 1 {
+        if let ComponentValue::PreservedToken(Token::Ident(kw)) = parts[0] {
+            match kw.to_ascii_lowercase().as_str() {
+                "top" => return (rect.x + rect.width * 0.5, rect.y),
+                "bottom" => return (rect.x + rect.width * 0.5, rect.y + rect.height),
+                _ => {}
+            }
+        }
+        let dx = resolve_axis(parts[0], rect.width, false).unwrap_or(rect.width * 0.5);
+        return (rect.x + dx, rect.y + rect.height * 0.5);
+    }
+    let dx = resolve_axis(parts[0], rect.width, false).unwrap_or(rect.width * 0.5);
+    let dy = resolve_axis(parts[1], rect.height, true).unwrap_or(rect.height * 0.5);
+    (rect.x + dx, rect.y + dy)
+}
+
+fn parse_transform_list(
+    tokens: &[ComponentValue],
+    rect: PhysicalRect,
+    ctx: &ValueContext,
+) -> Option<Affine2D> {
+    let mut mat = Affine2D::IDENTITY;
+    for cv in tokens {
+        match cv {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::Function { name, value } => {
+                mat = mat.multiply(eval_transform_fn(name, value, rect, ctx)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(mat)
+}
+
+fn split_fn_args(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
+    let has_comma = values
+        .iter()
+        .any(|v| matches!(v, ComponentValue::PreservedToken(Token::Comma)));
+    let mut out = Vec::new();
+    if has_comma {
+        let mut start = 0usize;
+        for (idx, v) in values.iter().enumerate() {
+            if matches!(v, ComponentValue::PreservedToken(Token::Comma)) {
+                out.push(&values[start..idx]);
+                start = idx + 1;
+            }
+        }
+        if start <= values.len() {
+            out.push(&values[start..]);
+        }
+    } else {
+        for (idx, v) in values.iter().enumerate() {
+            if !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)) {
+                out.push(&values[idx..=idx]);
+            }
+        }
+    }
+    out
+}
+
+fn parse_tf_num(arg: &[ComponentValue]) -> Option<f64> {
+    let trimmed: Vec<&ComponentValue> = arg
+        .iter()
+        .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    match trimmed.as_slice() {
+        [ComponentValue::PreservedToken(Token::Number { value, .. })] => Some(*value),
+        _ => None,
+    }
+}
+
+fn parse_tf_scale(arg: &[ComponentValue]) -> Option<f64> {
+    if let Some(n) = parse_tf_num(arg) {
+        return Some(n);
+    }
+    let trimmed: Vec<&ComponentValue> = arg
+        .iter()
+        .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    match trimmed.as_slice() {
+        [ComponentValue::PreservedToken(Token::Percentage { value, .. })] => Some(*value / 100.0),
+        _ => None,
+    }
+}
+
+fn parse_tf_len(arg: &[ComponentValue], basis: f64, ctx: &ValueContext) -> Option<f64> {
+    let mut lctx = *ctx;
+    lctx.percentage_basis = Some(basis);
+    LengthPercentage::parse(arg)
+        .ok()
+        .and_then(|lp| lp.resolve(&lctx))
+}
+
+fn parse_tf_angle_rad(arg: &[ComponentValue]) -> Option<f64> {
+    if parse_tf_num(arg) == Some(0.0) {
+        return Some(0.0);
+    }
+    parse_angle(arg)
+        .ok()
+        .map(|ang| ang.to_degrees().to_radians())
+}
+
+fn eval_transform_fn(
+    name: &str,
+    values: &[ComponentValue],
+    rect: PhysicalRect,
+    ctx: &ValueContext,
+) -> Option<Affine2D> {
+    let args = split_fn_args(values);
+    match name.to_ascii_lowercase().as_str() {
+        "matrix" if args.len() == 6 => Some(Affine2D {
+            a: parse_tf_num(args[0])?,
+            b: parse_tf_num(args[1])?,
+            c: parse_tf_num(args[2])?,
+            d: parse_tf_num(args[3])?,
+            e: parse_tf_num(args[4])?,
+            f: parse_tf_num(args[5])?,
+        }),
+        "translate" | "translatex" if args.len() == 1 => Some(Affine2D::translation(
+            parse_tf_len(args[0], rect.width, ctx)?,
+            0.0,
+        )),
+        "translate" if args.len() == 2 => Some(Affine2D::translation(
+            parse_tf_len(args[0], rect.width, ctx)?,
+            parse_tf_len(args[1], rect.height, ctx)?,
+        )),
+        "translate3d" if args.len() == 3 => {
+            let tz = parse_tf_len(args[2], 0.0, ctx)?;
+            (tz.abs() <= 1e-9).then_some(Affine2D::translation(
+                parse_tf_len(args[0], rect.width, ctx)?,
+                parse_tf_len(args[1], rect.height, ctx)?,
+            ))
+        }
+        "translatey" if args.len() == 1 => Some(Affine2D::translation(
+            0.0,
+            parse_tf_len(args[0], rect.height, ctx)?,
+        )),
+        "scale" if args.len() == 1 => {
+            let s = parse_tf_scale(args[0])?;
+            Some(Affine2D::scale(s, s))
+        }
+        "scale" if args.len() == 2 => Some(Affine2D::scale(
+            parse_tf_scale(args[0])?,
+            parse_tf_scale(args[1])?,
+        )),
+        "scalex" if args.len() == 1 => Some(Affine2D::scale(parse_tf_scale(args[0])?, 1.0)),
+        "scaley" if args.len() == 1 => Some(Affine2D::scale(1.0, parse_tf_scale(args[0])?)),
+        "rotate" | "rotatez" if args.len() == 1 => {
+            let (sin, cos) = parse_tf_angle_rad(args[0])?.sin_cos();
+            Some(Affine2D {
+                a: cos,
+                b: sin,
+                c: -sin,
+                d: cos,
+                e: 0.0,
+                f: 0.0,
+            })
+        }
+        "skew" | "skewx" if args.len() == 1 => Some(Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: parse_tf_angle_rad(args[0])?.tan(),
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        }),
+        "skew" if args.len() == 2 => Some(Affine2D {
+            a: 1.0,
+            b: parse_tf_angle_rad(args[1])?.tan(),
+            c: parse_tf_angle_rad(args[0])?.tan(),
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        }),
+        "skewy" if args.len() == 1 => Some(Affine2D {
+            a: 1.0,
+            b: parse_tf_angle_rad(args[0])?.tan(),
+            c: 0.0,
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        }),
+        _ => None,
     }
 }

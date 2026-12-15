@@ -95,13 +95,14 @@ use crate::native::{
     DOM_HTML_FIELDSET_PROTO_ROOT, DOM_HTML_FORM_PROTO_ROOT, DOM_HTML_INPUT_PROTO_ROOT,
     DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
     DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_PROTO_ROOT, DOM_NODE_LIST_PROTO_ROOT,
-    DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
-    DOM_XML_DOCUMENT_PROTO_ROOT,
+    DOM_NODE_PROTO_ROOT, DOM_PI_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT,
+    DOM_TOKEN_LIST_PROTO_ROOT, DOM_XML_DOCUMENT_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
 const NODE_TYPE_ELEMENT: u16 = 1;
 const NODE_TYPE_TEXT: u16 = 3;
+const NODE_TYPE_PI: u16 = 7;
 const NODE_TYPE_COMMENT: u16 = 8;
 const NODE_TYPE_DOCUMENT: u16 = 9;
 const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
@@ -182,6 +183,7 @@ impl<'gc> Interp<'gc> {
         let proto_root = match node_type {
             NODE_TYPE_ELEMENT => self.dom_element_proto_root(handle)?,
             NODE_TYPE_TEXT => DOM_TEXT_PROTO_ROOT,
+            NODE_TYPE_PI => DOM_PI_PROTO_ROOT,
             NODE_TYPE_COMMENT => DOM_COMMENT_PROTO_ROOT,
             NODE_TYPE_DOCUMENT => DOM_DOCUMENT_PROTO_ROOT,
             NODE_TYPE_DOCUMENT_TYPE => DOM_DOCTYPE_PROTO_ROOT,
@@ -306,7 +308,7 @@ impl<'gc> Interp<'gc> {
     /// The VM uses it to create helper nodes — the temporary `DocumentFragment`
     /// for the variadic insertion methods, or a new `Text` — in the same document
     /// as the receiver instead of the realm's primary document.
-    fn dom_document_of(&mut self, handle: u64) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_document_of(&mut self, handle: u64) -> Result<u64, Fail<'gc>> {
         self.dom_host_call(|host| host.owner_document(handle))
     }
 
@@ -428,6 +430,38 @@ impl<'gc> Interp<'gc> {
         let data = self.to_string(data)?;
         let handle = self.dom_host_call(|host| host.create_comment_in(document, &data))?;
         self.dom_wrap(handle)
+    }
+
+    /// `Document.createProcessingInstruction(target, data)` (WHATWG DOM §4.5).
+    pub(crate) fn dom_create_processing_instruction(
+        &mut self,
+        this: Val<'gc>,
+        target: Val<'gc>,
+        data: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        if arg_count < 2 {
+            return Err(self.type_error(&format!(
+                "2 arguments required, but only {arg_count} present"
+            )));
+        }
+        let target = self.to_string(target)?;
+        let data = self.to_string(data)?;
+        let handle = self.dom_host_call(|host| {
+            host.create_processing_instruction_in(document, &target, &data)
+        })?;
+        self.dom_wrap(handle)
+    }
+
+    /// `ProcessingInstruction.target` (WHATWG DOM §4.15).
+    pub(crate) fn dom_pi_target(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_PI {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let target = self.dom_host_call(|host| host.processing_instruction_target(handle))?;
+        self.new_string(&target)
     }
 
     pub(crate) fn dom_create_document_type(
@@ -1943,12 +1977,12 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         if let Some(previous) = previous {
-            self.dom_fire_synthetic(previous, "blur", false, false)?;
-            self.dom_fire_synthetic(previous, "focusout", true, false)?;
+            self.dom_fire_focus_event(previous, "blur", false, Some(handle))?;
+            self.dom_fire_focus_event(previous, "focusout", true, Some(handle))?;
         }
         self.dom_host_call(|host| host.set_focused_element(Some(handle)))?;
-        self.dom_fire_synthetic(handle, "focus", false, false)?;
-        self.dom_fire_synthetic(handle, "focusin", true, false)?;
+        self.dom_fire_focus_event(handle, "focus", false, previous)?;
+        self.dom_fire_focus_event(handle, "focusin", true, previous)?;
         Ok(Val::undef())
     }
 
@@ -1963,10 +1997,33 @@ impl<'gc> Interp<'gc> {
         if self.dom_host_call(|host| host.focused_element())? != Some(handle) {
             return Ok(Val::undef());
         }
-        self.dom_fire_synthetic(handle, "blur", false, false)?;
-        self.dom_fire_synthetic(handle, "focusout", true, false)?;
+        self.dom_fire_focus_event(handle, "blur", false, None)?;
+        self.dom_fire_focus_event(handle, "focusout", true, None)?;
         self.dom_host_call(|host| host.set_focused_element(None))?;
         Ok(Val::undef())
+    }
+
+    fn dom_fire_focus_event(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        bubbles: bool,
+        related: Option<u64>,
+    ) -> Result<(), Fail<'gc>> {
+        let target = self.dom_wrap(handle)?;
+        let name = self.new_string(type_name)?;
+        let init = self.new_object()?;
+        self.set_str(init, "bubbles", Val::bool(bubbles), true)?;
+        self.set_str(init, "cancelable", Val::bool(false), true)?;
+        self.set_str(init, "composed", Val::bool(true), true)?;
+        let rel_val = match related {
+            Some(rel) => self.dom_wrap(rel)?,
+            None => Val::null(),
+        };
+        self.set_str(init, "relatedTarget", rel_val, true)?;
+        let event = self.dom_focus_event_constructor(name, init, Val::undef(), true, 2)?;
+        self.dom_dispatch_event(target, event, 1)?;
+        Ok(())
     }
 
     /// `Document.activeElement`.
@@ -2097,7 +2154,7 @@ impl<'gc> Interp<'gc> {
     fn dom_character_data_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         let node_type = self.dom_host_call(|host| host.node_type(handle))?;
-        if !matches!(node_type, NODE_TYPE_TEXT | NODE_TYPE_COMMENT) {
+        if !matches!(node_type, NODE_TYPE_TEXT | NODE_TYPE_PI | NODE_TYPE_COMMENT) {
             return Err(self.type_error("Illegal invocation"));
         }
         Ok(handle)
@@ -2316,7 +2373,7 @@ impl<'gc> Interp<'gc> {
         let node_type = self.dom_host_call(|host| host.node_type(handle))?;
         if !matches!(
             node_type,
-            NODE_TYPE_ELEMENT | NODE_TYPE_TEXT | NODE_TYPE_COMMENT
+            NODE_TYPE_ELEMENT | NODE_TYPE_TEXT | NODE_TYPE_PI | NODE_TYPE_COMMENT
         ) {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -2504,6 +2561,82 @@ impl<'gc> Interp<'gc> {
         let element = self.dom_element_handle(this)?;
         let src = self.to_string(value)?;
         self.dom_host_call(|host| host.set_attribute_ns(element, None, "src", &src))?;
+        Ok(Val::undef())
+    }
+
+    /// Document base URL for `document` (WHATWG HTML §2.5.1.2).
+    pub(crate) fn dom_document_base_url(
+        &mut self,
+        document: u64,
+        ignore_base_elements: bool,
+    ) -> Result<ae_url::Url, Fail<'gc>> {
+        let fallback = self.nav_current_url()?;
+        if ignore_base_elements {
+            return Ok(fallback);
+        }
+        for base_el in self.dom_host_call(|host| host.get_elements_by_tag_name(document, "base"))? {
+            if self
+                .dom_host_call(|host| host.namespace_uri(base_el))?
+                .as_deref()
+                != Some(HTML_NAMESPACE_URI)
+            {
+                continue;
+            }
+            if let Some(raw) =
+                self.dom_host_call(|host| host.get_attribute_ns(base_el, None, "href"))?
+            {
+                if let Ok(resolved) = ae_url::Url::parse_with_base(&raw, Some(&fallback)) {
+                    return Ok(resolved);
+                }
+                return Ok(fallback);
+            }
+        }
+        Ok(fallback)
+    }
+
+    /// `HTMLAnchorElement.href` / `HTMLAreaElement.href` / `HTMLLinkElement.href` /
+    /// `HTMLBaseElement.href` getter (WHATWG HTML §4.6.3, §4.2.4, §4.2.3).
+    pub(crate) fn dom_hyperlink_href(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let local = self.dom_host_call(|host| host.local_name(element))?;
+        let ns = self.dom_host_call(|host| host.namespace_uri(element))?;
+        if ns.as_deref() != Some(HTML_NAMESPACE_URI)
+            || !matches!(local.as_str(), "a" | "area" | "link" | "base")
+        {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let is_base = local == "base";
+        let raw = self.dom_host_call(|host| host.get_attribute_ns(element, None, "href"))?;
+        let document = self.dom_document_of(element)?;
+        let base_url = self.dom_document_base_url(document, is_base)?;
+        let Some(raw) = raw else {
+            if is_base {
+                return self.new_string(&base_url.href());
+            }
+            return self.new_string("");
+        };
+        match ae_url::Url::parse_with_base(&raw, Some(&base_url)) {
+            Ok(url) => self.new_string(&url.href()),
+            Err(_) => self.new_string(&raw),
+        }
+    }
+
+    /// `href` setter for `a` / `area` / `link` / `base`.
+    pub(crate) fn dom_set_hyperlink_href(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let local = self.dom_host_call(|host| host.local_name(element))?;
+        let ns = self.dom_host_call(|host| host.namespace_uri(element))?;
+        if ns.as_deref() != Some(HTML_NAMESPACE_URI)
+            || !matches!(local.as_str(), "a" | "area" | "link" | "base")
+        {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let href = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute_ns(element, None, "href", &href))?;
         Ok(Val::undef())
     }
 

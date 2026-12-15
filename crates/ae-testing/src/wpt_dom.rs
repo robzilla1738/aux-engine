@@ -912,7 +912,7 @@ fn resolve_include(root: &Path, test_dir: &Path, reference: &ExternalReference) 
     match fs::read_to_string(&path) {
         Ok(source) => ResolvedOutcome::Loaded {
             relative: relative_label(root, &path),
-            source,
+            source: substitute_origin(&path, source),
         },
         Err(error)
             if matches!(
@@ -1211,7 +1211,11 @@ fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     if !is_any_js(path) {
         load_document(&mut window, &source, &mut result);
     }
-    if !install_harness(&mut window, &mut result, label) {
+    let uses_testharness = is_any_js(path)
+        || includes
+            .iter()
+            .any(|inc| inc.status() == ExternalStatus::HarnessProvided);
+    if !install_harness(&mut window, &mut result, label, uses_testharness) {
         return result;
     }
     let mut harness_rows = Vec::new();
@@ -1222,6 +1226,24 @@ fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     finish_harness(&mut window, &mut result, &mut harness_rows);
     result.subtests.extend(harness_rows);
     result
+}
+
+// WPT server substitution syntax for origin components in .sub resources.
+// Use non-default ports so URL serialization preserves explicit port fields.
+const HTTP_ORIGIN: &str = "http://web-platform.test:8000";
+const HTTPS_ORIGIN: &str = "https://web-platform.test:8443";
+
+fn substitute_origin(path: &Path, source: String) -> String {
+    if !path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(".sub."))
+    {
+        return source;
+    }
+    source
+        .replace("{{host}}", "web-platform.test")
+        .replace("{{ports[http][0]}}", "8000")
+        .replace("{{ports[https][0]}}", "8443")
 }
 
 fn read_source(path: &Path, result: &mut FileResult) -> Option<String> {
@@ -1235,7 +1257,7 @@ fn read_source(path: &Path, result: &mut FileResult) -> Option<String> {
         return None;
     };
     match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
+        Ok(text) => Some(substitute_origin(path, text)),
         Err(error) => {
             result.notes.push("invalid-utf8".to_owned());
             Some(String::from_utf8_lossy(error.as_bytes()).into_owned())
@@ -1329,7 +1351,11 @@ fn load_document(window: &mut WindowProxy, source: &str, result: &mut FileResult
 /// Give each test a document URL and serve static resources through the real
 /// Fetch bindings. Only regular files within the canonical corpus are readable.
 fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> Result<(), String> {
-    let mut base = ae_url::Url::parse("https://web-platform.test/").map_err(|e| e.to_string())?;
+    let secure = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(".https."));
+    let mut base = ae_url::Url::parse(if secure { HTTPS_ORIGIN } else { HTTP_ORIGIN })
+        .map_err(|e| e.to_string())?;
     let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
     base.set_pathname(&relative.to_string_lossy().replace('%', "%25"));
     window
@@ -1338,29 +1364,39 @@ fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> R
     let root = root.to_path_buf();
     window.set_fetch_handler(move |request| {
         let url = ae_url::Url::parse(&request.url).map_err(|e| e.to_string())?;
-        if url.origin() != base.origin() || !matches!(request.method.as_str(), "GET" | "HEAD") {
+        if url.origin() != base.origin() {
             return Err("Unsupported offline request".to_owned());
         }
         let name = ae_url::percent_decode_str(&url.serialize_path());
+        if std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+        {
+            return Err("Unsupported offline dynamic WPT handler".to_owned());
+        }
         let file = normalize_under(&root, &root.join(name.trim_start_matches('/')))
             .and_then(|path| fs::canonicalize(path).ok())
             .filter(|path| path.starts_with(&root) && path.is_file());
-        let (status, status_text, body) = match file {
+        let (status, status_text, headers, body) = match file {
             Some(path) => {
+                let mut hdrs = Vec::new();
+                if let Some(ct) = corpus_content_type(&path) {
+                    hdrs.push(("content-type".to_owned(), ct.to_owned()));
+                }
                 let body = if request.method == "HEAD" {
                     Vec::new()
                 } else {
-                    fs::read(path).map_err(|e| e.to_string())?
+                    fs::read(&path).map_err(|e| e.to_string())?
                 };
-                (200, "OK", body)
+                (200, "OK", hdrs, body)
             }
-            None => (404, "Not Found", Vec::new()),
+            None => (404, "Not Found", Vec::new(), Vec::new()),
         };
         Ok(ae_runtime::HostFetchResponse {
             url: url.serialize(true),
             status,
             status_text: status_text.to_owned(),
-            headers: Vec::new(),
+            headers,
             body,
             redirected: false,
         })
@@ -1368,7 +1404,37 @@ fn install_corpus_fetch(window: &mut WindowProxy, path: &Path, root: &Path) -> R
     Ok(())
 }
 
-fn install_harness(window: &mut WindowProxy, result: &mut FileResult, label: &str) -> bool {
+fn corpus_content_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "json" => Some("application/json"),
+        "html" | "htm" => Some("text/html;charset=utf-8"),
+        "txt" => Some("text/plain;charset=utf-8"),
+        "js" | "mjs" => Some("text/javascript;charset=utf-8"),
+        "css" => Some("text/css;charset=utf-8"),
+        "xml" => Some("application/xml"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        _ => None,
+    }
+}
+
+fn install_harness(
+    window: &mut WindowProxy,
+    result: &mut FileResult,
+    label: &str,
+    install_globals: bool,
+) -> bool {
+    if !install_globals
+        && let Err(message) = evaluate(window, "window.__wpt_install_globals = false;")
+    {
+        result.subtests.push(harness_row(
+            "<harness>",
+            SubtestStatus::Error,
+            format!("harness global flag failed: {message}"),
+        ));
+        return false;
+    }
     if let Err(message) = evaluate(window, HARNESS_PRELUDE) {
         result.subtests.push(harness_row(
             "<harness>",
@@ -1448,9 +1514,7 @@ fn publish_named_elements(window: &mut WindowProxy) {
 /// A failing dispatch is ignored: a realm without `Event` reports its own
 /// missing-API rows.
 fn fire_window_load(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
-    let fired =
-        window.eval("(function(){try{window.dispatchEvent(new Event('load'));}catch(e){} })();");
-    if fired.is_err() {
+    if window.fire_trusted_dom_content_loaded_and_load().is_err() {
         return;
     }
     pump_async_steps(window, harness_rows);
@@ -1534,6 +1598,7 @@ const TIMER_PUMP_LIMIT: usize = 10_000;
 fn pump_async_steps(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
     pump_animation_frames(window, harness_rows);
     let mut fired = 0usize;
+    let mut render_frames = 0usize;
     loop {
         if let Err(message) = evaluate(window, "__wpt.pump()") {
             harness_rows.push(harness_row(
@@ -1561,7 +1626,13 @@ fn pump_async_steps(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResu
         }
         let deadline = match window.next_timer_deadline() {
             Ok(Some(deadline)) => deadline,
-            Ok(None) => return,
+            Ok(None) => {
+                if window.has_pending_rendering_work() && render_frames < 1_000 {
+                    render_frames = render_frames.saturating_add(1);
+                    continue;
+                }
+                return;
+            }
             Err(error) => {
                 harness_rows.push(harness_row(
                     "<timer queue>",

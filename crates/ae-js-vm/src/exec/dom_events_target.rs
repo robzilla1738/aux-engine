@@ -17,24 +17,29 @@ use ae_gc::Gc;
 use super::exec_run::fail_gc;
 use super::window_event::WINDOW_TARGET_KEY;
 use super::{Fail, Interp, Val, host};
-use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET};
+use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET, KIND_DOM_NODE};
 use crate::native::{
-    DOM_BEFORE_UNLOAD_PROTO_ROOT, DOM_CACHE_ROOT, DOM_COMPOSITION_EVENT_PROTO_ROOT,
-    DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DEVICE_MOTION_PROTO_ROOT, DOM_DEVICE_ORIENTATION_PROTO_ROOT,
-    DOM_DRAG_EVENT_PROTO_ROOT, DOM_ERROR_EVENT_PROTO_ROOT, DOM_EVENT_PROTO_ROOT,
-    DOM_EVENT_TARGET_PROTO_ROOT, DOM_FOCUS_EVENT_PROTO_ROOT, DOM_HASH_CHANGE_PROTO_ROOT,
-    DOM_INPUT_EVENT_PROTO_ROOT, DOM_KEYBOARD_EVENT_PROTO_ROOT, DOM_MESSAGE_EVENT_PROTO_ROOT,
-    DOM_MOUSE_EVENT_PROTO_ROOT, DOM_STORAGE_EVENT_PROTO_ROOT, DOM_TEXT_EVENT_PROTO_ROOT,
-    DOM_UI_EVENT_PROTO_ROOT, apply_new_target,
+    DOM_ANIMATION_EVENT_PROTO_ROOT, DOM_BEFORE_UNLOAD_PROTO_ROOT, DOM_CACHE_ROOT,
+    DOM_COMPOSITION_EVENT_PROTO_ROOT, DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DEVICE_MOTION_PROTO_ROOT,
+    DOM_DEVICE_ORIENTATION_PROTO_ROOT, DOM_DRAG_EVENT_PROTO_ROOT, DOM_ERROR_EVENT_PROTO_ROOT,
+    DOM_EVENT_PROTO_ROOT, DOM_EVENT_TARGET_PROTO_ROOT, DOM_FOCUS_EVENT_PROTO_ROOT,
+    DOM_HASH_CHANGE_PROTO_ROOT, DOM_INPUT_EVENT_PROTO_ROOT, DOM_KEYBOARD_EVENT_PROTO_ROOT,
+    DOM_MESSAGE_EVENT_PROTO_ROOT, DOM_MOUSE_EVENT_PROTO_ROOT, DOM_STORAGE_EVENT_PROTO_ROOT,
+    DOM_TEXT_EVENT_PROTO_ROOT, DOM_TRANSITION_EVENT_PROTO_ROOT, DOM_UI_EVENT_PROTO_ROOT,
+    PERF_OBJECT_ROOT, apply_new_target,
 };
 
 /// Walls the EventTarget id space before the u64 counter overflows.
 const EVENT_TARGET_NEXT_ID: &str = "eventTarget.nextId";
+/// Listener-registry key of the realm's single `Performance` object.
+pub(crate) const PERF_TARGET_KEY: &str = "perf";
 
-/// Whether a listener-registry key names an author-created `EventTarget`.
+/// Whether a listener-registry key names an author-created `EventTarget` or `Performance`.
 pub(crate) fn dom_key_is_event_target(key: &str) -> bool {
-    key.strip_prefix('t')
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+    key == PERF_TARGET_KEY
+        || key
+            .strip_prefix('t')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 impl<'gc> Interp<'gc> {
@@ -55,6 +60,13 @@ impl<'gc> Interp<'gc> {
         if key == WINDOW_TARGET_KEY {
             return self.window_object().map(Some);
         }
+        if key == PERF_TARGET_KEY {
+            let perf = self
+                .scope
+                .handle_from_named_root::<JsCell>(PERF_OBJECT_ROOT)
+                .map_err(fail_gc)?;
+            return Ok(Some(Val::from_cell(perf)));
+        }
         if dom_key_is_event_target(key) {
             let cache = self.dom_cache_value()?;
             let target = self.get_str(cache, key)?;
@@ -66,7 +78,14 @@ impl<'gc> Interp<'gc> {
         let handle = key
             .parse::<u64>()
             .map_err(|_| host("DOM event holds a corrupt handle"))?;
-        self.dom_wrap(handle).map(Some)
+        if self
+            .dom_host_call(|host| host.shadow_root_info(handle))?
+            .is_some()
+        {
+            self.dom_shadow_wrap(handle).map(Some)
+        } else {
+            self.dom_wrap(handle).map(Some)
+        }
     }
 
     /// `new EventTarget()` (WHATWG DOM §2.7).
@@ -132,6 +151,45 @@ impl<'gc> Interp<'gc> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.text.clone())
     }
 
+    /// `new FileReader()` (W3C File API §6): inherits `EventTarget.prototype`.
+    pub(crate) fn dom_file_reader_constructor(
+        &mut self,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("Constructor FileReader requires 'new'"));
+        }
+        let cache = self.dom_cache_value()?;
+        let default_proto = self
+            .get_str(cache, "fileReader.proto")?
+            .cell
+            .ok_or_else(|| host("FileReader lost its prototype"))?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT_TARGET);
+            object.proto = token.field(default_proto);
+            object
+        })?;
+        let target = apply_new_target(self, Val::from_cell(cell), new_target)?;
+        let key = self.dom_event_target_allocate_key()?;
+        self.scope
+            .mutate_cell(cell, |object, _| object.text.clone_from(&key))
+            .map_err(fail_gc)?;
+        let cache = self.dom_cache_value()?;
+        self.set_str(cache, &key, target, true)?;
+        Ok(target)
+    }
+
+    fn dom_is_performance_object(&mut self, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Ok(perf) = self
+            .scope
+            .handle_from_named_root::<JsCell>(PERF_OBJECT_ROOT)
+        else {
+            return Ok(false);
+        };
+        self.same_value(this, Val::from_cell(perf))
+    }
+
     /// `EventTarget.prototype.addEventListener(type, callback, options)`.
     pub(crate) fn dom_event_target_add_listener(
         &mut self,
@@ -141,6 +199,26 @@ impl<'gc> Interp<'gc> {
         options: Val<'gc>,
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        let global = self.window_object()?;
+        if self.is_nullish(this) || self.same_value(this, global)? {
+            return self.window_add_listener(this, type_arg, callback, options, arg_count);
+        }
+        if let Some(cell) = this.cell
+            && self.kind(cell)? == KIND_DOM_NODE
+        {
+            return self.dom_add_listener(this, type_arg, callback, options, arg_count);
+        }
+        if self.abort_value_is_signal(this)? {
+            return self.abort_add_listener(this, type_arg, callback, options, arg_count);
+        }
+        if self.dom_is_performance_object(this)? {
+            if arg_count < 2 {
+                return Err(self.type_error(&format!(
+                    "2 arguments required, but only {arg_count} present"
+                )));
+            }
+            return self.dom_add_listener_for(PERF_TARGET_KEY, false, type_arg, callback, options);
+        }
         if arg_count < 2 {
             return Err(self.type_error(&format!(
                 "2 arguments required, but only {arg_count} present"
@@ -160,6 +238,26 @@ impl<'gc> Interp<'gc> {
         options: Val<'gc>,
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        let global = self.window_object()?;
+        if self.is_nullish(this) || self.same_value(this, global)? {
+            return self.window_remove_listener(this, type_arg, callback, options, arg_count);
+        }
+        if let Some(cell) = this.cell
+            && self.kind(cell)? == KIND_DOM_NODE
+        {
+            return self.dom_remove_listener(this, type_arg, callback, options, arg_count);
+        }
+        if self.abort_value_is_signal(this)? {
+            return self.abort_remove_listener(this, type_arg, callback, options, arg_count);
+        }
+        if self.dom_is_performance_object(this)? {
+            if arg_count < 2 {
+                return Err(self.type_error(&format!(
+                    "2 arguments required, but only {arg_count} present"
+                )));
+            }
+            return self.dom_remove_listener_for(PERF_TARGET_KEY, type_arg, callback, options);
+        }
         if arg_count < 2 {
             return Err(self.type_error(&format!(
                 "2 arguments required, but only {arg_count} present"
@@ -177,6 +275,24 @@ impl<'gc> Interp<'gc> {
         event: Val<'gc>,
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        let global = self.window_object()?;
+        if self.is_nullish(this) || self.same_value(this, global)? {
+            return self.window_dispatch_event(this, event, arg_count);
+        }
+        if let Some(cell) = this.cell
+            && self.kind(cell)? == KIND_DOM_NODE
+        {
+            return self.dom_dispatch_event(this, event, arg_count);
+        }
+        if self.abort_value_is_signal(this)? {
+            return self.abort_dispatch_event(this, event, arg_count);
+        }
+        if self.dom_is_performance_object(this)? {
+            if arg_count == 0 {
+                return Err(self.type_error("1 argument required, but only 0 present"));
+            }
+            return self.dom_dispatch_path(event, &[PERF_TARGET_KEY.to_owned()]);
+        }
         if arg_count == 0 {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
@@ -229,6 +345,8 @@ impl<'gc> Interp<'gc> {
             "devicemotionevent" => (DOM_DEVICE_MOTION_PROTO_ROOT, false),
             "textevent" => (DOM_TEXT_EVENT_PROTO_ROOT, false),
             "dragevent" => (DOM_DRAG_EVENT_PROTO_ROOT, false),
+            "animationevent" => (DOM_ANIMATION_EVENT_PROTO_ROOT, false),
+            "transitionevent" => (DOM_TRANSITION_EVENT_PROTO_ROOT, false),
             _ => {
                 return Err(self.dom_exception(
                     "NotSupportedError",

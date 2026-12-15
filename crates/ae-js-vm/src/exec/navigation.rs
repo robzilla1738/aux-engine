@@ -643,7 +643,7 @@ impl<'gc> Interp<'gc> {
         Ok((entries, idx, len))
     }
 
-    fn nav_current_url(&mut self) -> Result<ParsedUrl, Fail<'gc>> {
+    pub(crate) fn nav_current_url(&mut self) -> Result<ParsedUrl, Fail<'gc>> {
         let (entries, idx, _) = self.nav_ensure_history()?;
         let entry = self.get_str(entries, &idx.to_string())?;
         let url_str = self.string_property(entry, "url")?;
@@ -761,7 +761,7 @@ impl<'gc> Interp<'gc> {
         self.nav_apply_url_navigation(&resolved.href(), replace)
     }
 
-    fn nav_apply_url_navigation(
+    pub(crate) fn nav_apply_url_navigation(
         &mut self,
         new_href: &str,
         replace: bool,
@@ -966,12 +966,13 @@ impl<'gc> Interp<'gc> {
         type_name: &str,
         flags: u32,
     ) -> Result<(Gc<'gc, JsCell>, Val<'gc>), Fail<'gc>> {
+        let time_stamp = (self.performance.now_ms() * 200.0).floor() / 200.0;
         let cell = self.alloc_with(|token| {
             let mut c = JsCell::blank(KIND_DOM_EVENT);
             c.proto = token.field(proto);
             c.primitive_id = flags;
             type_name.clone_into(&mut c.text);
-            c.number = 0.0;
+            c.number = time_stamp;
             c
         })?;
         let val = Val::from_cell(cell);

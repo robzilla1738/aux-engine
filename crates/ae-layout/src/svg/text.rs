@@ -32,7 +32,7 @@ impl SvgTextRun {
         baseline: f64,
         scale: f64,
     ) -> Result<Self, LayoutError> {
-        let mut used = used::resolve(&style, &Inherited::root())?;
+        let mut used = used::resolve(&style, &Inherited::detached())?;
         used.font.size_px *= scale;
         style.properties.insert(
             "font-size".into(),

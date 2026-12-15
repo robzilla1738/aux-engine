@@ -334,7 +334,12 @@ impl Document {
         let start = validate_point(self, range.start().node, range.start().offset)?;
         self.must(node)?;
         let start_index = self.must(start.node)?;
-        if start.node == node || self.columns.kind[start_index] == NodeKind::Comment {
+        if start.node == node
+            || matches!(
+                self.columns.kind[start_index],
+                NodeKind::Comment | NodeKind::ProcessingInstruction
+            )
+        {
             return Err(DomError::HierarchyRequest);
         }
         let start_is_text = is_text(self, start.node)?;
@@ -675,10 +680,13 @@ impl Document {
     /// Spec: WHATWG DOM §5.6, cloning part of a `CharacterData` node: clone the
     /// node, then set the clone's data to the substring.
     fn clone_character_data(&mut self, node: NodeSlot, data: &str) -> Result<NodeSlot, DomError> {
-        if self.kind(node)? == NodeKind::Comment {
-            self.create_comment(data)
-        } else {
-            self.create_text(data)
+        match self.kind(node)? {
+            NodeKind::Comment => self.create_comment(data),
+            NodeKind::ProcessingInstruction => {
+                let target = self.processing_instruction_target(node)?.to_owned();
+                self.create_processing_instruction_raw(&target, data)
+            }
+            _ => self.create_text(data),
         }
     }
 

@@ -56,6 +56,13 @@ const DOCUMENT_ACCEPT: &str =
 /// Spec: RFC 9110 §12.5.4 (`Accept-Language`).
 const DOCUMENT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
+/// `Accept-Encoding` value advertising the RFC 9110 content codings decoded
+/// transparently by [`ae_codec`].
+const DEFAULT_ACCEPT_ENCODING: &str = "gzip, deflate";
+
+/// Hard cap on decompressed HTTP response payload bytes.
+const MAX_DECODED_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Whether `method` names a document-like retrieval (`GET` or `HEAD`).
 ///
 /// These are the methods the shell uses to load documents and their
@@ -69,10 +76,6 @@ fn is_document_like(method: &str) -> bool {
 /// An explicit [`FetchRequest::headers`] entry always wins: the default for a
 /// field is withheld when the request already carries it, so exactly one value
 /// reaches the wire.
-///
-/// No `Accept-Encoding` field is produced. `ae-net` has no content-coding
-/// decoder, so advertising gzip, deflate, or br would hand the caller bytes it
-/// cannot decode; omitting the field leaves the response identity-coded.
 fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static str)> {
     let document_like = is_document_like(&request.method);
     let mut defaults = Vec::new();
@@ -87,7 +90,49 @@ fn negotiation_defaults(request: &FetchRequest) -> Vec<(&'static str, &'static s
     if document_like && !request.headers.contains("accept-language") {
         defaults.push(("accept-language", DOCUMENT_ACCEPT_LANGUAGE));
     }
+    if !request.headers.contains("accept-encoding") {
+        defaults.push(("accept-encoding", DEFAULT_ACCEPT_ENCODING));
+    }
     defaults
+}
+
+fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result<(), ClientError> {
+    let codings: Vec<String> = response
+        .headers
+        .get_all("content-encoding")
+        .into_iter()
+        .filter_map(crate::headers::HeaderValue::as_str)
+        .flat_map(|v| v.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty() && token != "identity")
+        .collect();
+    if codings.is_empty() {
+        return Ok(());
+    }
+    if !method.eq_ignore_ascii_case("HEAD") && !response.body.is_empty() {
+        let mut decoded = std::mem::take(&mut response.body);
+        for coding in codings.iter().rev() {
+            decoded = match coding.as_str() {
+                "gzip" | "x-gzip" => ae_codec::inflate_gzip(&decoded, MAX_DECODED_BODY_BYTES)
+                    .map_err(|e| ClientError::Transport(format!("gzip decode: {e}")))?,
+                "deflate" => ae_codec::inflate_http_deflate(&decoded, MAX_DECODED_BODY_BYTES)
+                    .map_err(|e| ClientError::Transport(format!("deflate decode: {e}")))?,
+                other => {
+                    return Err(ClientError::Transport(format!(
+                        "unsupported content-encoding {other}"
+                    )));
+                }
+            };
+        }
+        response.body = decoded;
+    }
+    if let Ok(ce) = crate::headers::HeaderName::new("content-encoding") {
+        response.headers.remove(&ce);
+    }
+    if let Ok(cl) = crate::headers::HeaderName::new("content-length") {
+        response.headers.remove(&cl);
+    }
+    Ok(())
 }
 
 /// Fields HTTP/2 forbids on the wire because they are connection-specific.
@@ -233,6 +278,18 @@ pub enum NegotiatedProtocol {
     Http2,
 }
 
+/// WHATWG Fetch §2.2.5 redirect handling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedirectMode {
+    /// Follow HTTP redirects up to `max_redirects` (default).
+    #[default]
+    Follow,
+    /// Treat any HTTP redirect response as a network error.
+    Error,
+    /// Return the raw redirect response without following `Location`.
+    Manual,
+}
+
 /// A client request.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
@@ -252,6 +309,8 @@ pub struct FetchRequest {
     pub is_top_level_navigation: bool,
     /// Same-site-for-cookies relationship computed by the caller.
     pub same_site_for_cookies: bool,
+    /// Redirect mode (`Follow`, `Error`, `Manual`).
+    pub redirect_mode: RedirectMode,
 }
 
 impl FetchRequest {
@@ -267,6 +326,7 @@ impl FetchRequest {
             include_credentials: true,
             is_top_level_navigation: false,
             same_site_for_cookies: true,
+            redirect_mode: RedirectMode::Follow,
         }
     }
 }
@@ -278,6 +338,8 @@ pub struct FetchResponse {
     pub url: String,
     /// Status code.
     pub status: u16,
+    /// HTTP reason phrase (empty on HTTP/2).
+    pub status_text: String,
     /// Response headers.
     pub headers: Headers,
     /// Decoded body.
@@ -286,6 +348,8 @@ pub struct FetchResponse {
     pub protocol: NegotiatedProtocol,
     /// Whether the response came from the partitioned cache.
     pub from_cache: bool,
+    /// Whether one or more redirects were followed.
+    pub redirected: bool,
 }
 
 /// One pooled transport: plaintext or TLS stream over TCP.
@@ -461,7 +525,8 @@ impl HttpClient {
         let mut redirects = 0u8;
         let deadline = self.timeouts.total.map(|total| Instant::now() + total);
         loop {
-            let response = self.fetch_once(&current, deadline, document)?;
+            let mut response = self.fetch_once(&current, deadline, document)?;
+            response.redirected = redirects > 0;
             if is_redirect(response.status) {
                 // Fetch §2.2.6 `location URL`: no `Location` field means the
                 // redirect response is returned to the caller unchanged.
@@ -472,6 +537,15 @@ impl HttpClient {
                 else {
                     return Ok(response);
                 };
+                match current.redirect_mode {
+                    RedirectMode::Manual => return Ok(response),
+                    RedirectMode::Error => {
+                        return Err(ClientError::Transport(
+                            "redirect blocked by redirect mode 'error'".to_owned(),
+                        ));
+                    }
+                    RedirectMode::Follow => {}
+                }
                 if redirects >= self.max_redirects {
                     return Err(ClientError::RedirectLimit);
                 }
@@ -613,10 +687,12 @@ impl HttpClient {
                 return Ok(FetchResponse {
                     url: url.serialize(true),
                     status,
+                    status_text: String::new(),
                     headers,
                     body,
                     protocol: NegotiatedProtocol::Http11,
                     from_cache: true,
+                    redirected: false,
                 });
             }
         }
@@ -638,6 +714,7 @@ impl HttpClient {
             cookie_headers,
             deadline,
         )?;
+        decode_content_encoding(&request.method, &mut response)?;
 
         // 6. Response processing: cookies, HSTS, cache.
         self.process_response_cookies(request, &host, &target, secure, &response.headers);
@@ -1076,10 +1153,12 @@ impl HttpClient {
             FetchResponse {
                 url: String::new(),
                 status: response.head.status,
+                status_text: response.head.reason,
                 headers: response.head.headers,
                 body: response.body,
                 protocol: NegotiatedProtocol::Http11,
                 from_cache: false,
+                redirected: false,
             },
             if keep_alive { Some(transport) } else { None },
         ))
@@ -1260,10 +1339,12 @@ impl HttpClient {
                     FetchResponse {
                         url: String::new(),
                         status,
+                        status_text: String::new(),
                         headers,
                         body,
                         protocol: NegotiatedProtocol::Http2,
                         from_cache: false,
+                        redirected: false,
                     },
                     transport,
                     connection,
@@ -1732,8 +1813,7 @@ mod fetch_client_tests {
         assert_eq!(request.body, Vec::<u8>::new());
         assert!(!request.has_header("content-length"));
         assert!(!request.has_header("transfer-encoding"));
-        // ae-net has no content-coding decoder, so it must not advertise one.
-        assert!(!request.has_header("accept-encoding"));
+        assert_eq!(request.header("accept-encoding"), Some("gzip, deflate"));
         Ok(())
     }
 
@@ -1991,5 +2071,46 @@ mod fetch_client_tests {
         assert_eq!(TimeoutStage::Read.to_string(), "read");
         assert_eq!(TimeoutStage::Write.to_string(), "write");
         assert_eq!(TimeoutStage::Total.to_string(), "total budget");
+    }
+
+    #[test]
+    fn decodes_gzip_and_deflate_responses_and_tracks_redirect_modes() -> TestResult<()> {
+        let gzip_hello: Vec<u8> = vec![
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xf3, 0x48, 0xcd, 0xc9,
+            0xc9, 0x07, 0x00, 0x82, 0x89, 0xd1, 0xf7, 0x05, 0x00, 0x00, 0x00,
+        ];
+        let deflate_hello: Vec<u8> = vec![0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(gzip_hello)
+                .header("content-encoding", "gzip")
+                .reason("Compressed"),
+            ScriptedResponse::ok(deflate_hello).header("content-encoding", "deflate"),
+            ScriptedResponse::redirect(302, "/after"),
+            ScriptedResponse::redirect(302, "/after"),
+        ])?;
+        let mut http = client()?;
+
+        let r1 = http.fetch(&FetchRequest::get(&server.url("/gz"), partition()?))?;
+        assert_eq!(r1.body, b"Hello");
+        assert_eq!(r1.status_text, "Compressed");
+        assert!(!r1.redirected);
+        assert!(r1.headers.get("content-encoding").is_none());
+
+        let r2 = http.fetch(&FetchRequest::get(&server.url("/df"), partition()?))?;
+        assert_eq!(r2.body, b"Hello");
+
+        let mut manual_req = FetchRequest::get(&server.url("/redir-manual"), partition()?);
+        manual_req.redirect_mode = super::RedirectMode::Manual;
+        let r3 = http.fetch(&manual_req)?;
+        assert_eq!(r3.status, 302);
+        assert!(!r3.redirected);
+
+        let mut err_req = FetchRequest::get(&server.url("/redir-err"), partition()?);
+        err_req.redirect_mode = super::RedirectMode::Error;
+        assert!(matches!(
+            http.fetch(&err_req),
+            Err(ClientError::Transport(_))
+        ));
+        Ok(())
     }
 }

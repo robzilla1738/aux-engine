@@ -235,6 +235,7 @@ impl Document {
             }
             NodeKind::Element
             | NodeKind::Text
+            | NodeKind::ProcessingInstruction
             | NodeKind::Comment
             | NodeKind::DocumentType
             | NodeKind::DocumentFragment

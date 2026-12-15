@@ -35,13 +35,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ae_base::NodeSlot;
+use ae_css::animation::{AnimationName, AnimationPlayState};
 use ae_css::interpolate_display;
 use ae_css::parser::parse_component_values_str;
 use ae_css::transition::{
     TransitionBehavior, TransitionProperty, parse_transition_behavior, parse_transition_delay,
     parse_transition_duration, parse_transition_property, parse_transition_timing_function,
 };
-use ae_dom::{ActiveDisplayTransition, ActiveOpacityTransition, Document, PendingTransitionEnd};
+use ae_dom::{
+    ActiveCssAnimation, ActiveDisplayTransition, ActiveOpacityTransition, ActivePropertyTransition,
+    AnimationEventKind, Document, PendingAnimationEvent, PendingTransitionEnd,
+    PendingTransitionLifecycle, TransitionLifecycleKind,
+};
 use ae_style::computed::PropertyValue;
 
 use crate::StyleMap;
@@ -339,6 +344,7 @@ fn computed_opacity(style: &ae_style::ComputedStyle) -> f64 {
 /// transition. Interrupted transitions queue nothing (`transitioncancel` is
 /// deferred); a transition that already completed by the time its end value
 /// changes again still queues its completion exactly once.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn apply_opacity_transitions(document: &Document, map: &mut StyleMap) {
     let now = document.transition_time_ms();
     let nodes: Vec<NodeSlot> = map.style_nodes().collect();
@@ -346,16 +352,29 @@ pub(crate) fn apply_opacity_transitions(document: &Document, map: &mut StyleMap)
         let Some(style) = map.style(node) else {
             continue;
         };
+        let after_display = computed_display(style);
         let natural = computed_opacity(style);
         let config = opacity_config(style);
         let update = document.with_transitions_mut(node, |state| {
+            if after_display == "none" {
+                if let Some(cancelled) = state.active_opacity.take() {
+                    let elapsed_ms = (now - cancelled.start_ms - cancelled.delay_ms)
+                        .clamp(0.0, cancelled.duration_ms);
+                    state
+                        .pending_transition_lifecycle
+                        .push(PendingTransitionLifecycle {
+                            kind: TransitionLifecycleKind::Cancel,
+                            property: "opacity".to_owned(),
+                            elapsed_seconds: elapsed_ms / 1000.0,
+                            pseudo_element: String::new(),
+                        });
+                }
+                state.natural_opacity = None;
+                return None;
+            }
             if let Some(previous) = state.natural_opacity
                 && previous.to_bits() != natural.to_bits()
             {
-                // The end value moved: an already-completed transition still
-                // queues its `transitionend`; a still-running one is
-                // interrupted silently (CSS Transitions 2 §4; cancel events
-                // are deferred work).
                 let completed = state
                     .active_opacity
                     .as_ref()
@@ -363,6 +382,17 @@ pub(crate) fn apply_opacity_transitions(document: &Document, map: &mut StyleMap)
                     .map(|active| active.duration_ms);
                 if let Some(duration_ms) = completed {
                     state.pending_events.push(pending_end(duration_ms));
+                } else if let Some(cancelled) = state.active_opacity.as_ref() {
+                    let elapsed_ms = (now - cancelled.start_ms - cancelled.delay_ms)
+                        .clamp(0.0, cancelled.duration_ms);
+                    state
+                        .pending_transition_lifecycle
+                        .push(PendingTransitionLifecycle {
+                            kind: TransitionLifecycleKind::Cancel,
+                            property: "opacity".to_owned(),
+                            elapsed_seconds: elapsed_ms / 1000.0,
+                            pseudo_element: String::new(),
+                        });
                 }
                 let start_value = state
                     .active_opacity
@@ -373,6 +403,26 @@ pub(crate) fn apply_opacity_transitions(document: &Document, map: &mut StyleMap)
                     && config.duration_ms > 0.0
                     && start_value.to_bits() != natural.to_bits()
                 {
+                    let init_elapsed_s =
+                        ((-config.delay_ms).clamp(0.0, config.duration_ms)) / 1000.0;
+                    state
+                        .pending_transition_lifecycle
+                        .push(PendingTransitionLifecycle {
+                            kind: TransitionLifecycleKind::Run,
+                            property: "opacity".to_owned(),
+                            elapsed_seconds: init_elapsed_s,
+                            pseudo_element: String::new(),
+                        });
+                    if config.delay_ms <= 0.0 {
+                        state
+                            .pending_transition_lifecycle
+                            .push(PendingTransitionLifecycle {
+                                kind: TransitionLifecycleKind::Start,
+                                property: "opacity".to_owned(),
+                                elapsed_seconds: init_elapsed_s,
+                                pseudo_element: String::new(),
+                            });
+                    }
                     state.active_opacity = Some(ActiveOpacityTransition {
                         from: start_value,
                         to: natural,
@@ -455,6 +505,356 @@ fn evaluate_opacity(active: &ActiveOpacityTransition, now_ms: f64) -> f64 {
         value.clamp(0.0, 1.0)
     } else {
         active.from
+    }
+}
+
+fn is_non_transitionable_longhand(name: &str) -> bool {
+    name == "opacity"
+        || name == "display"
+        || name.starts_with("transition")
+        || name.starts_with("animation")
+        || name.starts_with("--")
+}
+
+fn generic_transition_timing(
+    properties: &[TransitionProperty],
+    durations: &[ae_css::values::Time],
+    delays: &[ae_css::values::Time],
+    prop_name: &str,
+) -> Option<(f64, f64)> {
+    if properties.is_empty() {
+        return None;
+    }
+    let mut covering = None;
+    for (index, property) in properties.iter().enumerate() {
+        let covers = match property {
+            TransitionProperty::All => true,
+            TransitionProperty::Name(name) => name == prop_name,
+            TransitionProperty::None => false,
+        };
+        if covers {
+            covering = Some(index);
+        }
+    }
+    let index = covering?;
+    let duration_ms = if durations.is_empty() {
+        0.0
+    } else {
+        durations[index % durations.len()].to_millis()
+    };
+    let delay_ms = if delays.is_empty() {
+        0.0
+    } else {
+        delays[index % delays.len()].to_millis()
+    };
+    let duration_ms = if duration_ms.is_finite() && duration_ms >= 0.0 {
+        duration_ms
+    } else {
+        0.0
+    };
+    let delay_ms = if delay_ms.is_finite() { delay_ms } else { 0.0 };
+    (duration_ms + delay_ms > 0.0).then_some((duration_ms, delay_ms))
+}
+
+/// Spec: CSS Transitions 2 §§2.4–2.5, §4. Track transitions for non-`opacity`,
+/// non-`display` longhands on the document transition clock and queue one
+/// `transitionend` completion per finished transition.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn apply_property_transitions(document: &Document, map: &mut StyleMap) {
+    let now = document.transition_time_ms();
+    let nodes: Vec<NodeSlot> = map.style_nodes().collect();
+    for node in nodes {
+        let Some(style) = map.style(node) else {
+            continue;
+        };
+        let after_display = computed_display(style);
+        let prop_tokens = tokens_of(style, "transition-property");
+        let properties = if prop_tokens.is_empty() {
+            vec![TransitionProperty::All]
+        } else {
+            parse_transition_property(&prop_tokens).unwrap_or_default()
+        };
+        let dur_tokens = tokens_of(style, "transition-duration");
+        let durations = if dur_tokens.is_empty() {
+            Vec::new()
+        } else {
+            parse_transition_duration(&dur_tokens).unwrap_or_default()
+        };
+        let del_tokens = tokens_of(style, "transition-delay");
+        let delays = if del_tokens.is_empty() {
+            Vec::new()
+        } else {
+            parse_transition_delay(&del_tokens).unwrap_or_default()
+        };
+        let mut current_props = std::collections::HashMap::new();
+        for (name, val) in &style.properties {
+            if !is_non_transitionable_longhand(name) {
+                current_props.insert(name.clone(), val.serialize());
+            }
+        }
+        let any_running = document.with_transitions_mut(node, |state| {
+            if after_display == "none" {
+                let mut cancelled_keys: Vec<String> =
+                    state.active_properties.keys().cloned().collect();
+                cancelled_keys.sort();
+                for key in cancelled_keys {
+                    if let Some(cancelled) = state.active_properties.remove(&key) {
+                        let elapsed_ms = (now - cancelled.start_ms - cancelled.delay_ms)
+                            .clamp(0.0, cancelled.duration_ms);
+                        state
+                            .pending_transition_lifecycle
+                            .push(PendingTransitionLifecycle {
+                                kind: TransitionLifecycleKind::Cancel,
+                                property: key,
+                                elapsed_seconds: elapsed_ms / 1000.0,
+                                pseudo_element: String::new(),
+                            });
+                    }
+                }
+                state.natural_properties.clear();
+                return false;
+            }
+            if !state.natural_properties.is_empty() {
+                let mut all_keys: Vec<String> = current_props.keys().cloned().collect();
+                for old_k in state.natural_properties.keys() {
+                    if !current_props.contains_key(old_k) {
+                        all_keys.push(old_k.clone());
+                    }
+                }
+                all_keys.sort();
+                for key in all_keys {
+                    let prev = state
+                        .natural_properties
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let next = current_props.get(&key).cloned().unwrap_or_default();
+                    if prev != next {
+                        if let Some(done) = state.active_properties.remove(&key) {
+                            if now >= done.start_ms + done.delay_ms + done.duration_ms {
+                                state.pending_events.push(PendingTransitionEnd {
+                                    property: key.clone(),
+                                    elapsed_seconds: done.duration_ms / 1000.0,
+                                    pseudo_element: String::new(),
+                                });
+                            } else {
+                                let elapsed_ms = (now - done.start_ms - done.delay_ms)
+                                    .clamp(0.0, done.duration_ms);
+                                state.pending_transition_lifecycle.push(
+                                    PendingTransitionLifecycle {
+                                        kind: TransitionLifecycleKind::Cancel,
+                                        property: key.clone(),
+                                        elapsed_seconds: elapsed_ms / 1000.0,
+                                        pseudo_element: String::new(),
+                                    },
+                                );
+                            }
+                        }
+                        if let Some((duration_ms, delay_ms)) =
+                            generic_transition_timing(&properties, &durations, &delays, &key)
+                        {
+                            let init_elapsed_s = ((-delay_ms).clamp(0.0, duration_ms)) / 1000.0;
+                            state
+                                .pending_transition_lifecycle
+                                .push(PendingTransitionLifecycle {
+                                    kind: TransitionLifecycleKind::Run,
+                                    property: key.clone(),
+                                    elapsed_seconds: init_elapsed_s,
+                                    pseudo_element: String::new(),
+                                });
+                            if delay_ms <= 0.0 {
+                                state.pending_transition_lifecycle.push(
+                                    PendingTransitionLifecycle {
+                                        kind: TransitionLifecycleKind::Start,
+                                        property: key.clone(),
+                                        elapsed_seconds: init_elapsed_s,
+                                        pseudo_element: String::new(),
+                                    },
+                                );
+                            }
+                            state.active_properties.insert(
+                                key,
+                                ActivePropertyTransition {
+                                    from: prev,
+                                    to: next,
+                                    start_ms: now,
+                                    duration_ms,
+                                    delay_ms,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            state.natural_properties = current_props;
+            let mut completed_keys = Vec::new();
+            for (key, active) in &state.active_properties {
+                if now >= active.start_ms + active.delay_ms + active.duration_ms {
+                    completed_keys.push((key.clone(), active.duration_ms));
+                }
+            }
+            completed_keys.sort_by(|a, b| a.0.cmp(&b.0));
+            for (key, duration_ms) in completed_keys {
+                state.active_properties.remove(&key);
+                state.pending_events.push(PendingTransitionEnd {
+                    property: key,
+                    elapsed_seconds: duration_ms / 1000.0,
+                    pseudo_element: String::new(),
+                });
+            }
+            !state.active_properties.is_empty()
+        });
+        if any_running == Ok(true) {
+            map.transitions_active = true;
+        }
+    }
+}
+
+/// Spec: CSS Animations 1 §4.2. Track `@keyframes` animation lifecycles per
+/// element on the document transition clock and queue `animationstart`,
+/// `animationiteration`, `animationend`, and `animationcancel` events.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn apply_css_animation_events(document: &Document, map: &mut StyleMap) {
+    let now = document.transition_time_ms();
+    let nodes: Vec<NodeSlot> = map.style_nodes().collect();
+    for node in nodes {
+        let Some(style) = map.style(node) else {
+            continue;
+        };
+        let active_names = if computed_display(style) == "none" {
+            Vec::new()
+        } else {
+            style.active_animations.clone()
+        };
+        let timings = if active_names.is_empty() {
+            Vec::new()
+        } else {
+            ae_style::resolved_animation_timings(style)
+        };
+        let still_running = document.with_transitions_mut(node, |state| {
+            let removed: Vec<String> = state
+                .active_animations
+                .keys()
+                .filter(|name| !active_names.contains(name))
+                .cloned()
+                .collect();
+            for name in removed {
+                if let Some(old) = state.active_animations.remove(&name)
+                    && old.started
+                    && !old.finished
+                {
+                    let elapsed_ms = (now - old.start_ms - old.delay_ms).max(0.0);
+                    state.pending_animation_events.push(PendingAnimationEvent {
+                        kind: AnimationEventKind::Cancel,
+                        animation_name: name,
+                        elapsed_seconds: elapsed_ms / 1000.0,
+                        pseudo_element: String::new(),
+                    });
+                }
+            }
+            let mut running_any = false;
+            for name in &active_names {
+                let timing = timings.iter().rev().find(
+                    |item| matches!(&item.name, AnimationName::Named(n) if n.as_str() == name),
+                );
+                let (duration_ms, delay_ms, iterations, paused) = match timing {
+                    Some(t) => (
+                        t.duration.to_millis().max(0.0),
+                        t.delay.to_millis(),
+                        t.iteration_count.finite().unwrap_or(f64::INFINITY),
+                        t.play_state == AnimationPlayState::Paused,
+                    ),
+                    None => (0.0, 0.0, 1.0, false),
+                };
+                let anim =
+                    state
+                        .active_animations
+                        .entry(name.clone())
+                        .or_insert(ActiveCssAnimation {
+                            start_ms: now,
+                            duration_ms,
+                            delay_ms,
+                            iterations,
+                            started: false,
+                            last_iteration: 0,
+                            finished: false,
+                        });
+                anim.duration_ms = duration_ms;
+                anim.delay_ms = delay_ms;
+                anim.iterations = iterations;
+                if paused {
+                    if !anim.finished {
+                        running_any = true;
+                    }
+                    continue;
+                }
+                let elapsed = (now - anim.start_ms) - anim.delay_ms;
+                let active_duration = if anim.duration_ms <= 0.0 || anim.iterations <= 0.0 {
+                    0.0
+                } else if anim.iterations.is_infinite() {
+                    f64::INFINITY
+                } else {
+                    anim.duration_ms * anim.iterations
+                };
+                if elapsed >= 0.0 {
+                    if !anim.started {
+                        anim.started = true;
+                        let start_elapsed_ms = (-anim.delay_ms).max(0.0).min(active_duration);
+                        state.pending_animation_events.push(PendingAnimationEvent {
+                            kind: AnimationEventKind::Start,
+                            animation_name: name.clone(),
+                            elapsed_seconds: if start_elapsed_ms.is_finite() {
+                                start_elapsed_ms / 1000.0
+                            } else {
+                                0.0
+                            },
+                            pseudo_element: String::new(),
+                        });
+                        if anim.duration_ms > 0.0 && elapsed < active_duration {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            {
+                                anim.last_iteration = (elapsed / anim.duration_ms).floor() as u64;
+                            }
+                        }
+                    } else if !anim.finished && anim.duration_ms > 0.0 && elapsed < active_duration
+                    {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let current_iter = (elapsed / anim.duration_ms).floor() as u64;
+                        if current_iter > anim.last_iteration {
+                            anim.last_iteration = current_iter;
+                            #[allow(clippy::cast_precision_loss)]
+                            let iter_elapsed = (current_iter as f64 * anim.duration_ms) / 1000.0;
+                            state.pending_animation_events.push(PendingAnimationEvent {
+                                kind: AnimationEventKind::Iteration,
+                                animation_name: name.clone(),
+                                elapsed_seconds: iter_elapsed,
+                                pseudo_element: String::new(),
+                            });
+                        }
+                    }
+                    if !anim.finished && elapsed >= active_duration {
+                        anim.finished = true;
+                        state.pending_animation_events.push(PendingAnimationEvent {
+                            kind: AnimationEventKind::End,
+                            animation_name: name.clone(),
+                            elapsed_seconds: if active_duration.is_finite() {
+                                active_duration / 1000.0
+                            } else {
+                                0.0
+                            },
+                            pseudo_element: String::new(),
+                        });
+                    }
+                }
+                if !anim.finished {
+                    running_any = true;
+                }
+            }
+            running_any
+        });
+        if still_running == Ok(true) {
+            map.transitions_active = true;
+        }
     }
 }
 

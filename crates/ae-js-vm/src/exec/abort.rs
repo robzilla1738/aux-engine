@@ -81,6 +81,8 @@ const LISTENER_HANDLER: u32 = 1 << 3;
 const EVENT_FLAG_TRUSTED: u32 = 1 << 5;
 /// `Event` dispatch flag, packed by [`super::dom_event`] the same way.
 const EVENT_FLAG_DISPATCHING: u32 = 1 << 6;
+/// `Event` initialized flag, packed by [`super::dom_event`] the same way.
+const EVENT_FLAG_INITIALIZED: u32 = 1 << 10;
 /// `Event` `stopPropagation` flag, packed the same way.
 const EVENT_FLAG_STOP: u32 = 1 << 3;
 /// `Event` `stopImmediatePropagation` flag, packed the same way. A signal has no
@@ -769,11 +771,20 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_DOM_EVENT {
             return Err(self.type_error("parameter 1 is not of type 'Event'"));
         }
-        if self.abort_event_flags(cell)? & EVENT_FLAG_DISPATCHING != 0 {
+        let flags = self.abort_event_flags(cell)?;
+        if flags & EVENT_FLAG_DISPATCHING != 0 {
             return Err(
                 self.dom_exception("InvalidStateError", "The event is already being dispatched")
             );
         }
+        if flags & EVENT_FLAG_INITIALIZED == 0 {
+            return Err(
+                self.dom_exception("InvalidStateError", "The event has not been initialized")
+            );
+        }
+        self.scope
+            .mutate_cell(cell, |c, _| c.primitive_id &= !EVENT_FLAG_TRUSTED)
+            .map_err(fail_gc)?;
         let dispatched = self.abort_dispatch(signal, Some(event))?;
         Ok(Val::bool(dispatched))
     }
@@ -945,6 +956,42 @@ impl<'gc> Interp<'gc> {
                 None => vm.abort_event(signal)?,
             };
             let event = vm.root_native(event);
+            let window = vm.window_object()?;
+            let window = vm.root_native(window);
+            let previous_event = vm.get_str(window.get(vm), "\0currentEvent")?;
+            let previous_event = vm.root_native(previous_event);
+            if let Some(win_cell) = window.get(vm).cell {
+                vm.def_val(
+                    win_cell,
+                    &PKey::Str("\0currentEvent".to_owned()),
+                    event.get(vm),
+                    true,
+                    false,
+                    true,
+                )?;
+            }
+            let outcome = vm.abort_dispatch_inner(signal, event.get(vm));
+            if let Some(win_cell) = window.get(vm).cell {
+                let _ = vm.def_val(
+                    win_cell,
+                    &PKey::Str("\0currentEvent".to_owned()),
+                    previous_event.get(vm),
+                    true,
+                    false,
+                    true,
+                );
+            }
+            outcome
+        })
+    }
+
+    fn abort_dispatch_inner(
+        &mut self,
+        signal: Gc<'gc, JsCell>,
+        event: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let event = vm.root_native(event);
             let signal_value = vm.root_native(Val::from_cell(signal));
             let fresh_signal = |vm: &Interp<'gc>| {
                 signal_value
@@ -964,10 +1011,6 @@ impl<'gc> Interp<'gc> {
                 .map_err(fail_gc)?
                 .text
                 .clone();
-            // The event cell's own target slots are host handles, and a signal is
-            // not a host node, so target/currentTarget/eventPhase are own data
-            // properties on this one event. They shadow the prototype accessors and
-            // are cleared the way `Event.dispatch` clears the dispatch state.
             vm.abort_def_own(fresh_event(vm)?, "target", signal_value.get(vm))?;
             vm.abort_def_own(fresh_event(vm)?, "currentTarget", signal_value.get(vm))?;
             vm.abort_def_own(
@@ -1009,17 +1052,18 @@ impl<'gc> Interp<'gc> {
                                 CallMode::Call,
                             )
                         } else {
-                            let method = vm.get_str(callback.get(vm), "handleEvent")?;
-                            if vm.is_callable(method)? {
-                                let method = vm.root_native(method);
-                                vm.call_value(
-                                    method.get(vm),
-                                    callback.get(vm),
-                                    &[event.get(vm)],
-                                    CallMode::Call,
-                                )
-                            } else {
-                                Ok(Val::undef())
+                            match vm.get_str(callback.get(vm), "handleEvent") {
+                                Ok(method) if vm.is_callable(method)? => {
+                                    let method = vm.root_native(method);
+                                    vm.call_value(
+                                        method.get(vm),
+                                        callback.get(vm),
+                                        &[event.get(vm)],
+                                        CallMode::Call,
+                                    )
+                                }
+                                Ok(_) => Err(vm.type_error("The provided value is not a function")),
+                                Err(fail) => Err(fail),
                             }
                         };
                         match called {
@@ -1044,14 +1088,18 @@ impl<'gc> Interp<'gc> {
         let Some(event_proto) = self.abort_read_edge(signal, |cell| &cell.home)? else {
             return Err(host("AbortSignal lost its Event prototype"));
         };
+        let time_stamp = (self.performance.now_ms() * 200.0).floor() / 200.0;
         let event = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_EVENT);
             cell.proto = token.field(event_proto);
             "abort".clone_into(&mut cell.text);
-            cell.primitive_id = EVENT_FLAG_TRUSTED;
+            cell.primitive_id = EVENT_FLAG_INITIALIZED | EVENT_FLAG_TRUSTED;
+            cell.number = time_stamp;
             cell
         })?;
-        Ok(Val::from_cell(event))
+        let val = Val::from_cell(event);
+        self.dom_event_attach_own_is_trusted(val)?;
+        Ok(val)
     }
 
     fn abort_def_own(
@@ -1261,5 +1309,72 @@ impl<'gc> Interp<'gc> {
             return self.to_boolean(capture);
         }
         self.to_boolean(options)
+    }
+
+    /// Mints a fresh `AbortSignal` optionally following `source` as a dependent
+    /// signal (WHATWG Fetch §5.4 `new Request` & `Request.prototype.clone`).
+    pub(crate) fn abort_mint_dependent_signal(
+        &mut self,
+        source: Option<Val<'gc>>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let win = self.window_object()?;
+        let ctor = self.get_str(win, "AbortController")?;
+        if !self.is_callable(ctor)? {
+            return Ok(Val::null());
+        }
+        let controller_proto = self.abort_interface_proto(ctor, "AbortController")?;
+        let Some(signal_proto) = self.abort_read_edge(controller_proto, |cell| &cell.target)?
+        else {
+            return Ok(Val::null());
+        };
+        let event_proto = self.abort_event_proto(signal_proto)?;
+        let result = self.abort_new_signal(signal_proto, event_proto)?;
+        if let Some(src_val) = source
+            && !self.is_nullish(src_val)
+        {
+            let src_cell = self.abort_signal_cell(src_val)?;
+            if self.abort_state(src_cell)? {
+                let reason = self.abort_read_slot(src_cell, |cell| &cell.promise_result)?;
+                self.abort_set_reason(result, reason)?;
+                return Ok(Val::from_cell(result));
+            }
+            self.abort_set_dependent(result)?;
+            if self.abort_is_dependent(src_cell)? {
+                if let Some(originals) = self.abort_read_edge(src_cell, |cell| &cell.env)? {
+                    let length = self.abort_array_length(Val::from_cell(originals))?;
+                    for index in 0..length {
+                        let original =
+                            self.get_str(Val::from_cell(originals), &index.to_string())?;
+                        if let Some(cell) = original.cell
+                            && self.abort_is_signal(cell)?
+                        {
+                            self.abort_link_source(result, cell)?;
+                        }
+                    }
+                }
+            } else {
+                self.abort_link_source(result, src_cell)?;
+            }
+        }
+        Ok(Val::from_cell(result))
+    }
+
+    /// Registers an internal abort algorithm callback on `signal` (WHATWG DOM
+    /// §3.3.2), invoking it immediately if `signal` is already aborted.
+    pub(crate) fn abort_register_algorithm(
+        &mut self,
+        signal: Val<'gc>,
+        callback: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        if self.is_nullish(signal) {
+            return Ok(());
+        }
+        let sig_cell = self.abort_signal_cell(signal)?;
+        if self.abort_state(sig_cell)? {
+            let _ = self.call_value(callback, signal, &[], CallMode::Call)?;
+            return Ok(());
+        }
+        let algorithms = self.abort_ensure_algorithms(sig_cell)?;
+        self.array_push_val(algorithms, callback)
     }
 }

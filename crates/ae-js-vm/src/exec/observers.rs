@@ -38,6 +38,8 @@ pub(crate) const N_RESIZE_OBSERVER_CTOR: u32 = 3568;
 pub(crate) const N_RESIZE_OBSERVER_OBSERVE: u32 = 3569;
 pub(crate) const N_RESIZE_OBSERVER_UNOBSERVE: u32 = 3570;
 pub(crate) const N_RESIZE_OBSERVER_DISCONNECT: u32 = 3571;
+pub(crate) const N_RESIZE_OBSERVER_ENTRY_CTOR: u32 = 3572;
+pub(crate) const N_RESIZE_OBSERVER_SIZE_CTOR: u32 = 3573;
 
 pub(crate) const N_INTERSECTION_OBSERVER_CTOR: u32 = 3574;
 pub(crate) const N_INTERSECTION_OBSERVER_OBSERVE: u32 = 3575;
@@ -47,6 +49,7 @@ pub(crate) const N_INTERSECTION_OBSERVER_TAKE_RECORDS: u32 = 3578;
 pub(crate) const N_INTERSECTION_OBSERVER_ROOT: u32 = 3579;
 pub(crate) const N_INTERSECTION_OBSERVER_ROOT_MARGIN: u32 = 3580;
 pub(crate) const N_INTERSECTION_OBSERVER_THRESHOLDS: u32 = 3581;
+pub(crate) const N_INTERSECTION_OBSERVER_ENTRY_CTOR: u32 = 3582;
 
 const BRAND_RECT_RO: u32 = 0x5245_4352;
 const BRAND_RECT_MUT: u32 = 0x5245_434D;
@@ -63,10 +66,11 @@ const KEY_INTERSECT_ENTRY_PROTO: &str = "\0intersectionObserverEntryProto";
 const KEY_RESIZE_LIST: &str = "\0resizeObservers";
 const KEY_INTERSECT_LIST: &str = "\0intersectionObservers";
 const KEY_OBSERVER_SCHEDULED: &str = "\0layoutObserversScheduled";
+const KEY_OBSERVER_DELIVERING: &str = "\0layoutObserversDelivering";
 
 /// Whether `id` belongs to `observers`.
 pub(crate) fn owns(id: u32) -> bool {
-    (N_DOM_RECT_RO_CTOR..=N_INTERSECTION_OBSERVER_THRESHOLDS).contains(&id)
+    (N_DOM_RECT_RO_CTOR..=N_INTERSECTION_OBSERVER_ENTRY_CTOR).contains(&id)
 }
 
 /// Dispatches `observers` natives.
@@ -94,6 +98,9 @@ pub(crate) fn call<'gc>(
         N_RESIZE_OBSERVER_OBSERVE => vm.resize_observer_observe(this, arg(0), arg(1), args.len()),
         N_RESIZE_OBSERVER_UNOBSERVE => vm.resize_observer_unobserve(this, arg(0), args.len()),
         N_RESIZE_OBSERVER_DISCONNECT => vm.resize_observer_disconnect(this),
+        N_RESIZE_OBSERVER_ENTRY_CTOR | N_RESIZE_OBSERVER_SIZE_CTOR => {
+            Err(vm.type_error("Illegal constructor"))
+        }
 
         N_INTERSECTION_OBSERVER_CTOR => {
             vm.intersection_observer_construct(arg(0), arg(1), args.len(), new_target, construct)
@@ -109,6 +116,9 @@ pub(crate) fn call<'gc>(
         N_INTERSECTION_OBSERVER_ROOT => vm.intersection_observer_prop(this, "\0root"),
         N_INTERSECTION_OBSERVER_ROOT_MARGIN => vm.intersection_observer_prop(this, "\0rootMargin"),
         N_INTERSECTION_OBSERVER_THRESHOLDS => vm.intersection_observer_prop(this, "\0thresholds"),
+        N_INTERSECTION_OBSERVER_ENTRY_CTOR => {
+            vm.intersection_observer_entry_construct(arg(0), args.len(), new_target, construct)
+        }
         _ => Err(host(format!("unknown observers native {id}"))),
     }
 }
@@ -337,8 +347,26 @@ pub(crate) fn install<'gc>(
         string_proto,
         "ResizeObserverEntry",
     )?;
+    bind_ctor(
+        scope,
+        global,
+        "ResizeObserverEntry",
+        0,
+        N_RESIZE_OBSERVER_ENTRY_CTOR,
+        resize_entry_proto,
+        function_proto,
+    )?;
     let resize_size_proto = ordinary(scope, object_proto)?;
     brand(scope, resize_size_proto, string_proto, "ResizeObserverSize")?;
+    bind_ctor(
+        scope,
+        global,
+        "ResizeObserverSize",
+        0,
+        N_RESIZE_OBSERVER_SIZE_CTOR,
+        resize_size_proto,
+        function_proto,
+    )?;
 
     def_gc(
         scope,
@@ -409,6 +437,15 @@ pub(crate) fn install<'gc>(
         intersect_entry_proto,
         string_proto,
         "IntersectionObserverEntry",
+    )?;
+    bind_ctor(
+        scope,
+        global,
+        "IntersectionObserverEntry",
+        1,
+        N_INTERSECTION_OBSERVER_ENTRY_CTOR,
+        intersect_entry_proto,
+        function_proto,
     )?;
     def_gc(
         scope,
@@ -736,6 +773,10 @@ impl<'gc> Interp<'gc> {
 
     fn schedule_layout_observers(&mut self) -> Result<(), Fail<'gc>> {
         let cache = self.obs_cache()?;
+        let delivering = self.get_str(cache, KEY_OBSERVER_DELIVERING)?;
+        if self.as_bool(delivering) == Some(true) {
+            return Ok(());
+        }
         let flag = self.get_str(cache, KEY_OBSERVER_SCHEDULED)?;
         if self.as_bool(flag) == Some(true) {
             return Ok(());
@@ -841,16 +882,17 @@ impl<'gc> Interp<'gc> {
 
         let targets = self.get_str(Val::from_cell(cell), "\0targets")?;
         let len = self.length_of_array_like(targets)? as usize;
-        let mut slot_idx = len;
+        let fresh = self.new_array()?;
+        let mut out_idx = 0usize;
         for i in 0..len {
             let entry = self.get_str(targets, &i.to_string())?;
             if entry.cell.is_none() {
                 continue;
             }
             let h = self.get_str(entry, "handle")?;
-            if self.primitive_string(h)?.as_deref() == Some(&handle.to_string()) {
-                slot_idx = i;
-                break;
+            if self.primitive_string(h)?.as_deref() != Some(&handle.to_string()) {
+                self.set_str(fresh, &out_idx.to_string(), entry, true)?;
+                out_idx += 1;
             }
         }
         let rec = self.new_object()?;
@@ -860,7 +902,8 @@ impl<'gc> Interp<'gc> {
         self.set_str(rec, "target", target, true)?;
         self.set_str(rec, "box", b_str, true)?;
         self.set_str(rec, "notified", Val::bool(false), true)?;
-        self.set_str(targets, &slot_idx.to_string(), rec, true)?;
+        self.set_str(fresh, &out_idx.to_string(), rec, true)?;
+        self.set_str(Val::from_cell(cell), "\0targets", fresh, true)?;
         self.schedule_layout_observers()?;
         Ok(Val::undef())
     }
@@ -1019,19 +1062,28 @@ impl<'gc> Interp<'gc> {
                     for i in 0..len {
                         let item = self.get_str(th, &i.to_string())?;
                         let n = self.to_number(item)?;
-                        if !n.is_finite() || !(0.0..=1.0).contains(&n) {
+                        if !n.is_finite() {
+                            return Err(self.type_error(
+                                "Failed to construct 'IntersectionObserver': threshold value is non-finite",
+                            ));
+                        }
+                        if !(0.0..=1.0).contains(&n) {
                             return Err(self.range_error(
-                                "Threshold values must be finite numbers between 0.0 and 1.0",
+                                "Threshold values must be numbers between 0.0 and 1.0",
                             ));
                         }
                         parsed_th.push(clean_num(n));
                     }
                 } else {
                     let n = self.to_number(th)?;
-                    if !n.is_finite() || !(0.0..=1.0).contains(&n) {
-                        return Err(self.range_error(
-                            "Threshold values must be finite numbers between 0.0 and 1.0",
+                    if !n.is_finite() {
+                        return Err(self.type_error(
+                            "Failed to construct 'IntersectionObserver': threshold value is non-finite",
                         ));
+                    }
+                    if !(0.0..=1.0).contains(&n) {
+                        return Err(self
+                            .range_error("Threshold values must be numbers between 0.0 and 1.0"));
                     }
                     parsed_th.push(clean_num(n));
                 }
@@ -1212,11 +1264,78 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.intersection_observer_cell(this)?;
-        self.sample_intersection_observer(Val::from_cell(cell))?;
         let records = self.get_str(Val::from_cell(cell), "\0records")?;
         let fresh = self.new_array()?;
         self.set_str(Val::from_cell(cell), "\0records", fresh, true)?;
         Ok(records)
+    }
+
+    fn intersection_observer_entry_construct(
+        &mut self,
+        init: Val<'gc>,
+        arg_count: usize,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("Constructor IntersectionObserverEntry requires 'new'"));
+        }
+        if arg_count == 0 || !self.is_object(init)? {
+            return Err(self.type_error(
+                "IntersectionObserverEntry constructor requires an IntersectionObserverEntryInit object",
+            ));
+        }
+        let req_prop = |vm: &mut Self, name: &str| -> Result<Val<'gc>, Fail<'gc>> {
+            let v = vm.get_str(init, name)?;
+            if vm.is_undefined(v) {
+                Err(vm.type_error(&format!("Missing required member '{name}'")))
+            } else {
+                Ok(v)
+            }
+        };
+        let time_v = req_prop(self, "time")?;
+        let time_num = self.to_number(time_v)?;
+        if !time_num.is_finite() {
+            return Err(self.type_error("'time' must be a finite number"));
+        }
+        let rb_v = req_prop(self, "rootBounds")?;
+        let rb_obj = if self.is_nullish(rb_v) {
+            Val::null()
+        } else {
+            self.dom_rect_from_rect(rb_v, false)?
+        };
+        let bcr_v = req_prop(self, "boundingClientRect")?;
+        let bcr_obj = self.dom_rect_from_rect(bcr_v, false)?;
+        let ir_v = req_prop(self, "intersectionRect")?;
+        let ir_obj = self.dom_rect_from_rect(ir_v, false)?;
+        let is_inter_v = req_prop(self, "isIntersecting")?;
+        let is_inter = self.to_boolean(is_inter_v)?;
+        let ratio_v = req_prop(self, "intersectionRatio")?;
+        let ratio_num = self.to_number(ratio_v)?;
+        if !ratio_num.is_finite() {
+            return Err(self.type_error("'intersectionRatio' must be a finite number"));
+        }
+        let target_v = req_prop(self, "target")?;
+        let _ = self.dom_element_handle(target_v)?;
+
+        let entry_proto = self.obs_proto(KEY_INTERSECT_ENTRY_PROTO)?;
+        let entry_cell = self.alloc_with(|token| {
+            let mut c = JsCell::blank(KIND_ORDINARY);
+            c.proto = token.field(entry_proto);
+            c
+        })?;
+        for (k, v) in [
+            ("time", Val::number(time_num)),
+            ("rootBounds", rb_obj),
+            ("boundingClientRect", bcr_obj),
+            ("intersectionRect", ir_obj),
+            ("isIntersecting", Val::bool(is_inter)),
+            ("intersectionRatio", Val::number(ratio_num)),
+            ("target", target_v),
+        ] {
+            self.def_val(entry_cell, &PKey::Str(k.to_owned()), v, false, true, true)?;
+        }
+        apply_new_target(self, Val::from_cell(entry_cell), new_target)
     }
 
     /// Evaluates and delivers all pending `ResizeObserver` and
@@ -1230,9 +1349,12 @@ impl<'gc> Interp<'gc> {
         };
         let cache = Val::from_cell(cache_cell);
         self.set_str(cache, KEY_OBSERVER_SCHEDULED, Val::bool(false), true)?;
-        self.deliver_resize_observers()?;
-        self.deliver_intersection_observers()?;
-        Ok(())
+        self.set_str(cache, KEY_OBSERVER_DELIVERING, Val::bool(true), true)?;
+        let res = self
+            .deliver_resize_observers()
+            .and_then(|()| self.deliver_intersection_observers());
+        self.set_str(cache, KEY_OBSERVER_DELIVERING, Val::bool(false), true)?;
+        res
     }
 
     fn deliver_resize_observers(&mut self) -> Result<(), Fail<'gc>> {
@@ -1260,64 +1382,10 @@ impl<'gc> Interp<'gc> {
                 if rec.cell.is_none() {
                     continue;
                 }
-                let h_val = self.get_str(rec, "handle")?;
-                let Some(handle) = self
-                    .primitive_string(h_val)?
-                    .and_then(|s| s.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                let rect = self
-                    .dom_host_call_raw(|host| host.bounding_client_rect(handle))
-                    .unwrap_or(ClientRect::EMPTY);
-                let value = self.get_str(rec, "notified")?;
-                let notified = self.as_bool(value) == Some(true);
-                if notified {
-                    let prev_w = self.number_property(rec, "lastW")?;
-                    let prev_h = self.number_property(rec, "lastH")?;
-                    if (prev_w - rect.width).abs() <= 1e-6 && (prev_h - rect.height).abs() <= 1e-6 {
-                        continue;
-                    }
+                if let Some(entry_val) = self.sample_resize_target(rec, entry_proto)? {
+                    self.set_str(entries, &e_count.to_string(), entry_val, true)?;
+                    e_count += 1;
                 }
-                self.set_str(rec, "notified", Val::bool(true), true)?;
-                self.set_str(rec, "lastW", Val::number(rect.width), true)?;
-                self.set_str(rec, "lastH", Val::number(rect.height), true)?;
-
-                let target_obj = self.get_str(rec, "target")?;
-                let content_rect = self.alloc_dom_rect(
-                    ClientRect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: rect.width,
-                        height: rect.height,
-                    },
-                    false,
-                )?;
-                let border_box = self.make_resize_size_array(rect.width, rect.height)?;
-                let content_box = self.make_resize_size_array(rect.width, rect.height)?;
-                let dp_box =
-                    self.make_resize_size_array(rect.width.round(), rect.height.round())?;
-                let entry_cell = self.alloc_with(|token| {
-                    let mut c = JsCell::blank(KIND_ORDINARY);
-                    c.proto = token.field(entry_proto);
-                    c
-                })?;
-                for (k, v) in [
-                    ("target", target_obj),
-                    ("contentRect", content_rect),
-                    ("borderBoxSize", border_box),
-                    ("contentBoxSize", content_box),
-                    ("devicePixelContentBoxSize", dp_box),
-                ] {
-                    self.def_val(entry_cell, &PKey::Str(k.to_owned()), v, false, true, true)?;
-                }
-                self.set_str(
-                    entries,
-                    &e_count.to_string(),
-                    Val::from_cell(entry_cell),
-                    true,
-                )?;
-                e_count += 1;
             }
             if e_count == 0 {
                 continue;
@@ -1332,6 +1400,121 @@ impl<'gc> Interp<'gc> {
             }
         }
         Ok(())
+    }
+
+    fn sample_resize_target(
+        &mut self,
+        rec: Val<'gc>,
+        entry_proto: Gc<'gc, JsCell>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let h_val = self.get_str(rec, "handle")?;
+        let Some(handle) = self
+            .primitive_string(h_val)?
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return Ok(None);
+        };
+        let connected = self.is_connected_to_document(handle)?;
+        let metrics = if connected {
+            self.dom_host_call_raw(|host| host.layout_box_metrics(handle))
+                .unwrap_or(crate::LayoutBoxMetrics::EMPTY)
+        } else {
+            crate::LayoutBoxMetrics::EMPTY
+        };
+        let (c_rect, b_inline, b_block, c_inline, c_block) =
+            if !connected || !metrics.has_box || (metrics.is_inline && !metrics.is_svg) {
+                (ClientRect::EMPTY, 0.0, 0.0, 0.0, 0.0)
+            } else if metrics.is_svg && metrics.is_inline {
+                let w = metrics.border_box.width;
+                let h = metrics.border_box.height;
+                (
+                    ClientRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: w,
+                        height: h,
+                    },
+                    w,
+                    h,
+                    w,
+                    h,
+                )
+            } else {
+                let cw = (metrics.border_box.width
+                    - metrics.border_left
+                    - metrics.border_right
+                    - metrics.padding_left
+                    - metrics.padding_right)
+                    .max(0.0);
+                let ch = (metrics.border_box.height
+                    - metrics.border_top
+                    - metrics.border_bottom
+                    - metrics.padding_top
+                    - metrics.padding_bottom)
+                    .max(0.0);
+                let bw = metrics.border_box.width.max(0.0);
+                let bh = metrics.border_box.height.max(0.0);
+                let (bi, bb, ci, cb) = if metrics.vertical_writing_mode {
+                    (bh, bw, ch, cw)
+                } else {
+                    (bw, bh, cw, ch)
+                };
+                (
+                    ClientRect {
+                        x: metrics.padding_left,
+                        y: metrics.padding_top,
+                        width: cw,
+                        height: ch,
+                    },
+                    bi,
+                    bb,
+                    ci,
+                    cb,
+                )
+            };
+        let dp_inline = c_inline.round() + 0.0;
+        let dp_block = c_block.round() + 0.0;
+        let box_val = self.get_str(rec, "box")?;
+        let box_opt = self
+            .primitive_string(box_val)?
+            .unwrap_or_else(|| "content-box".to_owned());
+        let (obs_inline, obs_block) = match box_opt.as_str() {
+            "border-box" => (b_inline, b_block),
+            "device-pixel-content-box" => (dp_inline, dp_block),
+            _ => (c_inline, c_block),
+        };
+        let notified_val = self.get_str(rec, "notified")?;
+        if self.as_bool(notified_val) == Some(true) {
+            let prev_w = self.number_property(rec, "lastW")?;
+            let prev_h = self.number_property(rec, "lastH")?;
+            if (prev_w - obs_inline).abs() <= 1e-6 && (prev_h - obs_block).abs() <= 1e-6 {
+                return Ok(None);
+            }
+        }
+        self.set_str(rec, "notified", Val::bool(true), true)?;
+        self.set_str(rec, "lastW", Val::number(obs_inline), true)?;
+        self.set_str(rec, "lastH", Val::number(obs_block), true)?;
+
+        let target_obj = self.get_str(rec, "target")?;
+        let content_rect = self.alloc_dom_rect(c_rect, false)?;
+        let border_box = self.make_resize_size_array(b_inline, b_block)?;
+        let content_box = self.make_resize_size_array(c_inline, c_block)?;
+        let dp_box = self.make_resize_size_array(dp_inline, dp_block)?;
+        let entry_cell = self.alloc_with(|token| {
+            let mut c = JsCell::blank(KIND_ORDINARY);
+            c.proto = token.field(entry_proto);
+            c
+        })?;
+        for (k, v) in [
+            ("target", target_obj),
+            ("contentRect", content_rect),
+            ("borderBoxSize", border_box),
+            ("contentBoxSize", content_box),
+            ("devicePixelContentBoxSize", dp_box),
+        ] {
+            self.def_val(entry_cell, &PKey::Str(k.to_owned()), v, false, true, true)?;
+        }
+        Ok(Some(Val::from_cell(entry_cell)))
     }
 
     pub(crate) fn is_connected_to_document(&mut self, handle: u64) -> Result<bool, Fail<'gc>> {
@@ -1357,6 +1540,81 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
+    fn resolve_intersection_root_rect(
+        &mut self,
+        root_handle: Option<u64>,
+        margins: &[MarginValue; 4],
+    ) -> Result<(bool, ClientRect), Fail<'gc>> {
+        let (root_ok, base_root) = if let Some(rh) = root_handle {
+            let nt = self.dom_host_call_raw(|h| h.node_type(rh)).unwrap_or(0);
+            if nt == 9 {
+                let (vw, vh) = self.dom_host_call_raw(|h| Ok(h.viewport_size()))?;
+                (
+                    true,
+                    ClientRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: vw,
+                        height: vh,
+                    },
+                )
+            } else {
+                let conn = self.is_connected_to_document(rh)?;
+                let rm = if conn {
+                    self.dom_host_call_raw(|h| h.layout_box_metrics(rh))
+                        .unwrap_or(crate::LayoutBoxMetrics::EMPTY)
+                } else {
+                    crate::LayoutBoxMetrics::EMPTY
+                };
+                if !conn || !rm.has_box {
+                    (false, ClientRect::EMPTY)
+                } else {
+                    let bcr = self
+                        .dom_host_call_raw(|h| h.bounding_client_rect(rh))
+                        .unwrap_or(ClientRect::EMPTY);
+                    let rect = if rm.clips_overflow {
+                        ClientRect {
+                            x: bcr.x + rm.border_left,
+                            y: bcr.y + rm.border_top,
+                            width: (bcr.width - rm.border_left - rm.border_right).max(0.0),
+                            height: (bcr.height - rm.border_top - rm.border_bottom).max(0.0),
+                        }
+                    } else {
+                        bcr
+                    };
+                    (true, rect)
+                }
+            }
+        } else {
+            let (vw, vh) = self.dom_host_call_raw(|h| Ok(h.viewport_size()))?;
+            (
+                true,
+                ClientRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: vw,
+                    height: vh,
+                },
+            )
+        };
+        if !root_ok {
+            return Ok((false, ClientRect::EMPTY));
+        }
+        let top_m = margins[0].resolve(base_root.height);
+        let right_m = margins[1].resolve(base_root.width);
+        let bottom_m = margins[2].resolve(base_root.height);
+        let left_m = margins[3].resolve(base_root.width);
+        Ok((
+            true,
+            ClientRect {
+                x: base_root.x - left_m,
+                y: base_root.y - top_m,
+                width: (base_root.width + left_m + right_m).max(0.0),
+                height: (base_root.height + top_m + bottom_m).max(0.0),
+            },
+        ))
+    }
+
     fn sample_intersection_observer(&mut self, obs: Val<'gc>) -> Result<usize, Fail<'gc>> {
         let Some(obs_cell) = obs.cell else {
             return Ok(0);
@@ -1369,40 +1627,8 @@ impl<'gc> Interp<'gc> {
             .filter(|s| !s.is_empty())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let base_root = if let Some(rh) = root_handle {
-            let nt = self.dom_host_call_raw(|h| h.node_type(rh)).unwrap_or(0);
-            if nt == 9 {
-                let (vw, vh) = self.dom_host_call_raw(|h| Ok(h.viewport_size()))?;
-                ClientRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: vw,
-                    height: vh,
-                }
-            } else {
-                self.dom_host_call_raw(|h| h.bounding_client_rect(rh))
-                    .unwrap_or(ClientRect::EMPTY)
-            }
-        } else {
-            let (vw, vh) = self.dom_host_call_raw(|h| Ok(h.viewport_size()))?;
-            ClientRect {
-                x: 0.0,
-                y: 0.0,
-                width: vw,
-                height: vh,
-            }
-        };
-
-        let top_m = margins[0].resolve(base_root.height);
-        let right_m = margins[1].resolve(base_root.width);
-        let bottom_m = margins[2].resolve(base_root.height);
-        let left_m = margins[3].resolve(base_root.width);
-        let root_bounds = ClientRect {
-            x: base_root.x - left_m,
-            y: base_root.y - top_m,
-            width: (base_root.width + left_m + right_m).max(0.0),
-            height: (base_root.height + top_m + bottom_m).max(0.0),
-        };
+        let (root_ok, full_root_bounds) =
+            self.resolve_intersection_root_rect(root_handle, &margins)?;
 
         let th_arr = self.get_str(obs, "\0thresholds")?;
         let th_len = self.length_of_array_like(th_arr)? as usize;
@@ -1431,38 +1657,66 @@ impl<'gc> Interp<'gc> {
                 continue;
             };
             let connected = self.is_connected_to_document(handle)?;
-            let target_rect = if connected {
+            let target_metrics = if connected {
+                self.dom_host_call_raw(|h| h.layout_box_metrics(handle))
+                    .unwrap_or(crate::LayoutBoxMetrics::EMPTY)
+            } else {
+                crate::LayoutBoxMetrics::EMPTY
+            };
+            let valid_boxes = connected && target_metrics.has_box && root_ok;
+            let root_bounds = if valid_boxes {
+                full_root_bounds
+            } else {
+                ClientRect::EMPTY
+            };
+            let target_rect = if valid_boxes {
                 self.dom_host_call_raw(|h| h.bounding_client_rect(handle))
                     .unwrap_or(ClientRect::EMPTY)
             } else {
                 ClientRect::EMPTY
             };
+            let clip_opt = if valid_boxes {
+                self.dom_host_call_raw(|h| h.intersection_clip_rect(root_handle, handle))
+                    .unwrap_or(None)
+            } else {
+                None
+            };
 
-            let ix0 = target_rect.x.max(root_bounds.x);
-            let iy0 = target_rect.y.max(root_bounds.y);
-            let ix1 = (target_rect.x + target_rect.width).min(root_bounds.x + root_bounds.width);
-            let iy1 = (target_rect.y + target_rect.height).min(root_bounds.y + root_bounds.height);
-
-            // Spec: Intersection Observer §2.2 — edge-adjacent boxes with >= 0 overlap
-            // when connected inside root bounds count as intersecting at threshold 0.
-            let is_intersecting = connected
-                && ix1 >= ix0
-                && iy1 >= iy0
-                && (root_bounds.width > 0.0
-                    || root_bounds.height > 0.0
-                    || (target_rect.width == 0.0
-                        && target_rect.height == 0.0
-                        && ix1 == ix0
-                        && iy1 == iy0));
-            let intersection_rect = if is_intersecting {
-                ClientRect {
-                    x: ix0,
-                    y: iy0,
-                    width: (ix1 - ix0).max(0.0),
-                    height: (iy1 - iy0).max(0.0),
+            let (is_intersecting, intersection_rect) = if let Some(inter_clip) = clip_opt {
+                let cx0 = root_bounds.x.max(inter_clip.x);
+                let cy0 = root_bounds.y.max(inter_clip.y);
+                let cx1 = (root_bounds.x + root_bounds.width).min(inter_clip.x + inter_clip.width);
+                let cy1 =
+                    (root_bounds.y + root_bounds.height).min(inter_clip.y + inter_clip.height);
+                let ix0 = target_rect.x.max(cx0);
+                let iy0 = target_rect.y.max(cy0);
+                let ix1 = (target_rect.x + target_rect.width).min(cx1);
+                let iy1 = (target_rect.y + target_rect.height).min(cy1);
+                let inter = cx1 >= cx0
+                    && cy1 >= cy0
+                    && ix1 >= ix0
+                    && iy1 >= iy0
+                    && (root_bounds.width > 0.0
+                        || root_bounds.height > 0.0
+                        || (target_rect.width == 0.0
+                            && target_rect.height == 0.0
+                            && ix1 == ix0
+                            && iy1 == iy0));
+                if inter {
+                    (
+                        true,
+                        ClientRect {
+                            x: ix0,
+                            y: iy0,
+                            width: (ix1 - ix0).max(0.0),
+                            height: (iy1 - iy0).max(0.0),
+                        },
+                    )
+                } else {
+                    (false, ClientRect::EMPTY)
                 }
             } else {
-                ClientRect::EMPTY
+                (false, ClientRect::EMPTY)
             };
             let target_area = target_rect.width * target_rect.height;
             let ratio = if !is_intersecting {

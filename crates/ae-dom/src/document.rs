@@ -33,6 +33,8 @@ pub(crate) enum NodeKind {
     Element,
     /// A text node.
     Text,
+    /// A processing instruction. Target stored in [`Columns::local_name`], data in [`Columns::comment`].
+    ProcessingInstruction,
     /// A comment. Character data stored in [`Columns::comment`].
     Comment,
     /// A document type. Name, public ID, and system ID stored in [`Columns::doctype`].
@@ -331,8 +333,91 @@ pub struct ElementTransitions {
     pub natural_opacity: Option<f64>,
     /// The running opacity transition, if any.
     pub active_opacity: Option<ActiveOpacityTransition>,
+    /// Last computed natural values for non-opacity/non-display properties.
+    pub natural_properties: std::collections::HashMap<String, String>,
+    /// Running non-opacity/non-display property transitions keyed by canonical longhand.
+    pub active_properties: std::collections::HashMap<String, ActivePropertyTransition>,
     /// Completed transitions awaiting `transitionend` dispatch, in completion order.
     pub pending_events: Vec<PendingTransitionEnd>,
+    /// Queued `transitionrun`, `transitionstart`, and `transitioncancel` events.
+    pub pending_transition_lifecycle: Vec<PendingTransitionLifecycle>,
+    /// Running CSS `@keyframes` animations keyed by animation name.
+    pub active_animations: std::collections::HashMap<String, ActiveCssAnimation>,
+    /// Queued CSS `@keyframes` animation events awaiting host dispatch.
+    pub pending_animation_events: Vec<PendingAnimationEvent>,
+}
+
+/// One running generic CSS property transition record (CSS Transitions 2 §2.4).
+#[derive(Debug, Clone)]
+pub struct ActivePropertyTransition {
+    /// Serialized before-change value.
+    pub from: String,
+    /// Serialized after-change value.
+    pub to: String,
+    /// Transition start time in milliseconds on the document transition clock.
+    pub start_ms: f64,
+    /// `transition-duration` in milliseconds (positive).
+    pub duration_ms: f64,
+    /// `transition-delay` in milliseconds.
+    pub delay_ms: f64,
+}
+
+/// One running CSS `@keyframes` animation lifecycle record (CSS Animations 1 §4.2).
+#[derive(Debug, Clone)]
+pub struct ActiveCssAnimation {
+    /// Transition-clock timestamp when the animation became attached.
+    pub start_ms: f64,
+    /// `animation-duration` in milliseconds.
+    pub duration_ms: f64,
+    /// `animation-delay` in milliseconds.
+    pub delay_ms: f64,
+    /// Iteration count (`f64::INFINITY` for `infinite`).
+    pub iterations: f64,
+    /// Whether `animationstart` has already been queued.
+    pub started: bool,
+    /// Highest 0-based iteration index already reported.
+    pub last_iteration: u64,
+    /// Whether `animationend` has already been queued.
+    pub finished: bool,
+}
+
+/// CSS `@keyframes` animation event kind (CSS Animations 1 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimationEventKind {
+    /// `animationstart`.
+    Start,
+    /// `animationiteration`.
+    Iteration,
+    /// `animationend`.
+    End,
+    /// `animationcancel`.
+    Cancel,
+}
+
+impl AnimationEventKind {
+    /// Standard DOM event type string.
+    #[must_use]
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Start => "animationstart",
+            Self::Iteration => "animationiteration",
+            Self::End => "animationend",
+            Self::Cancel => "animationcancel",
+        }
+    }
+}
+
+/// One queued CSS `@keyframes` animation event (CSS Animations 1 §4.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAnimationEvent {
+    /// Event kind.
+    pub kind: AnimationEventKind,
+    /// Resolved `@keyframes` name.
+    pub animation_name: String,
+    /// Elapsed active time in seconds.
+    pub elapsed_seconds: f64,
+    /// Pseudo-element selector, empty for element animations.
+    pub pseudo_element: String,
 }
 
 /// One running `opacity` transition record.
@@ -367,6 +452,42 @@ pub struct PendingTransitionEnd {
     /// Transitioned property name (canonical longhand name).
     pub property: String,
     /// Active-phase duration in seconds, excluding delay.
+    pub elapsed_seconds: f64,
+    /// Pseudo-element name, empty for element transitions.
+    pub pseudo_element: String,
+}
+
+/// Lifecycle phase for non-`transitionend` CSS Transition events (CSS Transitions 2 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionLifecycleKind {
+    /// `transitionrun`
+    Run,
+    /// `transitionstart`
+    Start,
+    /// `transitioncancel`
+    Cancel,
+}
+
+impl TransitionLifecycleKind {
+    /// Canonical DOM event type string.
+    #[must_use]
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Run => "transitionrun",
+            Self::Start => "transitionstart",
+            Self::Cancel => "transitioncancel",
+        }
+    }
+}
+
+/// One queued `transitionrun`, `transitionstart`, or `transitioncancel` event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingTransitionLifecycle {
+    /// Lifecycle event kind.
+    pub kind: TransitionLifecycleKind,
+    /// Transitioned property name.
+    pub property: String,
+    /// Elapsed active time in seconds.
     pub elapsed_seconds: f64,
     /// Pseudo-element name, empty for element transitions.
     pub pseudo_element: String,
@@ -688,6 +809,51 @@ impl Document {
         Ok(slot)
     }
 
+    /// Creates a `ProcessingInstruction` node after validating `target` and `data`.
+    ///
+    /// Spec: WHATWG DOM §4.5 `Document.createProcessingInstruction(target, data)`:
+    /// `target` must match the XML `Name` production and `data` must not contain `"?>"`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] when `target` is not a valid XML
+    /// `Name` or `data` contains `"?>"`, or a table allocation error.
+    pub fn create_processing_instruction(
+        &mut self,
+        target: &str,
+        data: &str,
+    ) -> Result<NodeSlot, DomError> {
+        if !crate::name::valid_xml_name(target) || data.contains("?>") {
+            return Err(DomError::InvalidCharacter);
+        }
+        self.create_processing_instruction_raw(target, data)
+    }
+
+    pub(crate) fn create_processing_instruction_raw(
+        &mut self,
+        target: &str,
+        data: &str,
+    ) -> Result<NodeSlot, DomError> {
+        let slot = self.create_node(NodeKind::ProcessingInstruction)?;
+        let index = self.must(slot)?;
+        self.columns.local_name[index] = Some(target.to_owned());
+        self.columns.comment[index] = Some(data.to_owned());
+        Ok(slot)
+    }
+
+    /// `ProcessingInstruction.target` (WHATWG DOM §4.15).
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a processing instruction.
+    pub fn processing_instruction_target(&self, node: NodeSlot) -> Result<&str, DomError> {
+        let index = self.must(node)?;
+        if self.columns.kind[index] != NodeKind::ProcessingInstruction {
+            return Err(DomError::TypeMismatch);
+        }
+        self.columns.local_name[index]
+            .as_deref()
+            .ok_or(DomError::InvalidNode)
+    }
+
     /// Creates an immutable document type with `name`, `public_id`, and `system_id`.
     ///
     /// Spec: WHATWG DOM §4.6, create a `DocumentType` node, and §4.5.1
@@ -802,20 +968,20 @@ impl Document {
             .ok_or(DomError::InvalidNode)
     }
 
-    /// Character data at a row, for `Text` and `Comment` rows only.
+    /// Character data at a row, for `Text`, `ProcessingInstruction`, and `Comment` rows.
     pub(crate) fn character_data_at(&self, index: usize) -> Result<&str, DomError> {
         match self.columns.kind[index] {
             NodeKind::Text => self.columns.text[index]
                 .as_deref()
                 .ok_or(DomError::InvalidNode),
-            NodeKind::Comment => self.columns.comment[index]
+            NodeKind::Comment | NodeKind::ProcessingInstruction => self.columns.comment[index]
                 .as_deref()
                 .ok_or(DomError::InvalidNode),
             _ => Err(DomError::TypeMismatch),
         }
     }
 
-    /// Writes character data at a row, for `Text` and `Comment` rows only.
+    /// Writes character data at a row, for `Text`, `ProcessingInstruction`, and `Comment` rows.
     pub(crate) fn set_character_data_at(
         &mut self,
         index: usize,
@@ -823,7 +989,9 @@ impl Document {
     ) -> Result<(), DomError> {
         match self.columns.kind[index] {
             NodeKind::Text => self.columns.text[index] = Some(data),
-            NodeKind::Comment => self.columns.comment[index] = Some(data),
+            NodeKind::Comment | NodeKind::ProcessingInstruction => {
+                self.columns.comment[index] = Some(data);
+            }
             _ => return Err(DomError::TypeMismatch),
         }
         Ok(())
@@ -838,6 +1006,7 @@ impl Document {
         match self.columns.kind[index] {
             NodeKind::Element => Ok(1),
             NodeKind::Text => Ok(3),
+            NodeKind::ProcessingInstruction => Ok(7),
             NodeKind::Comment => Ok(8),
             NodeKind::Document => Ok(9),
             NodeKind::DocumentType => Ok(10),
@@ -856,6 +1025,9 @@ impl Document {
         match self.columns.kind[index] {
             NodeKind::Document => Ok("#document".to_owned()),
             NodeKind::Text => Ok("#text".to_owned()),
+            NodeKind::ProcessingInstruction => self.columns.local_name[index]
+                .clone()
+                .ok_or(DomError::InvalidNode),
             NodeKind::Comment => Ok("#comment".to_owned()),
             NodeKind::DocumentType => Ok(self.columns.doctype[index]
                 .as_ref()
@@ -976,7 +1148,9 @@ impl Document {
         let index = self.must(node)?;
         match self.columns.kind[index] {
             NodeKind::Document | NodeKind::DocumentType => Ok(String::new()),
-            NodeKind::Text | NodeKind::Comment => Ok(self.character_data_at(index)?.to_owned()),
+            NodeKind::Text | NodeKind::ProcessingInstruction | NodeKind::Comment => {
+                Ok(self.character_data_at(index)?.to_owned())
+            }
             NodeKind::Element | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
                 // Spec: WHATWG DOM §4.4, get text content. A template element
                 // contributes its template contents, not its light children.
@@ -997,7 +1171,8 @@ impl Document {
                             children.reverse();
                             pending.extend(children);
                         }
-                        NodeKind::Comment
+                        NodeKind::ProcessingInstruction
+                        | NodeKind::Comment
                         | NodeKind::DocumentType
                         | NodeKind::Document
                         | NodeKind::Vacant => {}
@@ -1023,7 +1198,7 @@ impl Document {
         let index = self.must(node)?;
         match self.columns.kind[index] {
             NodeKind::Document | NodeKind::DocumentType => Ok(()),
-            NodeKind::Text | NodeKind::Comment => {
+            NodeKind::Text | NodeKind::ProcessingInstruction | NodeKind::Comment => {
                 let length = self.node_length(node)?;
                 self.replace_data(node, 0, length, text)
             }
@@ -1082,7 +1257,7 @@ impl Document {
     pub fn node_length(&self, node: NodeSlot) -> Result<u32, DomError> {
         let index = self.must(node)?;
         match self.columns.kind[index] {
-            NodeKind::Text | NodeKind::Comment => {
+            NodeKind::Text | NodeKind::ProcessingInstruction | NodeKind::Comment => {
                 crate::editing::unit_len(self.character_data_at(index)?)
             }
             NodeKind::DocumentType => Ok(0),
@@ -1094,6 +1269,119 @@ impl Document {
                 u32::try_from(self.children(node).len()).map_err(|_| DomError::Capacity)
             }
         }
+    }
+
+    /// Clones this `Document` into a fresh [`Document`] instance, copying
+    /// `quirks_mode` and, when `subtree` is `true`, every child and template
+    /// subtree in document order.
+    ///
+    /// Spec: WHATWG DOM §4.2.2 (`Document` cloning).
+    ///
+    /// # Errors
+    /// Returns a DOM error on invalid links or capacity exhaustion.
+    pub fn clone_document(&self, subtree: bool) -> Result<Self, DomError> {
+        let mut dest = Self::new()?;
+        dest.quirks_mode = self.quirks_mode;
+        if subtree {
+            let root = dest.root();
+            for child in self.children(self.root_node) {
+                let cloned = self.clone_node_into(&mut dest, child, true)?;
+                dest.append_child(root, cloned)?;
+            }
+        }
+        Ok(dest)
+    }
+
+    fn clone_node_into(
+        &self,
+        dest: &mut Self,
+        node: NodeSlot,
+        subtree: bool,
+    ) -> Result<NodeSlot, DomError> {
+        let index = self.must(node)?;
+        let clone = match self.columns.kind[index] {
+            NodeKind::Text => {
+                let data = self.columns.text[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                dest.create_text(data)?
+            }
+            NodeKind::ProcessingInstruction => {
+                let target = self.columns.local_name[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                let data = self.columns.comment[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                dest.create_processing_instruction_raw(target, data)?
+            }
+            NodeKind::Comment => {
+                let data = self.columns.comment[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                dest.create_comment(data)?
+            }
+            NodeKind::DocumentType => {
+                let data = self.columns.doctype[index]
+                    .as_ref()
+                    .ok_or(DomError::InvalidNode)?;
+                dest.create_document_type(&data.name, &data.public_id, &data.system_id)?
+            }
+            NodeKind::Element => {
+                let namespace = self.columns.namespace[index];
+                let namespace_uri = self.columns.namespace_uri[index].clone();
+                let prefix = self.columns.prefix[index].clone();
+                let name = self.columns.local_name[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                let clone = dest.create_node(NodeKind::Element)?;
+                let clone_index = dest.must(clone)?;
+                dest.columns.namespace[clone_index] = namespace;
+                dest.columns.namespace_uri[clone_index] = namespace_uri;
+                dest.columns.prefix[clone_index] = prefix;
+                dest.columns.local_name[clone_index] = Some(name.clone());
+                dest.columns.ce_state[clone_index] = self.columns.ce_state[index];
+                dest.columns.ce_definition[clone_index] = self.columns.ce_definition[index];
+                for attr in self.attribute_pairs_ns(node)? {
+                    if let Some(ns) = attr.namespace.as_deref() {
+                        dest.write_attribute_ns_raw(
+                            clone,
+                            Some(ns),
+                            attr.prefix.as_deref(),
+                            &attr.local_name,
+                            &attr.value,
+                        )?;
+                    } else {
+                        dest.write_attribute_raw(clone, &attr.name, &attr.value)?;
+                    }
+                }
+                if namespace == Some(Namespace::Html) && name == "template" {
+                    let contents = dest.create_document_fragment()?;
+                    dest.columns.template[clone_index] = Some(contents);
+                }
+                clone
+            }
+            NodeKind::DocumentFragment => dest.create_document_fragment()?,
+            NodeKind::Document | NodeKind::ShadowRoot | NodeKind::Vacant => {
+                return Err(DomError::NotSupported);
+            }
+        };
+        if subtree {
+            for child in self.children(node) {
+                let child_clone = self.clone_node_into(dest, child, true)?;
+                dest.append_child(clone, child_clone)?;
+            }
+            if let Some(source_contents) = self.template_contents(node)? {
+                let clone_contents = dest
+                    .template_contents(clone)?
+                    .ok_or(DomError::InvalidNode)?;
+                for child in self.children(source_contents) {
+                    let child_clone = self.clone_node_into(dest, child, true)?;
+                    dest.append_child(clone_contents, child_clone)?;
+                }
+            }
+        }
+        Ok(clone)
     }
 
     /// Clones `node`, optionally including its subtree.
@@ -1115,6 +1403,15 @@ impl Document {
                     .clone()
                     .ok_or(DomError::InvalidNode)?;
                 self.create_text(&data)?
+            }
+            NodeKind::ProcessingInstruction => {
+                let target = self.columns.local_name[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                let data = self.columns.comment[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                self.create_processing_instruction_raw(&target, &data)?
             }
             NodeKind::Comment => {
                 let data = self.columns.comment[index]
@@ -1913,17 +2210,65 @@ impl Document {
         drained
     }
 
-    /// Whether any connected element has a running `opacity` transition.
-    ///
-    /// Hosts use this as a work signal so an idle event loop keeps advancing
-    /// the transition clock until running transitions complete. Detached
-    /// elements are ignored: their transitions are never restyled, so
-    /// counting them would spin an interactive host's pump forever.
+    /// Drains every queued `transitionrun` / `transitionstart` / `transitioncancel` event.
+    #[must_use]
+    pub fn drain_pending_transition_lifecycle_events(
+        &self,
+    ) -> Vec<(NodeSlot, PendingTransitionLifecycle)> {
+        let mut states = self.transition_states.borrow_mut();
+        let mut drained: Vec<(NodeSlot, PendingTransitionLifecycle)> = Vec::new();
+        for (node, state) in states.iter_mut() {
+            for event in state.pending_transition_lifecycle.drain(..) {
+                drained.push((*node, event));
+            }
+        }
+        drained.sort_by_key(|(node, _)| (node.raw_index(), node.generation()));
+        drained
+    }
+
+    /// Whether any transition or CSS animation events are queued awaiting host dispatch.
+    #[must_use]
+    pub fn has_pending_transition_or_animation_events(&self) -> bool {
+        let states = self.transition_states.borrow();
+        states.values().any(|s| {
+            !s.pending_events.is_empty()
+                || !s.pending_transition_lifecycle.is_empty()
+                || !s.pending_animation_events.is_empty()
+        })
+    }
+
+    /// Drains every queued CSS `@keyframes` animation event, oldest slot first.
+    #[must_use]
+    pub fn drain_pending_animation_events(&self) -> Vec<(NodeSlot, PendingAnimationEvent)> {
+        let mut states = self.transition_states.borrow_mut();
+        let mut drained: Vec<(NodeSlot, PendingAnimationEvent)> = Vec::new();
+        for (node, state) in states.iter_mut() {
+            for event in state.pending_animation_events.drain(..) {
+                drained.push((*node, event));
+            }
+        }
+        drained.sort_by_key(|(node, _)| (node.raw_index(), node.generation()));
+        drained
+    }
+
+    /// Whether any connected element has a running CSS transition.
     #[must_use]
     pub fn has_active_transitions(&self) -> bool {
         let states = self.transition_states.borrow();
         states.iter().any(|(slot, state)| {
-            state.active_opacity.is_some() && self.is_connected(*slot).unwrap_or(false)
+            (state.active_opacity.is_some() || !state.active_properties.is_empty())
+                && self.is_connected(*slot).unwrap_or(false)
+        })
+    }
+
+    /// Whether any connected element has an unfinished finite CSS `@keyframes`
+    /// animation lifecycle.
+    #[must_use]
+    pub fn has_active_css_animations(&self) -> bool {
+        let states = self.transition_states.borrow();
+        states.iter().any(|(slot, state)| {
+            state.active_animations.values().any(|anim| !anim.finished)
+                && self.is_connected(*slot).unwrap_or(false)
         })
     }
 
@@ -2306,6 +2651,7 @@ impl Document {
                 | NodeKind::DocumentType
                 | NodeKind::Element
                 | NodeKind::Text
+                | NodeKind::ProcessingInstruction
                 | NodeKind::Comment
         ) {
             return Err(DomError::HierarchyRequest);
@@ -2318,10 +2664,10 @@ impl Document {
         }
         match node_kind {
             NodeKind::Text => Err(DomError::HierarchyRequest),
-            // "If node is a CharacterData node, then return." A comment is allowed
+            // "If node is a CharacterData node, then return." A comment or PI is allowed
             // anywhere under the document, including before the doctype, between the
             // doctype and the root, and after the root.
-            NodeKind::Comment => Ok(()),
+            NodeKind::ProcessingInstruction | NodeKind::Comment => Ok(()),
             NodeKind::DocumentType => self.ensure_doctype_document(parent, child),
             NodeKind::DocumentFragment => self.ensure_fragment_document(parent, node, child),
             NodeKind::Element => {
@@ -2380,7 +2726,8 @@ impl Document {
             match self.columns.kind[child_node.index()] {
                 NodeKind::Element => elements += 1,
                 NodeKind::Text => return Err(DomError::HierarchyRequest),
-                NodeKind::Comment
+                NodeKind::ProcessingInstruction
+                | NodeKind::Comment
                 | NodeKind::Document
                 | NodeKind::DocumentType
                 | NodeKind::DocumentFragment

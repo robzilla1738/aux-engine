@@ -115,7 +115,8 @@ use ae_gc::GcConfig;
 use ae_js_bytecode::{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LT,
     BIN_LTE, BIN_MUL, BIN_NE, BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR,
-    ByteFunc, Constant, Op, Program, UN_BITNOT, UN_MINUS, UN_NOT, UN_PLUS, compile_script,
+    ByteFunc, Constant, Op, Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_NUMERIC,
+    UN_PLUS, compile_script,
 };
 use ae_js_syntax::parse_script;
 use ae_js_vm::jit::Tier1Executor;
@@ -526,12 +527,11 @@ pub fn tier2_regions(
         let mut primary_reaches_return = false;
         match planned {
             Ok(primary) => {
-                // An `Undefined` primary is the implicit epilogue leaf: it
-                // reaches a `Return` syntactically but computes nothing the
-                // interpreter did not already have, so it must not suppress
-                // the additional regions below that do compute values.
+                // An `Undefined` or pure-literal primary is an epilogue leaf: it
+                // reaches a `Return` syntactically but must not suppress earlier
+                // regions below that actually compute values.
                 primary_reaches_return = function != program.main
-                    && primary.plan.result != ae_js_vm::jit::LeafResult::Undefined
+                    && region::plan_has_compute_op_or_store(func, &primary.plan)
                     && usize::try_from(primary.plan.return_pc)
                         .ok()
                         .and_then(|pc| func.ops.get(pc))
@@ -559,6 +559,25 @@ pub fn tier2_regions(
                             });
                             installed_fallback = true;
                             primary_reaches_return = true;
+                        }
+                    }
+                    if !installed_fallback {
+                        for fallback in
+                            region::helper_literal_returns_all(function, func, &program.constants)
+                        {
+                            if func_starts.contains(&fallback.region.start_pc) {
+                                continue;
+                            }
+                            if let Ok(code) = region::compile(&fallback) {
+                                func_spans
+                                    .push((fallback.region.start_pc, fallback.region.return_pc));
+                                func_starts.push(fallback.region.start_pc);
+                                programs.push(Tier1Program {
+                                    plan: fallback.region,
+                                    code,
+                                });
+                                installed_fallback = true;
+                            }
                         }
                     }
                 }
@@ -608,12 +627,38 @@ pub fn tier2_regions(
             }
         }
         if function != program.main {
-            for fallback in region::baseline_returns_all(function, func, &program.constants) {
+            for fallback in
+                region::suffix_branch_fallbacks(function, func, &program.constants, &func_spans)
+                    .into_iter()
+                    .chain(region::baseline_returns_all(
+                        function,
+                        func,
+                        &program.constants,
+                    ))
+            {
                 if func_starts.contains(&fallback.region.start_pc) {
                     continue;
                 }
                 if let Ok(code) = region::compile(&fallback) {
+                    func_spans.push((fallback.region.start_pc, fallback.region.return_pc));
                     func_starts.push(fallback.region.start_pc);
+                    programs.push(Tier1Program {
+                        plan: fallback.region,
+                        code,
+                    });
+                }
+            }
+            for fallback in region::helper_literal_returns_all(function, func, &program.constants) {
+                let start = fallback.region.start_pc;
+                let end = fallback.region.return_pc;
+                let spans_overlap = fallback.region.guards.is_empty()
+                    && func_spans.iter().any(|&(s, e)| start < e && end > s);
+                if func_starts.contains(&start) || spans_overlap {
+                    continue;
+                }
+                if let Ok(code) = region::compile(&fallback) {
+                    func_spans.push((start, end));
+                    func_starts.push(start);
                     programs.push(Tier1Program {
                         plan: fallback.region,
                         code,
@@ -1214,7 +1259,10 @@ impl Shape {
             } => self.logical_not(dst, src),
             Op::Move { dst, src } => self.copy(dst, src),
             Op::Un { dst, op, src } => {
-                self.plus(dst, op, src) || self.negate(dst, op, src) || self.bit_not(dst, op, src)
+                self.plus(dst, op, src)
+                    || self.step(dst, op, src)
+                    || self.negate(dst, op, src)
+                    || self.bit_not(dst, op, src)
             }
             Op::Bin {
                 dst,
@@ -1261,7 +1309,7 @@ impl Shape {
     /// number `0`/`1` it already holds. A runtime value, or any other opcode,
     /// returns false.
     pub(crate) fn plus(&mut self, dst: u32, op: u8, src: u32) -> bool {
-        if op != UN_PLUS {
+        if !matches!(op, UN_PLUS | UN_NUMERIC) {
             return false;
         }
         let Some(sym) = self.read(src) else {
@@ -1287,6 +1335,34 @@ impl Shape {
             // arithmetic on `undefined`, so Tier 0 computes it.
             Some(Fact::Undefined) | None => false,
         }
+    }
+
+    /// Prefix/postfix step (`UN_INC` / `UN_DEC`) after `ToNumeric` (`UN_NUMERIC`).
+    pub(crate) fn step(&mut self, dst: u32, op: u8, src: u32) -> bool {
+        let (int_op, fp_op) = match op {
+            UN_INC => (Opcode::Add, FloatOp::Add),
+            UN_DEC => (Opcode::Sub, FloatOp::Sub),
+            _ => return false,
+        };
+        let Some(lhs) = self.read(src) else {
+            return false;
+        };
+        let Some(left_fact) = self.known(lhs) else {
+            return false;
+        };
+        if matches!(left_fact, Fact::Undefined | Fact::Bool(_)) {
+            return false;
+        }
+        if let Some(node) = self.integer_node(int_op, lhs, Sym::Imm(1), left_fact, Fact::Int(1)) {
+            return self.push_node(dst, node);
+        }
+        if matches!(left_fact, Fact::Int(_) | Fact::Runtime) || !self.widenable(lhs, left_fact) {
+            return false;
+        }
+        self.push_node(
+            dst,
+            float_node(fp_op, lhs, Sym::Imm(1), left_fact, Fact::Int(1)),
+        )
     }
 
     /// Unary minus.
@@ -1577,6 +1653,21 @@ impl Shape {
             dst,
             Node {
                 op: Arith::Compare(CmpOp::Eq),
+                left: Sym::Arg(arg),
+                right: Sym::Imm(0),
+                third: Sym::Undef,
+                fact: Fact::Bool(None),
+                range: Some((0, 1)),
+            },
+        )
+    }
+
+    /// Seeds a `ToBoolean`-converted `0`/`1` leaf argument as a Boolean predicate.
+    pub(crate) fn boolean_arg(&mut self, dst: u32, arg: u8) -> bool {
+        self.push_node(
+            dst,
+            Node {
+                op: Arith::Compare(CmpOp::Ne),
                 left: Sym::Arg(arg),
                 right: Sym::Imm(0),
                 third: Sym::Undef,
@@ -1926,11 +2017,11 @@ impl Shape {
             *values.get_mut(index)? = Some(value);
         }
         let value = match self.result_kind(ret) {
-            // The VM decodes `LeafResult::Undefined` to `undefined` and
-            // ignores x0; the leaf still returns a word so the ABI holds.
-            // No node carries `Fact::Undefined`, so this is a bare
-            // `LoadUndef` (possibly through `Move`s) reaching `Return`.
-            ae_js_vm::jit::LeafResult::Undefined => func.iconst(0).ok()?,
+            // The VM decodes `Undefined`, `Null`, and `ConstantString` directly
+            // and ignores x0; the leaf still returns a word so the ABI holds.
+            ae_js_vm::jit::LeafResult::Undefined
+            | ae_js_vm::jit::LeafResult::Null
+            | ae_js_vm::jit::LeafResult::ConstantString(_) => func.iconst(0).ok()?,
             ae_js_vm::jit::LeafResult::Float => self.materialize_float(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Boolean => Self::materialize_int(&mut func, ret, &values)?,
             ae_js_vm::jit::LeafResult::Integer => match self.known(ret) {
@@ -4059,9 +4150,11 @@ mod tests {
                             "numeric expression returned a Boolean: {source}"
                         )));
                     }
-                    ae_js_vm::jit::LeafResult::Undefined => {
+                    ae_js_vm::jit::LeafResult::Undefined
+                    | ae_js_vm::jit::LeafResult::Null
+                    | ae_js_vm::jit::LeafResult::ConstantString(_) => {
                         return Err(BaselineError::Bytecode(format!(
-                            "numeric expression returned undefined: {source}"
+                            "numeric expression returned non-numeric value: {source}"
                         )));
                     }
                     ae_js_vm::jit::LeafResult::Float => bits,

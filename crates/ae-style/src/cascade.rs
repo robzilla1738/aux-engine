@@ -184,6 +184,22 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
             "overscroll-behavior-y",
         ])),
         "gap" => Some(DeferredShorthand::Pair(["row-gap", "column-gap"])),
+        "margin-inline" => Some(DeferredShorthand::Pair([
+            "margin-inline-start",
+            "margin-inline-end",
+        ])),
+        "margin-block" => Some(DeferredShorthand::Pair([
+            "margin-block-start",
+            "margin-block-end",
+        ])),
+        "padding-inline" => Some(DeferredShorthand::Pair([
+            "padding-inline-start",
+            "padding-inline-end",
+        ])),
+        "padding-block" => Some(DeferredShorthand::Pair([
+            "padding-block-start",
+            "padding-block-end",
+        ])),
         "inset-inline" => Some(DeferredShorthand::Pair([
             "inset-inline-start",
             "inset-inline-end",

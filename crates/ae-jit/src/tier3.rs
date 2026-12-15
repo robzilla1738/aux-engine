@@ -135,7 +135,8 @@ pub fn dom_intrinsic_for_key(key: &str) -> Option<DomIntrinsic> {
 pub fn count_domjit_inlines(region: &Tier1Region) -> u32 {
     let mut count = 0_u32;
     for site in &region.guards {
-        if let Guard::OwnInt32Property { key, .. } = &site.guard
+        if let Guard::OwnInt32Property { key, .. } | Guard::OwnBooleanProperty { key, .. } =
+            &site.guard
             && dom_intrinsic_for_key(key).is_some()
         {
             count = count.saturating_add(1);
@@ -293,16 +294,41 @@ pub fn tier3_regions(
             .map_err(|_| BaselineError::Bytecode("function index overflows".to_owned()))?;
         match plan_function_peak(&program, function)? {
             Ok(primary) => {
+                let mut spans = vec![(primary.plan.start_pc, primary.plan.return_pc)];
                 let mut starts = vec![primary.plan.start_pc];
                 programs.push(primary);
                 if function != program.main {
-                    for fallback in region::baseline_returns_all(function, func, &program.constants)
+                    for fallback in
+                        region::suffix_branch_fallbacks(function, func, &program.constants, &spans)
+                            .into_iter()
+                            .chain(region::baseline_returns_all(
+                                function,
+                                func,
+                                &program.constants,
+                            ))
                     {
                         if starts.contains(&fallback.region.start_pc) {
                             continue;
                         }
                         if let Ok(compiled) = build_peak_program(fallback) {
+                            spans.push((compiled.plan.start_pc, compiled.plan.return_pc));
                             starts.push(compiled.plan.start_pc);
+                            programs.push(compiled);
+                        }
+                    }
+                    for fallback in
+                        region::helper_literal_returns_all(function, func, &program.constants)
+                    {
+                        let start = fallback.region.start_pc;
+                        let end = fallback.region.return_pc;
+                        let spans_overlap = fallback.region.guards.is_empty()
+                            && spans.iter().any(|&(s, e)| start < e && end > s);
+                        if starts.contains(&start) || spans_overlap {
+                            continue;
+                        }
+                        if let Ok(compiled) = build_peak_program(fallback) {
+                            spans.push((start, end));
+                            starts.push(start);
                             programs.push(compiled);
                         }
                     }
@@ -311,9 +337,20 @@ pub fn tier3_regions(
             Err(reason) => {
                 let mut installed = false;
                 if function != program.main {
+                    let mut starts = Vec::new();
                     for fallback in region::baseline_returns_all(function, func, &program.constants)
+                        .into_iter()
+                        .chain(region::helper_literal_returns_all(
+                            function,
+                            func,
+                            &program.constants,
+                        ))
                     {
+                        if starts.contains(&fallback.region.start_pc) {
+                            continue;
+                        }
                         if let Ok(compiled) = build_peak_program(fallback) {
+                            starts.push(compiled.plan.start_pc);
                             programs.push(compiled);
                             installed = true;
                         }

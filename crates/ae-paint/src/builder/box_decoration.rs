@@ -226,6 +226,16 @@ pub(super) fn emit_box(
         _ => rect,
     };
     let corners = resolve_corners(computed, rect, diagnostics);
+    let shadows = resolve_box_shadows(computed);
+    for shadow in shadows.iter().rev().filter(|shadow| !shadow.inset) {
+        emit_outer_box_shadow(rect, corners, shadow, slot, diagnostics, items);
+    }
+    let padding_box = rect.inset(Edges {
+        top: fragment.border.top,
+        right: fragment.border.right,
+        bottom: fragment.border.bottom,
+        left: fragment.border.left,
+    });
     if fragment.box_pseudo.is_some()
         || paint.canvas_source.is_none()
         || fragment.node != paint.canvas_source
@@ -235,12 +245,6 @@ pub(super) fn emit_box(
         } else {
             diagnostics.unresolved_backgrounds += 1;
         }
-        let padding_box = rect.inset(Edges {
-            top: fragment.border.top,
-            right: fragment.border.right,
-            bottom: fragment.border.bottom,
-            left: fragment.border.left,
-        });
         emit_background_image(
             rect,
             fragment.padding_origin(),
@@ -268,6 +272,28 @@ pub(super) fn emit_box(
         .and_then(|draws| emit_svg(rect, draws, slot, paint.text, diagnostics, items));
     if let Some(clip) = svg_clip {
         clips.push(clip);
+    }
+    if !padding_box.is_empty() {
+        let padding_corners = shrink_corners_by_edges(
+            corners,
+            Edges {
+                top: fragment.border.top,
+                right: fragment.border.right,
+                bottom: fragment.border.bottom,
+                left: fragment.border.left,
+            },
+        )
+        .normalize(padding_box.width(), padding_box.height());
+        for shadow in shadows.iter().rev().filter(|shadow| shadow.inset) {
+            emit_inset_box_shadow(
+                padding_box,
+                padding_corners,
+                shadow,
+                slot,
+                diagnostics,
+                items,
+            );
+        }
     }
     if !rect.is_empty() {
         let start = items.len();
@@ -2558,6 +2584,734 @@ fn rounded_rect_path(
     Ok(())
 }
 
+/// One resolved CSS `box-shadow` layer (CSS Backgrounds 3 §7.1).
+#[derive(Debug, Clone, Copy)]
+struct BoxShadowSpec {
+    inset: bool,
+    offset_x: f64,
+    offset_y: f64,
+    blur: f64,
+    spread: f64,
+    color: Rgba,
+}
+
+/// Maximum aggregate raster pixels allocated for blurred/masked box-shadow tiles
+/// per display-list build (shared with `diagnostics.svg_surface_pixels`).
+const MAX_BOX_SHADOW_PIXELS: usize = 16 * 1024 * 1024;
+
+/// Parses and resolves `computed.get("box-shadow")` into paintable shadow layers.
+///
+/// Spec: CSS Backgrounds 3 §7.1. Grammar per comma-separated item:
+/// `<color>? && [<length>{2} <length [0,∞]>? <length>?] && inset?`.
+fn resolve_box_shadows(computed: &ComputedStyle) -> Vec<BoxShadowSpec> {
+    let Some(value) = computed.get("box-shadow") else {
+        return Vec::new();
+    };
+    let tokens = match value {
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => return Vec::new(),
+        PropertyValue::Tokens(tokens) => tokens,
+        _ => return Vec::new(),
+    };
+    let font_size = computed.font_size_px().unwrap_or(16.0);
+    let root_font_size = computed.root_font_size_px.unwrap_or(16.0);
+    let ctx = ae_css::ValueContext {
+        font_size,
+        root_font_size,
+        line_height: font_size * 1.2,
+        root_line_height: root_font_size * 1.2,
+        percentage_basis: None,
+        ..ae_css::ValueContext::default()
+    };
+    let current = computed.current_color();
+    let dark = computed.dark_color_scheme;
+    let items = ae_css::parser::split_top_level_commas(tokens);
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(spec) = parse_box_shadow_item(item, &ctx, current, dark) else {
+            return Vec::new();
+        };
+        if spec.color.a > 0.0 {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+fn parse_box_shadow_item(
+    tokens: &[ComponentValue],
+    ctx: &ae_css::ValueContext,
+    current: Rgba,
+    dark: bool,
+) -> Option<BoxShadowSpec> {
+    let groups = value_groups(tokens);
+    if groups.is_empty() {
+        return None;
+    }
+    let mut inset = false;
+    let mut color: Option<Rgba> = None;
+    let mut lengths: Option<Vec<f64>> = None;
+    let mut idx = 0;
+    while idx < groups.len() {
+        let group = groups[idx];
+        if let [ComponentValue::PreservedToken(Token::Ident(ident))] = group
+            && ident.eq_ignore_ascii_case("inset")
+        {
+            if inset {
+                return None;
+            }
+            inset = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(px) = box_shadow_length_px(group, ctx) {
+            if lengths.is_some() {
+                return None;
+            }
+            let mut run = vec![px];
+            idx += 1;
+            while idx < groups.len() && run.len() < 4 {
+                if let Some(next_px) = box_shadow_length_px(groups[idx], ctx) {
+                    run.push(next_px);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if run.len() < 2 {
+                return None;
+            }
+            lengths = Some(run);
+            continue;
+        }
+        if color.is_none()
+            && let Ok(parsed) = parse_color_from_values(group)
+        {
+            color = Some(parsed.resolve(current, dark));
+            idx += 1;
+            continue;
+        }
+        return None;
+    }
+    let lengths = lengths?;
+    let blur = lengths.get(2).copied().unwrap_or(0.0);
+    if blur < 0.0 || !blur.is_finite() {
+        return None;
+    }
+    let spread = lengths.get(3).copied().unwrap_or(0.0);
+    if !spread.is_finite() {
+        return None;
+    }
+    Some(BoxShadowSpec {
+        inset,
+        offset_x: lengths[0],
+        offset_y: lengths[1],
+        blur,
+        spread,
+        color: color.unwrap_or(current),
+    })
+}
+
+fn box_shadow_length_px(group: &[ComponentValue], ctx: &ae_css::ValueContext) -> Option<f64> {
+    let lp = LengthPercentage::parse(group).ok()?;
+    if matches!(lp, LengthPercentage::Percentage(_)) {
+        return None;
+    }
+    lp.resolve(ctx).filter(|px| px.is_finite())
+}
+
+fn shrink_corners_by_edges(corners: Corners, edges: Edges<f64>) -> Corners {
+    Corners {
+        top_left: Radius {
+            x: (corners.top_left.x - edges.left).max(0.0),
+            y: (corners.top_left.y - edges.top).max(0.0),
+        },
+        top_right: Radius {
+            x: (corners.top_right.x - edges.right).max(0.0),
+            y: (corners.top_right.y - edges.top).max(0.0),
+        },
+        bottom_right: Radius {
+            x: (corners.bottom_right.x - edges.right).max(0.0),
+            y: (corners.bottom_right.y - edges.bottom).max(0.0),
+        },
+        bottom_left: Radius {
+            x: (corners.bottom_left.x - edges.left).max(0.0),
+            y: (corners.bottom_left.y - edges.bottom).max(0.0),
+        },
+    }
+}
+
+/// Adjusts one corner radius axis by outward `spread` per CSS Backgrounds 3 §7.1.
+fn spread_corner_axis(r: f64, spread: f64) -> f64 {
+    if spread >= 0.0 {
+        if r <= EPS {
+            0.0
+        } else if r >= spread || spread <= EPS {
+            r + spread
+        } else {
+            let ratio = r / spread - 1.0;
+            r + spread * (1.0 + ratio * ratio * ratio)
+        }
+    } else {
+        (r + spread).max(0.0)
+    }
+}
+
+fn spread_outer_corners(corners: Corners, spread: f64) -> Corners {
+    let map = |radius: Radius| Radius {
+        x: spread_corner_axis(radius.x, spread),
+        y: spread_corner_axis(radius.y, spread),
+    };
+    Corners {
+        top_left: map(corners.top_left),
+        top_right: map(corners.top_right),
+        bottom_right: map(corners.bottom_right),
+        bottom_left: map(corners.bottom_left),
+    }
+}
+
+/// Emits one outer `box-shadow` layer behind the box's background.
+///
+/// Spec: CSS Backgrounds 3 §7.1–§7.3. An outer box-shadow is clipped out inside
+/// the element's border-box as if the border-box were opaque.
+fn emit_outer_box_shadow(
+    border_box: BoxRect,
+    border_corners: Corners,
+    shadow: &BoxShadowSpec,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let shadow_rect = BoxRect {
+        x0: border_box.x0 + shadow.offset_x - shadow.spread,
+        y0: border_box.y0 + shadow.offset_y - shadow.spread,
+        x1: border_box.x1 + shadow.offset_x + shadow.spread,
+        y1: border_box.y1 + shadow.offset_y + shadow.spread,
+    };
+    if shadow_rect.is_empty() {
+        return;
+    }
+    let shadow_corners = spread_outer_corners(border_corners, shadow.spread)
+        .normalize(shadow_rect.width(), shadow_rect.height());
+
+    if shadow.blur <= 0.05 {
+        let Some(color) = linear_color(shadow.color) else {
+            return;
+        };
+        let disjoint = border_box.is_empty()
+            || shadow_rect.x1 <= border_box.x0 + EPS
+            || shadow_rect.x0 >= border_box.x1 - EPS
+            || shadow_rect.y1 <= border_box.y0 + EPS
+            || shadow_rect.y0 >= border_box.y1 - EPS;
+        if disjoint {
+            if shadow_corners.is_zero() {
+                if let Some(raster) = shadow_rect.raster() {
+                    items.push(DisplayItem {
+                        node: slot,
+                        kind: DisplayItemKind::SolidRect {
+                            rect: raster,
+                            color,
+                        },
+                        transform: TransformNodeId::ROOT,
+                        clip: None,
+                        effect: EffectNodeId::ROOT,
+                        scroll: ScrollNodeId::ROOT,
+                    });
+                }
+            } else {
+                let mut builder = Path::builder();
+                if rounded_rect_path(&mut builder, shadow_rect, shadow_corners, true).is_ok() {
+                    items.push(fill_item(slot, builder.finish(), color));
+                }
+            }
+            return;
+        }
+        if shadow_corners.is_zero() && border_corners.is_zero() {
+            for band in subtract_rect(shadow_rect, border_box) {
+                if let Some(raster) = band.raster() {
+                    items.push(DisplayItem {
+                        node: slot,
+                        kind: DisplayItemKind::SolidRect {
+                            rect: raster,
+                            color,
+                        },
+                        transform: TransformNodeId::ROOT,
+                        clip: None,
+                        effect: EffectNodeId::ROOT,
+                        scroll: ScrollNodeId::ROOT,
+                    });
+                }
+            }
+            return;
+        }
+        let encloses = shadow.offset_x.abs() <= shadow.spread + EPS
+            && shadow.offset_y.abs() <= shadow.spread + EPS
+            && shadow_rect.x0 <= border_box.x0 + EPS
+            && shadow_rect.y0 <= border_box.y0 + EPS
+            && shadow_rect.x1 >= border_box.x1 - EPS
+            && shadow_rect.y1 >= border_box.y1 - EPS;
+        if encloses {
+            let mut builder = Path::builder();
+            let outer_ok = if shadow_corners.is_zero() {
+                rect_path(&mut builder, shadow_rect, true)
+            } else {
+                rounded_rect_path(&mut builder, shadow_rect, shadow_corners, true)
+            };
+            let inner_ok = if border_corners.is_zero() {
+                rect_path(&mut builder, border_box, false)
+            } else {
+                rounded_rect_path(&mut builder, border_box, border_corners, false)
+            };
+            if outer_ok.is_ok() && inner_ok.is_ok() {
+                items.push(fill_item(slot, builder.finish(), color));
+                return;
+            }
+        }
+    }
+
+    if let Some(item) = rasterize_outer_box_shadow(
+        border_box,
+        border_corners,
+        shadow_rect,
+        shadow_corners,
+        shadow.blur,
+        shadow.color,
+        slot,
+        diagnostics,
+    ) {
+        items.push(item);
+    }
+}
+
+/// Emits one `inset` `box-shadow` layer inside the padding box.
+fn emit_inset_box_shadow(
+    padding_box: BoxRect,
+    padding_corners: Corners,
+    shadow: &BoxShadowSpec,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let hole_rect = BoxRect {
+        x0: padding_box.x0 + shadow.offset_x + shadow.spread,
+        y0: padding_box.y0 + shadow.offset_y + shadow.spread,
+        x1: padding_box.x1 + shadow.offset_x - shadow.spread,
+        y1: padding_box.y1 + shadow.offset_y - shadow.spread,
+    };
+    let hole_corners = if hole_rect.is_empty() {
+        Corners::default()
+    } else {
+        spread_outer_corners(padding_corners, -shadow.spread)
+            .normalize(hole_rect.width(), hole_rect.height())
+    };
+    if shadow.blur <= 0.05 {
+        let Some(color) = linear_color(shadow.color) else {
+            return;
+        };
+        if hole_rect.is_empty() {
+            if padding_corners.is_zero() {
+                if let Some(raster) = padding_box.raster() {
+                    items.push(DisplayItem {
+                        node: slot,
+                        kind: DisplayItemKind::SolidRect {
+                            rect: raster,
+                            color,
+                        },
+                        transform: TransformNodeId::ROOT,
+                        clip: None,
+                        effect: EffectNodeId::ROOT,
+                        scroll: ScrollNodeId::ROOT,
+                    });
+                }
+            } else {
+                let mut builder = Path::builder();
+                if rounded_rect_path(&mut builder, padding_box, padding_corners, true).is_ok() {
+                    items.push(fill_item(slot, builder.finish(), color));
+                }
+            }
+            return;
+        }
+        if padding_corners.is_zero() && hole_corners.is_zero() {
+            for band in subtract_rect(padding_box, hole_rect) {
+                if let Some(raster) = band.raster() {
+                    items.push(DisplayItem {
+                        node: slot,
+                        kind: DisplayItemKind::SolidRect {
+                            rect: raster,
+                            color,
+                        },
+                        transform: TransformNodeId::ROOT,
+                        clip: None,
+                        effect: EffectNodeId::ROOT,
+                        scroll: ScrollNodeId::ROOT,
+                    });
+                }
+            }
+            return;
+        }
+        let inside = shadow.offset_x.abs() <= shadow.spread + EPS
+            && shadow.offset_y.abs() <= shadow.spread + EPS
+            && hole_rect.x0 >= padding_box.x0 - EPS
+            && hole_rect.y0 >= padding_box.y0 - EPS
+            && hole_rect.x1 <= padding_box.x1 + EPS
+            && hole_rect.y1 <= padding_box.y1 + EPS;
+        if inside {
+            let mut builder = Path::builder();
+            let outer_ok = if padding_corners.is_zero() {
+                rect_path(&mut builder, padding_box, true)
+            } else {
+                rounded_rect_path(&mut builder, padding_box, padding_corners, true)
+            };
+            let inner_ok = if hole_corners.is_zero() {
+                rect_path(&mut builder, hole_rect, false)
+            } else {
+                rounded_rect_path(&mut builder, hole_rect, hole_corners, false)
+            };
+            if outer_ok.is_ok() && inner_ok.is_ok() {
+                items.push(fill_item(slot, builder.finish(), color));
+                return;
+            }
+        }
+    }
+
+    if let Some(item) = rasterize_inset_box_shadow(
+        padding_box,
+        padding_corners,
+        hole_rect,
+        hole_corners,
+        shadow.blur,
+        shadow.color,
+        slot,
+        diagnostics,
+    ) {
+        items.push(item);
+    }
+}
+
+/// Decomposes `outer \ cutout` into up to four disjoint axis-aligned rectangles.
+fn subtract_rect(outer: BoxRect, cutout: BoxRect) -> Vec<BoxRect> {
+    let cx0 = cutout.x0.clamp(outer.x0, outer.x1);
+    let cy0 = cutout.y0.clamp(outer.y0, outer.y1);
+    let cx1 = cutout.x1.clamp(outer.x0, outer.x1);
+    let cy1 = cutout.y1.clamp(outer.y0, outer.y1);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return vec![outer];
+    }
+    let mut bands = Vec::with_capacity(4);
+    for candidate in [
+        BoxRect {
+            x0: outer.x0,
+            y0: outer.y0,
+            x1: outer.x1,
+            y1: cy0,
+        },
+        BoxRect {
+            x0: outer.x0,
+            y0: cy1,
+            x1: outer.x1,
+            y1: outer.y1,
+        },
+        BoxRect {
+            x0: outer.x0,
+            y0: cy0,
+            x1: cx0,
+            y1: cy1,
+        },
+        BoxRect {
+            x0: cx1,
+            y0: cy0,
+            x1: outer.x1,
+            y1: cy1,
+        },
+    ] {
+        if !candidate.is_empty() {
+            bands.push(candidate);
+        }
+    }
+    bands
+}
+
+/// Subpixel coverage (`[0, 1]`) of pixel `[px, px+1] x [py, py+1]` against `(rect, corners)`.
+fn rounded_rect_pixel_coverage(rect: BoxRect, corners: Corners, px: f64, py: f64) -> f32 {
+    if rect.is_empty()
+        || px + 1.0 <= rect.x0
+        || px >= rect.x1
+        || py + 1.0 <= rect.y0
+        || py >= rect.y1
+    {
+        return 0.0;
+    }
+    if corners.is_zero() {
+        let ox = (px + 1.0).min(rect.x1) - px.max(rect.x0);
+        let oy = (py + 1.0).min(rect.y1) - py.max(rect.y0);
+        if ox <= 0.0 || oy <= 0.0 {
+            return 0.0;
+        }
+        return (ox * oy).clamp(0.0, 1.0) as f32;
+    }
+    if px >= rect.x0 + corners.top_left.x.max(corners.bottom_left.x)
+        && px + 1.0 <= rect.x1 - corners.top_right.x.max(corners.bottom_right.x)
+        && py >= rect.y0 + corners.top_left.y.max(corners.top_right.y)
+        && py + 1.0 <= rect.y1 - corners.bottom_left.y.max(corners.bottom_right.y)
+    {
+        return 1.0;
+    }
+    let mut hits = 0u32;
+    for sy in 0..4 {
+        let y = py + (f64::from(sy) + 0.5) * 0.25;
+        for sx in 0..4 {
+            let x = px + (f64::from(sx) + 0.5) * 0.25;
+            if point_in_rounded_rect(rect, corners, x, y) {
+                hits += 1;
+            }
+        }
+    }
+    hits as f32 / 16.0
+}
+
+fn point_in_rounded_rect(rect: BoxRect, corners: Corners, x: f64, y: f64) -> bool {
+    if x < rect.x0 || x > rect.x1 || y < rect.y0 || y > rect.y1 {
+        return false;
+    }
+    let check = |cx: f64, cy: f64, r: Radius| -> bool {
+        if r.x <= EPS || r.y <= EPS {
+            return true;
+        }
+        let dx = (x - cx) / r.x;
+        let dy = (y - cy) / r.y;
+        dx * dx + dy * dy <= 1.0
+    };
+    if x < rect.x0 + corners.top_left.x && y < rect.y0 + corners.top_left.y {
+        return check(
+            rect.x0 + corners.top_left.x,
+            rect.y0 + corners.top_left.y,
+            corners.top_left,
+        );
+    }
+    if x > rect.x1 - corners.top_right.x && y < rect.y0 + corners.top_right.y {
+        return check(
+            rect.x1 - corners.top_right.x,
+            rect.y0 + corners.top_right.y,
+            corners.top_right,
+        );
+    }
+    if x > rect.x1 - corners.bottom_right.x && y > rect.y1 - corners.bottom_right.y {
+        return check(
+            rect.x1 - corners.bottom_right.x,
+            rect.y1 - corners.bottom_right.y,
+            corners.bottom_right,
+        );
+    }
+    if x < rect.x0 + corners.bottom_left.x && y > rect.y1 - corners.bottom_left.y {
+        return check(
+            rect.x0 + corners.bottom_left.x,
+            rect.y1 - corners.bottom_left.y,
+            corners.bottom_left,
+        );
+    }
+    true
+}
+
+// Both masks need exactly the padding sampled by the finite kernel.
+fn shadow_blur_radius(blur: f64) -> usize {
+    (blur * 1.5).ceil().min(96.0) as usize
+}
+
+/// Separable 2D Gaussian blur (`sigma = blur * 0.5`, CSS Backgrounds 3 §7.2).
+fn gaussian_blur_alpha(alpha: &mut [f32], width: usize, height: usize, blur: f64) {
+    let sigma = blur * 0.5;
+    if sigma <= 0.1 || width == 0 || height == 0 {
+        return;
+    }
+    let radius = shadow_blur_radius(blur);
+    let inv_two_sigma_sq = 1.0 / (2.0 * sigma * sigma);
+    let mut weights = Vec::with_capacity(radius * 2 + 1);
+    let mut sum = 0.0_f64;
+    for offset in -radius.cast_signed()..=radius.cast_signed() {
+        let d = offset as f64;
+        let w = (-d * d * inv_two_sigma_sq).exp();
+        weights.push(w as f32);
+        sum += w;
+    }
+    let inv_sum = (1.0 / sum) as f32;
+    for w in &mut weights {
+        *w *= inv_sum;
+    }
+    let mut temp = vec![0.0_f32; alpha.len()];
+    let w_isize = width.cast_signed();
+    let h_isize = height.cast_signed();
+    let r_isize = radius.cast_signed();
+    for y in 0..height {
+        let row_offset = y * width;
+        for x in 0..width {
+            let mut acc = 0.0_f32;
+            let xi = x.cast_signed();
+            for k in -r_isize..=r_isize {
+                let sx = xi + k;
+                if sx >= 0 && sx < w_isize {
+                    acc += alpha[row_offset + sx as usize] * weights[(k + r_isize) as usize];
+                }
+            }
+            temp[row_offset + x] = acc;
+        }
+    }
+    for y in 0..height {
+        let yi = y.cast_signed();
+        let row_offset = y * width;
+        for x in 0..width {
+            let mut acc = 0.0_f32;
+            for k in -r_isize..=r_isize {
+                let sy = yi + k;
+                if sy >= 0 && sy < h_isize {
+                    acc += temp[sy as usize * width + x] * weights[(k + r_isize) as usize];
+                }
+            }
+            alpha[row_offset + x] = acc;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_outer_box_shadow(
+    border_box: BoxRect,
+    border_corners: Corners,
+    shadow_rect: BoxRect,
+    shadow_corners: Corners,
+    blur: f64,
+    color: Rgba,
+    node: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+) -> Option<DisplayItem> {
+    let pad = shadow_blur_radius(blur) as f64;
+    let bounds = BoxRect {
+        x0: (shadow_rect.x0 - pad).floor(),
+        y0: (shadow_rect.y0 - pad).floor(),
+        x1: (shadow_rect.x1 + pad).ceil(),
+        y1: (shadow_rect.y1 + pad).ceil(),
+    };
+    if bounds.is_empty() {
+        return None;
+    }
+    let width = bounds.width() as u32;
+    let height = bounds.height() as u32;
+    let byte_len = ae_raster::scene::pixel_byte_len(width, height).ok()?;
+    let px_count = byte_len / 4;
+    let total = diagnostics.svg_surface_pixels.checked_add(px_count)?;
+    if total > MAX_BOX_SHADOW_PIXELS {
+        return None;
+    }
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    let mut alpha = vec![0.0_f32; px_count];
+    for row in 0..h_usize {
+        let py = bounds.y0 + row as f64;
+        for col in 0..w_usize {
+            let px = bounds.x0 + col as f64;
+            alpha[row * w_usize + col] =
+                rounded_rect_pixel_coverage(shadow_rect, shadow_corners, px, py);
+        }
+    }
+    gaussian_blur_alpha(&mut alpha, w_usize, h_usize, blur);
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(byte_len).ok()?;
+    let [r_u8, g_u8, b_u8, _] = color.to_u8_rgba();
+    for row in 0..h_usize {
+        let py = bounds.y0 + row as f64;
+        for col in 0..w_usize {
+            let px = bounds.x0 + col as f64;
+            let mask = 1.0 - rounded_rect_pixel_coverage(border_box, border_corners, px, py);
+            let a = (alpha[row * w_usize + col] * mask * color.a).clamp(0.0, 1.0);
+            let a_u8 = (a * 255.0).round() as u8;
+            pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
+        }
+    }
+    let dest = bounds.raster()?;
+    let image = std::sync::Arc::new(ae_raster::scene::Image::new(width, height, pixels).ok()?);
+    diagnostics.svg_surface_pixels = total;
+    Some(DisplayItem {
+        node,
+        kind: DisplayItemKind::Image(crate::display::ImageTile { rect: dest, image }),
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_inset_box_shadow(
+    padding_box: BoxRect,
+    padding_corners: Corners,
+    hole_rect: BoxRect,
+    hole_corners: Corners,
+    blur: f64,
+    color: Rgba,
+    node: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+) -> Option<DisplayItem> {
+    let bounds = BoxRect {
+        x0: padding_box.x0.floor(),
+        y0: padding_box.y0.floor(),
+        x1: padding_box.x1.ceil(),
+        y1: padding_box.y1.ceil(),
+    };
+    if bounds.is_empty() {
+        return None;
+    }
+    let pad = shadow_blur_radius(blur);
+    let width = bounds.width() as u32;
+    let height = bounds.height() as u32;
+    let byte_len = ae_raster::scene::pixel_byte_len(width, height).ok()?;
+    let px_count = byte_len / 4;
+    let total = diagnostics.svg_surface_pixels.checked_add(px_count)?;
+    if total > MAX_BOX_SHADOW_PIXELS {
+        return None;
+    }
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    let gw = w_usize + pad * 2;
+    let gh = h_usize + pad * 2;
+    let mask_pixels = gw.checked_mul(gh)?;
+    if mask_pixels > MAX_BOX_SHADOW_PIXELS {
+        return None;
+    }
+    let mut alpha = vec![1.0_f32; mask_pixels];
+    if !hole_rect.is_empty() {
+        for row in 0..gh {
+            let py = bounds.y0 - pad as f64 + row as f64;
+            for col in 0..gw {
+                let px = bounds.x0 - pad as f64 + col as f64;
+                alpha[row * gw + col] =
+                    1.0 - rounded_rect_pixel_coverage(hole_rect, hole_corners, px, py);
+            }
+        }
+        gaussian_blur_alpha(&mut alpha, gw, gh, blur);
+    }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(byte_len).ok()?;
+    let [r_u8, g_u8, b_u8, _] = color.to_u8_rgba();
+    for row in 0..h_usize {
+        let py = bounds.y0 + row as f64;
+        for col in 0..w_usize {
+            let px = bounds.x0 + col as f64;
+            let clip_cov = rounded_rect_pixel_coverage(padding_box, padding_corners, px, py);
+            let a = (alpha[(row + pad) * gw + (col + pad)] * clip_cov * color.a).clamp(0.0, 1.0);
+            let a_u8 = (a * 255.0).round() as u8;
+            pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
+        }
+    }
+    let dest = bounds.raster()?;
+    let image = std::sync::Arc::new(ae_raster::scene::Image::new(width, height, pixels).ok()?);
+    diagnostics.svg_surface_pixels = total;
+    Some(DisplayItem {
+        node,
+        kind: DisplayItemKind::Image(crate::display::ImageTile { rect: dest, image }),
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2585,6 +3339,30 @@ mod tests {
             x1: 10.0,
             y1: 10.0,
         }
+    }
+
+    #[test]
+    fn shadow_masks_use_kernel_padding_in_document_coordinates() {
+        let rect = BoxRect {
+            y0: 20_000.0,
+            y1: 20_010.0,
+            ..unit_square()
+        };
+        let mut diagnostics = BuildDiagnostics::default();
+        for rasterize in [rasterize_inset_box_shadow, rasterize_outer_box_shadow] {
+            let item = rasterize(
+                rect,
+                Corners::default(),
+                rect,
+                Corners::default(),
+                1e30,
+                Rgba::BLACK,
+                NodeSlot::new(0, 0),
+                &mut diagnostics,
+            );
+            assert!(item.is_some());
+        }
+        assert_eq!(diagnostics.svg_surface_pixels, 10 * 10 + 202 * 202);
     }
 
     #[test]

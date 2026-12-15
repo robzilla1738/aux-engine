@@ -253,6 +253,7 @@ fn named_function(func: &ByteFunc, mark: usize, name: u32) -> Option<u32> {
         .find_map(|(index, op)| match op {
             Op::InitName { name: target, src }
             | Op::SetName { name: target, src }
+            | Op::SetVarName { name: target, src }
             | Op::SetNameRef {
                 name: target, src, ..
             } if *target == name => closure_before(func, index, *src),
@@ -546,7 +547,7 @@ impl<'a> Lowering<'a> {
                     let value = self.read(src)?;
                     self.bindings.get_mut(&name)?.value = Some(value);
                 }
-                Op::SetName { name, src } => {
+                Op::SetName { name, src } | Op::SetVarName { name, src } => {
                     let value = self.read(src)?;
                     let binding = self.bindings.get_mut(&name)?;
                     if binding.kind == DECL_CONST
@@ -588,6 +589,12 @@ impl<'a> Lowering<'a> {
             Op::Nop => return Some(()),
             Op::LoadUndef { dst } => (dst, Value::Undefined),
             Op::LoadNull { dst } => (dst, Value::Null),
+            Op::GetNameRef { dst, name, ref_obj } if self.in_body => {
+                if !matches!(self.read(ref_obj)?, Value::Reference(found) if found == name) {
+                    return None;
+                }
+                (dst, self.bindings.get(&name)?.value?)
+            }
             Op::GetName { dst, name } if self.in_body => (dst, self.bindings.get(&name)?.value?),
             Op::GetName { dst, name } => {
                 self.names.insert(name);

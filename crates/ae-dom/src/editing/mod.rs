@@ -346,12 +346,12 @@ fn is_text(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
 }
 
 /// Whether `node` is `CharacterData` for the §5.6 extract, clone, and delete steps:
-/// `Text` or `Comment`.
+/// `Text`, `ProcessingInstruction`, or `Comment`.
 pub(crate) fn is_character_data(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
     let index = document.must(node)?;
     Ok(matches!(
         document.columns.kind[index],
-        NodeKind::Text | NodeKind::Comment
+        NodeKind::Text | NodeKind::ProcessingInstruction | NodeKind::Comment
     ))
 }
 

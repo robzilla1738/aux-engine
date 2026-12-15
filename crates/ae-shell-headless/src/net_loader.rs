@@ -212,7 +212,6 @@ fn script_header_allowed(name: &str, value: &str) -> bool {
         | "expect"
         | "host"
         | "keep-alive"
-        | "origin"
         | "referer"
         | "set-cookie"
         | "te"
@@ -228,6 +227,8 @@ fn script_header_allowed(name: &str, value: &str) -> bool {
                 )
             })
         }
+        // `origin` is allowed when synthesized by the VM's Fetch CORS layer.
+        "origin" => true,
         _ => !name.starts_with("proxy-") && !name.starts_with("sec-"),
     }
 }
@@ -242,6 +243,11 @@ impl NetLoader {
         request.method.clone_from(&input.method);
         request.body.clone_from(&input.body);
         request.include_credentials = input.credentials != "omit";
+        request.redirect_mode = match input.redirect.as_str() {
+            "error" => ae_net::client::RedirectMode::Error,
+            "manual" => ae_net::client::RedirectMode::Manual,
+            _ => ae_net::client::RedirectMode::Follow,
+        };
         for (name, value) in &input.headers {
             let lower = name.to_ascii_lowercase();
             if script_header_allowed(&lower, value) {
@@ -256,9 +262,12 @@ impl NetLoader {
             .try_borrow_mut()
             .map_err(|err| err.to_string())?;
         client.timeouts.total = Some(self.next_budget().ok_or("Page fetch deadline exceeded")?);
-        let response = client
-            .fetch_same_origin(&request, &self.base)
-            .map_err(|err| err.to_string())?;
+        let response = if input.mode == "same-origin" {
+            client.fetch_same_origin(&request, &self.base)
+        } else {
+            client.fetch(&request)
+        }
+        .map_err(|err| err.to_string())?;
         let headers = response
             .headers
             .iter()
@@ -271,9 +280,9 @@ impl NetLoader {
             })
             .collect();
         Ok(ae_runtime::HostFetchResponse {
-            redirected: response.url != input.url,
+            redirected: response.redirected || response.url != input.url,
             status: response.status,
-            status_text: String::new(),
+            status_text: response.status_text,
             url: response.url,
             headers,
             body: response.body,

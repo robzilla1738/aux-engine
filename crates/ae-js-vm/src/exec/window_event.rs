@@ -111,4 +111,32 @@ impl<'gc> Interp<'gc> {
         self.window_receiver(this)?;
         self.dom_dispatch_path(event, &[WINDOW_TARGET_KEY.to_owned()])
     }
+
+    /// `Window.event` getter (`[Replaceable] readonly attribute any event`, WHATWG HTML §7.3).
+    pub(crate) fn window_event_get(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let win = self.window_receiver(this)?;
+        self.get_str(win, "\0currentEvent")
+    }
+
+    /// `Window.event` `[Replaceable]` setter (Web IDL §4.3.7): defines an own
+    /// data property `"event"` on `Window`, shadowing the accessor.
+    pub(crate) fn window_event_set(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let win = self.window_receiver(this)?;
+        let Some(cell) = win.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        self.def_val(
+            cell,
+            &super::PKey::Str("event".to_owned()),
+            value,
+            true,
+            true,
+            true,
+        )?;
+        Ok(Val::undef())
+    }
 }

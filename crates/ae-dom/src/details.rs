@@ -124,6 +124,36 @@ impl Document {
         &self.details_host.events
     }
 
+    /// Drains pending `<details>` toggle tasks so an embedder JS realm can
+    /// dispatch the non-bubbling `toggle` event on each element in task order.
+    ///
+    /// Spec: WHATWG HTML §4.11.1 (`details` toggle task).
+    pub fn drain_details_toggles_for_host(&mut self) -> Vec<DetailsToggle> {
+        let tasks: Vec<DetailsTask> = self.details_host.tasks.drain(..).collect();
+        let mut out = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if self.details_host.cancelled.contains(&task.id) {
+                continue;
+            }
+            if self
+                .details_host
+                .trackers
+                .get(&task.element)
+                .is_some_and(|tracker| tracker.task == task.id)
+            {
+                self.details_host.trackers.remove(&task.element);
+            }
+            out.push(DetailsToggle {
+                element: task.element,
+                old_state: task.old_state,
+                new_state: task.new_state,
+                default_prevented: false,
+            });
+        }
+        self.details_host.cancelled.clear();
+        out
+    }
+
     pub(crate) fn details_inserted(&mut self, node: NodeSlot) -> Result<(), DomError> {
         for current in self.preorder(node) {
             if self.is_html_named(current, "details")? {

@@ -3,7 +3,10 @@
 //! Spec: CSSOM §6.5 (`getComputedStyle`), §6.7.2 (serializing CSS values),
 //! CSS Color Level 4 §15, CSS Color Level 5 §3–§6, and CSS Values Level 4 §5.
 
-use ae_css::color::{Rgba, serialize_cssom_color, serialize_cssom_rgba};
+use ae_css::color::{
+    Rgba, serialize_cssom_color_with_context, serialize_cssom_rgba,
+    serialize_typed_om_color_with_context,
+};
 use ae_css::parser::serialize_component_values;
 use ae_css::values::{LengthPercentage, ValueContext};
 
@@ -505,25 +508,41 @@ impl ComputedStyle {
         // spaces (`color()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color-mix()`, relative
         // colors) and `light-dark()` / `currentcolor` serialize per CSS Color 4 §15.
         if is_color_property(name) {
+            let font_px = self.computed_font_size_px(root_font_px, viewport);
+            let ctx = value_context(font_px, root_font_px, viewport);
             let current = self.current_color();
             let current_tokens = (name != "color")
                 .then(|| self.cssom_color_tokens.get("color").map(Vec::as_slice))
                 .flatten();
             if let Some(tokens) = self.cssom_color_tokens.get(name)
-                && let Some(serialized) =
-                    serialize_cssom_color(tokens, current, current_tokens, self.dark_color_scheme)
+                && let Some(serialized) = serialize_cssom_color_with_context(
+                    tokens,
+                    current,
+                    current_tokens,
+                    self.dark_color_scheme,
+                    &ctx,
+                )
             {
                 return serialized;
             }
             match self.properties.get(name) {
                 Some(PropertyValue::Color(rgba)) => return serialize_cssom_rgba(*rgba),
                 Some(PropertyValue::DynamicColor(dynamic)) => {
-                    return serialize_cssom_rgba(dynamic.resolve(current, self.dark_color_scheme));
+                    return serialize_cssom_rgba(dynamic.resolve_with_context(
+                        current,
+                        self.dark_color_scheme,
+                        &ctx,
+                    ));
                 }
                 Some(PropertyValue::Keyword(kw)) if kw == "currentcolor" => {
                     if let Some(ct) = current_tokens
-                        && let Some(serialized) =
-                            serialize_cssom_color(ct, current, None, self.dark_color_scheme)
+                        && let Some(serialized) = serialize_cssom_color_with_context(
+                            ct,
+                            current,
+                            None,
+                            self.dark_color_scheme,
+                            &ctx,
+                        )
                     {
                         return serialized;
                     }
@@ -541,8 +560,13 @@ impl ComputedStyle {
                 }
                 Some(PropertyValue::Keyword(kw)) if kw == "currentcolor" => {
                     if let Some(ct) = current_tokens
-                        && let Some(serialized) =
-                            serialize_cssom_color(ct, current, None, self.dark_color_scheme)
+                        && let Some(serialized) = serialize_cssom_color_with_context(
+                            ct,
+                            current,
+                            None,
+                            self.dark_color_scheme,
+                            &ctx,
+                        )
                     {
                         return serialized;
                     }
@@ -651,16 +675,19 @@ impl ComputedStyle {
             return None;
         }
         if is_color_property(name) {
+            let font_px = self.computed_font_size_px(root_font_px, viewport);
+            let ctx = value_context(font_px, root_font_px, viewport);
             let current = self.current_color();
             let current_tokens = (name != "color")
                 .then(|| self.cssom_color_tokens.get("color").map(Vec::as_slice))
                 .flatten();
             if let Some(tokens) = self.cssom_color_tokens.get(name)
-                && let Some(serialized) = ae_css::color::serialize_typed_om_color(
+                && let Some(serialized) = serialize_typed_om_color_with_context(
                     tokens,
                     current,
                     current_tokens,
                     self.dark_color_scheme,
+                    &ctx,
                 )
             {
                 return Some(serialized);

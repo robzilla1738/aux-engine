@@ -141,20 +141,21 @@ pub fn candidate_order(fonts: &[SystemFont], query: &FontQuery) -> Vec<usize> {
     let mut order = Vec::with_capacity(fonts.len());
     let mut used = vec![false; fonts.len()];
     for family in &query.families {
+        let generic = GenericFamily::parse(family.trim());
         let mut group: Vec<usize> = fonts
             .iter()
             .enumerate()
             .filter(|(index, font)| !used[*index] && matches_family(font, family))
             .map(|(index, _)| index)
             .collect();
-        sort_group(fonts, &mut group, query);
+        sort_group(fonts, &mut group, query, generic);
         for index in &group {
             used[*index] = true;
         }
         order.extend(group);
     }
     let mut rest: Vec<usize> = (0..fonts.len()).filter(|index| !used[*index]).collect();
-    sort_group(fonts, &mut rest, query);
+    sort_group(fonts, &mut rest, query, None);
     order.extend(rest);
     order
 }
@@ -186,7 +187,49 @@ fn matches_family(font: &SystemFont, family: &str) -> bool {
             .is_some_and(|generic| font.generic_families().contains(&generic))
 }
 
-fn sort_group(fonts: &[SystemFont], group: &mut [usize], query: &FontQuery) {
+fn generic_default_rank(font: &SystemFont, generic: Option<GenericFamily>) -> u8 {
+    let Some(generic) = generic else {
+        return 0;
+    };
+    let name = font.family.to_ascii_lowercase();
+    match generic {
+        GenericFamily::SansSerif => match name.as_str() {
+            "helvetica" => 0,
+            "arial" => 1,
+            "liberation sans" | "dejavu sans" | "noto sans" => 2,
+            _ => 3,
+        },
+        GenericFamily::UiSansSerif | GenericFamily::SystemUi => match name.as_str() {
+            ".applesystemuifont" | "sf pro" | "sf pro text" => 0,
+            "helvetica" => 1,
+            _ => 2,
+        },
+        GenericFamily::Serif | GenericFamily::UiSerif => match name.as_str() {
+            "times" => 0,
+            "times new roman" => 1,
+            "liberation serif" | "dejavu serif" | "noto serif" => 2,
+            _ => 3,
+        },
+        GenericFamily::Monospace => match name.as_str() {
+            "courier" => 0,
+            "menlo" | "courier new" | "liberation mono" | "dejavu sans mono" => 1,
+            _ => 2,
+        },
+        GenericFamily::UiMonospace => match name.as_str() {
+            "sf mono" | "menlo" => 0,
+            "courier" => 1,
+            _ => 2,
+        },
+        _ => 0,
+    }
+}
+
+fn sort_group(
+    fonts: &[SystemFont],
+    group: &mut [usize],
+    query: &FontQuery,
+    generic: Option<GenericFamily>,
+) {
     group.sort_by(|left, right| {
         let (left, right) = (&fonts[*left], &fonts[*right]);
         (left.italic != query.italic)
@@ -195,6 +238,9 @@ fn sort_group(fonts: &[SystemFont], group: &mut [usize], query: &FontQuery) {
                 weight_rank(query.weight, left.weight).cmp(&weight_rank(query.weight, right.weight))
             })
             .then_with(|| stretch_gap(left, query).total_cmp(&stretch_gap(right, query)))
+            .then_with(|| {
+                generic_default_rank(left, generic).cmp(&generic_default_rank(right, generic))
+            })
             .then_with(|| {
                 left.family
                     .to_ascii_lowercase()

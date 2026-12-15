@@ -456,12 +456,18 @@ fn system_faces() -> &'static [Face] {
         let mut faces = Vec::new();
         if let Ok(system) = ae_text::discover_system_fonts() {
             for family in ["sans-serif", "serif", "monospace"] {
-                let query = FontQuery {
-                    families: vec![family.to_owned()],
-                    ..Default::default()
-                };
-                if let Ok(face) = ae_text::load_matching_face(&system, &query) {
-                    faces.push(face);
+                for weight in [400u16, 700u16] {
+                    for italic in [false, true] {
+                        let query = FontQuery {
+                            families: vec![family.to_owned()],
+                            weight,
+                            italic,
+                            ..Default::default()
+                        };
+                        if let Ok(face) = ae_text::load_matching_face(&system, &query) {
+                            faces.push(face);
+                        }
+                    }
                 }
             }
         }
@@ -2218,12 +2224,18 @@ fn assemble_fonts(
     sheets: &[Arc<Stylesheet>],
     loader: Option<&dyn PageLoader>,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
-    let mut fonts = FontSet::builtin().map_err(RenderError::Font)?;
-    if system_fonts {
-        for face in system_faces() {
-            fonts.push(face.clone());
+    let builtin = FontSet::builtin().map_err(RenderError::Font)?;
+    let mut fonts = if system_fonts && !system_faces().is_empty() {
+        let mut set = FontSet::new(system_faces().to_vec());
+        for idx in 0..builtin.len() {
+            if let Some(face) = builtin.get(idx) {
+                set.push(face.clone());
+            }
         }
-    }
+        set
+    } else {
+        builtin
+    };
     let (installed, skipped) = loader.map_or((0, 0), |loader| {
         install_authored_faces(&mut fonts, sheets, loader)
     });
@@ -2535,6 +2547,7 @@ struct FirstLine {
 struct KeyCtx<'a> {
     document: &'a Document,
     cascade: &'a ae_render_tree::StyleMap,
+    propagated_overflow: Option<NodeSlot>,
     styles: &'a mut ae_paint::StyleMap,
     keying: &'a mut StyleKeying,
     index: &'a mut u32,
@@ -2673,9 +2686,12 @@ fn paint_styles(
     let mut styles = ae_paint::StyleMap::new();
     let mut keying = StyleKeying::default();
     let mut index = 0u32;
+    let propagated_overflow =
+        ae_runtime::dom::layout_tree::viewport_overflow_source(document, cascade);
     let mut ctx = KeyCtx {
         document,
         cascade,
+        propagated_overflow,
         styles: &mut styles,
         keying: &mut keying,
         index: &mut index,
@@ -2718,7 +2734,15 @@ fn key_fragment(
     } else if let Some(node) = fragment.node {
         match ctx.cascade.style(node) {
             Some(style) => {
-                ctx.styles.insert(slot, Arc::clone(style));
+                let paint_style = if ctx.propagated_overflow == Some(node) {
+                    let mut cleared = (**style).clone();
+                    cleared.properties.remove("overflow-x");
+                    cleared.properties.remove("overflow-y");
+                    Arc::new(cleared)
+                } else {
+                    Arc::clone(style)
+                };
+                ctx.styles.insert(slot, paint_style);
                 ctx.keying.element_fragments = ctx.keying.element_fragments.saturating_add(1);
             }
             None => {

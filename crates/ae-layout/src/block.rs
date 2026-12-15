@@ -1229,6 +1229,9 @@ fn layout_run(
     let style = env.style;
     let metrics = env.metrics;
     let line_constraint = ConstraintSpace {
+        available_inline: metrics.solved.content,
+        available_block: metrics.content_height,
+        percentage_inline_basis: metrics.solved.content,
         percentage_block_basis: env.child_height_basis(),
         bfc_inline_offset: env.bfc_origin.0,
         bfc_block_offset: env.bfc_origin.1,
@@ -2724,8 +2727,89 @@ fn layout_child_in(
         let mut fresh = ExclusionSpace::new();
         layout_block(element, &child_ctx, &mut fresh)
     } else {
-        layout_block(element, &child_ctx, exclusions)
+        layout_non_bfc_child_aligned(
+            element,
+            &used,
+            env,
+            exclusions,
+            state,
+            &constraint,
+            role,
+            resume,
+            collapse_top,
+            bfc_block_y,
+            &child_ctx,
+        )
     }
+}
+
+/// Lays out an in-flow non-BFC child and keeps shared-BFC floats and exclusions
+/// aligned when descendant top margins collapse out of the child (CSS 2.2 §8.3.1 & §9.5).
+#[allow(clippy::too_many_arguments)]
+fn layout_non_bfc_child_aligned(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    env: &BoxEnv<'_>,
+    exclusions: &mut ExclusionSpace,
+    state: &FlowState,
+    constraint: &ConstraintSpace,
+    role: Role,
+    resume: Option<&BreakToken>,
+    collapse_top: bool,
+    bfc_block_y: f64,
+    child_ctx: &BlockContext<'_>,
+) -> Result<LaidBox, LayoutError> {
+    let exclusions_before = exclusions.len();
+    let clear_limit = exclusions.clear_limit(used.clear);
+    let mut laid = layout_block(element, child_ctx, exclusions)?;
+    let adjacent = state.pending.adjoin(laid.margin_top);
+    let hypothetical = state.cursor + adjacent.size();
+    let separated = used.clear != Clear::None
+        && clear_limit > EPS
+        && env.bfc_origin.1 + hypothetical + EPS < clear_limit;
+    let actual_border_y = if laid.through && !separated {
+        if !state.placed_in_flow && collapse_top {
+            state.cursor
+        } else {
+            hypothetical
+        }
+    } else if laid.through {
+        clear_limit - env.bfc_origin.1
+    } else if !state.placed_in_flow && collapse_top && !separated {
+        state.cursor
+    } else if separated {
+        (state.cursor + state.pending.size() + laid.margin_top.size())
+            .max(clear_limit - env.bfc_origin.1)
+    } else {
+        hypothetical
+    };
+    let dy = actual_border_y - bfc_block_y;
+    if dy.abs() > EPS {
+        if exclusions_before == 0 {
+            if !laid.floats.is_empty() || exclusions.len() > exclusions_before {
+                for float in &mut laid.floats {
+                    shift_fragment(float, 0.0, dy);
+                }
+                exclusions.shift_block_from(exclusions_before, dy);
+            }
+        } else if !laid.through {
+            exclusions.truncate(exclusions_before);
+            let retry_constraint = ConstraintSpace {
+                bfc_block_offset: env.bfc_origin.1 + actual_border_y,
+                ..*constraint
+            };
+            let mut retry_ctx = BlockContext::new(
+                env.ctx.fonts,
+                &retry_constraint,
+                role,
+                resume,
+                env.ctx.inherited.child(env.style),
+            );
+            retry_ctx.forced_content_height = state.fieldset_content_height;
+            laid = layout_block(element, &retry_ctx, exclusions)?;
+        }
+    }
+    Ok(laid)
 }
 
 fn adopt_child(

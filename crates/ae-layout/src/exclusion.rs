@@ -73,6 +73,16 @@ impl ExclusionSpace {
         self.floats.is_empty()
     }
 
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.floats.truncate(len);
+    }
+
+    pub(crate) fn shift_block_from(&mut self, start: usize, dy: f64) {
+        for float in self.floats.iter_mut().skip(start) {
+            float.y += dy;
+        }
+    }
+
     /// Unclamped inline interval inside `[left, right]` not covered by floats
     /// overlapping `[y, y + height)`. When `start > end`, opposing floats
     /// leave negative space across the range and even a zero-width box does

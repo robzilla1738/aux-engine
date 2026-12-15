@@ -148,6 +148,28 @@ pub(crate) struct SharedDocuments {
 
 pub(crate) type SharedDocumentsRef = Rc<RefCell<SharedDocuments>>;
 
+pub(crate) fn primary_cssom_state(
+    shared: Option<&SharedDocumentsRef>,
+) -> (std::collections::HashMap<NodeSlot, String>, AdoptedSheetMap) {
+    let mut overrides = std::collections::HashMap::new();
+    let mut adopted = std::collections::HashMap::new();
+    if let Some(shared) = shared
+        && let Ok(guard) = shared.try_borrow()
+    {
+        for (&(doc_idx, slot), css) in &guard.cssom_sheet_overrides {
+            if doc_idx == 0 {
+                overrides.insert(slot, css.clone());
+            }
+        }
+        for (&(doc_idx, scope), sheets) in &guard.adopted_sheets {
+            if doc_idx == 0 {
+                adopted.insert(scope, sheets.clone());
+            }
+        }
+    }
+    (overrides, adopted)
+}
+
 /// Shared "this document's computed style may be stale" signal.
 ///
 /// # Model
@@ -1044,11 +1066,14 @@ fn import_xml(
                 )?;
                 document.append_child(root, doctype)?;
             }
-            // `ae-dom` has no processing-instruction node kind; the XML prolog's
-            // `xml-stylesheet` and friends keep their parsed text nowhere.
-            XmlEvent::ProcessingInstruction { .. }
-            | XmlEvent::StartDocument
-            | XmlEvent::EndDocument => {}
+            XmlEvent::ProcessingInstruction { target, data } => {
+                if target != "xml" {
+                    let pi = document.create_processing_instruction(target, data)?;
+                    let parent = parents.last().copied().ok_or(DomError::InvalidState)?;
+                    document.append_child(parent, pi)?;
+                }
+            }
+            XmlEvent::StartDocument | XmlEvent::EndDocument => {}
         }
     }
     Ok(())
@@ -1134,6 +1159,53 @@ impl DomHost for RuntimeDomHost {
         let (index, _) = unpack(document);
         self.with_at(index, |target| target.create_comment(data))
             .map(|slot| pack_in(index, slot))
+    }
+
+    fn create_processing_instruction_in(
+        &mut self,
+        document: u64,
+        target: &str,
+        data: &str,
+    ) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, |doc| doc.create_processing_instruction(target, data))
+            .map(|slot| pack_in(index, slot))
+    }
+
+    fn processing_instruction_target(&mut self, handle: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |doc| {
+            doc.processing_instruction_target(slot).map(str::to_owned)
+        })
+    }
+
+    fn set_html_unsafe(&mut self, handle: u64, html: &str) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |doc| doc.set_html_unsafe(slot, html))?;
+        self.style.mark_dirty();
+        self.clear_sheet_override(index, slot);
+        Ok(())
+    }
+
+    fn drain_details_toggles(&mut self) -> Result<Vec<(u64, String, String)>, DomHostError> {
+        let count = self
+            .shared
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?
+            .documents
+            .len();
+        let mut out = Vec::new();
+        for index in 0..count {
+            let toggles = self.with_at(index, |doc| Ok(doc.drain_details_toggles_for_host()))?;
+            for toggle in toggles {
+                out.push((
+                    pack_in(index, toggle.element),
+                    toggle.old_state.to_owned(),
+                    toggle.new_state.to_owned(),
+                ));
+            }
+        }
+        Ok(out)
     }
 
     fn create_document_type(
@@ -1291,6 +1363,22 @@ impl DomHost for RuntimeDomHost {
 
     fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError> {
         let (index, slot) = unpack(handle);
+        let node_type = self.read_at(index, |document| document.node_type(slot))?;
+        if node_type == 9 {
+            let cloned = self.read_at(index, |document| document.clone_document(deep))?;
+            let meta = {
+                let shared = self
+                    .shared
+                    .try_borrow()
+                    .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+                shared
+                    .meta
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(DocumentMeta::html)
+            };
+            return self.push(cloned, meta);
+        }
         self.with_at(index, |document| document.clone_node(slot, deep))
             .map(|slot| pack_in(index, slot))
     }
@@ -2782,6 +2870,57 @@ impl DomHost for RuntimeDomHost {
             let boxes = hit_test::boxes(self.view.as_ref(), document, &overrides, &adopted, slot)?;
             self.style.clear_dirty();
             Ok(hit_test::union_border_boxes(&boxes))
+        })
+    }
+
+    fn layout_box_metrics(
+        &mut self,
+        element: u64,
+    ) -> Result<ae_js_vm::LayoutBoxMetrics, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(ae_js_vm::LayoutBoxMetrics::EMPTY);
+        }
+        let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        self.read_host_at(index, |document| {
+            let metrics =
+                hit_test::box_metrics(self.view.as_ref(), document, &overrides, &adopted, slot)?;
+            self.style.clear_dirty();
+            Ok(metrics)
+        })
+    }
+
+    fn intersection_clip_rect(
+        &mut self,
+        root: Option<u64>,
+        target: u64,
+    ) -> Result<Option<ClientRect>, DomHostError> {
+        let (t_index, t_slot) = unpack(target);
+        if t_index != 0 {
+            return Ok(None);
+        }
+        let root_slot = match root {
+            None => None,
+            Some(r) => {
+                let (r_index, r_slot) = unpack(r);
+                if r_index != 0 {
+                    return Ok(None);
+                }
+                Some(r_slot)
+            }
+        };
+        let (overrides, adopted) = self.cssom_state_for_doc(t_index)?;
+        self.read_host_at(t_index, |document| {
+            let clip = hit_test::intersection_clip_rect(
+                self.view.as_ref(),
+                document,
+                &overrides,
+                &adopted,
+                root_slot,
+                t_slot,
+            )?;
+            self.style.clear_dirty();
+            Ok(clip)
         })
     }
 

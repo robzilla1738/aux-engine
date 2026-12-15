@@ -287,7 +287,18 @@ pub(crate) fn baseline_returns_all(
     constants: &[Constant],
 ) -> Vec<RegionPlan> {
     let mut plans = Vec::new();
+    let mut covered_returns = Vec::new();
+    for pc in 0..func.ops.len().saturating_sub(2) {
+        if let Some(plan) = negated_instanceof_return(function, func, pc) {
+            covered_returns.push(plan.region.return_pc);
+            plans.push(plan);
+        }
+    }
     for (pc, pair) in func.ops.windows(2).enumerate() {
+        let ret_pc = pc_of(pc + 1);
+        if covered_returns.contains(&ret_pc) {
+            continue;
+        }
         if let [Op::Bin { dst, .. } | Op::Un { dst, .. }, Op::Return { src }] = pair
             && dst == src
             && let Some(plan) = strict_return(function, func, pc)
@@ -295,6 +306,351 @@ pub(crate) fn baseline_returns_all(
                 .or_else(|| not_return(function, func, pc))
                 .or_else(|| suffix_linear(function, func, constants, pc).ok())
         {
+            plans.push(plan);
+        }
+    }
+    plans.sort_by_key(|p| p.region.start_pc);
+    plans
+}
+
+fn build_literal_plan(
+    function: u32,
+    bound: usize,
+    start_pc: usize,
+    ops: &[Op],
+    ret_reg: u32,
+    constants: &[Constant],
+) -> Option<RegionPlan> {
+    let mut shape = Shape::region(bound, vec![None; bound], Vec::new(), Vec::new());
+    for (off, op) in ops.iter().enumerate() {
+        if !shape.record_region(start_pc + off, op, constants) {
+            return None;
+        }
+    }
+    let symbol = shape.read(ret_reg)?;
+    shape.set_returned(symbol);
+    let leaf = shape.build(symbol)?;
+    let result = shape.result_kind(symbol);
+    Some(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start_pc),
+            return_pc: pc_of(start_pc + ops.len()),
+            return_register: ret_reg,
+            result,
+            args: u32::from(leaf.func.arg_count()),
+            guards: Vec::new(),
+            stores: Vec::new(),
+        },
+        leaf,
+    })
+}
+
+fn build_zero_arg_return_plan(
+    function: u32,
+    start_pc: usize,
+    op_len: usize,
+    ret_reg: u32,
+    result: ae_js_vm::jit::LeafResult,
+    guards: Vec<GuardSite>,
+) -> Option<RegionPlan> {
+    let mut leaf_fn = ae_codegen::Function::new(0).ok()?;
+    let zero = leaf_fn.iconst(0).ok()?;
+    leaf_fn.set_return(zero).ok()?;
+    Some(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start_pc),
+            return_pc: pc_of(start_pc + op_len),
+            return_register: ret_reg,
+            result,
+            args: 0,
+            guards,
+            stores: Vec::new(),
+        },
+        leaf: Leaf {
+            func: leaf_fn,
+            blinded: false,
+        },
+    })
+}
+
+fn build_float_arg_return_plan(
+    function: u32,
+    start_pc: usize,
+    op_len: usize,
+    ret_reg: u32,
+    source: ValueSource,
+    negate: bool,
+) -> Option<RegionPlan> {
+    let mut leaf_fn = ae_codegen::Function::new(1).ok()?;
+    let arg0 = leaf_fn.arg(0).ok()?;
+    let (ret_val, blinded) = if negate {
+        let sign = leaf_fn.iconst(i64::MIN).ok()?;
+        let flipped = leaf_fn.binary(ae_codegen::Opcode::Xor, arg0, sign).ok()?;
+        (flipped, true)
+    } else {
+        (arg0, false)
+    };
+    leaf_fn.set_return(ret_val).ok()?;
+    Some(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start_pc),
+            return_pc: pc_of(start_pc + op_len),
+            return_register: ret_reg,
+            result: ae_js_vm::jit::LeafResult::Float,
+            args: 1,
+            guards: vec![GuardSite {
+                pc: pc_of(start_pc),
+                guard: Guard::Float64 { source, arg: 0 },
+                slots: Vec::new(),
+            }],
+            stores: Vec::new(),
+        },
+        leaf: Leaf {
+            func: leaf_fn,
+            blinded,
+        },
+    })
+}
+
+fn build_own_bool_prop_return_plan(
+    function: u32,
+    start_pc: usize,
+    ret_reg: u32,
+    obj_reg: u32,
+    key: String,
+) -> Option<RegionPlan> {
+    let mut leaf_fn = ae_codegen::Function::new(1).ok()?;
+    let arg0 = leaf_fn.arg(0).ok()?;
+    leaf_fn.set_return(arg0).ok()?;
+    Some(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start_pc),
+            return_pc: pc_of(start_pc + 1),
+            return_register: ret_reg,
+            result: ae_js_vm::jit::LeafResult::Boolean,
+            args: 1,
+            guards: vec![GuardSite {
+                pc: pc_of(start_pc),
+                guard: Guard::OwnBooleanProperty {
+                    source: ValueSource::Register(obj_reg),
+                    key,
+                    arg: 0,
+                },
+                slots: Vec::new(),
+            }],
+            stores: Vec::new(),
+        },
+        leaf: Leaf {
+            func: leaf_fn,
+            blinded: false,
+        },
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn helper_literal_returns_all(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+) -> Vec<RegionPlan> {
+    let bound = func.ops.len();
+    let mut plans = Vec::new();
+    let mut covered_returns = Vec::new();
+    for (pc, triple) in func.ops.windows(3).enumerate() {
+        if dead_start(func, pc) {
+            continue;
+        }
+        match triple {
+            [
+                Op::LoadConst { dst: c_dst, idx },
+                Op::Un {
+                    dst: u_dst,
+                    op: uop,
+                    src: u_src,
+                },
+                Op::Return { src: r_src },
+            ] if c_dst == u_src
+                && u_dst == r_src
+                && matches!(*uop, ae_js_bytecode::UN_MINUS | ae_js_bytecode::UN_PLUS)
+                && matches!(
+                    constants.get(usize::try_from(*idx).unwrap_or(usize::MAX)),
+                    Some(Constant::Number(_))
+                ) =>
+            {
+                if let Some(plan) =
+                    build_literal_plan(function, bound, pc, &triple[..2], *r_src, constants)
+                {
+                    covered_returns.push(plan.region.return_pc);
+                    plans.push(plan);
+                }
+            }
+            [
+                Op::GetName { dst: g_dst, name },
+                Op::Un {
+                    dst: u_dst,
+                    op: uop,
+                    src: u_src,
+                },
+                Op::Return { src: r_src },
+            ] if g_dst == u_src
+                && u_dst == r_src
+                && matches!(*uop, ae_js_bytecode::UN_MINUS | ae_js_bytecode::UN_PLUS)
+                && matches!(
+                    constants.get(usize::try_from(*name).unwrap_or(usize::MAX)),
+                    Some(Constant::String(ident)) if ident == "Infinity" || ident == "NaN"
+                ) =>
+            {
+                if let Some(plan) = build_float_arg_return_plan(
+                    function,
+                    pc,
+                    2,
+                    *r_src,
+                    ValueSource::Name(*name),
+                    *uop == ae_js_bytecode::UN_MINUS,
+                ) {
+                    covered_returns.push(plan.region.return_pc);
+                    plans.push(plan);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (pc, pair) in func.ops.windows(2).enumerate() {
+        let ret_pc = pc_of(pc + 1);
+        if dead_start(func, pc) || covered_returns.contains(&ret_pc) {
+            continue;
+        }
+        match pair {
+            [Op::LoadBool { dst, .. }, Op::Return { src }] if dst == src => {
+                if let Some(plan) =
+                    build_literal_plan(function, bound, pc, &pair[..1], *src, constants)
+                {
+                    plans.push(plan);
+                }
+            }
+            [Op::LoadNull { dst }, Op::Return { src }] if dst == src => {
+                if let Some(plan) = build_zero_arg_return_plan(
+                    function,
+                    pc,
+                    1,
+                    *src,
+                    ae_js_vm::jit::LeafResult::Null,
+                    Vec::new(),
+                ) {
+                    plans.push(plan);
+                }
+            }
+            [Op::LoadConst { dst, idx }, Op::Return { src }] if dst == src => {
+                match constants.get(usize::try_from(*idx).unwrap_or(usize::MAX)) {
+                    Some(Constant::Number(_)) => {
+                        if let Some(plan) =
+                            build_literal_plan(function, bound, pc, &pair[..1], *src, constants)
+                        {
+                            plans.push(plan);
+                        }
+                    }
+                    Some(Constant::String(_) | Constant::Wtf16(_)) => {
+                        if let Some(plan) = build_zero_arg_return_plan(
+                            function,
+                            pc,
+                            1,
+                            *src,
+                            ae_js_vm::jit::LeafResult::ConstantString(*idx),
+                            Vec::new(),
+                        ) {
+                            plans.push(plan);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            [Op::GetName { dst, name }, Op::Return { src }] if dst == src => {
+                match constants.get(usize::try_from(*name).unwrap_or(usize::MAX)) {
+                    Some(Constant::String(ident)) if ident == "undefined" => {
+                        if let Some(plan) = build_zero_arg_return_plan(
+                            function,
+                            pc,
+                            1,
+                            *src,
+                            ae_js_vm::jit::LeafResult::Undefined,
+                            vec![GuardSite {
+                                pc: pc_of(pc),
+                                guard: Guard::IsUndefined {
+                                    source: ValueSource::Name(*name),
+                                },
+                                slots: Vec::new(),
+                            }],
+                        ) {
+                            plans.push(plan);
+                        }
+                    }
+                    Some(Constant::String(ident)) if ident == "Infinity" || ident == "NaN" => {
+                        if let Some(plan) = build_float_arg_return_plan(
+                            function,
+                            pc,
+                            1,
+                            *src,
+                            ValueSource::Name(*name),
+                            false,
+                        ) {
+                            plans.push(plan);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            [Op::GetProp { dst, obj, key }, Op::Return { src }] if dst == src && pc > 0 => {
+                if let Some(Op::LoadConst { dst: k_dst, idx }) = func.ops.get(pc - 1)
+                    && k_dst == key
+                    && k_dst != obj
+                {
+                    let prop_key = match constants.get(usize::try_from(*idx).unwrap_or(usize::MAX))
+                    {
+                        Some(Constant::String(s)) => Some(s.clone()),
+                        Some(Constant::Number(n)) => canonical_number_key(*n),
+                        _ => None,
+                    };
+                    if let Some(prop_key) = prop_key
+                        && let Some(plan) =
+                            build_own_bool_prop_return_plan(function, pc, *src, *obj, prop_key)
+                    {
+                        plans.push(plan);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    plans.sort_by_key(|p| p.region.start_pc);
+    plans
+}
+
+pub(crate) fn suffix_branch_fallbacks(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+    occupied: &[(u32, u32)],
+) -> Vec<RegionPlan> {
+    let mut spans = occupied.to_vec();
+    let mut plans = Vec::new();
+    for pc in 0..func.ops.len() {
+        if !matches!(func.ops.get(pc), Some(Op::JumpIf { .. })) || dead_start(func, pc) {
+            continue;
+        }
+        let Ok(end) = first_return(func, pc) else {
+            continue;
+        };
+        let s = pc_of(pc);
+        let e = pc_of(end);
+        if spans.iter().any(|&(os, oe)| s < oe && e > os) {
+            continue;
+        }
+        if let Ok(plan) = suffix_branch(function, func, constants, pc, end, Goal::FunctionReturn) {
+            spans.push((s, e));
             plans.push(plan);
         }
     }
@@ -488,15 +844,36 @@ fn not_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan> {
 }
 
 fn plan_has_compute_op(func: &ByteFunc, plan: &RegionPlan) -> bool {
-    let Ok(start) = usize::try_from(plan.region.start_pc) else {
+    region_has_compute_op(func, &plan.region)
+}
+
+fn region_has_compute_op(func: &ByteFunc, region: &Tier1Region) -> bool {
+    let Ok(start) = usize::try_from(region.start_pc) else {
         return false;
     };
-    let Ok(end) = usize::try_from(plan.region.return_pc) else {
+    let Ok(end) = usize::try_from(region.return_pc) else {
         return false;
     };
     func.ops.get(start..end).is_some_and(|ops| {
         ops.iter()
             .any(|op| matches!(op, Op::Bin { .. } | Op::Un { .. }))
+    })
+}
+
+pub(crate) fn plan_has_compute_op_or_store(func: &ByteFunc, region: &Tier1Region) -> bool {
+    region_has_compute_op(func, region)
+        || !region.stores.is_empty()
+        || plan_has_typed_op_guard(region)
+}
+
+fn plan_has_typed_op_guard(region: &Tier1Region) -> bool {
+    region.guards.iter().any(|site| {
+        matches!(
+            site.guard,
+            Guard::StrictEquality { .. }
+                | Guard::OrdinaryHasInstance { .. }
+                | Guard::ToBoolean { .. }
+        )
     })
 }
 
@@ -567,6 +944,7 @@ pub(crate) fn plan_for(
             .min_by_key(|plan| {
                 (
                     !plan_has_compute_op(func, plan),
+                    !plan_has_typed_op_guard(&plan.region) && !plan.region.guards.is_empty(),
                     plan.region.guards.len(),
                     std::cmp::Reverse(plan.region.start_pc),
                 )
@@ -611,8 +989,9 @@ pub(crate) fn plan_additional_for(
         candidates.sort_by_key(|plan| {
             (
                 !plan_has_compute_op(func, plan),
+                !plan_has_typed_op_guard(&plan.region) && !plan.region.guards.is_empty(),
                 plan.region.guards.len(),
-                plan.region.start_pc,
+                std::cmp::Reverse(plan.region.start_pc),
             )
         });
         for plan in candidates {
@@ -1813,6 +2192,9 @@ fn prefix(
             defined[usize::try_from(dst).unwrap_or(usize::MAX)] = true;
         }
     }
+    if !guards.is_empty() && prefix_shadows_typed_operator(ops) {
+        return Err(UnsupportedReason::NoRegion);
+    }
     let mut shape = Shape::region(bound, cells, Vec::new(), Vec::new());
     let mut last = None;
     for (offset, op) in ops.iter().enumerate() {
@@ -1874,6 +2256,23 @@ fn prefix(
         },
         leaf,
     })
+}
+
+fn prefix_shadows_typed_operator(ops: &[Op]) -> bool {
+    matches!(
+        ops.last(),
+        Some(
+            Op::Bin {
+                op: ae_js_bytecode::BIN_SEQ
+                    | ae_js_bytecode::BIN_SNE
+                    | ae_js_bytecode::BIN_INSTANCEOF,
+                ..
+            } | Op::Un {
+                op: ae_js_bytecode::UN_NOT,
+                ..
+            }
+        )
+    )
 }
 
 fn prefix_reads(op: &Op) -> Vec<u32> {
@@ -2571,15 +2970,25 @@ fn lower_value_region(
     if !computed_output(ops, return_register) {
         return Err(UnsupportedReason::NoRegion);
     }
+    let kept = keep_value_region(ops, start, bound, return_register)?;
     if !ops
         .iter()
-        .any(|op| matches!(op, Op::Bin { .. } | Op::Un { .. }))
-        && func
+        .enumerate()
+        .any(|(off, op)| kept[off] && matches!(op, Op::Bin { .. } | Op::Un { .. }))
+    {
+        if func
             .ops
             .get(resume..)
             .is_some_and(|tail| bare_property_feeds_object_consumer(tail, return_register))
-    {
-        return Err(UnsupportedReason::NoRegion);
+        {
+            return Err(UnsupportedReason::NoRegion);
+        }
+        if ops.iter().enumerate().any(|(off, op)| {
+            kept[off]
+                && matches!(op, Op::GetProp { obj, .. } if bare_property_has_non_plain_receiver(func, constants, start, *obj))
+        }) {
+            return Err(UnsupportedReason::NoRegion);
+        }
     }
     let entry = pc_of(start);
     let mut guards = Vec::new();
@@ -2596,6 +3005,9 @@ fn lower_value_region(
     // base of a `GetProp` must be such a live-in: the leaf carries integers
     // only, so an object value never crosses the ABI.
     for (offset, op) in ops.iter().enumerate() {
+        if !kept[offset] {
+            continue;
+        }
         let index = start + offset;
         let pc = pc_of(index);
         match op {
@@ -2784,6 +3196,9 @@ fn lower_value_region(
     }
     let mut shape = Shape::region(bound, cells, property_reads, argument_reads);
     for (offset, op) in ops.iter().enumerate() {
+        if !kept[offset] {
+            continue;
+        }
         let index = start + offset;
         let pc = pc_of(index);
         if let Some((_, dst, arg)) = name_reads.iter().find(|(read, _, _)| *read == index) {
@@ -2838,6 +3253,151 @@ fn lower_value_region(
 /// a call target (`assert.sameValue`), method receiver (`Array.prototype.map`),
 /// property base (`Array.prototype`), or `instanceof` constructor, where an
 /// `OwnInt32Property` guard cannot succeed.
+fn keep_value_region(
+    ops: &[Op],
+    base: usize,
+    bound: usize,
+    return_register: u32,
+) -> Result<Vec<bool>, UnsupportedReason> {
+    let mut live = vec![false; bound];
+    let ret_slot = usize::try_from(return_register).unwrap_or(usize::MAX);
+    let Some(slot) = live.get_mut(ret_slot) else {
+        return Err(UnsupportedReason::RegisterOutOfRange {
+            pc: pc_of(base),
+            register: return_register,
+        });
+    };
+    *slot = true;
+    let mut kept = vec![false; ops.len()];
+    for (index, op) in ops.iter().enumerate().rev() {
+        let pc = pc_of(base + index);
+        let (writes, reads, force_keep): (Option<u32>, &[u32], bool) = match op {
+            Op::Nop => (None, &[], false),
+            Op::LoadBool { dst, .. }
+            | Op::LoadUndef { dst }
+            | Op::LoadConst { dst, .. }
+            | Op::LoadArg { dst, .. } => (Some(*dst), &[], false),
+            Op::Move { dst, src } => (Some(*dst), std::slice::from_ref(src), false),
+            Op::GetName { dst, .. } => (Some(*dst), &[], true),
+            Op::GetProp { dst, key, .. } => (Some(*dst), std::slice::from_ref(key), true),
+            Op::Un { dst, src, .. } => (Some(*dst), std::slice::from_ref(src), true),
+            Op::Bin {
+                dst, left, right, ..
+            } => {
+                let w_slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                kept[index] = true;
+                live[w_slot] = false;
+                for &r in &[*left, *right] {
+                    let r_slot = usize::try_from(r).unwrap_or(usize::MAX);
+                    let Some(s) = live.get_mut(r_slot) else {
+                        return Err(UnsupportedReason::RegisterOutOfRange { pc, register: r });
+                    };
+                    *s = true;
+                }
+                continue;
+            }
+            _ => (None, &[], true),
+        };
+        let should_keep = match writes {
+            Some(dst) => {
+                if !in_bounds(dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: dst });
+                }
+                force_keep || live[usize::try_from(dst).unwrap_or(usize::MAX)]
+            }
+            None => force_keep,
+        };
+        kept[index] = should_keep;
+        if !should_keep {
+            continue;
+        }
+        if let Some(dst) = writes {
+            live[usize::try_from(dst).unwrap_or(usize::MAX)] = false;
+        }
+        for &r in reads {
+            let r_slot = usize::try_from(r).unwrap_or(usize::MAX);
+            let Some(s) = live.get_mut(r_slot) else {
+                return Err(UnsupportedReason::RegisterOutOfRange { pc, register: r });
+            };
+            *s = true;
+        }
+    }
+    Ok(kept)
+}
+
+fn bare_property_has_non_plain_receiver(
+    func: &ByteFunc,
+    constants: &[Constant],
+    start: usize,
+    mut register: u32,
+) -> bool {
+    let Some(prefix_ops) = func.ops.get(..start) else {
+        return false;
+    };
+    for (idx, op) in prefix_ops.iter().enumerate().rev() {
+        match *op {
+            Op::Move { dst, src } if dst == register => {
+                register = src;
+            }
+            Op::GetName { dst, name } | Op::GetNameRef { dst, name, .. } if dst == register => {
+                let Some(Constant::String(ident)) =
+                    constants.get(usize::try_from(name).unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                return matches!(
+                    ident.as_str(),
+                    "Object"
+                        | "Array"
+                        | "Function"
+                        | "Symbol"
+                        | "Number"
+                        | "String"
+                        | "Boolean"
+                        | "BigInt"
+                        | "Math"
+                        | "JSON"
+                        | "Reflect"
+                        | "Proxy"
+                        | "Promise"
+                        | "RegExp"
+                        | "Date"
+                        | "Error"
+                        | "TypeError"
+                        | "RangeError"
+                        | "SyntaxError"
+                        | "ReferenceError"
+                );
+            }
+            Op::GetProp { dst, key, .. } | Op::GetPropMemo { dst, key, .. } if dst == register => {
+                for prev in prefix_ops[..idx].iter().rev() {
+                    if let Op::LoadConst {
+                        dst: kdst,
+                        idx: cidx,
+                    } = *prev
+                        && kdst == key
+                    {
+                        return matches!(
+                            constants.get(usize::try_from(cidx).unwrap_or(usize::MAX)),
+                            Some(Constant::String(s)) if s == "prototype"
+                        );
+                    }
+                    if footprint(prev, constants).writes.contains(&key) {
+                        break;
+                    }
+                }
+                return false;
+            }
+            _ if footprint(op, constants).writes.contains(&register) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn bare_property_feeds_object_consumer(tail: &[Op], register: u32) -> bool {
     let mut aliases = vec![register];
     for op in tail {
@@ -3244,7 +3804,9 @@ impl<'a> BranchPlanner<'a> {
         pc: usize,
         when: u8,
     ) -> Result<(Sym, Sym), UnsupportedReason> {
-        self.read(src, pc)?;
+        if !self.read_boolean(src, pc)? {
+            self.read(src, pc)?;
+        }
         let Some(value) = self.shape.read(src) else {
             return Err(UnsupportedReason::Lowering { pc: pc_of(pc) });
         };
@@ -3263,6 +3825,144 @@ impl<'a> BranchPlanner<'a> {
         }
     }
 
+    fn branch_only_live_in(&self, register: u32, from_pc: usize) -> bool {
+        let Some(slice) = self.ops.get(from_pc..=self.end) else {
+            return false;
+        };
+        let mut aliases = vec![register];
+        for op in slice {
+            match *op {
+                Op::JumpIf { src, .. } if aliases.contains(&src) => {}
+                Op::Un { dst, op: uop, src } if uop == ae_js_bytecode::UN_NOT => {
+                    aliases.retain(|&r| r != dst);
+                    let _ = src;
+                }
+                Op::Move { dst, src } => {
+                    if aliases.contains(&src) {
+                        if !aliases.contains(&dst) {
+                            aliases.push(dst);
+                        }
+                    } else {
+                        aliases.retain(|&r| r != dst);
+                    }
+                }
+                Op::Return { src }
+                | Op::SetCompletion { src }
+                | Op::Un { src, .. }
+                | Op::Arg { src }
+                | Op::Throw { src }
+                    if aliases.contains(&src) =>
+                {
+                    return false;
+                }
+                Op::Bin { left, right, .. }
+                    if aliases.contains(&left) || aliases.contains(&right) =>
+                {
+                    return false;
+                }
+                Op::GetProp { obj, key, .. } | Op::SetProp { obj, key, .. }
+                    if aliases.contains(&obj) || aliases.contains(&key) =>
+                {
+                    return false;
+                }
+                _ => {
+                    for written in footprint(op, self.constants).writes {
+                        aliases.retain(|&r| r != written);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn read_boolean(&mut self, register: u32, pc: usize) -> Result<bool, UnsupportedReason> {
+        if self.shape.read(register).is_some() || !self.branch_only_live_in(register, pc) {
+            return Ok(false);
+        }
+        if !in_bounds(register, self.ops.len()) {
+            return Err(UnsupportedReason::RegisterOutOfRange {
+                pc: pc_of(pc),
+                register,
+            });
+        }
+        let arg = self.argument()?;
+        let (site_pc, slots) = if self.resumable_here() {
+            (pc_of(pc), snapshot_of(&self.provenance))
+        } else {
+            (pc_of(self.start), Vec::new())
+        };
+        self.guards.push(GuardSite {
+            pc: site_pc,
+            guard: Guard::ToBoolean {
+                source: ValueSource::Register(register),
+                arg: u32::from(arg),
+            },
+            slots,
+        });
+        if !self.shape.boolean_arg(register, arg) {
+            return Err(UnsupportedReason::Lowering { pc: pc_of(pc) });
+        }
+        self.clear_provenance(register);
+        self.computed = true;
+        Ok(true)
+    }
+
+    fn guaranteed_non_int32_live_in(&self, register: u32) -> bool {
+        let mut saw_writer = false;
+        for (idx, op) in self.ops.iter().enumerate() {
+            if (self.start..=self.end).contains(&idx) {
+                continue;
+            }
+            if !footprint(op, self.constants).writes.contains(&register) {
+                continue;
+            }
+            saw_writer = true;
+            let non_int = match *op {
+                Op::LoadBool { .. }
+                | Op::LoadUndef { .. }
+                | Op::LoadNull { .. }
+                | Op::Object { .. }
+                | Op::Array { .. }
+                | Op::Closure { .. } => true,
+                Op::LoadConst { idx: cidx, .. } => match self
+                    .constants
+                    .get(usize::try_from(cidx).unwrap_or(usize::MAX))
+                {
+                    Some(Constant::Number(n)) => {
+                        !n.is_finite()
+                            || (*n == 0.0 && n.is_sign_negative())
+                            || n.fract() != 0.0
+                            || *n < f64::from(i32::MIN)
+                            || *n > f64::from(i32::MAX)
+                    }
+                    _ => true,
+                },
+                Op::Un { op: uop, .. } => matches!(
+                    uop,
+                    ae_js_bytecode::UN_NOT | ae_js_bytecode::UN_TYPEOF | ae_js_bytecode::UN_VOID
+                ),
+                Op::Bin { op: bop, .. } => matches!(
+                    bop,
+                    ae_js_bytecode::BIN_EQ
+                        | ae_js_bytecode::BIN_NE
+                        | ae_js_bytecode::BIN_SEQ
+                        | ae_js_bytecode::BIN_SNE
+                        | ae_js_bytecode::BIN_LT
+                        | ae_js_bytecode::BIN_LTE
+                        | ae_js_bytecode::BIN_GT
+                        | ae_js_bytecode::BIN_GTE
+                        | ae_js_bytecode::BIN_INSTANCEOF
+                        | ae_js_bytecode::BIN_IN
+                ),
+                _ => false,
+            };
+            if !non_int {
+                return false;
+            }
+        }
+        saw_writer
+    }
+
     /// Ensures `register` has a symbolic value, emitting an int32 guard for a
     /// live-in that the region has not written yet.
     fn read(&mut self, register: u32, pc: usize) -> Result<(), UnsupportedReason> {
@@ -3274,6 +3974,9 @@ impl<'a> BranchPlanner<'a> {
                 pc: pc_of(pc),
                 register,
             });
+        }
+        if self.guaranteed_non_int32_live_in(register) {
+            return Err(UnsupportedReason::Lowering { pc: pc_of(pc) });
         }
         let arg = self.argument()?;
         let (site_pc, slots) = if self.resumable_here() {
@@ -3423,11 +4126,16 @@ impl<'a> BranchPlanner<'a> {
                 return Ok(());
             }
             Op::Move { dst, src } => {
-                self.read(*src, pc)?;
+                let used_bool = self.shape.read(*src).is_none()
+                    && self.branch_only_live_in(*dst, pc + 1)
+                    && self.read_boolean(*src, pc)?;
+                if !used_bool {
+                    self.read(*src, pc)?;
+                }
                 if !self.shape.record_region(pc, op, self.constants) {
                     return Err(lowering_refusal(pc32, op));
                 }
-                if self.entry_path {
+                if self.entry_path && !used_bool {
                     let source = usize::try_from(*src)
                         .ok()
                         .and_then(|index| self.provenance.get(index))
@@ -3439,8 +4147,10 @@ impl<'a> BranchPlanner<'a> {
                 }
                 return Ok(());
             }
-            Op::Un { dst, src, .. } => {
-                self.read(*src, pc)?;
+            Op::Un { dst, op: uop, src } => {
+                if !(*uop == ae_js_bytecode::UN_NOT && self.read_boolean(*src, pc)?) {
+                    self.read(*src, pc)?;
+                }
                 if !self.shape.record_region(pc, op, self.constants) {
                     return Err(lowering_refusal(pc32, op));
                 }

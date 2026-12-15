@@ -9,6 +9,7 @@ pub mod animation;
 pub mod color;
 pub mod color_layers;
 pub mod color_mix;
+pub mod color_specified;
 pub mod conditional;
 pub mod contain;
 pub mod counter_style;

@@ -20,5 +20,5 @@ mod webp;
 pub use error::CodecError;
 pub use icc::{IccMatrixProfile, MAX_PROFILE_BYTES, extract_icc_profile, parse_icc_profile};
 pub use image::decode_image;
-pub use inflate::inflate_zlib;
+pub use inflate::{inflate_gzip, inflate_http_deflate, inflate_raw, inflate_zlib};
 pub use png::{Image, MAX_CHUNK_BYTES, MAX_IMAGE_BYTES, decode_png};

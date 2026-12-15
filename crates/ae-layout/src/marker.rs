@@ -149,7 +149,7 @@ fn attach(
         && let Some((style, ordinal)) = fragment.node.and_then(|slot| items.remove(&slot))
         && let Some(text) = style.marker_text(ordinal)
     {
-        let used = resolve(style, &Inherited::root())?;
+        let used = resolve(style, &Inherited::detached())?;
         let marker = marker_run(&text, &used, fonts, fragment, first_baseline(fragment))?;
         fragment.children.insert(0, marker);
     }

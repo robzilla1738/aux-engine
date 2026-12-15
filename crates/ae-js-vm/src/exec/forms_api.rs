@@ -811,11 +811,27 @@ impl<'gc> Interp<'gc> {
         &mut self,
         entries: Val<'gc>,
         index: u32,
-    ) -> Result<(String, String), Fail<'gc>> {
+    ) -> Result<(String, Val<'gc>), Fail<'gc>> {
         let pair = self.get(entries, PKey::Index(index), entries)?;
         let name = self.get(pair, PKey::Index(0), pair)?;
         let value = self.get(pair, PKey::Index(1), pair)?;
-        Ok((self.to_string(name)?, self.to_string(value)?))
+        Ok((self.to_string(name)?, value))
+    }
+
+    /// Pushes one `(name, value)` pair onto the entries array (`value` is a JS
+    /// string or a `File` object).
+    fn form_data_push_val(
+        &mut self,
+        entries: Val<'gc>,
+        name: &str,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let index = self.form_collection_len(entries)?;
+        let pair = self.new_array()?;
+        let name_value = self.new_string(name)?;
+        self.set_str(pair, "0", name_value, false)?;
+        self.set_str(pair, "1", value, false)?;
+        self.set_str(entries, &index.to_string(), pair, false)
     }
 
     /// Pushes one string pair onto the entries array.
@@ -825,24 +841,19 @@ impl<'gc> Interp<'gc> {
         name: &str,
         value: &str,
     ) -> Result<(), Fail<'gc>> {
-        let index = self.form_collection_len(entries)?;
-        let pair = self.new_array()?;
-        let name_value = self.new_string(name)?;
-        self.set_str(pair, "0", name_value, false)?;
-        let value_value = self.new_string(value)?;
-        self.set_str(pair, "1", value_value, false)?;
-        self.set_str(entries, &index.to_string(), pair, false)
+        let value_val = self.new_string(value)?;
+        self.form_data_push_val(entries, name, value_val)
     }
 
     /// Replaces the whole entries array with `entries`.
     fn form_data_replace(
         &mut self,
         array: Val<'gc>,
-        entries: &[(String, String)],
+        entries: &[(String, Val<'gc>)],
     ) -> Result<(), Fail<'gc>> {
         self.set_str(array, "length", Val::number(0.0), false)?;
         for (name, value) in entries {
-            self.form_data_push(array, name, value)?;
+            self.form_data_push_val(array, name, *value)?;
         }
         Ok(())
     }
@@ -851,7 +862,7 @@ impl<'gc> Interp<'gc> {
     fn form_data_snapshot(
         &mut self,
         this: Val<'gc>,
-    ) -> Result<(Val<'gc>, Vec<(String, String)>), Fail<'gc>> {
+    ) -> Result<(Val<'gc>, Vec<(String, Val<'gc>)>), Fail<'gc>> {
         let entries = self.form_data_entries(this)?;
         let length = self.form_collection_len(entries)?;
         let mut pairs = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
@@ -859,6 +870,46 @@ impl<'gc> Interp<'gc> {
             pairs.push(self.form_data_entry(entries, index)?);
         }
         Ok((entries, pairs))
+    }
+
+    /// Whether `v` is a branded `FormData` object.
+    pub(crate) fn is_form_data_value(&mut self, v: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = v.cell else {
+            return Ok(false);
+        };
+        Ok(self.kind(cell)? == KIND_DOM_COLLECTION
+            && self.scope.get(cell).map_err(fail_gc)?.primitive_id == FORM_DATA_KIND)
+    }
+
+    /// WHATWG XHR §5.1 "create an entry" conversion for `FormData.append` / `set`.
+    fn form_data_normalize_value(
+        &mut self,
+        value: Val<'gc>,
+        filename: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_blob_value(value)? {
+            let has_filename = arg_count >= 3 && !self.is_undefined(filename);
+            if has_filename {
+                let fname = self.to_string(filename)?;
+                let (bytes, mime) = self.blob_bytes_and_type(value)?;
+                let now_ms = (1_700_000_000_000.0 + self.performance.now_ms()).floor();
+                return self.alloc_file_object(bytes, &fname, &mime, now_ms);
+            }
+            if self.is_file_value(value)? {
+                return Ok(value);
+            }
+            let (bytes, mime) = self.blob_bytes_and_type(value)?;
+            let now_ms = (1_700_000_000_000.0 + self.performance.now_ms()).floor();
+            return self.alloc_file_object(bytes, "blob", &mime, now_ms);
+        }
+        if arg_count >= 3 {
+            return Err(self.type_error(
+                "FormData 3-argument overload requires parameter 2 to be of type 'Blob'",
+            ));
+        }
+        let s = self.to_string(value)?;
+        self.new_string(&s)
     }
 
     /// `new FormData(form?)`, WHATWG XHR §5.1.
@@ -898,17 +949,24 @@ impl<'gc> Interp<'gc> {
         apply_new_target(self, this, new_target)
     }
 
-    /// `FormData.append(name, value)`.
+    /// `FormData.append(name, value, filename?)`.
     pub(crate) fn dom_form_data_append(
         &mut self,
         this: Val<'gc>,
         name: Val<'gc>,
         value: Val<'gc>,
+        filename: Val<'gc>,
+        arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let entries = self.form_data_entries(this)?;
+        if arg_count < 2 {
+            return Err(self.type_error(&format!(
+                "2 arguments required, but only {arg_count} present"
+            )));
+        }
         let name = self.to_string(name)?;
-        let value = self.to_string(value)?;
-        self.form_data_push(entries, &name, &value)?;
+        let entry_val = self.form_data_normalize_value(value, filename, arg_count)?;
+        self.form_data_push_val(entries, &name, entry_val)?;
         Ok(Val::undef())
     }
 
@@ -920,7 +978,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let name = self.to_string(name)?;
         let (entries, pairs) = self.form_data_snapshot(this)?;
-        let kept: Vec<(String, String)> = pairs
+        let kept: Vec<(String, Val<'gc>)> = pairs
             .into_iter()
             .filter(|(entry, _)| *entry != name)
             .collect();
@@ -937,7 +995,7 @@ impl<'gc> Interp<'gc> {
         let name = self.to_string(name)?;
         let (_, pairs) = self.form_data_snapshot(this)?;
         match pairs.into_iter().find(|(entry, _)| *entry == name) {
-            Some((_, value)) => self.new_string(&value),
+            Some((_, value)) => Ok(value),
             None => Ok(Val::null()),
         }
     }
@@ -956,7 +1014,6 @@ impl<'gc> Interp<'gc> {
             if entry != name {
                 continue;
             }
-            let value = self.new_string(&value)?;
             self.set_str(values, &index.to_string(), value, false)?;
             index = index.saturating_add(1);
         }
@@ -974,23 +1031,29 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(pairs.iter().any(|(entry, _)| *entry == name)))
     }
 
-    /// `FormData.set(name, value)`: replace the first match and drop the rest,
-    /// or append when no entry matches (WHATWG XHR §5.1).
+    /// `FormData.set(name, value, filename?)`.
     pub(crate) fn dom_form_data_set(
         &mut self,
         this: Val<'gc>,
         name: Val<'gc>,
         value: Val<'gc>,
+        filename: Val<'gc>,
+        arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let name = self.to_string(name)?;
-        let value = self.to_string(value)?;
         let (entries, pairs) = self.form_data_snapshot(this)?;
+        if arg_count < 2 {
+            return Err(self.type_error(&format!(
+                "2 arguments required, but only {arg_count} present"
+            )));
+        }
+        let name = self.to_string(name)?;
+        let entry_val = self.form_data_normalize_value(value, filename, arg_count)?;
         let mut replaced = false;
-        let mut updated = Vec::with_capacity(pairs.len());
+        let mut updated = Vec::with_capacity(pairs.len() + 1);
         for (entry, existing) in pairs {
             if entry == name {
                 if !replaced {
-                    updated.push((entry, value.clone()));
+                    updated.push((entry, entry_val));
                     replaced = true;
                 }
                 continue;
@@ -998,7 +1061,7 @@ impl<'gc> Interp<'gc> {
             updated.push((entry, existing));
         }
         if !replaced {
-            updated.push((name, value));
+            updated.push((name, entry_val));
         }
         self.form_data_replace(entries, &updated)?;
         Ok(Val::undef())
@@ -1016,7 +1079,6 @@ impl<'gc> Interp<'gc> {
         }
         let (_, pairs) = self.form_data_snapshot(this)?;
         for (name, value) in pairs {
-            let value = self.new_string(&value)?;
             let name = self.new_string(&name)?;
             self.call_value(callback, this_arg, &[value, name, this], CallMode::Call)?;
         }
@@ -1034,12 +1096,11 @@ impl<'gc> Interp<'gc> {
         for (index, (name, value)) in pairs.into_iter().enumerate() {
             let item = match method {
                 "keys" => self.new_string(&name)?,
-                "values" => self.new_string(&value)?,
+                "values" => value,
                 _ => {
                     let pair = self.new_array()?;
                     let name = self.new_string(&name)?;
                     self.set_str(pair, "0", name, false)?;
-                    let value = self.new_string(&value)?;
                     self.set_str(pair, "1", value, false)?;
                     pair
                 }
@@ -1049,4 +1110,178 @@ impl<'gc> Interp<'gc> {
         let next = self.get_str(projected, "values")?;
         self.call_value(next, projected, &[], CallMode::Call)
     }
+
+    /// Serializes a `FormData` instance into `multipart/form-data` bytes and
+    /// its `Content-Type` header string (WHATWG HTML §4.10.22.8).
+    pub(crate) fn serialize_form_data_multipart(
+        &mut self,
+        form_data: Val<'gc>,
+    ) -> Result<(Vec<u8>, String), Fail<'gc>> {
+        let (_, pairs) = self.form_data_snapshot(form_data)?;
+        let boundary = "----AuxEngineFormBoundary7MA4YWxkTrZu0gW";
+        let mut out = Vec::new();
+        let escape_disp = |s: &str| {
+            s.replace('\r', "%0D")
+                .replace('\n', "%0A")
+                .replace('"', "%22")
+        };
+        for (name, val) in pairs {
+            out.extend_from_slice(b"--");
+            out.extend_from_slice(boundary.as_bytes());
+            out.extend_from_slice(b"\r\n");
+            let esc_name = escape_disp(&name);
+            if self.is_file_value(val)? {
+                let fname = self.string_property(val, "\0name")?;
+                let esc_fname = escape_disp(&fname);
+                let (bytes, mime) = self.blob_bytes_and_type(val)?;
+                let ct = if mime.is_empty() {
+                    "application/octet-stream"
+                } else {
+                    mime.as_str()
+                };
+                out.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{esc_name}\"; filename=\"{esc_fname}\"\r\nContent-Type: {ct}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(&bytes);
+                out.extend_from_slice(b"\r\n");
+            } else {
+                let text = self.to_string(val)?;
+                out.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{esc_name}\"\r\n\r\n")
+                        .as_bytes(),
+                );
+                out.extend_from_slice(text.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(b"--\r\n");
+        Ok((out, format!("multipart/form-data; boundary={boundary}")))
+    }
+
+    /// Parses a `multipart/form-data` or `application/x-www-form-urlencoded`
+    /// body into a `FormData` object for `Body.prototype.formData()`.
+    pub(crate) fn parse_body_to_form_data(
+        &mut self,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let fd = self.dom_form_data_constructor(Val::undef(), Val::undef(), true, 0)?;
+        let entries = self.form_data_entries(fd)?;
+        let lower_ct = content_type.to_ascii_lowercase();
+        let essence = lower_ct.split(';').next().unwrap_or_default().trim();
+        if essence == "application/x-www-form-urlencoded" {
+            let parsed = ae_url::UrlSearchParams::parse_bytes(bytes);
+            for (k, v) in parsed.iter() {
+                self.form_data_push(entries, k, v)?;
+            }
+            return Ok(fd);
+        }
+        if essence == "multipart/form-data" {
+            let boundary = content_type
+                .split(';')
+                .skip(1)
+                .find_map(|seg| {
+                    let s = seg.trim();
+                    let (k, v) = s.split_once('=')?;
+                    if k.trim().eq_ignore_ascii_case("boundary") {
+                        Some(v.trim().trim_matches('"').to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| self.type_error("Missing multipart/form-data boundary"))?;
+            let parsed_parts = parse_multipart_bytes(bytes, &boundary)
+                .ok_or_else(|| self.type_error("Malformed multipart/form-data body"))?;
+            let now_ms = (1_700_000_000_000.0 + self.performance.now_ms()).floor();
+            for (name, filename_opt, part_ct, part_bytes) in parsed_parts {
+                if let Some(fname) = filename_opt {
+                    let mime = if part_ct.is_empty() {
+                        "text/plain"
+                    } else {
+                        part_ct.as_str()
+                    };
+                    let file = self.alloc_file_object(part_bytes, &fname, mime, now_ms)?;
+                    self.form_data_push_val(entries, &name, file)?;
+                } else {
+                    let s = String::from_utf8_lossy(&part_bytes);
+                    self.form_data_push(entries, &name, &s)?;
+                }
+            }
+            return Ok(fd);
+        }
+        Err(self.type_error("Body cannot be decoded as FormData"))
+    }
+}
+
+type MultipartPart = (String, Option<String>, String, Vec<u8>);
+
+fn parse_multipart_bytes(bytes: &[u8], boundary: &str) -> Option<Vec<MultipartPart>> {
+    let delim = format!("--{boundary}");
+    let d_bytes = delim.as_bytes();
+    let mut pos = find_subslice(bytes, d_bytes)?;
+    pos += d_bytes.len();
+    let mut parts = Vec::new();
+    loop {
+        if bytes.get(pos..pos + 2) == Some(b"--") {
+            return Some(parts);
+        }
+        if bytes.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        } else if bytes.get(pos) == Some(&b'\n') {
+            pos += 1;
+        } else {
+            return None;
+        }
+        let rest = bytes.get(pos..)?;
+        let header_end = find_subslice(rest, b"\r\n\r\n")?;
+        let header_str = std::str::from_utf8(&rest[..header_end]).ok()?;
+        let body_start = pos + header_end + 4;
+        let after_headers = bytes.get(body_start..)?;
+        let next_delim_rel = find_subslice(after_headers, d_bytes)?;
+        if next_delim_rel < 2 || &after_headers[next_delim_rel - 2..next_delim_rel] != b"\r\n" {
+            return None;
+        }
+        let part_body = after_headers[..next_delim_rel - 2].to_vec();
+        let mut name_opt: Option<String> = None;
+        let mut filename_opt: Option<String> = None;
+        let mut part_ct = String::new();
+        for line in header_str.split("\r\n") {
+            let Some((hk, hv)) = line.split_once(':') else {
+                continue;
+            };
+            let hk_low = hk.trim().to_ascii_lowercase();
+            let hv_trim = hv.trim();
+            if hk_low == "content-disposition" {
+                for seg in hv_trim.split(';') {
+                    let s = seg.trim();
+                    if let Some((pk, pv)) = s.split_once('=') {
+                        let pk_low = pk.trim().to_ascii_lowercase();
+                        let val_unq = pv.trim().trim_matches('"').to_owned();
+                        if pk_low == "name" {
+                            name_opt = Some(val_unq);
+                        } else if pk_low == "filename" {
+                            filename_opt = Some(val_unq);
+                        }
+                    }
+                }
+            } else if hk_low == "content-type" {
+                hv_trim.clone_into(&mut part_ct);
+            }
+        }
+        parts.push((name_opt?, filename_opt, part_ct, part_body));
+        pos = body_start + next_delim_rel + d_bytes.len();
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }

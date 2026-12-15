@@ -566,8 +566,16 @@ mod lexlangprobe {
         // RegularExpressionLiteral, while a function expression divides.
         script("{}/1/;")?;
         script("if (true) {} /1/.test('1');")?;
+        script("if (true) /1/.test('1');")?;
+        script("else_check: if (false) ; else /1/.test('1');")?;
+        script("while (false) /1/.test('1');")?;
+        script("for (let i = 0; i < 1; i++) /1/.test('1');")?;
+        script("for (let k in { a: 1 }) /1/.test(k);")?;
+        script("do {} while (false) /1/.test('1');")?;
+        script("function w(o) { with (o) /1/.test('1'); }")?;
         script("var x = function(){} / 2;")?;
         script("var y = (class {}) / 2;")?;
+        script("var z = cond ? a + p++ / Math.max(1, 2) * 4 : m-- / Math.max(1, 2);")?;
         Ok(())
     }
 

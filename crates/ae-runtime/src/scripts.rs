@@ -238,7 +238,9 @@ enum ClassicKind {
 enum PreparedScript {
     /// A classic script with a source to evaluate.
     Classic(ClassicItem),
-    /// The element is a script, but its `type` is not classic JavaScript.
+    /// An ES module script (`type="module"`).
+    Module(ClassicItem),
+    /// The element is a script, but its `type` is not JavaScript/module.
     Skipped,
     /// No `src` and no non-empty inline text: nothing to prepare.
     Empty,
@@ -248,6 +250,7 @@ enum PreparedScript {
 #[derive(Default)]
 struct CollectedScripts {
     items: Vec<ClassicItem>,
+    modules: Vec<ClassicItem>,
     skipped: Vec<NodeSlot>,
 }
 
@@ -287,6 +290,28 @@ impl WindowProxy {
         &mut self,
         mut load: impl FnMut(&str) -> ClassicScriptLoad,
     ) -> Result<ClassicScriptReport, RuntimeError> {
+        self.run_document_scripts_inner(&mut load, false)
+    }
+
+    /// Evaluates the document's classic scripts and ES `<script type="module">`
+    /// elements in WHATWG HTML §13.2.6 order (non-deferred classic scripts first,
+    /// then deferred classic scripts and module scripts in tree order).
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Dom`] when no document is installed or a node
+    /// cannot be read.
+    pub fn run_all_scripts_with(
+        &mut self,
+        mut load: impl FnMut(&str) -> ClassicScriptLoad,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
+        self.run_document_scripts_inner(&mut load, true)
+    }
+
+    fn run_document_scripts_inner(
+        &mut self,
+        load: &mut dyn FnMut(&str) -> ClassicScriptLoad,
+        execute_modules: bool,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
         let collected = {
             let document = self
                 .document()
@@ -300,12 +325,34 @@ impl WindowProxy {
                 report.skipped += 1;
             }
         }
-        for item in collected.items {
-            report.absorb(self.run_classic_item(item, &mut load));
+        if execute_modules {
+            let mut deferred = Vec::new();
+            for item in collected.items {
+                if item.deferred {
+                    deferred.push(item);
+                } else {
+                    report.absorb(self.run_classic_item(item, load));
+                }
+            }
+            for item in deferred {
+                report.absorb(self.run_classic_item(item, load));
+            }
+            for item in collected.modules {
+                report.absorb(self.run_module_item(item));
+            }
+        } else {
+            for item in collected.modules {
+                if self.classic_scripts_prepared.insert(item.slot) {
+                    report.skipped += 1;
+                }
+            }
+            for item in collected.items {
+                report.absorb(self.run_classic_item(item, load));
+            }
         }
         // Dynamic scripts a parser-inserted script connected are prepared here,
         // with the same loader the walk used.
-        report.absorb(self.drain_pending_scripts(&mut load)?);
+        report.absorb(self.drain_pending_scripts_with_mode(load, execute_modules)?);
         report.absorb(self.take_implicit_scripts());
         Ok(report)
     }
@@ -347,6 +394,20 @@ impl WindowProxy {
         Ok(report)
     }
 
+    /// Like [`Self::run_pending_scripts_with`], also evaluating dynamically
+    /// inserted `<script type="module">` elements via the realm module loader.
+    ///
+    /// # Errors
+    /// See [`Self::run_pending_scripts`].
+    pub fn run_pending_all_scripts_with(
+        &mut self,
+        mut load: impl FnMut(&str) -> ClassicScriptLoad,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
+        let mut report = self.drain_pending_scripts_with_mode(&mut load, true)?;
+        report.absorb(self.take_implicit_scripts());
+        Ok(report)
+    }
+
     /// Evaluates one classic script element unless it was already prepared.
     ///
     /// This entry point lets a streaming parser run a parser-inserted script at
@@ -384,6 +445,12 @@ impl WindowProxy {
                 if self.classic_scripts_prepared.insert(script) {
                     report.skipped = 1;
                 }
+            }
+            PreparedScript::Module(_) => {
+                // WHATWG HTML §4.12.1.1: module scripts execute after parsing,
+                // not at the parser end tag, so leave them queued for the
+                // post-parse script pass.
+                return Ok(report);
             }
             PreparedScript::Classic(item) => {
                 // WHATWG HTML §4.12.1: a parser-inserted external `defer`
@@ -454,16 +521,85 @@ impl WindowProxy {
         report
     }
 
+    fn run_module_item(&mut self, item: ClassicItem) -> ClassicScriptReport {
+        if !self.classic_scripts_prepared.insert(item.slot) {
+            return ClassicScriptReport::default();
+        }
+        let mut report = ClassicScriptReport::default();
+        self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
+        let base_url = (!self.url_base.is_empty())
+            .then(|| ae_url::Url::parse(&self.url_base).ok())
+            .flatten();
+        let (entry_id, inline_source) = match item.kind {
+            ClassicKind::Inline(source) => {
+                self.inline_module_seq += 1;
+                let base = if self.url_base.is_empty() {
+                    "about:blank"
+                } else {
+                    &self.url_base
+                };
+                (
+                    format!("{base}#inline-module-{}", self.inline_module_seq),
+                    Some(source),
+                )
+            }
+            ClassicKind::External(src) => {
+                let resolved = ae_url::Url::parse_with_base(&src, base_url.as_ref())
+                    .map(|u| u.href())
+                    .unwrap_or(src);
+                (resolved, None)
+            }
+        };
+        let is_external = inline_source.is_none();
+        match self
+            .realm
+            .eval_page_module(&entry_id, inline_source.as_deref())
+        {
+            Ok(_) => {
+                report.executed = 1;
+                if let Err(error) = self.fire_element_load(item.slot) {
+                    report.errors.push(error.to_string());
+                }
+            }
+            Err(error @ ae_js_vm::VmError::Exception { .. }) => {
+                report.executed = 1;
+                report.errors.push(error.to_string());
+                if let Err(err) = self.fire_element_load(item.slot) {
+                    report.errors.push(err.to_string());
+                }
+            }
+            Err(error) => {
+                report.errors.push(error.to_string());
+                if is_external {
+                    if let Err(err) = self.fire_script_error(item.slot) {
+                        report.errors.push(err.to_string());
+                    }
+                } else {
+                    report.executed = 1;
+                }
+            }
+        }
+        report
+    }
+
     /// Drains the host's connection queue until no further script can run.
     pub(crate) fn drain_pending_scripts(
         &mut self,
         load: &mut dyn FnMut(&str) -> ClassicScriptLoad,
     ) -> Result<ClassicScriptReport, RuntimeError> {
+        self.drain_pending_scripts_with_mode(load, false)
+    }
+
+    fn drain_pending_scripts_with_mode(
+        &mut self,
+        load: &mut dyn FnMut(&str) -> ClassicScriptLoad,
+        execute_modules: bool,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
         if self.draining_scripts {
             return Ok(ClassicScriptReport::default());
         }
         self.draining_scripts = true;
-        let result = self.drain_pending_scripts_inner(load);
+        let result = self.drain_pending_scripts_inner(load, execute_modules);
         self.draining_scripts = false;
         result
     }
@@ -471,6 +607,7 @@ impl WindowProxy {
     fn drain_pending_scripts_inner(
         &mut self,
         load: &mut dyn FnMut(&str) -> ClassicScriptLoad,
+        execute_modules: bool,
     ) -> Result<ClassicScriptReport, RuntimeError> {
         let mut report = ClassicScriptReport::default();
         let mut rounds = 0usize;
@@ -500,6 +637,15 @@ impl WindowProxy {
                     }
                     PreparedScript::Skipped => {
                         if self.classic_scripts_prepared.insert(slot) {
+                            report.skipped += 1;
+                        }
+                    }
+                    PreparedScript::Module(item) => {
+                        if execute_modules {
+                            let item_report = self.run_module_item(item);
+                            report.absorb(item_report);
+                            progressed = true;
+                        } else if self.classic_scripts_prepared.insert(slot) {
                             report.skipped += 1;
                         }
                     }
@@ -675,6 +821,7 @@ fn walk_classic_scripts(
             if is_html(document, current, "script")? {
                 match classic_source(document, current)? {
                     PreparedScript::Classic(item) => collected.items.push(item),
+                    PreparedScript::Module(item) => collected.modules.push(item),
                     PreparedScript::Skipped => collected.skipped.push(current),
                     PreparedScript::Empty => {}
                 }
@@ -733,6 +880,24 @@ fn is_html(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomE
 
 fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript, DomError> {
     let type_attr = document.attribute(node, "type")?.map(str::to_owned);
+    if is_module_type(type_attr.as_deref()) {
+        if let Some(src) = document.attribute(node, "src")? {
+            return Ok(PreparedScript::Module(ClassicItem {
+                slot: node,
+                kind: ClassicKind::External(src.to_string()),
+                deferred: true,
+            }));
+        }
+        let text = document.text_content(node)?;
+        if text.trim().is_empty() {
+            return Ok(PreparedScript::Empty);
+        }
+        return Ok(PreparedScript::Module(ClassicItem {
+            slot: node,
+            kind: ClassicKind::Inline(text),
+            deferred: true,
+        }));
+    }
     if !is_classic_type(type_attr.as_deref()) {
         return Ok(PreparedScript::Skipped);
     }
@@ -764,6 +929,16 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
             deferred: false,
         }))
     }
+}
+
+fn is_module_type(type_attr: Option<&str>) -> bool {
+    type_attr.is_some_and(|raw| {
+        raw.split(';')
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .eq_ignore_ascii_case("module")
+    })
 }
 
 fn is_classic_type(type_attr: Option<&str>) -> bool {
@@ -1152,6 +1327,58 @@ mod tests {
         assert_eq!(window.eval("window.removedRuns")?.value, "0");
         assert_eq!(window.run_pending_scripts()?.executed, 0);
         assert_eq!(window.eval("window.removedRuns")?.value, "0");
+        Ok(())
+    }
+
+    #[test]
+    fn module_scripts_resolve_urls_and_share_module_graph_via_run_all_scripts() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.set_url_base("https://app.example.test/pages/index.html")?;
+        let counter_loads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter_loads_cb = std::rc::Rc::clone(&counter_loads);
+        window.set_module_loader(move |specifier| match specifier {
+            "https://app.example.test/pages/entry.mjs" => {
+                Ok("import { bump } from '../shared/counter.mjs'; \
+                 window.moduleOrder = (window.moduleOrder || []).concat(['entry:' + bump()]);"
+                    .to_owned())
+            }
+            "https://app.example.test/shared/counter.mjs" => {
+                counter_loads_cb.set(counter_loads_cb.get() + 1);
+                Ok("window.counterInits = (window.counterInits || 0) + 1; \
+                     let count = 0; \
+                     export function bump() { count += 1; return count; }"
+                    .to_owned())
+            }
+            _ => Err(format!("missing module {specifier}")),
+        });
+        window.set_document_html(
+            "<!doctype html><body>\
+             <script type=\"module\" src=\"./entry.mjs\"></script>\
+             <script type=\"module\">import { bump } from '../shared/counter.mjs'; window.moduleOrder.push('inline:' + bump());</script>\
+             <script>window.moduleOrder = (window.moduleOrder || []).concat(['classic']);</script>\
+             </body>",
+        )?;
+        // Streaming parser end-tag pass must leave modules queued for run_all_scripts_with.
+        let slots = script_slots(&window)?;
+        let streaming =
+            window.run_classic_script_element_with(slots[0], |_| ClassicScriptLoad::Inert)?;
+        assert_eq!(streaming.executed, 0);
+        assert_eq!(streaming.skipped, 0);
+
+        let report = window.run_all_scripts_with(|_| ClassicScriptLoad::Inert)?;
+        assert_eq!(report.executed, 3);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(counter_loads.get(), 1, "counter.mjs loaded more than once");
+        assert_eq!(
+            window.eval("window.counterInits")?.value,
+            "1",
+            "counter.mjs initialized more than once"
+        );
+        assert_eq!(
+            window.eval("window.moduleOrder.join(',')")?.value,
+            "classic,entry:1,inline:2"
+        );
         Ok(())
     }
 }

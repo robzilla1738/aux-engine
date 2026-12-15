@@ -758,13 +758,37 @@ fn index_of_kind(
         })
 }
 
-/// Resolves `spec` against the directory of `base`.
+/// Resolves `spec` against `base` (either a WHATWG URL or a module path).
+///
+/// Spec: WHATWG HTML §8.1.6.7 ("resolve a module specifier") when `base` parses
+/// as a URL; otherwise ECMA-262 / Test262 path resolution relative to `base`.
 ///
 /// # Errors
-/// The specifier is not a relative or absolute path.
+/// The specifier is a bare specifier or invalid URL/path.
 pub(crate) fn resolve_specifier(base: &str, spec: &str) -> Result<String, ResolveError> {
     if spec == HOST_MODULE_SOURCE {
         return Ok(HOST_MODULE_SOURCE.to_owned());
+    }
+    if let Ok(base_url) = ae_url::Url::parse(base) {
+        if spec.starts_with('/')
+            || spec.starts_with("./")
+            || spec.starts_with("../")
+            || spec == "."
+            || spec == ".."
+            || ae_url::Url::parse(spec).is_ok()
+        {
+            return ae_url::Url::parse_with_base(spec, Some(&base_url))
+                .map(|url| url.href())
+                .map_err(|err| ResolveError {
+                    message: format!("cannot resolve module specifier '{spec}': {err}"),
+                });
+        }
+        return Err(ResolveError {
+            message: format!("cannot resolve module specifier '{spec}'"),
+        });
+    }
+    if let Ok(url) = ae_url::Url::parse(spec) {
+        return Ok(url.href());
     }
     if !(spec.starts_with('.') || spec.starts_with('/')) {
         return Err(ResolveError {

@@ -47,9 +47,9 @@ use crate::value;
 const NODE_TYPE_ELEMENT: u16 = 1;
 
 /// `EventInit.bubbles`: bubble past the target when the path allows it.
-const FLAG_BUBBLES: u32 = 1 << 0;
+pub(super) const FLAG_BUBBLES: u32 = 1 << 0;
 /// `EventInit.cancelable`: `preventDefault` may set `defaultPrevented`.
-const FLAG_CANCELABLE: u32 = 1 << 1;
+pub(super) const FLAG_CANCELABLE: u32 = 1 << 1;
 /// `defaultPrevented` was set by a listener.
 const FLAG_DEFAULT_PREVENTED: u32 = 1 << 2;
 /// `stopPropagation` was called.
@@ -61,7 +61,7 @@ pub(super) const FLAG_TRUSTED: u32 = 1 << 5;
 /// The event is currently inside `dispatchEvent`.
 const FLAG_DISPATCHING: u32 = 1 << 6;
 /// `EventInit.composed`. Retained even though this tier has no shadow trees.
-const FLAG_COMPOSED: u32 = 1 << 7;
+pub(super) const FLAG_COMPOSED: u32 = 1 << 7;
 /// `eventPhase` occupies bits 8-9: 0 `NONE`, 1 `CAPTURING_PHASE`,
 /// 2 `AT_TARGET`, 3 `BUBBLING_PHASE`.
 const PHASE_SHIFT: u32 = 8;
@@ -374,7 +374,10 @@ impl<'gc> Interp<'gc> {
         )
     }
 
-    fn dom_dictionary(&mut self, value: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+    pub(super) fn dom_dictionary(
+        &mut self,
+        value: Val<'gc>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         if self.is_nullish(value) {
             return Ok(None);
         }
@@ -2363,7 +2366,7 @@ impl<'gc> Interp<'gc> {
     ///
     /// Spec: UI Events §5.2–§5.8. Hidden storage keeps prototype accessors
     /// authoritative while preserving GC-traced values such as `view`.
-    fn dom_ui_store(
+    pub(super) fn dom_ui_store(
         &mut self,
         cell: Gc<'gc, JsCell>,
         key: &str,
@@ -2374,7 +2377,7 @@ impl<'gc> Interp<'gc> {
 
     /// Reads one hidden UI-event member; missing storage answers `undefined` so
     /// getters can substitute the interface default.
-    fn dom_ui_load(&mut self, this: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(super) fn dom_ui_load(&mut self, this: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
         let value = self.get_str(Val::from_cell(cell), key)?;
         Ok(value)
@@ -2466,7 +2469,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Shared `EventInit` triple plus the `composed` flag.
-    fn dom_ui_flags(
+    pub(super) fn dom_ui_flags(
         &mut self,
         dictionary: Option<Val<'gc>>,
     ) -> Result<(bool, bool, bool), Fail<'gc>> {
@@ -2478,6 +2481,40 @@ impl<'gc> Interp<'gc> {
             self.dom_dictionary_bool(dictionary, "cancelable")?,
             self.dom_dictionary_bool(dictionary, "composed")?,
         ))
+    }
+
+    /// Allocates one `KIND_DOM_EVENT` cell with the given prototype, flags,
+    /// and `type_name`, attaches `isTrusted`, and stores the timestamp.
+    pub(super) fn dom_event_alloc_with_proto(
+        &mut self,
+        type_name: &str,
+        bubbles: bool,
+        cancelable: bool,
+        composed: bool,
+        proto: Gc<'gc, JsCell>,
+    ) -> Result<(Gc<'gc, JsCell>, Val<'gc>), Fail<'gc>> {
+        let mut flags = FLAG_INITIALIZED;
+        if bubbles {
+            flags |= FLAG_BUBBLES;
+        }
+        if cancelable {
+            flags |= FLAG_CANCELABLE;
+        }
+        if composed {
+            flags |= FLAG_COMPOSED;
+        }
+        let time_stamp = self.dom_event_next_time_stamp()?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = flags;
+            type_name.clone_into(&mut object.text);
+            object.number = time_stamp;
+            object
+        })?;
+        let event = Val::from_cell(cell);
+        self.dom_event_attach_own_is_trusted(event)?;
+        Ok((cell, event))
     }
 
     /// Allocates one `KIND_DOM_EVENT` cell under `proto_root` with `flags` and

@@ -171,6 +171,11 @@ pub struct WindowProxy {
     /// `true` once `document.currentScript` has been installed for the
     /// installed document.
     current_script_bridge: bool,
+    /// Document base URL supplied by [`WindowProxy::set_url_base`], used to resolve
+    /// `<script type="module">` URLs and assign synthetic inline module IDs.
+    url_base: String,
+    /// Sequence counter for unique inline module identifiers.
+    inline_module_seq: usize,
     /// Evaluations performed by an implicit drain (after `eval`, a `load`
     /// handler, a timer, or a frame) that no explicit report has seen yet.
     ///
@@ -315,6 +320,8 @@ impl WindowProxy {
             classic_scripts_prepared: HashSet::new(),
             draining_scripts: false,
             current_script_bridge: false,
+            url_base: String::new(),
+            inline_module_seq: 0,
             implicit_scripts: ClassicScriptReport::default(),
             animation_clock_ms: 0.0,
         };
@@ -916,7 +923,21 @@ impl WindowProxy {
     /// Returns [`RuntimeError::Realm`] when `base` is not an absolute URL or
     /// the realm cannot store it.
     pub fn set_url_base(&mut self, base: &str) -> Result<(), RuntimeError> {
-        self.realm.set_url_base(base).map_err(RuntimeError::Realm)
+        self.realm.set_url_base(base).map_err(RuntimeError::Realm)?;
+        self.realm.set_script_referrer(base);
+        base.clone_into(&mut self.url_base);
+        Ok(())
+    }
+
+    /// Sets the referrer string that dynamic `import()` resolves against when called
+    /// from a classic script.
+    pub fn set_script_referrer(&mut self, referrer: &str) {
+        self.realm.set_script_referrer(referrer);
+    }
+
+    /// Installs the embedder loader backing `<script type="module">` and dynamic `import()`.
+    pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
+        self.realm.set_module_loader(loader);
     }
 
     /// Prepares queued script elements with the inert loader.

@@ -120,6 +120,9 @@ impl<'gc> Interp<'gc> {
         self.module_parent = Some(parent);
         self.module_envs.clear();
         for index in 0..count {
+            let parent = self
+                .module_parent
+                .ok_or_else(|| host("module environment parent is missing"))?;
             self.push_module_env(parent, self.module_graph[index].id.clone())?;
         }
         Ok(())
@@ -289,11 +292,9 @@ impl<'gc> Interp<'gc> {
     /// fulfillment reaction during the host's microtask drain.
     pub(crate) fn evaluate_module(&mut self, entry: usize) -> Result<(), Fail<'gc>> {
         let count = self.module_graph.len();
-        self.module_progress.clear();
-        self.module_async_counter = 0;
         self.module_entry = entry;
         self.module_entry_completion = None;
-        for index in 0..count {
+        for index in self.module_progress.len()..count {
             let has_tla = self.meta(self.module_mains[index])?.is_async;
             self.module_progress.push(ModuleProgress {
                 status: ST_LINKED,
@@ -416,28 +417,32 @@ impl<'gc> Interp<'gc> {
     }
 
     fn execute_sync_module(&mut self, index: usize) -> Result<(), Fail<'gc>> {
-        let saved_envs = self.envs.clone();
-        let saved_lexical = self.lexical;
-        let saved_returned = self.returned;
-        let saved_module_this = self.module_this;
-        self.lexical = self.module_env(index)?;
-        let main = self.module_mains[index];
-        let start = self.module_eval_pcs[index];
-        self.module_this = true;
-        let ran = self.run_span(main, start, None);
-        let produced = self.returned;
-        self.module_this = saved_module_this;
-        self.envs = saved_envs;
-        self.lexical = saved_lexical;
-        self.returned = saved_returned;
-        ran?;
-        if index == self.module_entry {
-            self.module_entry_completion = produced;
-        }
-        self.install_json_export(index)?;
-        self.install_text_export(index)?;
-        self.install_bytes_export(index)?;
-        Ok(())
+        self.with_native_roots(|vm| {
+            let envs_snapshot = vm.envs.clone();
+            let saved_env_roots: Vec<_> =
+                envs_snapshot.into_iter().map(|c| vm.root_cell(c)).collect();
+            let saved_lexical_root = vm.root_cell(vm.lexical);
+            let saved_returned_root = vm.returned.map(|val| vm.root_native(val));
+            let saved_module_this = vm.module_this;
+            vm.lexical = vm.module_env(index)?;
+            let main = vm.module_mains[index];
+            let start = vm.module_eval_pcs[index];
+            vm.module_this = true;
+            let ran = vm.run_span(main, start, None);
+            let produced_root = vm.returned.map(|val| vm.root_native(val));
+            vm.module_this = saved_module_this;
+            vm.envs = saved_env_roots.into_iter().map(|r| r.get(vm)).collect();
+            vm.lexical = saved_lexical_root.get(vm);
+            vm.returned = saved_returned_root.as_ref().map(|r| r.get(vm));
+            ran?;
+            if index == vm.module_entry {
+                vm.module_entry_completion = produced_root.as_ref().map(|r| r.get(vm));
+            }
+            vm.install_json_export(index)?;
+            vm.install_text_export(index)?;
+            vm.install_bytes_export(index)?;
+            Ok(())
+        })
     }
 
     /// `ParseJSONModule`: the synthetic module's `default` binding becomes the
@@ -495,16 +500,25 @@ impl<'gc> Interp<'gc> {
     }
 
     fn execute_async_module(&mut self, index: usize) -> Result<(), Fail<'gc>> {
-        self.lexical = self.module_env(index)?;
-        let main = self.module_mains[index];
-        let start = self.module_eval_pcs[index];
-        self.module_this = true;
-        let ran = self.run_span(main, start, None);
-        self.module_this = false;
-        let promise = ran?.ok_or_else(|| host("top-level await module produced no promise"))?;
-        self.module_progress[index].body = Some(promise);
-        let module = u32::try_from(index).unwrap_or(u32::MAX);
-        self.watch_module_evaluation(module, promise)
+        self.with_native_roots(|vm| {
+            let envs_snapshot = vm.envs.clone();
+            let saved_env_roots: Vec<_> =
+                envs_snapshot.into_iter().map(|c| vm.root_cell(c)).collect();
+            let saved_lexical_root = vm.root_cell(vm.lexical);
+            let saved_module_this = vm.module_this;
+            vm.lexical = vm.module_env(index)?;
+            let main = vm.module_mains[index];
+            let start = vm.module_eval_pcs[index];
+            vm.module_this = true;
+            let ran = vm.run_span(main, start, None);
+            vm.module_this = saved_module_this;
+            vm.envs = saved_env_roots.into_iter().map(|r| r.get(vm)).collect();
+            vm.lexical = saved_lexical_root.get(vm);
+            let promise = ran?.ok_or_else(|| host("top-level await module produced no promise"))?;
+            vm.module_progress[index].body = Some(promise);
+            let module = u32::try_from(index).unwrap_or(u32::MAX);
+            vm.watch_module_evaluation(module, promise)
+        })
     }
 
     pub(crate) fn module_reaction_index(&mut self, callee: Val<'gc>) -> Result<usize, Fail<'gc>> {
@@ -713,43 +727,49 @@ impl<'gc> Interp<'gc> {
     /// Spec: ECMA-262 §10.4.6.11. Keep live aliases in the GC heap so
     /// they survive the linking graph, later evaluations and snapshots.
     fn module_namespace(&mut self, module: usize, deferred: bool) -> Result<Val<'gc>, Fail<'gc>> {
-        // Cache before traversing namespace re-exports to handle cycles.
-        let mut pending = Vec::new();
-        let namespace = self.cache_namespace(module, deferred, &mut pending)?;
-        while let Some((index, cell)) = pending.pop() {
-            let exports =
-                namespace_exports(&self.module_graph, index).map_err(|err| host(err.message))?;
-            for (slot, (name, binding)) in exports.into_iter().enumerate() {
-                self.add_binding(cell, &name, BIND_CONST, false, false, false)?;
-                let value = match binding.local.as_str() {
-                    "*namespace*" | "*deferred-namespace*" => self.cache_namespace(
-                        binding.module,
-                        binding.local == "*deferred-namespace*",
-                        &mut pending,
-                    )?,
-                    SOURCE_BINDING => {
-                        // Unavailable sources stay uninitialized until Get raises ReferenceError.
-                        if self.module_graph[binding.module].id != HOST_MODULE_SOURCE {
+        self.with_native_roots(|vm| {
+            // Cache before traversing namespace re-exports to handle cycles.
+            let mut pending: Vec<(usize, NativeCell)> = Vec::new();
+            let namespace = vm.cache_namespace(module, deferred, &mut pending)?;
+            let ns_root = vm.root_native(namespace);
+            while let Some((index, cell_root)) = pending.pop() {
+                let exports =
+                    namespace_exports(&vm.module_graph, index).map_err(|err| host(err.message))?;
+                for (slot, (name, binding)) in exports.into_iter().enumerate() {
+                    let cell = cell_root.get(vm);
+                    vm.add_binding(cell, &name, BIND_CONST, false, false, false)?;
+                    let value = match binding.local.as_str() {
+                        "*namespace*" | "*deferred-namespace*" => vm.cache_namespace(
+                            binding.module,
+                            binding.local == "*deferred-namespace*",
+                            &mut pending,
+                        )?,
+                        SOURCE_BINDING => {
+                            // Unavailable sources stay uninitialized until Get raises ReferenceError.
+                            if vm.module_graph[binding.module].id != HOST_MODULE_SOURCE {
+                                continue;
+                            }
+                            vm.module_source_object(binding.module, true)?
+                        }
+                        local => {
+                            let cell = cell_root.get(vm);
+                            vm.alias_export(cell, slot, binding.module, local)?;
                             continue;
                         }
-                        self.module_source_object(binding.module, true)?
-                    }
-                    local => {
-                        self.alias_export(cell, slot, binding.module, local)?;
-                        continue;
-                    }
-                };
-                self.write_binding(cell, slot, value, true)?;
+                    };
+                    let cell = cell_root.get(vm);
+                    vm.write_binding(cell, slot, value, true)?;
+                }
             }
-        }
-        Ok(namespace)
+            Ok(ns_root.get(vm))
+        })
     }
 
     fn cache_namespace(
         &mut self,
         module: usize,
         deferred: bool,
-        pending: &mut Vec<(usize, Gc<'gc, JsCell>)>,
+        pending: &mut Vec<(usize, NativeCell)>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let env = self.module_env(module)?;
         let cache = if deferred {
@@ -769,12 +789,13 @@ impl<'gc> Interp<'gc> {
             object.arrow = deferred;
             object
         })?;
-        let object = Val::from_cell(cell);
+        let cell_root = self.root_cell(cell);
         let tag = self.new_string(if deferred {
             "Deferred Module"
         } else {
             "Module"
         })?;
+        let cell = cell_root.get(self);
         self.def_val(
             cell,
             &PKey::Sym(SYM_TO_STRING_TAG),
@@ -783,18 +804,22 @@ impl<'gc> Interp<'gc> {
             false,
             false,
         )?;
+        let cell = cell_root.get(self);
         self.scope
             .mutate_cell(cell, |object, _| {
                 object.extensible = false;
             })
             .map_err(fail_gc)?;
+        let env = self.module_env(module)?;
         self.add_binding(env, cache, BIND_CONST, false, false, false)?;
+        let env = self.module_env(module)?;
         let Some(slot) = self.find_binding(env, cache)? else {
             return Err(host("namespace cache binding is missing"));
         };
+        let object = Val::from_cell(cell_root.get(self));
         self.write_binding(env, slot, object, true)?;
-        pending.push((module, cell));
-        Ok(object)
+        pending.push((module, cell_root));
+        Ok(Val::from_cell(cell_root.get(self)))
     }
 
     fn module_env(&self, index: usize) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
@@ -866,9 +891,14 @@ impl<'gc> Interp<'gc> {
             self.read_reg(options)?
         };
         let promise = self.new_async_promise()?;
+        let promise_root = self.root_native(Val::from_cell(promise));
         let specifier = match self.to_string(specifier_value) {
             Ok(text) => text,
             Err(Fail::Throw(error)) => {
+                let promise = promise_root
+                    .get(self)
+                    .cell()
+                    .ok_or_else(|| host("dynamic import promise missing"))?;
                 self.reject_promise(promise, error)?;
                 return self.store_result(dst, Val::from_cell(promise));
             }
@@ -877,6 +907,10 @@ impl<'gc> Interp<'gc> {
         let attributes = match self.import_attribute_entries(options_value) {
             Ok(attributes) => attributes,
             Err(Fail::Throw(error)) => {
+                let promise = promise_root
+                    .get(self)
+                    .cell()
+                    .ok_or_else(|| host("dynamic import promise missing"))?;
                 self.reject_promise(promise, error)?;
                 return self.store_result(dst, Val::from_cell(promise));
             }
@@ -884,6 +918,10 @@ impl<'gc> Interp<'gc> {
         };
         let kind = crate::module_rec::module_type(&attributes);
         let referrer = self.import_referrer()?;
+        let promise = promise_root
+            .get(self)
+            .cell()
+            .ok_or_else(|| host("dynamic import promise missing"))?;
         self.microtasks.push_back(Microtask::DynamicImport {
             promise,
             referrer,
@@ -1059,14 +1097,14 @@ impl<'gc> Interp<'gc> {
         {
             return self.namespace_after_evaluation(index, promise, phase);
         }
-        let loaded = self.collect_new_sources(&resolved, kind)?;
+        let loaded = self.collect_new_sources(&resolved, kind, None)?;
         let prepared = crate::module_rec::extend_graph(&self.module_graph, &loaded)
             .map_err(|err| self.syntax_error(&err.message))?;
-        let parent = self
-            .module_parent
-            .ok_or_else(|| host("module environment parent is missing"))?;
         let start = self.module_graph.len();
         for module in &prepared {
+            let parent = self
+                .module_parent
+                .ok_or_else(|| host("module environment parent is missing"))?;
             let compiled = ae_js_bytecode::compile_module(&module.script)
                 .map_err(|err| self.syntax_error(&err.to_string()))?;
             let main = crate::exec::link(&mut self.program, compiled.program)
@@ -1198,6 +1236,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         root: &str,
         root_kind: crate::module_rec::ModuleType,
+        inline_root: Option<&str>,
     ) -> Result<Vec<crate::module_rec::NewModule>, Fail<'gc>> {
         use crate::module_rec::{ModuleType, module_record_type};
         let mut pending = vec![(root.to_owned(), root_kind)];
@@ -1220,7 +1259,12 @@ impl<'gc> Interp<'gc> {
                 });
                 continue;
             }
-            let (source, bytes) = if kind == ModuleType::Bytes {
+            let (source, bytes) = if kind == ModuleType::Source
+                && id == root
+                && let Some(inline_src) = inline_root
+            {
+                (inline_src.to_owned(), None)
+            } else if kind == ModuleType::Bytes {
                 let Some(loader) = self.module_byte_loader.as_ref() else {
                     return Err(self.type_error("dynamic import has no module byte loader"));
                 };
@@ -1257,12 +1301,29 @@ impl<'gc> Interp<'gc> {
 
     fn finish_import_waiters(&mut self, index: usize) -> Result<(), Fail<'gc>> {
         let pending = std::mem::take(&mut self.module_import_waiters);
-        let mut keep = Vec::new();
+        let mut rooted_pending = Vec::with_capacity(pending.len());
         for (watch, promise, phase, result) in pending {
+            rooted_pending.push((
+                watch,
+                self.root_native(Val::from_cell(promise)),
+                phase,
+                result,
+            ));
+        }
+        let mut keep = Vec::new();
+        for (watch, promise_root, phase, result) in rooted_pending {
+            let promise = promise_root
+                .get(self)
+                .cell()
+                .ok_or_else(|| host("import waiter promise missing"))?;
             if watch != index {
-                keep.push((watch, promise, phase, result));
+                keep.push(promise_root);
+                // Re-attach using keep_meta after loop so every unvisited waiter stays rooted.
+                self.module_import_waiters
+                    .push((watch, promise, phase, result));
                 continue;
             }
+            let _ = keep.len();
             if let Some(error) = self
                 .module_progress
                 .get(index)
@@ -1271,22 +1332,123 @@ impl<'gc> Interp<'gc> {
                 self.reject_promise(promise, error)?;
             } else if phase == 1 {
                 match self.module_source_object(result, false) {
-                    Ok(object) => self.resolve_promise(promise, object)?,
-                    Err(Fail::Throw(error)) => self.reject_promise(promise, error)?,
+                    Ok(object) => {
+                        let promise = promise_root
+                            .get(self)
+                            .cell()
+                            .ok_or_else(|| host("import waiter promise missing"))?;
+                        self.resolve_promise(promise, object)?;
+                    }
+                    Err(Fail::Throw(error)) => {
+                        let promise = promise_root
+                            .get(self)
+                            .cell()
+                            .ok_or_else(|| host("import waiter promise missing"))?;
+                        self.reject_promise(promise, error)?;
+                    }
                     Err(fail) => return Err(fail),
                 }
             } else if phase == 2 {
                 match self.deferred_namespace_object(result) {
-                    Ok(object) => self.resolve_promise(promise, object)?,
-                    Err(Fail::Throw(error)) => self.reject_promise(promise, error)?,
+                    Ok(object) => {
+                        let promise = promise_root
+                            .get(self)
+                            .cell()
+                            .ok_or_else(|| host("import waiter promise missing"))?;
+                        self.resolve_promise(promise, object)?;
+                    }
+                    Err(Fail::Throw(error)) => {
+                        let promise = promise_root
+                            .get(self)
+                            .cell()
+                            .ok_or_else(|| host("import waiter promise missing"))?;
+                        self.reject_promise(promise, error)?;
+                    }
                     Err(fail) => return Err(fail),
                 }
             } else {
                 let namespace = self.namespace_object(result)?;
+                let promise = promise_root
+                    .get(self)
+                    .cell()
+                    .ok_or_else(|| host("import waiter promise missing"))?;
                 self.resolve_promise(promise, namespace)?;
             }
         }
-        self.module_import_waiters = keep;
         Ok(())
+    }
+
+    pub(crate) fn run_page_module(
+        &mut self,
+        entry_id: &str,
+        inline_source: Option<&str>,
+    ) -> Result<crate::exec::EvalOutcome, crate::exec::VmError> {
+        use crate::module_rec::{ModuleType, extend_graph, module_record_type};
+        let ran: Result<(), Fail<'gc>> = (|| {
+            if let Some(existing) = self
+                .module_graph
+                .iter()
+                .position(|m| m.id == entry_id && module_record_type(m) == ModuleType::Source)
+            {
+                self.module_entry = existing;
+                self.module_entry_completion = None;
+                self.evaluate_module(existing)?;
+                self.drain_microtasks()?;
+                return Ok(());
+            }
+            let loaded = self.collect_new_sources(entry_id, ModuleType::Source, inline_source)?;
+            let prepared = extend_graph(&self.module_graph, &loaded)
+                .map_err(|err| self.syntax_error(&err.message))?;
+            let start = self.module_graph.len();
+            for module in &prepared {
+                let parent = self
+                    .module_parent
+                    .ok_or_else(|| host("module environment parent is missing"))?;
+                let compiled = ae_js_bytecode::compile_module(&module.script)
+                    .map_err(|err| self.syntax_error(&err.to_string()))?;
+                let main = crate::exec::link(&mut self.program, compiled.program)
+                    .map_err(|err| host(err.to_string()))?;
+                self.module_mains.push(main);
+                self.module_eval_pcs.push(compiled.eval_pc);
+                self.push_module_env(parent, module.id.clone())?;
+                let has_tla = self.meta(main)?.is_async;
+                self.module_progress.push(ModuleProgress {
+                    status: ST_LINKED,
+                    dfs_ancestor: 0,
+                    pending: 0,
+                    cycle_root: u32::MAX,
+                    parents: Vec::new(),
+                    order: None,
+                    done: false,
+                    has_tla,
+                    body: None,
+                    error: None,
+                });
+            }
+            self.module_graph.extend(prepared);
+            self.module_this = true;
+            for index in start..self.module_graph.len() {
+                self.lexical = self.module_env(index)?;
+                let main = self.module_mains[index];
+                let stop = self.module_eval_pcs[index];
+                self.run_span(main, 0, Some(stop))?;
+            }
+            self.module_this = false;
+            self.link_module_imports_from(start)?;
+            let entry_index = self
+                .module_graph
+                .iter()
+                .position(|m| m.id == entry_id && module_record_type(m) == ModuleType::Source)
+                .ok_or_else(|| host("page module entry was not linked"))?;
+            self.module_entry = entry_index;
+            self.module_entry_completion = None;
+            self.evaluate_module(entry_index)?;
+            self.drain_microtasks()?;
+            Ok(())
+        })();
+        match ran {
+            Ok(()) => self.module_outcome(),
+            Err(fail) => Err(self.fail_to_vm(fail)),
+        }
     }
 }

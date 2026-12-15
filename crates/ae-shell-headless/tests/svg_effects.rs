@@ -172,3 +172,26 @@ fn unsupported_effects_are_counted_only_for_referenced_resources() -> TestResult
     assert_eq!(page.diagnostics.unsupported_svg_elements, 2);
     Ok(())
 }
+
+#[test]
+fn svg_var_fill_substitutes_custom_properties_and_active_mask_skips_unmasked_paint() -> TestResult {
+    let var_image = render(
+        r#"<div style="--accent: rgb(0, 128, 0)"><svg width="20" height="10">
+          <rect width="20" height="10" fill="var(--accent)"/>
+        </svg></div>"#,
+    )?;
+    sample(&var_image, 10, 5, [0, 128, 0])?;
+
+    let masked = render_html(
+        r#"<!doctype html><style>body{margin:0}svg{display:block}</style><body>
+        <svg width="20" height="10">
+          <mask id="cut"><rect width="20" height="10" fill="white"/></mask>
+          <rect width="20" height="10" fill="rgb(255, 0, 0)" mask="url(#cut)"/>
+        </svg>"#,
+        &RenderOptions::new(80.0),
+    )?;
+    assert_eq!(masked.diagnostics.unsupported_svg_elements, 1);
+    let masked_image = ae_codec::decode_png(&masked.png)?;
+    sample(&masked_image, 10, 5, [255, 255, 255])?;
+    Ok(())
+}

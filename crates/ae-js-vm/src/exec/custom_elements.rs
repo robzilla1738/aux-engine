@@ -267,30 +267,33 @@ impl<'gc> Interp<'gc> {
     /// Records a custom element and its upgrade state.
     fn ce_register(
         &mut self,
-        store: &Store<'gc>,
         handle: u64,
         name: &str,
         upgraded: bool,
         connected: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let record = self.new_object()?;
-        let name = self.new_string(name)?;
-        self.ce_set_record(record, ELEMENT_NAME, name)?;
-        self.ce_set_record(record, ELEMENT_UPGRADED, Val::bool(upgraded))?;
-        self.ce_set_record(record, ELEMENT_CONNECTED, Val::bool(connected))?;
-        self.ce_set_record(record, ELEMENT_FAILED, Val::bool(false))?;
-        let Some(elements) = store.elements.cell else {
-            return Err(host("custom element state is not installed"));
-        };
-        self.def_val(
-            elements,
-            &PKey::Str(format!("n{handle}")),
-            record,
-            true,
-            false,
-            true,
-        )?;
-        Ok(record)
+        self.with_native_roots(|vm| {
+            let record_val = vm.new_object()?;
+            let record = vm.root_native(record_val);
+            let name_val = vm.new_string(name)?;
+            vm.ce_set_record(record.get(vm), ELEMENT_NAME, name_val)?;
+            vm.ce_set_record(record.get(vm), ELEMENT_UPGRADED, Val::bool(upgraded))?;
+            vm.ce_set_record(record.get(vm), ELEMENT_CONNECTED, Val::bool(connected))?;
+            vm.ce_set_record(record.get(vm), ELEMENT_FAILED, Val::bool(false))?;
+            let store = vm.ce_store()?;
+            let Some(elements) = store.elements.cell else {
+                return Err(host("custom element state is not installed"));
+            };
+            vm.def_val(
+                elements,
+                &PKey::Str(format!("n{handle}")),
+                record.get(vm),
+                true,
+                false,
+                true,
+            )?;
+            Ok(record.get(vm))
+        })
     }
 
     /// The cached wrapper for `handle`, when one already exists.
@@ -405,16 +408,15 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Fires `attributeChangedCallback` for an observed attribute change.
-    #[allow(clippy::too_many_arguments)]
     fn ce_attribute_changed(
         &mut self,
-        store: &Store<'gc>,
         handle: u64,
         name: &str,
         old: Option<&str>,
         new: Option<&str>,
     ) -> Result<(), Fail<'gc>> {
-        let Some(record) = self.ce_record(store, handle)? else {
+        let store = self.ce_store()?;
+        let Some(record) = self.ce_record(&store, handle)? else {
             return Ok(());
         };
         if !self.ce_record_flag(record, ELEMENT_UPGRADED)? {
@@ -425,25 +427,32 @@ impl<'gc> Interp<'gc> {
         }
         let definition_name = self.get_str(record, ELEMENT_NAME)?;
         let definition_name = self.to_string(definition_name)?;
-        let Some(definition) = self.ce_definition_by_name(store, &definition_name)? else {
+        let Some(definition) = self.ce_definition_by_name(&store, &definition_name)? else {
             return Ok(());
         };
         if !self.ce_observes(definition, name)? {
             return Ok(());
         }
-        let Some(wrapper) = self.ce_cached_wrapper(handle)? else {
-            return Ok(());
-        };
-        let name = self.new_string(name)?;
-        let old = match old {
-            Some(text) => self.new_string(text)?,
-            None => Val::null(),
-        };
-        let new = match new {
-            Some(text) => self.new_string(text)?,
-            None => Val::null(),
-        };
-        self.ce_invoke(wrapper, "attributeChangedCallback", &[name, old, new])
+        self.with_native_roots(|vm| {
+            let Some(wrapper) = vm.ce_cached_wrapper(handle)? else {
+                return Ok(());
+            };
+            let wrapper = vm.root_native(wrapper);
+            let name_raw = vm.new_string(name)?;
+            let name_val = vm.root_native(name_raw);
+            let old_raw = match old {
+                Some(text) => vm.new_string(text)?,
+                None => Val::null(),
+            };
+            let old_val = vm.root_native(old_raw);
+            let new_raw = match new {
+                Some(text) => vm.new_string(text)?,
+                None => Val::null(),
+            };
+            let new_val = vm.root_native(new_raw);
+            let args = [name_val.get(vm), old_val.get(vm), new_val.get(vm)];
+            vm.ce_invoke(wrapper.get(vm), "attributeChangedCallback", &args)
+        })
     }
 
     /// The attribute-change path shared by the `setAttribute`-family entry
@@ -459,7 +468,7 @@ impl<'gc> Interp<'gc> {
         if value::to_uint32(self.length_of(store.defs)?) == 0 {
             return Ok(());
         }
-        self.ce_attribute_changed(&store, handle, name, old, new)
+        self.ce_attribute_changed(handle, name, old, new)
     }
 
     /// `Document.createElement(name)`, WHATWG DOM §4.5.
@@ -682,7 +691,8 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         self.set_str(store.state, "busy", Val::bool(true), true)?;
-        let outcome = self.ce_process_loop(&store);
+        let outcome = self.ce_process_loop();
+        let store = self.ce_store()?;
         let cleared = self.set_str(store.state, "busy", Val::bool(false), true);
         match (outcome, cleared) {
             (Ok(()), Ok(())) => Ok(()),
@@ -698,11 +708,13 @@ impl<'gc> Interp<'gc> {
     /// the queue non-empty forever, so the pass count is bounded: the reaction
     /// set is already deterministic, and the bound is a progress guarantee, not
     /// an observable semantic.
-    fn ce_process_loop(&mut self, store: &Store<'gc>) -> Result<(), Fail<'gc>> {
+    fn ce_process_loop(&mut self) -> Result<(), Fail<'gc>> {
         for _ in 0..100 {
+            let store = self.ce_store()?;
             self.set_str(store.state, "dirty", Val::bool(false), true)?;
-            self.ce_fire_connection_transitions(store)?;
-            self.ce_upgrade_connected(store)?;
+            self.ce_fire_connection_transitions()?;
+            self.ce_upgrade_connected()?;
+            let store = self.ce_store()?;
             let dirty = self.get_str(store.state, "dirty")?;
             if !self.to_boolean(dirty)? {
                 return Ok(());
@@ -713,7 +725,8 @@ impl<'gc> Interp<'gc> {
 
     /// Fires `connectedCallback`/`disconnectedCallback` for every upgraded
     /// element whose connectivity changed (§4.13.7).
-    fn ce_fire_connection_transitions(&mut self, store: &Store<'gc>) -> Result<(), Fail<'gc>> {
+    fn ce_fire_connection_transitions(&mut self) -> Result<(), Fail<'gc>> {
+        let store = self.ce_store()?;
         let keys = self.own_keys(store.elements, false)?;
         for key in keys {
             let Some(handle) = key
@@ -722,6 +735,7 @@ impl<'gc> Interp<'gc> {
             else {
                 continue;
             };
+            let store = self.ce_store()?;
             let record = self.get_str(store.elements, &key)?;
             if self.is_undefined(record) {
                 continue;
@@ -734,6 +748,8 @@ impl<'gc> Interp<'gc> {
             if now == was {
                 continue;
             }
+            let store = self.ce_store()?;
+            let record = self.get_str(store.elements, &key)?;
             self.ce_set_record(record, ELEMENT_CONNECTED, Val::bool(now))?;
             let Some(wrapper) = self.ce_cached_wrapper(handle)? else {
                 continue;
@@ -749,95 +765,125 @@ impl<'gc> Interp<'gc> {
 
     /// Upgrades every connected element in the document whose definition now
     /// exists and whose state is still undefined (§4.13.5 step *try to upgrade*).
-    fn ce_upgrade_connected(&mut self, store: &Store<'gc>) -> Result<(), Fail<'gc>> {
+    fn ce_upgrade_connected(&mut self) -> Result<(), Fail<'gc>> {
         let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
         let candidates = self.dom_host_call(|host| host.shadow_including_elements(document))?;
         for handle in candidates {
-            self.ce_try_upgrade(store, handle)?;
+            self.ce_try_upgrade(handle)?;
         }
         Ok(())
     }
 
     /// Upgrades `handle` when it has a definition and no element state yet.
-    fn ce_try_upgrade(&mut self, store: &Store<'gc>, handle: u64) -> Result<(), Fail<'gc>> {
-        if self.ce_record(store, handle)?.is_some() {
+    fn ce_try_upgrade(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
+        let store = self.ce_store()?;
+        if self.ce_record(&store, handle)?.is_some() {
             return Ok(());
         }
         let local_name = self.ce_local_name(handle)?;
-        let Some(definition) = self.ce_definition_by_name(store, &local_name)? else {
+        let Some(definition) = self.ce_definition_by_name(&store, &local_name)? else {
             return Ok(());
         };
-        self.ce_upgrade_element(store, handle, definition, &local_name)
+        self.ce_upgrade_element(handle, definition, &local_name)
     }
 
     /// *Upgrade an element* (WHATWG HTML §4.13.5).
     fn ce_upgrade_element(
         &mut self,
-        store: &Store<'gc>,
         handle: u64,
         definition: Val<'gc>,
         local_name: &str,
     ) -> Result<(), Fail<'gc>> {
-        // Attributes and connectivity are captured before construction: the
-        // algorithm enqueues the reactions first and runs them after the
-        // constructor completes.
-        let attribute_names = self.dom_host_call(|host| host.attribute_names(handle))?;
-        let mut attributes = Vec::with_capacity(attribute_names.len());
-        for name in attribute_names {
-            let value = self.dom_host_call(|host| host.get_attribute(handle, &name))?;
-            if let Some(value) = value {
-                attributes.push((name, value));
-            }
-        }
-        let connected = self.ce_is_connected(handle)?;
-        // The record marks the element "precustomized"/"failed" so a reentrant
-        // upgrade attempt bails out at step 1 of the algorithm.
-        let record = self.ce_register(store, handle, local_name, false, false)?;
-        let stack = self.get_str(definition, DEF_STACK)?;
-        let entry = self.new_string(&handle.to_string())?;
-        self.array_push_val(stack, entry)?;
-        let constructor = self.get_str(definition, DEF_CTOR)?;
-        let constructed = self.construct_with_new_target(constructor, Vec::new(), constructor);
-        // Step "remove the last entry from the end of the construction stack":
-        // super() replaced the element with the already-constructed marker.
-        self.ce_stack_pop(stack)?;
-        let mut failure = None;
-        match constructed {
-            Ok(constructed) => match self.ce_cached_wrapper(handle)? {
-                Some(wrapper) if wrapper.cell == constructed.cell => {}
-                Some(_) | None => {
-                    failure = Some(self.type_error(
-                        "The custom element constructor did not produce the element being upgraded",
-                    ));
+        self.with_native_roots(|vm| {
+            let def_root = vm.root_native(definition);
+            // Attributes and connectivity are captured before construction: the
+            // algorithm enqueues the reactions first and runs them after the
+            // constructor completes.
+            let attribute_names = vm.dom_host_call(|host| host.attribute_names(handle))?;
+            let mut attributes = Vec::with_capacity(attribute_names.len());
+            for name in attribute_names {
+                let value = vm.dom_host_call(|host| host.get_attribute(handle, &name))?;
+                if let Some(value) = value {
+                    attributes.push((name, value));
                 }
-            },
-            Err(Fail::Throw(value)) => {
-                failure = Some(Fail::Throw(value));
             }
-            Err(failure_value) => {
-                self.ce_mark_failed(record)?;
-                return Err(failure_value);
+            let connected = vm.ce_is_connected(handle)?;
+            // The record marks the element "precustomized"/"failed" so a reentrant
+            // upgrade attempt bails out at step 1 of the algorithm.
+            let record_val = vm.ce_register(handle, local_name, false, false)?;
+            let record_root = vm.root_native(record_val);
+            let stack_val = vm.get_str(def_root.get(vm), DEF_STACK)?;
+            let stack_root = vm.root_native(stack_val);
+            let entry = vm.new_string(&handle.to_string())?;
+            vm.array_push_val(stack_root.get(vm), entry)?;
+            let constructor = vm.get_str(def_root.get(vm), DEF_CTOR)?;
+            let constructed =
+                vm.construct_with_new_target(constructor, Vec::new(), constructor);
+            // Root any GC payload produced by constructor across ce_stack_pop and error allocation.
+            let constructed_root = match &constructed {
+                Ok(val) => Some(vm.root_native(*val)),
+                Err(Fail::Throw(val)) => Some(vm.root_native(*val)),
+                Err(_) => None,
+            };
+            // Step "remove the last entry from the end of the construction stack":
+            // super() replaced the element with the already-constructed marker.
+            let mut failure = None;
+            match &constructed {
+                Ok(_) => {
+                    let wrapper = vm.ce_cached_wrapper(handle)?;
+                    let matches = wrapper.is_some_and(|w| {
+                        constructed_root
+                            .as_ref()
+                            .is_some_and(|r| w.cell == r.get(vm).cell)
+                    });
+                    if !matches {
+                        failure = Some(vm.type_error(
+                            "The custom element constructor did not produce the element being upgraded",
+                        ));
+                    }
+                }
+                Err(Fail::Throw(_)) => {}
+                Err(_) => {}
             }
-        }
-        if let Some(failure) = failure {
-            self.ce_mark_failed(record)?;
-            match failure {
-                Fail::Throw(value) => self.ce_report_exception(value)?,
-                Fail::Host(message) => return Err(Fail::Host(message)),
+            vm.ce_stack_pop(stack_root.get(vm))?;
+            let failure = match (failure, constructed) {
+                (Some(f), _) => Some(f),
+                (None, Ok(_)) => None,
+                (None, Err(Fail::Throw(_))) => Some(Fail::Throw(
+                    constructed_root
+                        .as_ref()
+                        .map_or_else(Val::undef, |r| r.get(vm)),
+                )),
+                (None, Err(failure_value)) => {
+                    vm.ce_mark_failed(record_root.get(vm))?;
+                    return Err(failure_value);
+                }
+            };
+            if let Some(failure) = failure {
+                let err_root = match &failure {
+                    Fail::Throw(v) => Some(vm.root_native(*v)),
+                    Fail::Host(_) => None,
+                };
+                vm.ce_mark_failed(record_root.get(vm))?;
+                match (failure, err_root) {
+                    (Fail::Throw(_), Some(r)) => vm.ce_report_exception(r.get(vm))?,
+                    (Fail::Host(message), _) => return Err(Fail::Host(message)),
+                    _ => {}
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        self.ce_set_record(record, ELEMENT_UPGRADED, Val::bool(true))?;
-        for (name, value) in attributes {
-            self.ce_attribute_changed(store, handle, &name, None, Some(&value))?;
-        }
-        if connected {
-            self.ce_set_record(record, ELEMENT_CONNECTED, Val::bool(true))?;
-            if let Some(wrapper) = self.ce_cached_wrapper(handle)? {
-                self.ce_invoke(wrapper, "connectedCallback", &[])?;
+            vm.ce_set_record(record_root.get(vm), ELEMENT_UPGRADED, Val::bool(true))?;
+            for (name, value) in attributes {
+                vm.ce_attribute_changed(handle, &name, None, Some(&value))?;
             }
-        }
-        Ok(())
+            if connected {
+                vm.ce_set_record(record_root.get(vm), ELEMENT_CONNECTED, Val::bool(true))?;
+                if let Some(wrapper) = vm.ce_cached_wrapper(handle)? {
+                    vm.ce_invoke(wrapper, "connectedCallback", &[])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Marks a failed upgrade so the element is never upgraded again.
@@ -915,11 +961,14 @@ impl<'gc> Interp<'gc> {
             return self.ce_wrapper_for(handle, new_target);
         }
         let handle = self.dom_host_call(|host| host.create_element(&local_name))?;
-        let wrapper = self.ce_wrapper_for(handle, new_target)?;
-        // A synchronously created element is "custom" immediately, so
-        // attributes the constructor sets already notify (§4.13.5).
-        self.ce_register(&store, handle, &local_name, true, false)?;
-        Ok(wrapper)
+        self.with_native_roots(|vm| {
+            let wrapper_val = vm.ce_wrapper_for(handle, new_target)?;
+            let wrapper = vm.root_native(wrapper_val);
+            // A synchronously created element is "custom" immediately, so
+            // attributes the constructor sets already notify (§4.13.5).
+            vm.ce_register(handle, &local_name, true, false)?;
+            Ok(wrapper.get(vm))
+        })
     }
 
     /// `CustomElementRegistry.define(name, constructor, options)`, §4.13.4.
@@ -969,56 +1018,69 @@ impl<'gc> Interp<'gc> {
                 "the constructor has already been used with this registry",
             ));
         }
-        let observed = self.ce_observed_attributes(constructor)?;
-        let definition = self.new_object()?;
-        let name_value = self.new_string(&name)?;
-        self.ce_set_record(definition, DEF_NAME, name_value)?;
-        self.ce_set_record(definition, DEF_CTOR, constructor)?;
-        self.ce_set_record(definition, DEF_OBSERVED, observed)?;
-        let stack = self.new_array()?;
-        self.ce_set_record(definition, DEF_STACK, stack)?;
-        self.array_push_val(store.defs, definition)?;
-        self.ce_resolve_when_defined(&store, &name, constructor)?;
-        // §4.13.4: upgrade all elements in the document. The regular reaction
-        // pass is exactly that algorithm, and it also applies the reentrancy
-        // guard a constructor can re-enter.
-        self.ce_process()?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let ctor_root = vm.root_native(constructor);
+            let observed_val = vm.ce_observed_attributes(ctor_root.get(vm))?;
+            let observed = vm.root_native(observed_val);
+            let def_val = vm.new_object()?;
+            let definition = vm.root_native(def_val);
+            let name_value = vm.new_string(&name)?;
+            vm.ce_set_record(definition.get(vm), DEF_NAME, name_value)?;
+            vm.ce_set_record(definition.get(vm), DEF_CTOR, ctor_root.get(vm))?;
+            vm.ce_set_record(definition.get(vm), DEF_OBSERVED, observed.get(vm))?;
+            let stack = vm.new_array()?;
+            vm.ce_set_record(definition.get(vm), DEF_STACK, stack)?;
+            let store = vm.ce_store()?;
+            vm.array_push_val(store.defs, definition.get(vm))?;
+            vm.ce_resolve_when_defined(&store, &name, ctor_root.get(vm))?;
+            // §4.13.4: upgrade all elements in the document. The regular reaction
+            // pass is exactly that algorithm, and it also applies the reentrancy
+            // guard a constructor can re-enter.
+            vm.ce_process()?;
+            Ok(Val::undef())
+        })
     }
 
     /// Reads and converts `constructor.observedAttributes` to a `sequence<DOMString>`
     /// (§4.13.4 define step 7, Web IDL §3.2.20).
     fn ce_observed_attributes(&mut self, constructor: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let observed = self.new_array()?;
-        let value = self.get_str(constructor, "observedAttributes")?;
-        if self.is_undefined(value) {
-            return Ok(observed);
-        }
-        let names = if let Some(text) = self.primitive_string(value)? {
-            text.chars().map(|ch| ch.to_string()).collect::<Vec<_>>()
-        } else if self.is_object(value)? {
-            let length = self.get_str(value, "length")?;
-            if self.is_undefined(length) {
-                return Err(self.type_error("The observedAttributes property is not iterable"));
+        self.with_native_roots(|vm| {
+            let ctor_root = vm.root_native(constructor);
+            let obs_val = vm.new_array()?;
+            let observed = vm.root_native(obs_val);
+            let value = vm.get_str(ctor_root.get(vm), "observedAttributes")?;
+            if vm.is_undefined(value) {
+                return Ok(observed.get(vm));
             }
-            let length = value::to_uint32(self.to_number(length)?);
-            let mut names = Vec::with_capacity(value::u32_as_usize(length));
-            for index in 0..length {
-                let item = self.get(value, PKey::Index(index), value)?;
-                names.push(self.to_string(item)?);
+            let names = if let Some(text) = vm.primitive_string(value)? {
+                text.chars().map(|ch| ch.to_string()).collect::<Vec<_>>()
+            } else if vm.is_object(value)? {
+                let value_root = vm.root_native(value);
+                let length = vm.get_str(value_root.get(vm), "length")?;
+                if vm.is_undefined(length) {
+                    return Err(vm.type_error("The observedAttributes property is not iterable"));
+                }
+                let length = value::to_uint32(vm.to_number(length)?);
+                let mut names = Vec::with_capacity(value::u32_as_usize(length));
+                for index in 0..length {
+                    let v = value_root.get(vm);
+                    let item = vm.get(v, PKey::Index(index), v)?;
+                    names.push(vm.to_string(item)?);
+                }
+                names
+            } else {
+                return Err(vm.type_error("The observedAttributes property is not iterable"));
+            };
+            for name in names {
+                let obs = observed.get(vm);
+                if vm.ce_observed_contains(&obs, &name)? {
+                    continue;
+                }
+                let text = vm.new_string(&name)?;
+                vm.array_push_val(observed.get(vm), text)?;
             }
-            names
-        } else {
-            return Err(self.type_error("The observedAttributes property is not iterable"));
-        };
-        for name in names {
-            if self.ce_observed_contains(&observed, &name)? {
-                continue;
-            }
-            let text = self.new_string(&name)?;
-            self.array_push_val(observed, text)?;
-        }
-        Ok(observed)
+            Ok(observed.get(vm))
+        })
     }
 
     /// Whether a built observed attribute array already contains `name`.
@@ -1052,24 +1114,35 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.ce_registry_this(this)?;
         let name = self.to_string(name)?;
-        let (promise, state) = self.ce_new_promise()?;
-        if !is_valid_custom_element_name(&name) {
-            let reason =
-                self.dom_throwable("SyntaxError", "the name is not a valid custom element name")?;
-            self.ce_settle(state, "reject", reason)?;
-            return Ok(promise);
-        }
-        let store = self.ce_store()?;
-        if let Some(definition) = self.ce_definition_by_name(&store, &name)? {
-            let constructor = self.get_str(definition, DEF_CTOR)?;
-            self.ce_settle(state, "resolve", constructor)?;
-            return Ok(promise);
-        }
-        let Some(when) = store.when.cell else {
-            return Err(host("custom element state is not installed"));
-        };
-        self.def_val(when, &PKey::Str(name), state, true, false, true)?;
-        Ok(promise)
+        self.with_native_roots(|vm| {
+            let (promise, state) = vm.ce_new_promise()?;
+            let promise_root = vm.root_native(promise);
+            let state_root = vm.root_native(state);
+            if !is_valid_custom_element_name(&name) {
+                let reason =
+                    vm.dom_throwable("SyntaxError", "the name is not a valid custom element name")?;
+                vm.ce_settle(state_root.get(vm), "reject", reason)?;
+                return Ok(promise_root.get(vm));
+            }
+            let store = vm.ce_store()?;
+            if let Some(definition) = vm.ce_definition_by_name(&store, &name)? {
+                let constructor = vm.get_str(definition, DEF_CTOR)?;
+                vm.ce_settle(state_root.get(vm), "resolve", constructor)?;
+                return Ok(promise_root.get(vm));
+            }
+            let Some(when) = store.when.cell else {
+                return Err(host("custom element state is not installed"));
+            };
+            vm.def_val(
+                when,
+                &PKey::Str(name),
+                state_root.get(vm),
+                true,
+                false,
+                true,
+            )?;
+            Ok(promise_root.get(vm))
+        })
     }
 
     /// Creates a realm `%Promise%` plus the record its executor stores the
@@ -1188,7 +1261,7 @@ impl<'gc> Interp<'gc> {
             candidates.insert(0, handle);
         }
         for candidate in candidates {
-            self.ce_try_upgrade(&store, candidate)?;
+            self.ce_try_upgrade(candidate)?;
         }
         Ok(Val::undef())
     }

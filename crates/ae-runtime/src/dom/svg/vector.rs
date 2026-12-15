@@ -532,8 +532,8 @@ impl Viewport<'_> {
             }
         }
         for &name in SVG_ATTR_NAMES {
-            if let Some(value) = self.document.attribute(node, name)? {
-                attrs.push((name.to_owned(), value.to_owned()));
+            if let Some(value) = self.value(node, name)? {
+                attrs.push((name.to_owned(), value));
             }
         }
         if let Some(href) = self.use_href_attr(node)? {

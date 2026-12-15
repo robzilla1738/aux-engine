@@ -333,8 +333,10 @@ impl Viewport<'_> {
         if let Some(style) = self.styles.style(node)
             && style.specified.contains("transform")
             && let Some(transform) = style.get("transform")
-            && !matches!(transform, PropertyValue::Keyword(key) if key == "none")
         {
+            if is_identity_css_transform(transform, &style.custom_properties) {
+                return Ok(TransformCheck::None);
+            }
             return Ok(if viewport {
                 TransformCheck::None
             } else {
@@ -510,4 +512,124 @@ fn local_fragment(raw: &str) -> Option<String> {
     url.strip_prefix('#')
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
+}
+
+fn is_identity_css_transform(value: &PropertyValue, custom: &ae_style::CustomProperties) -> bool {
+    match value {
+        PropertyValue::Keyword(key) => key.eq_ignore_ascii_case("none"),
+        PropertyValue::Tokens(tokens) => {
+            let substituted = ae_style::substitute_var(tokens, custom).ok();
+            let slice = substituted.as_deref().unwrap_or(tokens);
+            let mut has_fn = false;
+            for item in slice {
+                match item {
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    ComponentValue::PreservedToken(Token::Ident(id))
+                        if !has_fn && id.eq_ignore_ascii_case("none") =>
+                    {
+                        return true;
+                    }
+                    ComponentValue::Function { name, value } => {
+                        has_fn = true;
+                        if !is_identity_transform_fn(name, value) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            has_fn
+        }
+        _ => false,
+    }
+}
+
+fn is_identity_transform_fn(name: &str, args_tokens: &[ComponentValue]) -> bool {
+    let args = split_comma_args(args_tokens);
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "translate" | "translatex" | "translatey" => {
+            !args.is_empty()
+                && args.len() <= 2
+                && args.iter().all(|a| eval_zero_token(a) == Some(0.0))
+        }
+        "scale" | "scalex" | "scaley" => {
+            !args.is_empty()
+                && args.len() <= 2
+                && args
+                    .iter()
+                    .all(|a| eval_zero_token(a).is_some_and(|v| (v - 1.0).abs() <= 1e-9))
+        }
+        "rotate" | "skew" | "skewx" | "skewy" => {
+            !args.is_empty()
+                && args.len() <= 2
+                && args.iter().all(|a| eval_zero_token(a) == Some(0.0))
+        }
+        "matrix" if args.len() == 6 => {
+            let expected = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            args.iter()
+                .zip(expected)
+                .all(|(a, exp)| eval_zero_token(a).is_some_and(|v| (v - exp).abs() <= 1e-9))
+        }
+        _ => false,
+    }
+}
+
+fn split_comma_args(tokens: &[ComponentValue]) -> Vec<Vec<&ComponentValue>> {
+    let mut groups: Vec<Vec<&ComponentValue>> = vec![Vec::new()];
+    for t in tokens {
+        match t {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Comma) => groups.push(Vec::new()),
+            other => {
+                if let Some(last) = groups.last_mut() {
+                    last.push(other);
+                }
+            }
+        }
+    }
+    if groups.len() == 1 && groups[0].is_empty() {
+        groups.clear();
+    }
+    groups
+}
+
+fn eval_zero_token(tokens: &[&ComponentValue]) -> Option<f64> {
+    let [single] = tokens else {
+        return eval_calc_expr(tokens);
+    };
+    match single {
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => Some(*value),
+        ComponentValue::PreservedToken(
+            Token::Dimension { value, .. } | Token::Percentage { value, .. },
+        ) => (*value == 0.0).then_some(0.0),
+        ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("calc") => {
+            let refs: Vec<&ComponentValue> = value
+                .iter()
+                .filter(|t| !matches!(t, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            eval_calc_expr(&refs)
+        }
+        _ => None,
+    }
+}
+
+fn eval_calc_expr(tokens: &[&ComponentValue]) -> Option<f64> {
+    if let [single] = tokens {
+        return match single {
+            ComponentValue::PreservedToken(Token::Number { value, .. }) => Some(*value),
+            ComponentValue::PreservedToken(
+                Token::Dimension { value, .. } | Token::Percentage { value, .. },
+            ) => (*value == 0.0).then_some(0.0),
+            _ => None,
+        };
+    }
+    if tokens.len() == 3
+        && let ComponentValue::PreservedToken(Token::Delim('*')) = tokens[1]
+        && (eval_zero_token(&tokens[0..1]) == Some(0.0)
+            || eval_zero_token(&tokens[2..3]) == Some(0.0))
+    {
+        return Some(0.0);
+    }
+    None
 }

@@ -1683,6 +1683,7 @@ pub(crate) fn allows_regexp(kind: &Tok) -> bool {
     !matches!(
         kind,
         Tok::Ident(_)
+            | Tok::EscapedKw(_)
             | Tok::PrivateIdent(_)
             | Tok::Number { .. }
             | Tok::BigInt(_)
@@ -1691,6 +1692,8 @@ pub(crate) fn allows_regexp(kind: &Tok) -> bool {
             | Tok::Template { .. }
             | Tok::RParen
             | Tok::RBrack
+            | Tok::Inc
+            | Tok::Dec
             | Tok::Kw(Kw::This | Kw::Super | Kw::True | Kw::False | Kw::Null)
     )
 }

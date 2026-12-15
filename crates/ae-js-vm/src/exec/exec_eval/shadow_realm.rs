@@ -399,17 +399,26 @@ impl<'gc> Interp<'gc> {
             );
         };
         let caller_global = self.active_realm_global()?;
+        let caller_global_root = self.root_cell(caller_global);
         // Resolve relative specifiers against the running script or module.
         let referrer = self.import_referrer()?;
         let saved = self.install_realm_slots(slots)?;
         let inner = self.new_async_promise()?;
+        let inner_root = self.root_cell(inner);
         // Module evaluation runs nested inside this native call. It rewrites
         // the interpreter's environment stack as it links and evaluates the
         // imported module, so the caller's stack has to be reinstated exactly
         // — an `await` in the calling module captures it.
-        let saved_callees = std::mem::take(&mut self.native_callees);
-        let saved_envs = self.envs.clone();
-        let saved_lexical = self.lexical;
+        let saved_callee_roots: Vec<_> = std::mem::take(&mut self.native_callees)
+            .into_iter()
+            .map(|c| self.root_cell(c))
+            .collect();
+        let envs_snapshot = self.envs.clone();
+        let saved_env_roots: Vec<_> = envs_snapshot
+            .into_iter()
+            .map(|c| self.root_cell(c))
+            .collect();
+        let saved_lexical_root = self.root_cell(self.lexical);
         let saved_module_this = self.module_this;
         let loaded = self.run_dynamic_import(
             inner,
@@ -418,16 +427,21 @@ impl<'gc> Interp<'gc> {
             0,
             crate::module_rec::ModuleType::Source,
         );
-        self.envs = saved_envs;
-        self.lexical = saved_lexical;
+        self.envs = saved_env_roots.into_iter().map(|r| r.get(self)).collect();
+        self.lexical = saved_lexical_root.get(self);
         self.module_this = saved_module_this;
-        self.native_callees = saved_callees;
+        self.native_callees = saved_callee_roots
+            .into_iter()
+            .map(|r| r.get(self))
+            .collect();
         self.restore_realm_intrinsics(saved);
         loaded?;
         // `restore_realm_intrinsics` already reinstated the caller's lexical
         // root; the explicit assignment above keeps the environment stack and
         // lexical root consistent even if the import path changed them.
+        let caller_global = caller_global_root.get(self);
         let function_proto = self.realm_function_proto(caller_global)?;
+        let inner = inner_root.get(self);
         let on_fulfilled = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
             cell.proto = token.field(function_proto);

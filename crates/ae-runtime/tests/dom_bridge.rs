@@ -2,7 +2,7 @@
 //!
 //! Spec: WHATWG HTML §7.3 and WHATWG DOM §4.
 
-use ae_runtime::{EventLoop, WindowProxy};
+use ae_runtime::{EventLoop, HostFetchRequest, HostFetchResponse, WindowProxy};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -2091,6 +2091,159 @@ fn document_import_node_clones_across_documents_and_validates_receivers() -> Tes
     assert_eq!(
         outcome.value,
         "true|0|true|EM|hi|true|1|0|NotSupportedError|NotSupportedError"
+    );
+    Ok(())
+}
+
+/// `CDATASection` inherits from `Text` with standard `WebIDL` constructor and
+/// prototype chaining (`WHATWG DOM §4.11`).
+#[test]
+fn cdata_section_inherits_from_text_with_expected_prototype_chain() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    let outcome = window.eval(
+        r"
+        let ctorErr = '';
+        try { new CDATASection(); } catch (e) { ctorErr = e.name; }
+        [
+          typeof CDATASection === 'function',
+          CDATASection.prototype instanceof Text,
+          CDATASection.prototype instanceof CharacterData,
+          CDATASection.prototype instanceof Node,
+          Object.getPrototypeOf(CDATASection.prototype) === Text.prototype,
+          Object.getPrototypeOf(CDATASection) === Text,
+          CDATASection.CDATA_SECTION_NODE === 4,
+          CDATASection.prototype[Symbol.toStringTag] === 'CDATASection',
+          ctorErr === 'TypeError'
+        ].every(Boolean)
+        ",
+    )?;
+    assert_eq!(outcome.value, "true");
+    Ok(())
+}
+
+/// `btoa`, `atob`, and `PromiseRejectionEvent` follow WHATWG HTML §8.4 and §8.1.7.3.1.
+#[test]
+fn btoa_atob_and_promise_rejection_event_follow_html_spec() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    let outcome = window.eval(
+        r"
+        const encoded = btoa('hello world');
+        const decoded = atob(encoded);
+        const padded = atob(' Y Q == ');
+        const latin1 = btoa('\u00FF\u0000A');
+        const roundtrip = atob(latin1);
+        let highRangeErr = '';
+        try { btoa('\u0100'); } catch (e) { highRangeErr = e.name; }
+        let badBase64Err = '';
+        try { atob('!!!'); } catch (e) { badBase64Err = e.name; }
+
+        const p = Promise.resolve(7);
+        const pre = new PromiseRejectionEvent('unhandledrejection', {
+            promise: p,
+            reason: 'boom',
+            cancelable: true
+        });
+        let missingPromiseErr = '';
+        try { new PromiseRejectionEvent('unhandledrejection', { reason: 'x' }); }
+        catch (e) { missingPromiseErr = e.name; }
+
+        [
+            encoded === 'aGVsbG8gd29ybGQ=',
+            decoded === 'hello world',
+            padded === 'a',
+            roundtrip.charCodeAt(0) === 255 && roundtrip.charCodeAt(1) === 0 && roundtrip.charCodeAt(2) === 65,
+            highRangeErr === 'InvalidCharacterError',
+            badBase64Err === 'InvalidCharacterError',
+            pre instanceof Event,
+            pre instanceof PromiseRejectionEvent,
+            pre.type === 'unhandledrejection',
+            pre.cancelable === true,
+            pre.promise === p,
+            pre.reason === 'boom',
+            missingPromiseErr === 'TypeError'
+        ].every(Boolean)
+        ",
+    )?;
+    assert_eq!(outcome.value, "true");
+    Ok(())
+}
+
+/// `XMLHttpRequest` drives both async and synchronous requests through the
+/// window fetch host, firing `ProgressEvent` and `readystatechange` transitions.
+#[test]
+fn xml_http_request_sync_and_async_share_fetch_host_and_progress_events() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    loop_host
+        .window()
+        .set_url_base("https://app.example.test/index.html")?;
+    loop_host
+        .window()
+        .set_fetch_handler(|req: &HostFetchRequest| {
+            if req.url == "https://app.example.test/api/echo" {
+                Ok(HostFetchResponse {
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    headers: vec![
+                        ("Content-Type".to_owned(), "application/json".to_owned()),
+                        ("X-Echo".to_owned(), req.method.clone()),
+                    ],
+                    body: format!(
+                        r#"{{"method":"{}","body":"{}"}}"#,
+                        req.method,
+                        String::from_utf8_lossy(&req.body)
+                    )
+                    .into_bytes(),
+                    url: req.url.clone(),
+                    redirected: false,
+                })
+            } else if req.url == "https://app.example.test/api/sync" {
+                Ok(HostFetchResponse {
+                    status: 201,
+                    status_text: "Created".to_owned(),
+                    headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    body: b"sync-ok".to_vec(),
+                    url: req.url.clone(),
+                    redirected: false,
+                })
+            } else {
+                Err(format!("unexpected url: {}", req.url))
+            }
+        });
+
+    loop_host.window().eval(
+        r"
+        window.xhrLog = [];
+        var sync = new XMLHttpRequest();
+        sync.open('GET', '/api/sync', false);
+        sync.send();
+        window.xhrLog.push('sync:' + sync.readyState + ':' + sync.status + ':' + sync.responseText);
+
+        var xhr = new XMLHttpRequest();
+        xhr.responseType = 'json';
+        xhr.onreadystatechange = function () {
+            window.xhrLog.push('rs:' + xhr.readyState);
+        };
+        xhr.onload = function (e) {
+            window.xhrLog.push(
+                'load:' + (e instanceof ProgressEvent) + ':' + xhr.status + ':' +
+                xhr.getResponseHeader('X-Echo') + ':' + xhr.response.method + ':' + xhr.response.body
+            );
+        };
+        xhr.onloadend = function () {
+            window.xhrLog.push('end:' + (xhr.readyState === XMLHttpRequest.DONE));
+        };
+        xhr.open('POST', '/api/echo');
+        xhr.setRequestHeader('X-Custom', '1');
+        xhr.send('ping');
+        ",
+    )?;
+    loop_host.pump(8)?;
+    assert_eq!(
+        loop_host.window().eval("window.xhrLog.join('|')")?.value,
+        "sync:4:201:sync-ok|rs:1|rs:2|rs:3|rs:4|load:true:200:POST:POST:ping|end:true"
     );
     Ok(())
 }

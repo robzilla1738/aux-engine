@@ -5138,6 +5138,12 @@ pub(crate) fn call<'gc>(
         id if crate::exec::fetch_api::owns(id) => {
             crate::exec::fetch_api::call(vm, id, callee, this, args, new_target, construct)
         }
+        id if crate::exec::xhr::owns(id) => {
+            crate::exec::xhr::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::html_globals::owns(id) => {
+            crate::exec::html_globals::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::streams_blob::owns(id) => {
             crate::exec::streams_blob::call(vm, id, callee, this, args, new_target, construct)
         }
@@ -16048,6 +16054,17 @@ pub(crate) fn install_dom(
         function_proto,
         Some(character_data_ctor),
     )?;
+    // WHATWG DOM §4.11: `CDATASection : Text` (not constructible directly).
+    let cdata_section_proto = ordinary(scope)?;
+    set_proto(scope, cdata_section_proto, text_proto)?;
+    def_brand(scope, cdata_section_proto, string_proto, "CDATASection")?;
+    let cdata_section_ctor = def_interface(
+        scope,
+        "CDATASection",
+        cdata_section_proto,
+        function_proto,
+        Some(text_ctor),
+    )?;
     let comment_proto = ordinary(scope)?;
     set_proto(scope, comment_proto, character_data_proto)?;
     let comment_ctor = def_constructible_interface(
@@ -18328,6 +18345,15 @@ pub(crate) fn install_dom(
     )?;
     def_gc(
         scope,
+        cache,
+        "cdataSection.proto",
+        cdata_section_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
         global,
         "FileReader",
         file_reader_ctor,
@@ -18810,6 +18836,7 @@ pub(crate) fn install_dom(
         ("HTMLUnknownElement", html_unknown_ctor),
         ("CharacterData", character_data_ctor),
         ("Text", text_ctor),
+        ("CDATASection", cdata_section_ctor),
         ("Comment", comment_ctor),
         ("ProcessingInstruction", pi_ctor),
         ("Document", document_ctor),
@@ -18933,6 +18960,26 @@ pub(crate) fn install_dom(
         object_proto,
         string_proto,
         function_proto,
+    )?;
+    crate::exec::xhr::install(
+        scope,
+        global,
+        cache,
+        string_proto,
+        function_proto,
+        event_target_proto,
+        event_target_ctor,
+        event_proto,
+        event_ctor,
+    )?;
+    crate::exec::html_globals::install(
+        scope,
+        global,
+        cache,
+        string_proto,
+        function_proto,
+        event_proto,
+        event_ctor,
     )?;
     Ok(InstalledDom {
         document: scope.root(document)?,

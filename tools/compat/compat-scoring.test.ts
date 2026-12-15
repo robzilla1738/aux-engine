@@ -563,6 +563,66 @@ test("Wave 7 evidence reports at 896f836bf pass dual-series and native schema in
   assert.ok(overlap.nativePassedOnRecognizableIds.includes("threejs-org"));
 });
 
+test("Wave 8 evidence reports at b4944573e pass dual-series, native-100 overlap, and quiet-host perf integrity checks", () => {
+  const wave8Sha = "b4944573eb5edf862f742507198c861806cae5ba";
+  const w8Raw = readJsonObject(join(evidenceDir, "wave8-100-2026-12-15.json"));
+  assert.equal(asString(w8Raw.engineSha, "w8.engineSha"), wave8Sha);
+  assert.equal(asString(w8Raw.chromeVersion, "w8.chromeVersion"), "160.0.8195.7");
+  const w8Dual = rescoreCompactEvidence(w8Raw);
+  assert.equal(w8Dual.legacyRecomputedMatchesStored, true);
+  assert.equal(w8Dual.taskBasedMetrics.allSites.denominator, 100);
+  assert.equal(w8Dual.taskBasedMetrics.matchedReachable.denominator, 87);
+  assert.equal(w8Dual.taskBasedMetrics.allSites.meaningfulDesktop, 70);
+  assert.equal(w8Dual.taskBasedMetrics.allSites.recognizableDesktop, 62);
+  assert.equal(w8Dual.taskBasedMetrics.allSites.strongFidelityDesktop, 40);
+  assert.equal(w8Dual.taskBasedMetrics.allSites.interactionStrictZeroErrorsDesktop, 51);
+  assert.equal(w8Dual.taskBasedMetrics.priority.strongFidelityDesktop, 6);
+
+  const smoke = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-smoke-wave8-2026-12-15.json"),
+  );
+  assert.equal(smoke.engineSha, wave8Sha);
+  assert.equal(smoke.chromeVersion, "160.0.8195.7");
+  const smokeSum = summarizeNativeJourneyReport(smoke);
+  assert.equal(smokeSum.allDenominator, 6);
+  assert.equal(smokeSum.allPassed, 5);
+  assert.equal(smokeSum.crashes, 0);
+
+  const native100 = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-100-wave8-2026-12-15.json"),
+  );
+  assert.equal(native100.engineSha, wave8Sha);
+  assert.equal(native100.chromeVersion, "160.0.8195.7");
+  const native100Sum = summarizeNativeJourneyReport(native100);
+  assert.equal(native100Sum.allDenominator, 100);
+  assert.equal(native100Sum.allPassed, 42);
+  assert.equal(native100Sum.matchedReachableDenominator, 93);
+  assert.equal(native100Sum.crashes, 0);
+
+  const overlap = computeNativeHeadlessOverlap(native100, w8Raw);
+  assert.equal(overlap.nativeDenominator, 100);
+  assert.equal(overlap.nativePassed, 42);
+  assert.equal(overlap.headlessDenominator, 100);
+  assert.equal(overlap.headlessRecognizableDesktop, 62);
+  assert.equal(overlap.matchedSiteCount, 100);
+  assert.equal(overlap.nativePassedOnRecognizableDesktop, 34);
+  assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 5);
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("withaux-com"));
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("rust-lang-org"));
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("supabase-com"));
+
+  for (const file of [
+    "perf-rss-wave8-2026-12-15.json",
+    "interaction-fixtures-wave8-2026-12-15.json",
+    "native-perf-wave8-2026-12-15.json",
+    "native-retina-perf-wave8-2026-12-15.json",
+  ]) {
+    const obj = readJsonObject(join(evidenceDir, file));
+    assert.equal(asString(obj.engineSha, `${file}.engineSha`), wave8Sha);
+    assert.equal(asString(obj.chromeVersion, `${file}.chromeVersion`), "160.0.8195.7");
+  }
+});
+
 test("Wave 10 release dashboard renders multi-wave progression, regressions, before/after pairs, native parity, failure breakdown, timings, exact SHAs, and copyable repros", () => {
   const trends = loadHistoryTrends(evidenceDir);
   const labels = trends.map((t) => t.label);
@@ -572,21 +632,31 @@ test("Wave 10 release dashboard renders multi-wave progression, regressions, bef
   const idxW5 = labels.indexOf("wave5-100-2026-12-15");
   const idxW6 = labels.indexOf("wave6-100-2026-12-15");
   const idxW7 = labels.indexOf("wave7-100-2026-12-15");
-  assert.ok(idxClean >= 0 && idxClean < idxW3 && idxW3 < idxW4 && idxW4 < idxW5 && idxW5 < idxW6 && idxW6 < idxW7);
+  const idxW8 = labels.indexOf("wave8-100-2026-12-15");
+  assert.ok(
+    idxClean >= 0 &&
+      idxClean < idxW3 &&
+      idxW3 < idxW4 &&
+      idxW4 < idxW5 &&
+      idxW5 < idxW6 &&
+      idxW6 < idxW7 &&
+      idxW7 < idxW8,
+  );
 
   const w6Trend = trends[idxW6];
   const w7Trend = trends[idxW7];
+  const w8Trend = trends[idxW8];
   const regressions = computeWaveRegressions(w6Trend, w7Trend);
   assert.ok(regressions.length > 0);
   const regById = new Map(regressions.map((r) => [r.id, r]));
   assert.ok(regById.get("linear-app")?.kinds.includes("lost-recognizable"));
   assert.ok(regById.get("withaux-com")?.kinds.includes("fidelity-drop"));
 
-  const w7Sites = [...w7Trend.sitesById.values()];
-  const failureBreakdown = summarizeFailureCategories(w7Sites);
+  const w8Sites = [...w8Trend.sitesById.values()];
+  const failureBreakdown = summarizeFailureCategories(w8Sites);
   const totalCategorized = failureBreakdown.reduce((sum, row) => sum + row.count, 0);
   assert.equal(totalCategorized, 100);
-  assert.equal(failureBreakdown.find((r) => r.category === "recognizably-correct")?.count, 52);
+  assert.equal(failureBreakdown.find((r) => r.category === "recognizably-correct")?.count, 62);
   assert.equal(failureBreakdown.find((r) => r.category === "process-crash")?.count, 0);
 
   const timing = computeTimingSummary([100, 300, 200, 400, 500]);
@@ -594,36 +664,36 @@ test("Wave 10 release dashboard renders multi-wave progression, regressions, bef
 
   const outDir = mkdtempSync(join(tmpdir(), "aux-compat-rc-dash-"));
   try {
-    const w7Dual = rescoreCompactEvidence(
-      readJsonObject(join(evidenceDir, "wave7-100-2026-12-15.json")),
+    const w8Dual = rescoreCompactEvidence(
+      readJsonObject(join(evidenceDir, "wave8-100-2026-12-15.json")),
     );
-    const native35 = loadNativeJourneyReport(
-      join(evidenceDir, "native-journeys-wave7-2026-12-15.json"),
+    const native100 = loadNativeJourneyReport(
+      join(evidenceDir, "native-journeys-100-wave8-2026-12-15.json"),
     );
     const htmlPath = generateDashboardHtml(
       outDir,
       evidenceDir,
-      "wave7-rc-dashboard-check",
-      "2026-12-15T19:55:00.000Z",
+      "wave8-rc-dashboard-check",
+      "2026-12-15T23:30:00.000Z",
       "160.0.8195.7",
-      w7Dual.legacyMetrics,
+      w8Dual.legacyMetrics,
       [],
       [],
       null,
-      [native35],
-      w7Dual.taskBasedMetrics,
+      [native100],
+      w8Dual.taskBasedMetrics,
       {
-        engineSha: "896f836bf6f85a54997a3a399442fe531b8170ec",
-        reportPath: "evidence/compat-lab/wave7-100-2026-12-15.json",
+        engineSha: "b4944573eb5edf862f742507198c861806cae5ba",
+        reportPath: "evidence/compat-lab/wave8-100-2026-12-15.json",
         screenshotPairs: [
           {
             id: "withaux-com",
-            label: "withaux.com Desktop (W6 vs W7)",
-            beforeLabel: "Wave 6 (b43213b4a)",
+            label: "withaux.com Desktop (W7 vs W8)",
+            beforeLabel: "Wave 7 (896f836bf)",
             beforePath: "",
-            afterLabel: "Wave 7 (896f836bf)",
+            afterLabel: "Wave 8 (b4944573e)",
             afterPath: "",
-            caption: "WOFF2 webfont load + 2.10x faster warm latency",
+            caption: "Fidelity 71.6 -> 93.5 + warm latency 5.97s -> 3.78s",
           },
         ],
       },
@@ -631,17 +701,17 @@ test("Wave 10 release dashboard renders multi-wave progression, regressions, bef
     const html = readFileSync(htmlPath, "utf8");
     assert.ok(html.includes("Full Multi-Wave Progression (baseline-100-clean → Latest)"));
     assert.ok(html.includes("baseline-100-clean-2026-12-15"));
-    assert.ok(html.includes("wave7-100-2026-12-15"));
-    assert.ok(html.includes("Regressions &amp; Losses (wave6-100-2026-12-15 → wave7-100-2026-12-15)"));
+    assert.ok(html.includes("wave8-100-2026-12-15"));
+    assert.ok(html.includes("Regressions &amp; Losses (wave7-100-2026-12-15 → wave8-100-2026-12-15)"));
     assert.ok(html.includes("Explicit Before / After Visual Comparison Pairs"));
-    assert.ok(html.includes("withaux.com Desktop (W6 vs W7)"));
+    assert.ok(html.includes("withaux.com Desktop (W7 vs W8)"));
     assert.ok(html.includes("Site-Level Native vs Headless Task Table"));
     assert.ok(html.includes("Verified on Recognizable"));
     assert.ok(html.includes("Failure Category Breakdown (All 100 Sites)"));
     assert.ok(html.includes("Timings &amp; Perf / RSS Summary"));
     assert.ok(html.includes("live-withaux-com"));
     assert.ok(html.includes("Engine &amp; Report Provenance (Exact SHAs)"));
-    assert.ok(html.includes("896f836bf6f85a54997a3a399442fe531b8170ec"));
+    assert.ok(html.includes("b4944573eb5edf862f742507198c861806cae5ba"));
     assert.ok(html.includes("Copyable Reproduction Commands"));
     assert.ok(html.includes("onclick=\"copyCmd(this)\""));
   } finally {

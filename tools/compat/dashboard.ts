@@ -1038,7 +1038,7 @@ function buildDefaultReproCommands(
     },
     {
       label: "Run Full 100-Site Headless Compat Lab (Dual-Series + Dashboard)",
-      command: `node tools/compat/live-lab.ts --run-label ${runLabel} --out-dir /tmp/aux-compat-${runLabel} --save-evidence evidence/compat-lab/${runLabel}.json`,
+      command: `node tools/compat/live-lab.ts --label ${runLabel} --out-dir /tmp/aux-compat-${runLabel} --save-evidence evidence/compat-lab/${runLabel}.json --timeout-ms 45000 --concurrency 3`,
     },
     {
       label: "Run Quiet-Host Perf & RSS Lab (Aux vs Chrome)",
@@ -1050,11 +1050,11 @@ function buildDefaultReproCommands(
     },
     {
       label: "Run Native macOS Window Pinned Journeys (Full 100-Site --all with Headless Overlap)",
-      command: `node tools/compat/native-journey-lab.ts --all --run-label native-${runLabel} --headless-report evidence/compat-lab/${latestWaveFile || "wave7-100-2026-12-15.json"} --out evidence/compat-lab/native-journeys-${runLabel}.json`,
+      command: `node tools/compat/native-journey-lab.ts --all --label native-${runLabel} --headless-report evidence/compat-lab/${latestWaveFile || "wave8-100-2026-12-15.json"} --save-evidence evidence/compat-lab/native-journeys-${runLabel}.json`,
     },
     {
       label: "Run Native 6-Site Smoke Suite (ae-shell)",
-      command: `python3 packaging/macos/native-journeys.py --report-json evidence/compat-lab/native-journeys-smoke-${runLabel}.json`,
+      command: `python3 packaging/macos/native-journeys.py --binary target/release/ae-shell --shot-dir /tmp/aux-native-smoke --json-out evidence/compat-lab/native-journeys-smoke-${runLabel}.json`,
     },
     {
       label: "Single-Site Headless Repro (withaux.com Desktop)",

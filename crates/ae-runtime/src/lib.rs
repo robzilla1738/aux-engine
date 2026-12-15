@@ -102,7 +102,7 @@ pub const WINDOW_NAMED_ELEMENTS: &str = "\
     }\
   } catch (e) {}\
 })()";
-pub use scripts::{ClassicScriptLoad, ClassicScriptReport};
+pub use scripts::{ClassicScriptLoad, ClassicScriptReport, SCRIPT_ELEMENT_REFLECTION};
 pub use storage::{
     StorageContext, TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId,
     WebStorageError, WebStorageEvent, WebStorageRuntime,

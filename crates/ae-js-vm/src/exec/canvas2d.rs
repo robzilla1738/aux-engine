@@ -28,6 +28,13 @@ use crate::{
 pub(crate) const CONTEXT_PROTO_KEY: &str = "canvas.2d.proto";
 /// Cache key of `ImageData.prototype` on the DOM handle cache.
 pub(crate) const IMAGE_DATA_PROTO_KEY: &str = "canvas.imagedata.proto";
+/// Cache key of `Path2D.prototype` on the DOM handle cache.
+pub(crate) const PATH2D_PROTO_KEY: &str = "canvas.path2d.proto";
+
+/// High-bit namespace separating `Path2D` keys from DOM element handles in `canvas2d`.
+const PATH2D_KEY_FLAG: u64 = 1u64 << 63;
+/// Hidden property on a `Path2D` JS object storing its numeric table id.
+const PATH2D_ID_PROP: &str = "\0path2dId";
 
 /// HTML namespace URI. Same string as [`super::dom::HTML_NAMESPACE_URI`].
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
@@ -108,7 +115,9 @@ pub(crate) const N_CANVAS_GET_LINE_DASH: u32 = 2664;
 pub(crate) const N_CANVAS_FILL_TEXT: u32 = 2665;
 pub(crate) const N_CANVAS_STROKE_TEXT: u32 = 2666;
 pub(crate) const N_CANVAS_MEASURE_TEXT: u32 = 2667;
-pub(crate) const N_CANVAS_EXT_LAST: u32 = N_CANVAS_MEASURE_TEXT;
+pub(crate) const N_PATH2D_CTOR: u32 = 2668;
+pub(crate) const N_PATH2D_ADD_PATH: u32 = 2669;
+pub(crate) const N_CANVAS_EXT_LAST: u32 = N_PATH2D_ADD_PATH;
 
 const _: () = assert!(N_CANVAS_EXT_LAST < crate::native::N_RAF_REQUEST);
 
@@ -321,7 +330,7 @@ pub(crate) fn call<'gc>(
             Ok(Val::undef())
         }
         N_CANVAS_CLOSE_PATH => {
-            let el = vm.ctx_element_checked(this)?;
+            let el = vm.path_target_key(this)?;
             let state = vm.c2d_state(el);
             if let Some(start) = state.subpath_start {
                 state.path.push(CanvasPathOp::Close);
@@ -339,7 +348,7 @@ pub(crate) fn call<'gc>(
         N_CANVAS_RECT => vm.canvas_rect(this, args),
         N_CANVAS_ROUND_RECT => vm.canvas_round_rect(this, args),
         N_CANVAS_FILL => vm.canvas_fill_path_op(this, args),
-        N_CANVAS_STROKE => vm.canvas_stroke_path_op(this),
+        N_CANVAS_STROKE => vm.canvas_stroke_path_op(this, args),
         N_CANVAS_STROKE_RECT => vm.canvas_stroke_rect(this, args),
         N_CANVAS_CLIP => {
             let _ = vm.context_cell(this)?;
@@ -353,6 +362,8 @@ pub(crate) fn call<'gc>(
             Ok(Val::undef())
         }
         N_CANVAS_MEASURE_TEXT => vm.canvas_measure_text(this, args),
+        N_PATH2D_CTOR => vm.path2d_constructor(args, new_target, construct),
+        N_PATH2D_ADD_PATH => vm.path2d_add_path(this, args),
         _ => Err(host(format!("unknown canvas native {id}"))),
     }
 }
@@ -1088,6 +1099,151 @@ impl<'gc> Interp<'gc> {
         self.context_element(cell)
     }
 
+    fn path2d_key(&self, value: Val<'gc>) -> Result<Option<u64>, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(None);
+        };
+        let obj = self.scope.get(cell).map_err(fail_gc)?;
+        let Some(prop) = obj.props.iter().find(|p| {
+            !p.accessor && matches!(&p.key, crate::cell::Key::Str(k) if k == PATH2D_ID_PROP)
+        }) else {
+            return Ok(None);
+        };
+        if !prop.value.edge.is_null() {
+            return Ok(None);
+        }
+        let Some(num) = crate::value::as_f64(prop.value.imm) else {
+            return Ok(None);
+        };
+        if !num.is_finite() || num < 1.0 {
+            return Ok(None);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let id = num as u64;
+        Ok(Some(PATH2D_KEY_FLAG | id))
+    }
+
+    fn path_target_key(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        if let Some(key) = self.path2d_key(this)? {
+            return Ok(key);
+        }
+        self.ctx_element_checked(this)
+    }
+
+    fn next_path2d_id(&self) -> u64 {
+        let last = self
+            .canvas2d
+            .keys()
+            .rev()
+            .find(|&&k| (k & PATH2D_KEY_FLAG) != 0)
+            .map_or(0, |&k| k & !PATH2D_KEY_FLAG);
+        last.saturating_add(1)
+    }
+
+    /// Spec: WHATWG HTML §4.12.5.1.12 (`Path2D` constructor).
+    fn path2d_constructor(
+        &mut self,
+        args: &[Val<'gc>],
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("Path2D constructor requires 'new'"));
+        }
+        self.with_native_roots(|vm| {
+            let new_target = vm.root_native(new_target);
+            let first_root = args.first().copied().map(|v| vm.root_native(v));
+            let mut state = Canvas2dState::default();
+            if let Some(first_root) = first_root {
+                let first = first_root.get(vm);
+                if !vm.is_undefined(first) {
+                    if let Some(src_key) = vm.path2d_key(first)? {
+                        if let Some(src) = vm.canvas2d.get(&src_key) {
+                            state.path.clone_from(&src.path);
+                            state.last_point = src.last_point;
+                            state.subpath_start = src.subpath_start;
+                        }
+                    } else {
+                        let d = vm.to_string(first_root.get(vm))?;
+                        parse_svg_path_data(&d, &mut state);
+                    }
+                }
+            }
+            let id = vm.next_path2d_id();
+            vm.canvas2d.insert(PATH2D_KEY_FLAG | id, state);
+            let cache = vm
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+                .map_err(fail_gc)?;
+            let proto = vm.get_str(Val::from_cell(cache), PATH2D_PROTO_KEY)?;
+            let proto = vm.root_native(proto);
+            let obj = vm.new_object()?;
+            let obj = vm.root_native(obj);
+            if let Some(cell) = obj.get(vm).cell {
+                if let Some(proto_cell) = proto.get(vm).cell {
+                    vm.scope
+                        .write_field(cell, |c| &c.proto, Some(proto_cell))
+                        .map_err(fail_gc)?;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let id_val = Val::number(id as f64);
+                vm.def_val(
+                    cell,
+                    &PKey::Str(PATH2D_ID_PROP.to_owned()),
+                    id_val,
+                    false,
+                    false,
+                    false,
+                )?;
+            }
+            apply_new_target(vm, obj.get(vm), new_target.get(vm))
+        })
+    }
+
+    /// Spec: WHATWG HTML §4.12.5.1.12 (`Path2D.prototype.addPath`).
+    fn path2d_add_path(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let src_root = vm.root_native(arg(args, 0));
+            let mat_root = args.get(1).copied().map(|v| vm.root_native(v));
+            let Some(dst_key) = vm.path2d_key(this)? else {
+                return Err(vm.type_error("Illegal invocation"));
+            };
+            let Some(src_key) = vm.path2d_key(src_root.get(vm))? else {
+                return Err(vm.type_error("addPath requires a Path2D argument"));
+            };
+            let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            if let Some(mat_root) = mat_root {
+                let mat = mat_root.get(vm);
+                if !vm.is_undefined(mat) && !vm.is_null(mat) {
+                    ctm = [
+                        vm.num_field_or(mat_root.get(vm), "a", 1.0)?,
+                        vm.num_field_or(mat_root.get(vm), "b", 0.0)?,
+                        vm.num_field_or(mat_root.get(vm), "c", 0.0)?,
+                        vm.num_field_or(mat_root.get(vm), "d", 1.0)?,
+                        vm.num_field_or(mat_root.get(vm), "e", 0.0)?,
+                        vm.num_field_or(mat_root.get(vm), "f", 0.0)?,
+                    ];
+                    if !ctm.iter().all(|v| v.is_finite()) {
+                        return Ok(Val::undef());
+                    }
+                }
+            }
+            let ops = vm
+                .canvas2d
+                .get(&src_key)
+                .map(|s| transform_path_ops(&s.path, ctm))
+                .unwrap_or_default();
+            if !ops.is_empty() {
+                vm.c2d_state(dst_key).path.extend(ops);
+            }
+            Ok(Val::undef())
+        })
+    }
+
     fn c2d_state(&mut self, element: u64) -> &mut Canvas2dState {
         self.canvas2d.entry(element).or_default()
     }
@@ -1399,7 +1555,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn canvas_move_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let x = self.to_number(arg(args, 0))?;
         let y = self.to_number(arg(args, 1))?;
         if x.is_finite() && y.is_finite() {
@@ -1413,7 +1569,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn canvas_line_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let x = self.to_number(arg(args, 0))?;
         let y = self.to_number(arg(args, 1))?;
         if x.is_finite() && y.is_finite() {
@@ -1431,7 +1587,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn canvas_quad_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let cpx = self.to_number(arg(args, 0))?;
         let cpy = self.to_number(arg(args, 1))?;
         let x = self.to_number(arg(args, 2))?;
@@ -1460,7 +1616,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let cp1x = self.to_number(arg(args, 0))?;
         let cp1y = self.to_number(arg(args, 1))?;
         let cp2x = self.to_number(arg(args, 2))?;
@@ -1493,7 +1649,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn canvas_arc(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let cx = self.to_number(arg(args, 0))?;
         let cy = self.to_number(arg(args, 1))?;
         let r = self.to_number(arg(args, 2))?;
@@ -1511,7 +1667,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn canvas_ellipse(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let cx = self.to_number(arg(args, 0))?;
         let cy = self.to_number(arg(args, 1))?;
         let rx = self.to_number(arg(args, 2))?;
@@ -1620,7 +1776,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn canvas_arc_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let x1 = self.to_number(arg(args, 0))?;
         let y1 = self.to_number(arg(args, 1))?;
         let x2 = self.to_number(arg(args, 2))?;
@@ -1639,7 +1795,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn canvas_rect(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.ctx_element_checked(this)?;
+        let element = self.path_target_key(this)?;
         let x = self.to_number(arg(args, 0))?;
         let y = self.to_number(arg(args, 1))?;
         let w = self.to_number(arg(args, 2))?;
@@ -1678,27 +1834,57 @@ impl<'gc> Interp<'gc> {
         let cell = self.context_cell(this)?;
         let display_p3 = self.context_is_display_p3(cell)?;
         let element = self.context_element(cell)?;
+        let fallback = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let (path_key, even_odd) = self.with_native_roots(|vm| {
+            let first_root = args.first().copied().map(|v| vm.root_native(v));
+            let second_root = args.get(1).copied().map(|v| vm.root_native(v));
+            let path_key = match first_root {
+                Some(ref r) => vm.path2d_key(r.get(vm))?,
+                None => None,
+            };
+            let rule_root = if path_key.is_some() {
+                second_root
+            } else {
+                first_root
+            };
+            let even_odd = if let Some(ref r) = rule_root {
+                let rule = r.get(vm);
+                if vm.is_undefined(rule) {
+                    false
+                } else {
+                    vm.to_string(rule)? == "evenodd"
+                }
+            } else {
+                false
+            };
+            Ok((path_key, even_odd))
+        })?;
         let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
         let bitmap_height = self.bitmap_axis(element, "height", DEFAULT_HEIGHT)?;
-        let even_odd = if let Some(first) = args.first().copied()
-            && !self.is_undefined(first)
-        {
-            self.to_string(first)? == "evenodd"
-        } else {
-            false
-        };
-        let fallback = self.scope.get(cell).map_err(fail_gc)?.name.clone();
-        let (commands, color, alpha, blend) = {
+        let (ctm, fallback_path, color, alpha, blend) = {
             let st = self.c2d_state(element);
             if st.current.fill_style == DEFAULT_FILL && fallback != DEFAULT_FILL {
                 st.current.fill_style = fallback;
             }
             (
-                st.path.clone(),
+                st.current.transform,
+                if path_key.is_none() {
+                    st.path.clone()
+                } else {
+                    Vec::new()
+                },
                 resolve_fill(&st.current.fill_style, display_p3),
                 st.current.global_alpha,
                 st.current.blend,
             )
+        };
+        let commands = match path_key {
+            Some(pk) => self
+                .canvas2d
+                .get(&pk)
+                .map(|p| transform_path_ops(&p.path, ctm))
+                .unwrap_or_default(),
+            None => fallback_path,
         };
         if commands.is_empty() {
             return Ok(Val::undef());
@@ -1721,19 +1907,32 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    fn canvas_stroke_path_op(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    fn canvas_stroke_path_op(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.context_cell(this)?;
         let display_p3 = self.context_is_display_p3(cell)?;
         let element = self.context_element(cell)?;
         let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
         let bitmap_height = self.bitmap_axis(element, "height", DEFAULT_HEIGHT)?;
-        let (commands, color, alpha, blend, stroke) = {
+        let path_key = match args.first().copied() {
+            Some(first) => self.path2d_key(first)?,
+            None => None,
+        };
+        let (ctm, fallback_path, color, alpha, blend, stroke) = {
             let st = self.c2d_state(element);
             let [a, b, c, d, _, _] = st.current.transform;
             let scale = f64::midpoint((a * a + b * b).sqrt(), (c * c + d * d).sqrt());
             let width = st.current.line_width * scale.max(1e-6);
             (
-                st.path.clone(),
+                st.current.transform,
+                if path_key.is_none() {
+                    st.path.clone()
+                } else {
+                    Vec::new()
+                },
                 resolve_fill(&st.current.stroke_style, display_p3),
                 st.current.global_alpha,
                 st.current.blend,
@@ -1744,6 +1943,14 @@ impl<'gc> Interp<'gc> {
                     miter_limit: st.current.miter_limit,
                 },
             )
+        };
+        let commands = match path_key {
+            Some(pk) => self
+                .canvas2d
+                .get(&pk)
+                .map(|p| transform_path_ops(&p.path, ctm))
+                .unwrap_or_default(),
+            None => fallback_path,
         };
         if commands.is_empty() {
             return Ok(Val::undef());
@@ -2070,4 +2277,485 @@ fn reflected_unsigned(value: Option<&str>, default: u32) -> u32 {
 /// ASCII whitespace from WHATWG Infra.
 fn is_html_whitespace(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
+}
+
+/// Applies affine transform `ctm` to every coordinate in `ops`.
+fn transform_path_ops(ops: &[CanvasPathOp], ctm: [f64; 6]) -> Vec<CanvasPathOp> {
+    if ctm == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+        return ops.to_vec();
+    }
+    ops.iter()
+        .map(|op| match *op {
+            CanvasPathOp::MoveTo { x, y } => {
+                let p = transform_pt(ctm, x, y);
+                CanvasPathOp::MoveTo { x: p[0], y: p[1] }
+            }
+            CanvasPathOp::LineTo { x, y } => {
+                let p = transform_pt(ctm, x, y);
+                CanvasPathOp::LineTo { x: p[0], y: p[1] }
+            }
+            CanvasPathOp::QuadTo { cx, cy, x, y } => {
+                let c = transform_pt(ctm, cx, cy);
+                let p = transform_pt(ctm, x, y);
+                CanvasPathOp::QuadTo {
+                    cx: c[0],
+                    cy: c[1],
+                    x: p[0],
+                    y: p[1],
+                }
+            }
+            CanvasPathOp::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                let c1 = transform_pt(ctm, c1x, c1y);
+                let c2 = transform_pt(ctm, c2x, c2y);
+                let p = transform_pt(ctm, x, y);
+                CanvasPathOp::CubicTo {
+                    c1x: c1[0],
+                    c1y: c1[1],
+                    c2x: c2[0],
+                    c2y: c2[1],
+                    x: p[0],
+                    y: p[1],
+                }
+            }
+            CanvasPathOp::Close => CanvasPathOp::Close,
+        })
+        .collect()
+}
+
+/// Parses an SVG 2 §9.3 path data string into `CanvasPathOp` commands.
+///
+/// Spec: SVG 2 §9.3 (path data grammar) and Appendix B.2.4 (elliptical arc
+/// conversion from endpoint to center parameterization). Malformed syntax stops
+/// parsing at the offending token, preserving preceding valid segments per spec.
+#[allow(clippy::too_many_lines)]
+fn parse_svg_path_data(input: &str, state: &mut Canvas2dState) {
+    struct Cursor<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl Cursor<'_> {
+        fn skip_ws_comma(&mut self) {
+            while self.pos < self.bytes.len()
+                && matches!(
+                    self.bytes[self.pos],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'\x0C' | b','
+                )
+            {
+                self.pos += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+        fn next_flag(&mut self) -> Option<bool> {
+            self.skip_ws_comma();
+            match self.peek()? {
+                b'0' => {
+                    self.pos += 1;
+                    Some(false)
+                }
+                b'1' => {
+                    self.pos += 1;
+                    Some(true)
+                }
+                _ => None,
+            }
+        }
+        fn next_number(&mut self) -> Option<f64> {
+            self.skip_ws_comma();
+            let start = self.pos;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut has_digits = false;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                has_digits = true;
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    has_digits = true;
+                    self.pos += 1;
+                }
+            }
+            if !has_digits {
+                self.pos = start;
+                return None;
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                let exp_start = self.pos;
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                let mut exp_digits = false;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    exp_digits = true;
+                    self.pos += 1;
+                }
+                if !exp_digits {
+                    self.pos = exp_start;
+                }
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        }
+    }
+
+    let mut cur = Cursor {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let mut cmd: u8 = 0;
+    let mut cx = 0.0f64;
+    let mut cy = 0.0f64;
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    let mut last_ctrl: Option<[f64; 2]> = None;
+    let mut prev_cmd: u8 = 0;
+
+    loop {
+        cur.skip_ws_comma();
+        let Some(b) = cur.peek() else {
+            break;
+        };
+        if b.is_ascii_alphabetic() {
+            cmd = b;
+            cur.pos += 1;
+        } else if cmd == 0 {
+            break;
+        }
+        let rel = cmd.is_ascii_lowercase();
+        match cmd.to_ascii_uppercase() {
+            b'M' => {
+                let (Some(x), Some(y)) = (cur.next_number(), cur.next_number()) else {
+                    break;
+                };
+                cx = if rel { cx + x } else { x };
+                cy = if rel { cy + y } else { y };
+                sx = cx;
+                sy = cy;
+                state.path.push(CanvasPathOp::MoveTo { x: cx, y: cy });
+                state.subpath_start = Some([sx, sy]);
+                state.last_point = Some([cx, cy]);
+                last_ctrl = None;
+                prev_cmd = cmd;
+                // Subsequent coordinate pairs after M/m are implicit L/l (SVG 2 §9.3.2).
+                cmd = if rel { b'l' } else { b'L' };
+            }
+            b'L' => {
+                let (Some(x), Some(y)) = (cur.next_number(), cur.next_number()) else {
+                    break;
+                };
+                cx = if rel { cx + x } else { x };
+                cy = if rel { cy + y } else { y };
+                state.path.push(CanvasPathOp::LineTo { x: cx, y: cy });
+                state.last_point = Some([cx, cy]);
+                last_ctrl = None;
+                prev_cmd = cmd;
+            }
+            b'H' => {
+                let Some(x) = cur.next_number() else {
+                    break;
+                };
+                cx = if rel { cx + x } else { x };
+                state.path.push(CanvasPathOp::LineTo { x: cx, y: cy });
+                state.last_point = Some([cx, cy]);
+                last_ctrl = None;
+                prev_cmd = cmd;
+            }
+            b'V' => {
+                let Some(y) = cur.next_number() else {
+                    break;
+                };
+                cy = if rel { cy + y } else { y };
+                state.path.push(CanvasPathOp::LineTo { x: cx, y: cy });
+                state.last_point = Some([cx, cy]);
+                last_ctrl = None;
+                prev_cmd = cmd;
+            }
+            b'C' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                ) else {
+                    break;
+                };
+                let (c1x, c1y, c2x, c2y, nx, ny) = if rel {
+                    (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
+                } else {
+                    (x1, y1, x2, y2, x, y)
+                };
+                state.path.push(CanvasPathOp::CubicTo {
+                    c1x,
+                    c1y,
+                    c2x,
+                    c2y,
+                    x: nx,
+                    y: ny,
+                });
+                last_ctrl = Some([c2x, c2y]);
+                cx = nx;
+                cy = ny;
+                state.last_point = Some([cx, cy]);
+                prev_cmd = cmd;
+            }
+            b'S' => {
+                let (Some(x2), Some(y2), Some(x), Some(y)) = (
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                ) else {
+                    break;
+                };
+                let [c1x, c1y] = if matches!(prev_cmd.to_ascii_uppercase(), b'C' | b'S')
+                    && let Some([px, py]) = last_ctrl
+                {
+                    [2.0 * cx - px, 2.0 * cy - py]
+                } else {
+                    [cx, cy]
+                };
+                let (c2x, c2y, nx, ny) = if rel {
+                    (cx + x2, cy + y2, cx + x, cy + y)
+                } else {
+                    (x2, y2, x, y)
+                };
+                state.path.push(CanvasPathOp::CubicTo {
+                    c1x,
+                    c1y,
+                    c2x,
+                    c2y,
+                    x: nx,
+                    y: ny,
+                });
+                last_ctrl = Some([c2x, c2y]);
+                cx = nx;
+                cy = ny;
+                state.last_point = Some([cx, cy]);
+                prev_cmd = cmd;
+            }
+            b'Q' => {
+                let (Some(qx), Some(qy), Some(x), Some(y)) = (
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                ) else {
+                    break;
+                };
+                let (qcx, qcy, nx, ny) = if rel {
+                    (cx + qx, cy + qy, cx + x, cy + y)
+                } else {
+                    (qx, qy, x, y)
+                };
+                state.path.push(CanvasPathOp::QuadTo {
+                    cx: qcx,
+                    cy: qcy,
+                    x: nx,
+                    y: ny,
+                });
+                last_ctrl = Some([qcx, qcy]);
+                cx = nx;
+                cy = ny;
+                state.last_point = Some([cx, cy]);
+                prev_cmd = cmd;
+            }
+            b'T' => {
+                let (Some(x), Some(y)) = (cur.next_number(), cur.next_number()) else {
+                    break;
+                };
+                let [qcx, qcy] = if matches!(prev_cmd.to_ascii_uppercase(), b'Q' | b'T')
+                    && let Some([px, py]) = last_ctrl
+                {
+                    [2.0 * cx - px, 2.0 * cy - py]
+                } else {
+                    [cx, cy]
+                };
+                let (nx, ny) = if rel { (cx + x, cy + y) } else { (x, y) };
+                state.path.push(CanvasPathOp::QuadTo {
+                    cx: qcx,
+                    cy: qcy,
+                    x: nx,
+                    y: ny,
+                });
+                last_ctrl = Some([qcx, qcy]);
+                cx = nx;
+                cy = ny;
+                state.last_point = Some([cx, cy]);
+                prev_cmd = cmd;
+            }
+            b'A' => {
+                let (
+                    Some(rx),
+                    Some(ry),
+                    Some(x_rot_deg),
+                    Some(large_arc),
+                    Some(sweep),
+                    Some(x),
+                    Some(y),
+                ) = (
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_number(),
+                    cur.next_flag(),
+                    cur.next_flag(),
+                    cur.next_number(),
+                    cur.next_number(),
+                )
+                else {
+                    break;
+                };
+                let (nx, ny) = if rel { (cx + x, cy + y) } else { (x, y) };
+                svg_arc_to_cubics(
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    x_rot_deg,
+                    large_arc,
+                    sweep,
+                    nx,
+                    ny,
+                    &mut state.path,
+                );
+                cx = nx;
+                cy = ny;
+                state.last_point = Some([cx, cy]);
+                last_ctrl = None;
+                prev_cmd = cmd;
+            }
+            b'Z' => {
+                state.path.push(CanvasPathOp::Close);
+                cx = sx;
+                cy = sy;
+                state.last_point = Some([cx, cy]);
+                last_ctrl = None;
+                prev_cmd = cmd;
+                cmd = 0;
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Converts an SVG elliptical arc (SVG 2 Appendix B.2.4) into cubic Bezier segments.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn svg_arc_to_cubics(
+    x1: f64,
+    y1: f64,
+    rx_in: f64,
+    ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x2: f64,
+    y2: f64,
+    out: &mut Vec<CanvasPathOp>,
+) {
+    if (x1 - x2).abs() < 1e-12 && (y1 - y2).abs() < 1e-12 {
+        return;
+    }
+    let mut rx = rx_in.abs();
+    let mut ry = ry_in.abs();
+    if rx < 1e-12 || ry < 1e-12 {
+        out.push(CanvasPathOp::LineTo { x: x2, y: y2 });
+        return;
+    }
+    let phi = x_rot_deg.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    let dx = (x1 - x2) * 0.5;
+    let dy = (y1 - y2) * 0.5;
+    let x1p = cos_phi * dx + sin_phi * dy;
+    let y1p = -sin_phi * dx + cos_phi * dy;
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let denom = rx2 * y1p2 + ry2 * x1p2;
+    if denom < 1e-18 {
+        out.push(CanvasPathOp::LineTo { x: x2, y: y2 });
+        return;
+    }
+    let num = (rx2 * ry2 - denom).max(0.0);
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let coeff = sign * (num / denom).sqrt();
+    let cxp = coeff * (rx * y1p / ry);
+    let cyp = coeff * (-ry * x1p / rx);
+    let mid_x = f64::midpoint(x1, x2);
+    let mid_y = f64::midpoint(y1, y2);
+    let cx = cos_phi * cxp - sin_phi * cyp + mid_x;
+    let cy = sin_phi * cxp + cos_phi * cyp + mid_y;
+    let vec_angle = |ux: f64, uy: f64, vx: f64, vy: f64| -> f64 {
+        let dot = ux * vx + uy * vy;
+        let len = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt();
+        if len < 1e-18 {
+            return 0.0;
+        }
+        let ang = (dot / len).clamp(-1.0, 1.0).acos();
+        if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+    };
+    let vx1 = (x1p - cxp) / rx;
+    let vy1 = (y1p - cyp) / ry;
+    let vx2 = (-x1p - cxp) / rx;
+    let vy2 = (-y1p - cyp) / ry;
+    let theta1 = vec_angle(1.0, 0.0, vx1, vy1);
+    let mut dtheta = vec_angle(vx1, vy1, vx2, vy2);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f64::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f64::consts::TAU;
+    }
+    let segs = (dtheta.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let step = dtheta / segs as f64;
+    let k = (4.0 / 3.0) * (step * 0.25).tan();
+    let map = |ux: f64, uy: f64| -> (f64, f64) {
+        let ex = rx * ux;
+        let ey = ry * uy;
+        (
+            cos_phi * ex - sin_phi * ey + cx,
+            sin_phi * ex + cos_phi * ey + cy,
+        )
+    };
+    for i in 0..segs {
+        let a0 = theta1 + step * i as f64;
+        let a1 = a0 + step;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let (c1x, c1y) = map(c0 - k * s0, s0 + k * c0);
+        let (c2x, c2y) = map(c1 + k * s1, s1 - k * c1);
+        let (ex, ey) = if i + 1 == segs { (x2, y2) } else { map(c1, s1) };
+        out.push(CanvasPathOp::CubicTo {
+            c1x,
+            c1y,
+            c2x,
+            c2y,
+            x: ex,
+            y: ey,
+        });
+    }
 }

@@ -10,9 +10,11 @@ Find/error state, and emits a structured JSON report.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import http.server
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -93,6 +95,8 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
     return [
         {
             "id": "withaux-com",
+            "url": "https://withaux.com",
+            "priority": True,
             "name": "withaux.com flagship journey",
             "timeout_ms": 90_000,
             "screenshots": [
@@ -133,6 +137,8 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
         },
         {
             "id": "wikipedia",
+            "url": "https://en.wikipedia.org/wiki/Main_Page",
+            "priority": True,
             "name": "Wikipedia article link & scroll restoration",
             "timeout_ms": 75_000,
             "screenshots": [
@@ -169,6 +175,8 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
         },
         {
             "id": "hacker-news",
+            "url": "https://news.ycombinator.com",
+            "priority": True,
             "name": "Hacker News public comments thread & return",
             "timeout_ms": 60_000,
             "screenshots": [
@@ -201,6 +209,8 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
         },
         {
             "id": "github-rust",
+            "url": "https://github.com/rust-lang/rust",
+            "priority": True,
             "name": "GitHub rust-lang/rust directory navigation & return",
             "timeout_ms": 75_000,
             "screenshots": [
@@ -234,6 +244,8 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
         },
         {
             "id": "mdn",
+            "url": "https://developer.mozilla.org/en-US/docs/Web/HTML",
+            "priority": True,
             "name": "MDN documentation link & browser Find",
             "timeout_ms": 75_000,
             "screenshots": [
@@ -266,6 +278,8 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
         },
         {
             "id": "resilience-stop-error-back",
+            "url": f"http://127.0.0.1:{resilience_port}/start",
+            "priority": False,
             "name": "Stuck-loading Stop, failed resource error page, and back navigation",
             "timeout_ms": 30_000,
             "screenshots": [
@@ -308,6 +322,35 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
     ]
 
 
+def detect_engine_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            return out
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return "unknown"
+
+
+def parse_int(receipt: dict[str, str], key: str, default: int = 0) -> int:
+    try:
+        return int(receipt.get(key, str(default)))
+    except ValueError:
+        return default
+
+
+def parse_float(receipt: dict[str, str], key: str, default: float = 1.0) -> float:
+    try:
+        return float(receipt.get(key, str(default)))
+    except ValueError:
+        return default
+
+
 def run_journey(
     binary: Path,
     journey: dict[str, Any],
@@ -335,29 +378,65 @@ def run_journey(
         str(script_path),
     ]
     started = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=(journey["timeout_ms"] / 1000.0) + 30.0,
-    )
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=(journey["timeout_ms"] / 1000.0) + 30.0,
+        )
+        stdout = proc.stdout
+        stderr = proc.stderr.strip()
+        rc = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        stderr = "journey runner timed out"
+        rc = 124
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    receipt = parse_receipt(proc.stdout)
+    receipt = parse_receipt(stdout)
     screenshots = [
         {"path": p, "exists": os.path.isfile(p), "bytes": os.path.getsize(p) if os.path.isfile(p) else 0}
         for p in journey["screenshots"]
     ]
-    passed = proc.returncode == 0 and all(s["exists"] and s["bytes"] > 1000 for s in screenshots)
+    shots_ok = all(s["exists"] and s["bytes"] > 1000 for s in screenshots)
+    passed = rc == 0 and not timed_out and shots_ok
+    crashed = receipt.get("crashed", "false") == "true" or (rc < 0)
+    error_page = receipt.get("error_page", "false") == "true"
+    timed_out = timed_out or receipt.get("close_reason") == "timeout" or "timed out" in stderr.lower()
+    frames = parse_int(receipt, "frames_presented", 0)
+    scripts_executed = parse_int(receipt, "scripts_executed", 0)
+    script_errors = parse_int(receipt, "script_errors", 0)
+    steps_done = parse_int(receipt, "journey_steps", 0)
+    navigations = parse_int(receipt, "navigations", 0)
+    render_ok = frames > 0 and not crashed and (passed or not error_page)
+    primary_shot = Path(journey["screenshots"][-1]).name if journey["screenshots"] else ""
+    detail = (
+        f"steps={steps_done}, frames={frames}, dpr={receipt.get('backing_scale', '?')}x"
+        if passed
+        else (stderr or receipt.get("navigation_failure") or "journey failed")
+    )
     return {
         "id": journey["id"],
-        "name": journey["name"],
-        "passed": passed,
-        "exitCode": proc.returncode,
+        "url": journey["url"],
+        "priority": bool(journey["priority"]),
+        "status": "passed" if passed else "failed",
+        "renderOk": render_ok,
+        "scriptsExecuted": scripts_executed,
+        "scriptErrors": script_errors,
+        "navigationOk": passed or navigations > 0,
+        "inputOk": passed,
+        "crashed": crashed,
+        "timedOut": timed_out,
         "elapsedMs": elapsed_ms,
-        "receipt": receipt,
-        "stderr": proc.stderr.strip(),
-        "screenshots": screenshots,
+        "screenshotPath": primary_shot,
+        "detail": detail,
+        "_dpr": parse_float(receipt, "backing_scale", 2.0),
+        "_steps": steps_done,
+        "_stderr": stderr,
+        "_log": receipt.get("journey_log", ""),
     }
 
 
@@ -365,7 +444,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run Aux Engine Preview First Five Native Journeys")
     parser.add_argument("--binary", required=True, help="Path to ae-shell binary")
     parser.add_argument("--shot-dir", required=True, help="Directory for real native screenshots")
-    parser.add_argument("--json-out", help="Optional JSON report path")
+    parser.add_argument("--json-out", help="Optional aux-engine/native-journey-report@1 JSON output path")
+    parser.add_argument("--run-label", default="wave6-first-five-native", help="Report runLabel")
+    parser.add_argument("--engine-sha", default="", help="Override engineSha in JSON report")
+    parser.add_argument("--chrome-version", default="", help="Optional Chrome reference version label")
     parser.add_argument("--only", help="Optional comma-separated journey IDs to run")
     parser.add_argument("--width", type=int, default=1120)
     parser.add_argument("--height", type=int, default=760)
@@ -387,30 +469,35 @@ def main() -> int:
         journeys = [j for j in journeys if j["id"] in wanted]
 
     results = []
+    observed_dpr = 2.0
     with tempfile.TemporaryDirectory(prefix="aux-native-journeys-") as tmp:
         work_dir = Path(tmp)
         for journey in journeys:
             res = run_journey(binary, journey, work_dir, args.width, args.height, args.theme)
+            observed_dpr = res["_dpr"]
             results.append(res)
-            status = "PASS" if res["passed"] else "FAIL"
-            steps = res["receipt"].get("journey_steps", "0")
-            scale = res["receipt"].get("backing_scale", "?")
-            print(f"[{status}] {res['id']} ({res['elapsedMs']}ms, steps={steps}, scale={scale}x)")
-            if not res["passed"]:
-                print(f"  stderr: {res['stderr']}")
-                print(f"  log: {res['receipt'].get('journey_log', '')}")
+            status = "PASS" if res["status"] == "passed" else "FAIL"
+            print(f"[{status}] {res['id']} ({res['elapsedMs']}ms, steps={res['_steps']}, scale={res['_dpr']:g}x)")
+            if res["status"] != "passed":
+                print(f"  stderr: {res['_stderr']}")
+                if res["_log"]:
+                    print(f"  log: {res['_log']}")
 
     server.shutdown()
-    passed_count = sum(1 for r in results if r["passed"])
+    passed_count = sum(1 for r in results if r["status"] == "passed")
+    public_entries = [
+        {k: v for k, v in r.items() if not k.startswith("_")}
+        for r in results
+    ]
     report = {
-        "schemaVersion": 1,
-        "surface": "native-macos",
-        "binary": str(binary),
-        "viewport": {"width": args.width, "height": args.height},
-        "theme": args.theme,
-        "passed": passed_count,
-        "total": len(results),
-        "journeys": results,
+        "schema": "aux-engine/native-journey-report@1",
+        "runLabel": args.run_label,
+        "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "engineSha": args.engine_sha or detect_engine_sha(),
+        "shellTarget": f"{platform.system().lower()}-{platform.machine().lower()}-native",
+        "chromeVersion": args.chrome_version,
+        "viewport": {"width": args.width, "height": args.height, "dpr": observed_dpr},
+        "journeys": public_entries,
     }
     if args.json_out:
         out_path = Path(args.json_out)

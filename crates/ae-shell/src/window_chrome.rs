@@ -1277,23 +1277,25 @@ fn render_address_content(
         return format!("<span style=\"color:{}\">{prompt}</span>", pal.text_muted);
     }
     let truncated = truncate(&state.address, max_chars);
-    if let Some(rest) = truncated.strip_prefix("https://") {
-        let (host, tail) = rest.split_once('/').map_or((rest, ""), |(h, t)| (h, t));
-        let tail_html = if tail.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "<span style=\"color:{}\">/{}</span>",
-                pal.text_secondary,
-                escape_html(tail)
-            )
-        };
-        return format!(
-            "<span style=\"color:{}\">https://</span><span style=\"color:{};font-weight:500\">{}</span>{tail_html}",
-            pal.text_muted,
-            pal.text,
-            escape_html(host),
-        );
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = truncated.strip_prefix(scheme) {
+            let (host, tail) = rest.split_once('/').map_or((rest, ""), |(h, t)| (h, t));
+            let tail_html = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<span style=\"color:{}\">/{}</span>",
+                    pal.text_secondary,
+                    escape_html(tail)
+                )
+            };
+            return format!(
+                "<span style=\"color:{}\">{scheme}</span><span style=\"color:{};font-weight:500\">{}</span>{tail_html}",
+                pal.text_muted,
+                pal.text,
+                escape_html(host),
+            );
+        }
     }
     escape_html(&truncated)
 }

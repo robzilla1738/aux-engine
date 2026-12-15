@@ -1108,9 +1108,14 @@ impl Session {
                 self.close_tab(idx, window)
             }
             (Some('r'), _) => self.reload(modifiers.shift(), window),
+            (Some('.'), _) if self.active().loading => self.stop_active_load(window),
             (Some('f'), _) => {
                 self.find_open = true;
                 self.focus = InputFocus::FindBar;
+                self.present(window)
+            }
+            (Some('g'), _) if self.find_open && !self.find_query.is_empty() => {
+                self.run_find(!modifiers.shift(), true);
                 self.present(window)
             }
             (Some('=' | '+'), _) => self.adjust_zoom(10, false, window),
@@ -1886,6 +1891,7 @@ struct JourneyRunner {
     index: usize,
     wait_started: Option<Instant>,
     saved_scroll_y: Option<i32>,
+    saved_url: Option<String>,
 }
 
 impl JourneyRunner {
@@ -1895,6 +1901,7 @@ impl JourneyRunner {
             index: 0,
             wait_started: None,
             saved_scroll_y: None,
+            saved_url: None,
         }
     }
 
@@ -1919,14 +1926,22 @@ impl JourneyRunner {
             | JourneyStep::PressKey { .. }
             | JourneyStep::ScrollDown(_)
             | JourneyStep::ScrollUp(_)
-            | JourneyStep::ClickLink(_) => self.step_input(step, session, handle, pending_scroll),
+            | JourneyStep::ClickLink(_)
+            | JourneyStep::ClickSameOriginLink(_)
+            | JourneyStep::FocusTextInput => self.step_input(step, session, handle, pending_scroll),
             JourneyStep::SaveScroll
             | JourneyStep::AssertScrollGt(_)
+            | JourneyStep::AssertScrollOrFocusChanged(_)
             | JourneyStep::AssertScrollNear { .. }
             | JourneyStep::AssertScrollRestored { .. } => self.step_scroll_assert(&step, session),
-            JourneyStep::AssertUrl(_)
+            JourneyStep::SaveUrl
+            | JourneyStep::AssertUrl(_)
+            | JourneyStep::AssertUrlChanged
+            | JourneyStep::AssertOriginAllowed(_)
             | JourneyStep::AssertTitle(_)
             | JourneyStep::AssertText(_)
+            | JourneyStep::AssertVisibleWordsGte(_)
+            | JourneyStep::AssertFocusedValueContains(_)
             | JourneyStep::AssertFindMatchesGt(_)
             | JourneyStep::AssertStopped
             | JourneyStep::AssertErrorPage
@@ -2067,6 +2082,15 @@ impl JourneyRunner {
                 let note = dispatch_click_link(session, handle, pending_scroll, &query)?;
                 self.advance(session, &note);
             }
+            JourneyStep::ClickSameOriginLink(origins) => {
+                let note =
+                    dispatch_click_same_origin_link(session, handle, pending_scroll, &origins)?;
+                self.advance(session, &note);
+            }
+            JourneyStep::FocusTextInput => {
+                let note = dispatch_focus_text_input(session, handle, pending_scroll)?;
+                self.advance(session, &note);
+            }
             _ => {}
         }
         Ok(())
@@ -2095,6 +2119,24 @@ impl JourneyRunner {
                     ));
                 }
                 self.advance(session, &format!("assert_scroll_gt:{sy}>{min_y}"));
+            }
+            JourneyStep::AssertScrollOrFocusChanged(min_px) => {
+                let has_focus = session
+                    .active_mut()
+                    .browser
+                    .focused_control_value()
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if sy < min_px && !has_focus {
+                    return Err(format!(
+                        "assert_scroll_or_focus_changed failed: scroll_y={sy} (< {min_px}) and no focused control"
+                    ));
+                }
+                self.advance(
+                    session,
+                    &format!("assert_scroll_or_focus:sy={sy},focus={has_focus}"),
+                );
             }
             JourneyStep::AssertScrollNear { target, tolerance } => {
                 if (sy - target).abs() > tolerance {
@@ -2125,93 +2167,40 @@ impl JourneyRunner {
         step: &JourneyStep,
         session: &mut Session,
     ) -> Result<(), String> {
-        match step {
-            JourneyStep::AssertUrl(needle) => {
+        let note = match step {
+            JourneyStep::SaveUrl => {
+                let url = session.active().url.clone();
+                self.saved_url = Some(url.clone());
+                format!("save_url:{url}")
+            }
+            JourneyStep::AssertUrl(needle) => check_assert_url(session, needle)?,
+            JourneyStep::AssertUrlChanged => {
+                let saved = self
+                    .saved_url
+                    .as_deref()
+                    .ok_or_else(|| "assert_url_changed called before save_url".to_owned())?;
                 let actual = &session.active().url;
-                if !contains_ignore_case(actual, needle) {
-                    return Err(format!(
-                        "assert_url failed: expected {needle:?} in {actual:?}"
-                    ));
+                if actual == saved {
+                    return Err(format!("assert_url_changed failed: URL stayed {actual:?}"));
                 }
-                self.advance(session, &format!("assert_url:{actual}"));
+                format!("assert_url_changed:{actual}")
             }
-            JourneyStep::AssertTitle(needle) => {
-                let actual = session.active().title();
-                if !contains_ignore_case(&actual, needle) {
-                    return Err(format!(
-                        "assert_title failed: expected {needle:?} in {actual:?}"
-                    ));
-                }
-                self.advance(session, &format!("assert_title:{}", truncate(&actual, 40)));
+            JourneyStep::AssertOriginAllowed(origins) => check_origin_allowed(session, origins)?,
+            JourneyStep::AssertTitle(needle) => check_assert_title(session, needle)?,
+            JourneyStep::AssertText(needle) => check_assert_text(session, needle)?,
+            JourneyStep::AssertVisibleWordsGte(min_words) => {
+                check_visible_words(session, *min_words)?
             }
-            JourneyStep::AssertText(needle) => {
-                let text = session
-                    .active()
-                    .browser
-                    .visible_text()
-                    .map_err(|err| err.to_string())?;
-                if !contains_ignore_case(&text, needle) {
-                    return Err(format!(
-                        "assert_text failed: expected {needle:?} in visible text (len={}, sample={:?})",
-                        text.len(),
-                        truncate(&text, 160)
-                    ));
-                }
-                self.advance(session, &format!("assert_text:{needle}"));
+            JourneyStep::AssertFocusedValueContains(needle) => {
+                check_focused_value(session, needle)?
             }
-            JourneyStep::AssertFindMatchesGt(min_count) => {
-                let count = session.find_matches.hits.len();
-                if count <= *min_count {
-                    return Err(format!(
-                        "assert_find_matches_gt failed: matches={count} is not > {min_count} (query={:?})",
-                        session.find_query
-                    ));
-                }
-                self.advance(session, &format!("assert_find_matches:{count}>{min_count}"));
-            }
-            JourneyStep::AssertStopped => {
-                if session.counters.navigations_stopped == 0 || session.active().loading {
-                    return Err(format!(
-                        "assert_stopped failed: stopped={}, loading={}",
-                        session.counters.navigations_stopped,
-                        session.active().loading
-                    ));
-                }
-                self.advance(
-                    session,
-                    &format!("assert_stopped:{}", session.counters.navigations_stopped),
-                );
-            }
-            JourneyStep::AssertErrorPage => {
-                let text = session
-                    .active()
-                    .browser
-                    .visible_text()
-                    .map_err(|err| err.to_string())?;
-                if session.active().pending_reload_url.is_none()
-                    || !text.contains("This page could not be loaded")
-                {
-                    return Err(format!(
-                        "assert_error_page failed: pending_reload={:?}, text={:?}",
-                        session.active().pending_reload_url,
-                        truncate(&text, 120)
-                    ));
-                }
-                self.advance(session, "assert_error_page:ok");
-            }
-            JourneyStep::AssertNoErrorPage => {
-                if session.active().pending_reload_url.is_some() || session.active().crashed {
-                    return Err(format!(
-                        "assert_no_error_page failed: url={}, crashed={}, status={:?}",
-                        session.active().url,
-                        session.active().crashed,
-                        session.status
-                    ));
-                }
-                self.advance(session, "assert_no_error_page:ok");
-            }
-            _ => {}
-        }
+            JourneyStep::AssertFindMatchesGt(min_count) => check_find_matches(session, *min_count)?,
+            JourneyStep::AssertStopped => check_stopped(session)?,
+            JourneyStep::AssertErrorPage => check_error_page(session)?,
+            JourneyStep::AssertNoErrorPage => check_no_error_page(session)?,
+            _ => return Ok(()),
+        };
+        self.advance(session, &note);
         Ok(())
     }
 
@@ -2264,6 +2253,66 @@ fn dispatch_click_link(
             session.active().url
         ));
     };
+    dispatch_viewport_click(session, handle, pending_scroll, vx, vy)?;
+    Ok(format!(
+        "click_link:{}->{}",
+        truncate(&text, 30),
+        truncate(&href, 48)
+    ))
+}
+
+fn dispatch_click_same_origin_link(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+    allowed_origins: &[String],
+) -> Result<String, String> {
+    let target = session
+        .active()
+        .browser
+        .visible_same_origin_link_center(allowed_origins)
+        .map_err(|err| format!("click_same_origin_link layout failed: {err}"))?;
+    let Some((vx, vy, href, text)) = target else {
+        return Err(format!(
+            "click_same_origin_link found no visible safe same-origin link on {}",
+            session.active().url
+        ));
+    };
+    dispatch_viewport_click(session, handle, pending_scroll, vx, vy)?;
+    Ok(format!(
+        "click_same_origin_link:{}->{}",
+        truncate(&text, 30),
+        truncate(&href, 48)
+    ))
+}
+
+fn dispatch_focus_text_input(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+) -> Result<String, String> {
+    let target = session
+        .active()
+        .browser
+        .visible_text_input_center()
+        .map_err(|err| format!("focus_text_input layout failed: {err}"))?;
+    let Some((vx, vy, label)) = target else {
+        return Err(format!(
+            "focus_text_input found no visible text input on {}",
+            session.active().url
+        ));
+    };
+    dispatch_viewport_click(session, handle, pending_scroll, vx, vy)?;
+    Ok(format!("focus_text_input:{}", truncate(&label, 32)))
+}
+
+fn dispatch_viewport_click(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+    vx: f32,
+    vy: f32,
+) -> Result<(), String> {
     let zoom = f64::from(session.active().zoom_percent) / 100.0;
     let total_h = f64::from(session.height);
     let chrome_h = session.chrome_height_pts();
@@ -2274,12 +2323,146 @@ fn dispatch_click_link(
         f64::from(vx) * zoom,
         chrome_h + f64::from(vy) * zoom,
         total_h,
-    )?;
+    )
+}
+
+fn check_assert_url(session: &Session, needle: &str) -> Result<String, String> {
+    let actual = &session.active().url;
+    if !contains_ignore_case(actual, needle) {
+        return Err(format!(
+            "assert_url failed: expected {needle:?} in {actual:?}"
+        ));
+    }
+    Ok(format!("assert_url:{actual}"))
+}
+
+fn check_origin_allowed(session: &Session, origins: &[String]) -> Result<String, String> {
+    let actual = &session.active().url;
+    let parsed = ae_url::Url::parse(actual)
+        .map_err(|err| format!("assert_origin_allowed: invalid URL {actual:?}: {err}"))?;
+    let host = parsed.hostname();
+    let origin = match parsed.port() {
+        Some(port) => format!("{}//{host}:{port}", parsed.protocol()),
+        None => format!("{}//{host}", parsed.protocol()),
+    };
+    if !origins.iter().any(|o| o.eq_ignore_ascii_case(&origin)) {
+        return Err(format!(
+            "assert_origin_allowed failed: origin {origin:?} not in {origins:?}"
+        ));
+    }
+    Ok(format!("assert_origin_allowed:{origin}"))
+}
+
+fn check_assert_title(session: &Session, needle: &str) -> Result<String, String> {
+    let actual = session.active().title();
+    if !contains_ignore_case(&actual, needle) {
+        return Err(format!(
+            "assert_title failed: expected {needle:?} in {actual:?}"
+        ));
+    }
+    Ok(format!("assert_title:{}", truncate(&actual, 40)))
+}
+
+fn check_assert_text(session: &Session, needle: &str) -> Result<String, String> {
+    let text = session
+        .active()
+        .browser
+        .visible_text()
+        .map_err(|err| err.to_string())?;
+    if !contains_ignore_case(&text, needle) {
+        return Err(format!(
+            "assert_text failed: expected {needle:?} in visible text (len={}, sample={:?})",
+            text.len(),
+            truncate(&text, 160)
+        ));
+    }
+    Ok(format!("assert_text:{needle}"))
+}
+
+fn check_visible_words(session: &Session, min_words: usize) -> Result<String, String> {
+    let text = session
+        .active()
+        .browser
+        .visible_text()
+        .map_err(|err| err.to_string())?;
+    let count = text.split_whitespace().count();
+    if count < min_words {
+        return Err(format!(
+            "assert_visible_words_gte failed: words={count} < {min_words} on {}",
+            session.active().url
+        ));
+    }
+    Ok(format!("assert_visible_words:{count}>={min_words}"))
+}
+
+fn check_focused_value(session: &mut Session, needle: &str) -> Result<String, String> {
+    let val = session
+        .active_mut()
+        .browser
+        .focused_control_value()
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    if !contains_ignore_case(&val, needle) {
+        return Err(format!(
+            "assert_focused_value_contains failed: expected {needle:?} in {val:?}"
+        ));
+    }
+    Ok(format!("assert_focused_value:{}", truncate(&val, 40)))
+}
+
+fn check_find_matches(session: &Session, min_count: usize) -> Result<String, String> {
+    let count = session.find_matches.hits.len();
+    if count <= min_count {
+        return Err(format!(
+            "assert_find_matches_gt failed: matches={count} is not > {min_count} (query={:?})",
+            session.find_query
+        ));
+    }
+    Ok(format!("assert_find_matches:{count}>{min_count}"))
+}
+
+fn check_stopped(session: &Session) -> Result<String, String> {
+    if session.counters.navigations_stopped == 0 || session.active().loading {
+        return Err(format!(
+            "assert_stopped failed: stopped={}, loading={}",
+            session.counters.navigations_stopped,
+            session.active().loading
+        ));
+    }
     Ok(format!(
-        "click_link:{}->{}",
-        truncate(&text, 30),
-        truncate(&href, 48)
+        "assert_stopped:{}",
+        session.counters.navigations_stopped
     ))
+}
+
+fn check_error_page(session: &Session) -> Result<String, String> {
+    let text = session
+        .active()
+        .browser
+        .visible_text()
+        .map_err(|err| err.to_string())?;
+    if session.active().pending_reload_url.is_none()
+        || !text.contains("This page could not be loaded")
+    {
+        return Err(format!(
+            "assert_error_page failed: pending_reload={:?}, text={:?}",
+            session.active().pending_reload_url,
+            truncate(&text, 120)
+        ));
+    }
+    Ok("assert_error_page:ok".to_owned())
+}
+
+fn check_no_error_page(session: &Session) -> Result<String, String> {
+    if session.active().pending_reload_url.is_some() || session.active().crashed {
+        return Err(format!(
+            "assert_no_error_page failed: url={}, crashed={}, status={:?}",
+            session.active().url,
+            session.active().crashed,
+            session.status
+        ));
+    }
+    Ok("assert_no_error_page:ok".to_owned())
 }
 
 fn capture_native_screenshot(handle: &Window, path: &Path) -> Result<(), String> {
@@ -2615,11 +2798,23 @@ fn format_receipt(
         .sum();
     let script_errors: usize = session.tabs.iter().map(Tab::script_errors).sum();
     let title = session.active().title();
+    let active = session.active();
+    let root = active.browser.root_frame();
+    let scroll_y = active.browser.frame_scroll(root).map_or(0, |(_, y)| y);
+    let visible_words = active
+        .browser
+        .visible_text()
+        .map_or(0, |text| text.split_whitespace().count());
     let mut lines = vec![
         format!(
             "window=created {}x{} title={title} chrome={CHROME_HEIGHT}",
             session.width, session.height
         ),
+        format!("final_url={}", active.url),
+        format!("visible_words={visible_words}"),
+        format!("scroll_y={scroll_y}"),
+        format!("crashed={}", active.crashed),
+        format!("error_page={}", active.pending_reload_url.is_some()),
         format!("tabs={}", session.tabs.len()),
         format!("frames_presented={}", pump_receipt.frames_presented),
         format!("close_reason={}", pump_receipt.close_reason),

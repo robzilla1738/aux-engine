@@ -130,6 +130,8 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
             Some(*color)
         }
         DisplayItemKind::LinearGradientRect { .. }
+        | DisplayItemKind::FillGradient { .. }
+        | DisplayItemKind::BackdropFilter { .. }
         | DisplayItemKind::GlyphRun(_)
         | DisplayItemKind::RepeatedImage { .. }
         | DisplayItemKind::Image(_) => None,
@@ -138,10 +140,13 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
 
 fn fill_bounds(item: &DisplayItem) -> Option<Rect> {
     match &item.kind {
-        DisplayItemKind::FillPath { path, .. } => path.control_bounds(),
+        DisplayItemKind::FillPath { path, .. } | DisplayItemKind::FillGradient { path, .. } => {
+            path.control_bounds()
+        }
         DisplayItemKind::SolidRect { rect, .. }
         | DisplayItemKind::RepeatedImage { rect, .. }
-        | DisplayItemKind::LinearGradientRect { rect, .. } => Some(*rect),
+        | DisplayItemKind::LinearGradientRect { rect, .. }
+        | DisplayItemKind::BackdropFilter { rect, .. } => Some(*rect),
         DisplayItemKind::Image(tile) => Some(tile.rect),
         DisplayItemKind::GlyphRun(_) => None,
     }
@@ -828,43 +833,69 @@ fn linear_gradient_paints_over_background_color_in_order() -> TestResult {
 }
 
 #[test]
-fn linear_gradient_on_rounded_box_is_unresolved() -> TestResult {
-    // The gradient rect cannot follow corner arcs (CSS Backgrounds 3 §5.5),
-    // so a rounded box counts the gradient unresolved instead of overflowing.
+fn linear_gradient_on_rounded_box_emits_fill_gradient() -> TestResult {
+    // Rounded boxes lower gradients through DisplayItemKind::FillGradient
+    // with the rounded corner path (CSS Backgrounds 3 §5.5).
     let painted = styles(&[
         ("background-image", "linear-gradient(red, blue)"),
         ("border-radius", "14px"),
     ]);
     let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
-    assert!(only_gradient(&list).is_none());
-    assert_eq!(image_items, 0);
-    assert_eq!(unresolved, 1);
+    assert_eq!(image_items, 1);
+    assert_eq!(unresolved, 0);
+    assert!(matches!(
+        list.items.last().map(|item| &item.kind),
+        Some(DisplayItemKind::FillGradient { .. })
+    ));
     Ok(())
 }
 
 #[test]
-fn multi_layer_and_unsupported_gradient_forms_are_unresolved() -> TestResult {
-    let cases = [
-        "linear-gradient(red, blue), linear-gradient(green, yellow)",
-        "repeating-linear-gradient(red, blue)",
-        "radial-gradient(red, blue)",
-        "conic-gradient(red, blue)",
-        "linear-gradient(red, green, blue)",
-        "linear-gradient(red)",
-        "linear-gradient(red calc(10px), blue)",
-        "linear-gradient(to right in oklab, red, blue)",
-        "linear-gradient(color(srgb 1 0 0), blue)",
-        "linear-gradient(rgb(from red r g b), blue)",
+fn multi_layer_radial_conic_oklab_and_multi_stop_gradients_resolve() -> TestResult {
+    let supported = [
+        (
+            "linear-gradient(red, blue), linear-gradient(green, yellow)",
+            2,
+        ),
+        ("repeating-linear-gradient(red 0px, blue 20px)", 1),
+        ("radial-gradient(red, blue)", 1),
+        ("radial-gradient(42% 38% at 50% 30%, #2f5bff, #0000 72%)", 1),
+        ("conic-gradient(from 45deg, red, yellow, blue)", 1),
+        (
+            "linear-gradient(#92d2ff 0%, #4a95ff 30%, #2a6dff 62%, #1650f2 100%)",
+            1,
+        ),
+        ("linear-gradient(red calc(10px), blue)", 1),
+        ("linear-gradient(to right in oklab, red, blue)", 1),
+        ("linear-gradient(color(srgb 1 0 0), blue)", 1),
+        ("linear-gradient(rgb(from red r g b), blue)", 1),
     ];
-    for value in cases {
+    for (value, expected_items) in supported {
         let painted = styles(&[("background-image", value)]);
+        let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
+        assert_eq!(image_items, expected_items, "image_items for {value}");
+        assert_eq!(unresolved, 0, "unresolved count for {value}");
+        assert!(
+            list.items.iter().any(|item| matches!(
+                item.kind,
+                DisplayItemKind::FillGradient { .. } | DisplayItemKind::LinearGradientRect { .. }
+            )),
+            "expected gradient item for {value}"
+        );
+    }
+
+    for invalid in [
+        "linear-gradient(red)",
+        "linear-gradient(to nowhere, red, blue)",
+    ] {
+        let painted = styles(&[("background-image", invalid)]);
         let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
         assert!(
             only_gradient(&list).is_none(),
-            "gradient painted for {value}"
+            "gradient painted for {invalid}"
         );
-        assert_eq!(image_items, 0, "image_items for {value}");
-        assert_eq!(unresolved, 1, "unresolved count for {value}");
+        assert_eq!(image_items, 0, "image_items for {invalid}");
+        assert_eq!(unresolved, 1, "unresolved count for {invalid}");
     }
     Ok(())
 }
@@ -964,5 +995,96 @@ fn url_background_still_wins_and_keeps_its_diagnostics() -> TestResult {
     let painted = styles(&[("background-image", "url(pic.png)")]);
     let (_, (_, unresolved, _), _) = gradient_document(&painted, 20, 20)?;
     assert_eq!(unresolved, 0);
+    Ok(())
+}
+
+#[test]
+fn mask_image_tints_background_color_with_mask_alpha() -> TestResult {
+    let mut by_url = HashMap::new();
+    let mask = ae_raster::Image::new(2, 1, vec![0, 0, 0, 255, 0, 0, 0, 0])
+        .map_err(|err| err.to_string())?;
+    by_url.insert("icon.svg".to_owned(), Arc::new(mask));
+    let store = ae_paint::ImagePaintStore {
+        by_url,
+        resolve_url: Some(Arc::new(|u| Some(u.to_owned()))),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    let masked = styles(&[
+        ("display", "block"),
+        ("width", "16px"),
+        ("height", "16px"),
+        ("background-color", "rgb(255, 0, 0)"),
+        ("mask-image", "url(icon.svg)"),
+    ]);
+    let root_style = styles(&[("padding", "0px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&masked, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| masked.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().image_items, 1);
+    let tile = list
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            DisplayItemKind::Image(tile) => Some(tile),
+            _ => None,
+        })
+        .ok_or("expected masked ImageTile")?;
+    assert_eq!(tile.image.pixel(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(tile.image.pixel(1, 0), Some([255, 0, 0, 0]));
+    Ok(())
+}
+
+#[test]
+fn rasterize_svg_draws_renders_path_fill_and_stroke() -> TestResult {
+    let nodes = [ae_layout::SvgNode::new(
+        "path",
+        &[
+            ("d", "M4 12 L20 12"),
+            ("fill", "none"),
+            ("stroke", "rgb(0, 128, 255)"),
+            ("stroke-width", "4"),
+            ("stroke-linecap", "round"),
+        ],
+        &[],
+    )];
+    let svg = ae_layout::SvgNode::new("svg", &[("viewBox", "0 0 24 24")], &nodes);
+    let draws = ae_layout::collect_svg_node_draws(&svg, 24.0, 24.0, Rgba::BLACK);
+    let img = ae_paint::rasterize_svg_draws(24, 24, &draws).ok_or("rasterize failed")?;
+    let center = img.pixel(12, 12).ok_or("missing center pixel")?;
+    assert!(
+        center[3] > 200,
+        "expected opaque stroke pixel, got {center:?}"
+    );
+    assert!(
+        center[2] > center[0],
+        "expected blue stroke pixel, got {center:?}"
+    );
+    // Also verify closed subpaths render an opaque ring with a hollow interior.
+    let closed_nodes = [ae_layout::SvgNode::new(
+        "rect",
+        &[
+            ("x", "4"),
+            ("y", "4"),
+            ("width", "16"),
+            ("height", "16"),
+            ("fill", "none"),
+            ("stroke", "rgb(255, 0, 0)"),
+            ("stroke-width", "4"),
+        ],
+        &[],
+    )];
+    let closed_svg = ae_layout::SvgNode::new("svg", &[("viewBox", "0 0 24 24")], &closed_nodes);
+    let closed_draws = ae_layout::collect_svg_node_draws(&closed_svg, 24.0, 24.0, Rgba::BLACK);
+    let closed_img =
+        ae_paint::rasterize_svg_draws(24, 24, &closed_draws).ok_or("closed rasterize failed")?;
+    let edge = closed_img.pixel(4, 12).ok_or("missing edge pixel")?;
+    let hollow = closed_img.pixel(12, 12).ok_or("missing hollow pixel")?;
+    assert!(edge[3] > 200, "expected opaque closed stroke, got {edge:?}");
+    assert_eq!(hollow[3], 0, "expected hollow interior, got {hollow:?}");
     Ok(())
 }

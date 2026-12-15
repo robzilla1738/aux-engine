@@ -14700,3 +14700,91 @@ fn justification_skips_lines_ended_by_a_forced_break() -> Result<(), String> {
     near("pre-break C x", c.x, 60.0)?;
     Ok(())
 }
+
+#[test]
+fn grid_auto_column_sizes_row_flex_child_to_sum_of_items() -> Result<(), String> {
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "1fr auto 1fr"),
+        ("width", "600px"),
+    ]);
+    let side_style = styles(&[("display", "block")]);
+    let nav_style = styles(&[
+        ("display", "flex"),
+        ("column-gap", "10px"),
+        ("padding-left", "4px"),
+        ("padding-right", "4px"),
+    ]);
+    let item_style = styles(&[("display", "block"), ("width", "50px"), ("height", "20px")]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(&side_style, Vec::new())),
+            Node::Element(element(
+                &nav_style,
+                vec![
+                    Node::Element(element(&item_style, Vec::new())),
+                    Node::Element(element(&item_style, Vec::new())),
+                    Node::Element(element(&item_style, Vec::new())),
+                ],
+            )),
+            Node::Element(element(&side_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(600.0))
+        .map_err(|err| err.to_string())?;
+    let nav = &laid.fragment_tree.root.children[1];
+    // 3 * 50 + 2 * 10 + 4 + 4 = 178px (previously collapsed to max item = 58px).
+    near("nav width", nav.rect.width, 178.0)?;
+    Ok(())
+}
+
+#[test]
+fn letter_spacing_is_included_in_fit_content_intrinsic_width() -> Result<(), String> {
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("justify-items", "center"),
+        ("width", "400px"),
+    ]);
+    let label_style = mono_inline(&[("display", "block"), ("letter-spacing", "10px")]);
+    let root = element(
+        &grid_style,
+        vec![Node::Element(element(
+            &label_style,
+            vec![Node::Text("ABC")],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let label = &laid.fragment_tree.root.children[0];
+    let lines = line_boxes(label);
+    assert_eq!(lines.len(), 1, "expected single line, got {}", lines.len());
+    // 3 * 20px + 2 * 10px letter-spacing = 80px.
+    near("label width", label.rect.width, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_row_calc_and_text_break_orientation_resolve() -> Result<(), String> {
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "100px"),
+        ("grid-template-rows", "30px 40px"),
+    ]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("grid-row", "calc(0 + 2)"),
+        ("line-break", "strict"),
+        ("text-orientation", "upright"),
+    ]);
+    let root = element(
+        &grid_style,
+        vec![Node::Element(element(&child_style, vec![Node::Text("OK")]))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let child = &laid.fragment_tree.root.children[0];
+    near("child row 2 y", child.rect.y, 30.0)?;
+    near("child row 2 height", child.rect.height, 40.0)?;
+    Ok(())
+}

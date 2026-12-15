@@ -532,10 +532,13 @@ fn shape_with_features(
     };
     let boundaries = grapheme_clusters(text);
     let opportunities = line_break_opportunities(text);
+    let primary = fonts
+        .match_family(query)
+        .ok_or_else(|| TextError::Shape("font set is empty".to_owned()))?;
     let mut pieces = Vec::new();
     for cluster in &boundaries {
         let slice = &text[cluster.start..cluster.end];
-        let (face_index, missing) = face_for_grapheme(fonts, query, slice)?;
+        let (face_index, missing) = face_for_grapheme(fonts, primary, query, slice);
         let level = level_of(cluster.start);
         let script = script_for(slice, pieces.last().and_then(|piece: &Piece| piece.script));
         pieces.push(Piece {
@@ -599,25 +602,25 @@ struct RunStyle {
 /// entry keeps using it.
 fn face_for_grapheme(
     fonts: &FontSet,
+    primary: usize,
     query: &FontQuery,
     slice: &str,
-) -> Result<(usize, bool), TextError> {
-    let (face_index, missing) = fonts
-        .face_for_cluster(query, slice)
-        .ok_or_else(|| TextError::Shape("font set is empty".to_owned()))?;
+) -> (usize, bool) {
+    if fonts.face_covers(primary, slice) {
+        return (primary, false);
+    }
+    let (face_index, missing) = fonts.face_for_cluster_with_primary(primary, query, slice);
     if !missing {
-        return Ok((face_index, false));
+        return (face_index, false);
     }
     let Some(probe) = ignorable_stripped(slice) else {
-        return Ok((face_index, true));
+        return (face_index, true);
     };
-    let (probe_face, probe_missing) = fonts
-        .face_for_cluster(query, &probe)
-        .ok_or_else(|| TextError::Shape("font set is empty".to_owned()))?;
+    let (probe_face, probe_missing) = fonts.face_for_cluster_with_primary(primary, query, &probe);
     if probe_missing {
-        Ok((face_index, true))
+        (face_index, true)
     } else {
-        Ok((probe_face, false))
+        (probe_face, false)
     }
 }
 

@@ -6,14 +6,19 @@ use std::sync::Arc;
 use ae_base::NodeSlot;
 use ae_css::color::{Rgba, linear_to_srgb, srgb_to_linear};
 use ae_layout::{
-    PhysicalRect, SvgDiffuseLighting, SvgFill, SvgLinearGradient, SvgPaint, SvgRect, SvgSpread,
+    PhysicalRect, SvgDiffuseLighting, SvgDraw, SvgFill, SvgFillRule, SvgLineCap, SvgLineJoin,
+    SvgLinearGradient, SvgPaint, SvgPathDraw, SvgPathOp, SvgRect, SvgSpread, SvgStroke,
     ViewportTransform,
 };
 use ae_raster::scene::{Image, pixel_byte_len};
+use ae_raster::{
+    CpuRasterizer, DisplayCommand, DisplayScene, FillRule, GradientKind, GradientSpace,
+    GradientStop, LinearColor, Path, PathBuilder,
+};
 
 use super::{
     BoxRect, BuildDiagnostics, DisplayItem, DisplayItemKind, EffectNodeId, ScrollNodeId,
-    TransformNodeId,
+    TransformNodeId, linear_color,
 };
 use crate::display::ImageTile;
 
@@ -236,4 +241,616 @@ fn diffuse(light: &SvgDiffuseLighting, paint: &SvgPaint, x: f64, y: f64) -> Rgba
     let channel = |c| encode(decode(c, light.linear_rgb) * intensity, light.linear_rgb);
     let c = light.color;
     Rgba::new(channel(c.r), channel(c.g), channel(c.b), 1.0)
+}
+
+pub(super) fn emit_path_draw(
+    viewport: BoxRect,
+    draw: &SvgPathDraw,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) -> bool {
+    let mut overflows = false;
+    if let Some((paint, rule, opacity)) = &draw.fill
+        && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, viewport.x0, viewport.y0)
+    {
+        if let Some(bounds) = path.control_bounds() {
+            overflows |= f64::from(bounds.x0) < viewport.x0
+                || f64::from(bounds.y0) < viewport.y0
+                || f64::from(bounds.x1) > viewport.x1
+                || f64::from(bounds.y1) > viewport.y1;
+        }
+        let fill_rule = match rule {
+            SvgFillRule::NonZero => FillRule::NonZero,
+            SvgFillRule::EvenOdd => FillRule::EvenOdd,
+        };
+        emit_svg_paint(
+            path,
+            fill_rule,
+            paint,
+            *opacity,
+            viewport,
+            slot,
+            diagnostics,
+            items,
+        );
+    }
+    if let Some(stroke) = &draw.stroke
+        && stroke.width > 0.0
+        && let Some(path) =
+            stroke_ops_to_path(&draw.ops, draw.transform, viewport.x0, viewport.y0, stroke)
+    {
+        if let Some(bounds) = path.control_bounds() {
+            overflows |= f64::from(bounds.x0) < viewport.x0
+                || f64::from(bounds.y0) < viewport.y0
+                || f64::from(bounds.x1) > viewport.x1
+                || f64::from(bounds.y1) > viewport.y1;
+        }
+        emit_svg_paint(
+            path,
+            FillRule::NonZero,
+            &stroke.paint,
+            stroke.opacity,
+            viewport,
+            slot,
+            diagnostics,
+            items,
+        );
+    }
+    overflows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_svg_paint(
+    path: Path,
+    fill_rule: FillRule,
+    paint: &SvgPaint,
+    opacity: f64,
+    viewport: BoxRect,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let Some(kind) = paint_to_display_kind(path, fill_rule, paint, opacity, viewport) else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind,
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    });
+}
+
+fn paint_to_display_kind(
+    path: Path,
+    fill_rule: FillRule,
+    paint: &SvgPaint,
+    opacity: f64,
+    viewport: BoxRect,
+) -> Option<DisplayItemKind> {
+    let alpha_scale = (opacity as f32).clamp(0.0, 1.0);
+    if alpha_scale <= 0.0 {
+        return None;
+    }
+    match paint {
+        SvgPaint::Solid(rgba) => {
+            let mut color = linear_color(*rgba)?;
+            color.a *= alpha_scale;
+            Some(DisplayItemKind::FillPath {
+                path,
+                fill_rule,
+                color,
+            })
+        }
+        SvgPaint::Linear(grad) => {
+            let sx = grad.start[0] * grad.units.scale_x + grad.units.translate_x;
+            let sy = grad.start[1] * grad.units.scale_y + grad.units.translate_y;
+            let ex = grad.end[0] * grad.units.scale_x + grad.units.translate_x;
+            let ey = grad.end[1] * grad.units.scale_y + grad.units.translate_y;
+            let stops = grad
+                .stops
+                .iter()
+                .filter_map(|(offset, rgba)| {
+                    let mut color = linear_color(*rgba)?;
+                    color.a *= alpha_scale;
+                    Some(GradientStop {
+                        offset: *offset as f32,
+                        color,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if stops.is_empty() {
+                return None;
+            }
+            Some(DisplayItemKind::FillGradient {
+                path,
+                fill_rule,
+                kind: GradientKind::Linear {
+                    x0: (viewport.x0 + sx) as f32,
+                    y0: (viewport.y0 + sy) as f32,
+                    x1: (viewport.x0 + ex) as f32,
+                    y1: (viewport.y0 + ey) as f32,
+                },
+                stops,
+                repeating: matches!(grad.spread, SvgSpread::Repeat),
+                space: if grad.linear_rgb {
+                    GradientSpace::LinearSrgb
+                } else {
+                    GradientSpace::Srgb
+                },
+            })
+        }
+    }
+}
+
+/// Rasterizes a standalone list of [`SvgDraw`] primitives into an RGBA [`Image`].
+#[must_use]
+pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option<Image> {
+    if width == 0
+        || height == 0
+        || usize::try_from(width)
+            .ok()?
+            .saturating_mul(usize::try_from(height).ok()?)
+            > MAX_SURFACE_PIXELS
+    {
+        return None;
+    }
+    let viewport = BoxRect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: f64::from(width),
+        y1: f64::from(height),
+    };
+    let mut commands = Vec::new();
+    for draw in draws {
+        if let SvgDraw::Path(path_draw) = draw {
+            if let Some((paint, rule, opacity)) = &path_draw.fill
+                && let Some(path) =
+                    ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
+            {
+                let fill_rule = match rule {
+                    SvgFillRule::NonZero => FillRule::NonZero,
+                    SvgFillRule::EvenOdd => FillRule::EvenOdd,
+                };
+                if let Some(cmd) = display_kind_to_command(paint_to_display_kind(
+                    path, fill_rule, paint, *opacity, viewport,
+                )?) {
+                    commands.push(cmd);
+                }
+            }
+            if let Some(stroke) = &path_draw.stroke
+                && stroke.width > 0.0
+                && let Some(path) =
+                    stroke_ops_to_path(&path_draw.ops, path_draw.transform, 0.0, 0.0, stroke)
+                && let Some(cmd) = display_kind_to_command(paint_to_display_kind(
+                    path,
+                    FillRule::NonZero,
+                    &stroke.paint,
+                    stroke.opacity,
+                    viewport,
+                )?)
+            {
+                commands.push(cmd);
+            }
+        }
+    }
+    let scene = DisplayScene::new(width, height, LinearColor::TRANSPARENT, commands).ok()?;
+    CpuRasterizer::new().rasterize(&scene).ok()
+}
+
+fn display_kind_to_command(kind: DisplayItemKind) -> Option<DisplayCommand> {
+    match kind {
+        DisplayItemKind::FillPath {
+            path,
+            fill_rule,
+            color,
+        } => Some(DisplayCommand::FillPath {
+            path,
+            fill_rule,
+            color,
+            clip: None,
+        }),
+        DisplayItemKind::FillGradient {
+            path,
+            fill_rule,
+            kind,
+            stops,
+            repeating,
+            space,
+        } => Some(DisplayCommand::FillGradient {
+            path,
+            fill_rule,
+            kind,
+            stops,
+            repeating,
+            space,
+            clip: None,
+        }),
+        _ => None,
+    }
+}
+
+fn ops_to_raster_path(
+    ops: &[SvgPathOp],
+    tx: [f64; 6],
+    offset_x: f64,
+    offset_y: f64,
+) -> Option<Path> {
+    let mut builder = PathBuilder::new();
+    let map = |pt: [f64; 2]| -> (f32, f32) {
+        let x = tx[0] * pt[0] + tx[2] * pt[1] + tx[4] + offset_x;
+        let y = tx[1] * pt[0] + tx[3] * pt[1] + tx[5] + offset_y;
+        (x as f32, y as f32)
+    };
+    for op in ops {
+        match *op {
+            SvgPathOp::MoveTo(p) => {
+                let (x, y) = map(p);
+                builder.move_to(x, y).ok()?;
+            }
+            SvgPathOp::LineTo(p) => {
+                let (x, y) = map(p);
+                builder.line_to(x, y).ok()?;
+            }
+            SvgPathOp::QuadTo { c, end } => {
+                let (cx, cy) = map(c);
+                let (x, y) = map(end);
+                builder.quad_to(cx, cy, x, y).ok()?;
+            }
+            SvgPathOp::CubicTo { c1, c2, end } => {
+                let (c1x, c1y) = map(c1);
+                let (c2x, c2y) = map(c2);
+                let (x, y) = map(end);
+                builder.cubic_to(c1x, c1y, c2x, c2y, x, y).ok()?;
+            }
+            SvgPathOp::Close => builder.close(),
+        }
+    }
+    let path = builder.finish();
+    (!path.is_empty()).then_some(path)
+}
+
+fn stroke_ops_to_path(
+    ops: &[SvgPathOp],
+    tx: [f64; 6],
+    offset_x: f64,
+    offset_y: f64,
+    stroke: &SvgStroke,
+) -> Option<Path> {
+    let scale = f64::midpoint(tx[0].hypot(tx[1]), tx[2].hypot(tx[3]));
+    let half_w = 0.5 * stroke.width * scale;
+    if !(half_w > 0.0 && half_w.is_finite()) {
+        return None;
+    }
+    let subpaths = flatten_ops_to_subpaths(ops, tx, offset_x, offset_y);
+    let mut builder = PathBuilder::new();
+    for (pts, closed) in subpaths {
+        append_stroked_subpath(&pts, closed, half_w, stroke, &mut builder)?;
+    }
+    let path = builder.finish();
+    (!path.is_empty()).then_some(path)
+}
+
+fn flatten_ops_to_subpaths(
+    ops: &[SvgPathOp],
+    tx: [f64; 6],
+    offset_x: f64,
+    offset_y: f64,
+) -> Vec<(Vec<[f64; 2]>, bool)> {
+    let map = |pt: [f64; 2]| -> [f64; 2] {
+        [
+            tx[0] * pt[0] + tx[2] * pt[1] + tx[4] + offset_x,
+            tx[1] * pt[0] + tx[3] * pt[1] + tx[5] + offset_y,
+        ]
+    };
+    let mut subpaths: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
+    let mut current: Vec<[f64; 2]> = Vec::new();
+    let mut cur_pt = [0.0, 0.0];
+    let mut start_pt = [0.0, 0.0];
+    for op in ops {
+        match *op {
+            SvgPathOp::MoveTo(p) => {
+                if !current.is_empty() {
+                    subpaths.push((std::mem::take(&mut current), false));
+                }
+                let pt = map(p);
+                cur_pt = pt;
+                start_pt = pt;
+                current.push(pt);
+            }
+            SvgPathOp::LineTo(p) => {
+                let pt = map(p);
+                push_distinct(&mut current, pt);
+                cur_pt = pt;
+            }
+            SvgPathOp::QuadTo { c, end } => {
+                let c = map(c);
+                let end = map(end);
+                flatten_quad(cur_pt, c, end, 0, &mut current);
+                cur_pt = end;
+            }
+            SvgPathOp::CubicTo { c1, c2, end } => {
+                let c1 = map(c1);
+                let c2 = map(c2);
+                let end = map(end);
+                flatten_cubic(cur_pt, c1, c2, end, 0, &mut current);
+                cur_pt = end;
+            }
+            SvgPathOp::Close => {
+                if current.len() >= 2 {
+                    if dist(cur_pt, start_pt) > 1e-4 {
+                        current.push(start_pt);
+                    }
+                    subpaths.push((std::mem::take(&mut current), true));
+                } else if !current.is_empty() {
+                    subpaths.push((std::mem::take(&mut current), false));
+                }
+                cur_pt = start_pt;
+            }
+        }
+    }
+    if !current.is_empty() {
+        subpaths.push((current, false));
+    }
+    subpaths
+}
+
+fn push_distinct(pts: &mut Vec<[f64; 2]>, pt: [f64; 2]) {
+    if pts.last().is_none_or(|prev| dist(*prev, pt) > 1e-5) {
+        pts.push(pt);
+    }
+}
+
+fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn flatten_quad(p0: [f64; 2], c: [f64; 2], p2: [f64; 2], depth: u8, out: &mut Vec<[f64; 2]>) {
+    let mid_line = [f64::midpoint(p0[0], p2[0]), f64::midpoint(p0[1], p2[1])];
+    if depth >= 10 || dist(c, mid_line) <= 0.25 {
+        push_distinct(out, p2);
+        return;
+    }
+    let m0 = [f64::midpoint(p0[0], c[0]), f64::midpoint(p0[1], c[1])];
+    let m1 = [f64::midpoint(c[0], p2[0]), f64::midpoint(c[1], p2[1])];
+    let mid = [f64::midpoint(m0[0], m1[0]), f64::midpoint(m0[1], m1[1])];
+    flatten_quad(p0, m0, mid, depth + 1, out);
+    flatten_quad(mid, m1, p2, depth + 1, out);
+}
+
+fn flatten_cubic(
+    p0: [f64; 2],
+    c1: [f64; 2],
+    c2: [f64; 2],
+    p3: [f64; 2],
+    depth: u8,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let chord_len = dist(p0, p3);
+    let ctrl_len = dist(p0, c1) + dist(c1, c2) + dist(c2, p3);
+    if depth >= 10 || (ctrl_len - chord_len) <= 0.15 {
+        push_distinct(out, p3);
+        return;
+    }
+    let mid_pt = |a: [f64; 2], b: [f64; 2]| [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
+    let m0 = mid_pt(p0, c1);
+    let m1 = mid_pt(c1, c2);
+    let m2 = mid_pt(c2, p3);
+    let n0 = mid_pt(m0, m1);
+    let n1 = mid_pt(m1, m2);
+    let mid = mid_pt(n0, n1);
+    flatten_cubic(p0, m0, n0, mid, depth + 1, out);
+    flatten_cubic(mid, n1, m2, p3, depth + 1, out);
+}
+
+fn append_stroked_subpath(
+    pts: &[[f64; 2]],
+    closed: bool,
+    half_w: f64,
+    stroke: &SvgStroke,
+    builder: &mut PathBuilder,
+) -> Option<()> {
+    if pts.len() < 2 {
+        return Some(());
+    }
+    let clean = if closed && pts.len() > 2 && dist(pts[0], *pts.last()?) <= 1e-5 {
+        &pts[..pts.len() - 1]
+    } else {
+        pts
+    };
+    if clean.len() < 2 {
+        return Some(());
+    }
+    let seg_count = if closed { clean.len() } else { clean.len() - 1 };
+    let mut normals = Vec::with_capacity(seg_count);
+    let mut dirs = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let a = clean[i];
+        let b = clean[(i + 1) % clean.len()];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-9 {
+            dirs.push([1.0, 0.0]);
+            normals.push([0.0, 1.0]);
+        } else {
+            let ux = dx / len;
+            let uy = dy / len;
+            dirs.push([ux, uy]);
+            normals.push([-uy, ux]);
+        }
+    }
+    if closed {
+        let mut outer = Vec::new();
+        let mut inner = Vec::new();
+        for i in 0..clean.len() {
+            let prev = (i + clean.len() - 1) % clean.len();
+            add_join(
+                clean[i],
+                normals[prev],
+                normals[i],
+                half_w,
+                stroke,
+                &mut outer,
+            );
+            let neg_prev = [-normals[prev][0], -normals[prev][1]];
+            let neg_cur = [-normals[i][0], -normals[i][1]];
+            add_join(clean[i], neg_cur, neg_prev, half_w, stroke, &mut inner);
+        }
+        emit_poly_ring(&outer, builder)?;
+        inner.reverse();
+        emit_poly_ring(&inner, builder)?;
+        return Some(());
+    }
+    let mut ring = Vec::new();
+    add_cap(
+        clean[0],
+        [-dirs[0][0], -dirs[0][1]],
+        normals[0],
+        half_w,
+        stroke.line_cap,
+        &mut ring,
+    );
+    for i in 1..clean.len() - 1 {
+        add_join(
+            clean[i],
+            normals[i - 1],
+            normals[i],
+            half_w,
+            stroke,
+            &mut ring,
+        );
+    }
+    let last_seg = seg_count - 1;
+    let last_pt = clean[clean.len() - 1];
+    add_cap(
+        last_pt,
+        dirs[last_seg],
+        [-normals[last_seg][0], -normals[last_seg][1]],
+        half_w,
+        stroke.line_cap,
+        &mut ring,
+    );
+    for i in (1..clean.len() - 1).rev() {
+        let neg_cur = [-normals[i][0], -normals[i][1]];
+        let neg_prev = [-normals[i - 1][0], -normals[i - 1][1]];
+        add_join(clean[i], neg_cur, neg_prev, half_w, stroke, &mut ring);
+    }
+    emit_poly_ring(&ring, builder)
+}
+
+fn add_cap(
+    pt: [f64; 2],
+    out_dir: [f64; 2],
+    normal: [f64; 2],
+    half_w: f64,
+    cap: SvgLineCap,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let start = [pt[0] - normal[0] * half_w, pt[1] - normal[1] * half_w];
+    let end = [pt[0] + normal[0] * half_w, pt[1] + normal[1] * half_w];
+    match cap {
+        SvgLineCap::Butt => {
+            out.push(start);
+            out.push(end);
+        }
+        SvgLineCap::Square => {
+            out.push([
+                start[0] + out_dir[0] * half_w,
+                start[1] + out_dir[1] * half_w,
+            ]);
+            out.push([end[0] + out_dir[0] * half_w, end[1] + out_dir[1] * half_w]);
+        }
+        SvgLineCap::Round => {
+            const STEPS: usize = 6;
+            let a0 = (-normal[1]).atan2(-normal[0]);
+            let a1 = normal[1].atan2(normal[0]);
+            let mut diff = a1 - a0;
+            // Choose direction aligned with `out_dir`.
+            let mid_ang = a0 + diff * 0.5;
+            if mid_ang.cos() * out_dir[0] + mid_ang.sin() * out_dir[1] < 0.0 {
+                diff = if diff > 0.0 {
+                    diff - std::f64::consts::TAU
+                } else {
+                    diff + std::f64::consts::TAU
+                };
+            }
+            for step in 0..=STEPS {
+                let ang = a0 + diff * (step as f64 / STEPS as f64);
+                out.push([pt[0] + ang.cos() * half_w, pt[1] + ang.sin() * half_w]);
+            }
+        }
+    }
+}
+
+fn add_join(
+    pt: [f64; 2],
+    n0: [f64; 2],
+    n1: [f64; 2],
+    half_w: f64,
+    stroke: &SvgStroke,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let p0 = [pt[0] + n0[0] * half_w, pt[1] + n0[1] * half_w];
+    let p1 = [pt[0] + n1[0] * half_w, pt[1] + n1[1] * half_w];
+    let dot = (n0[0] * n1[0] + n0[1] * n1[1]).clamp(-1.0, 1.0);
+    if dot > 0.999 {
+        out.push(p0);
+        return;
+    }
+    let cross = n0[0] * n1[1] - n0[1] * n1[0];
+    if cross < 0.0 {
+        out.push(p0);
+        out.push(p1);
+        return;
+    }
+    match stroke.line_join {
+        SvgLineJoin::Bevel => {
+            out.push(p0);
+            out.push(p1);
+        }
+        SvgLineJoin::Miter => {
+            let sin_half = f64::midpoint(1.0, dot).max(0.0).sqrt();
+            if sin_half > 1e-4 && (1.0 / sin_half) <= stroke.miter_limit {
+                let sum = [n0[0] + n1[0], n0[1] + n1[1]];
+                let len = sum[0].hypot(sum[1]).max(1e-9);
+                let scale = half_w / sin_half;
+                out.push([
+                    pt[0] + (sum[0] / len) * scale,
+                    pt[1] + (sum[1] / len) * scale,
+                ]);
+            } else {
+                out.push(p0);
+                out.push(p1);
+            }
+        }
+        SvgLineJoin::Round => {
+            let a0 = n0[1].atan2(n0[0]);
+            let a1 = n1[1].atan2(n1[0]);
+            let mut diff = a1 - a0;
+            if diff < 0.0 {
+                diff += std::f64::consts::TAU;
+            }
+            let steps = 5usize;
+            for step in 0..=steps {
+                let ang = a0 + diff * (step as f64 / steps as f64);
+                out.push([pt[0] + ang.cos() * half_w, pt[1] + ang.sin() * half_w]);
+            }
+        }
+    }
+}
+
+fn emit_poly_ring(ring: &[[f64; 2]], builder: &mut PathBuilder) -> Option<()> {
+    let first = *ring.first()?;
+    builder.move_to(first[0] as f32, first[1] as f32).ok()?;
+    for pt in &ring[1..] {
+        builder.line_to(pt[0] as f32, pt[1] as f32).ok()?;
+    }
+    builder.close();
+    Some(())
 }

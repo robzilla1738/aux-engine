@@ -506,6 +506,7 @@ fn layout_text(
                 y: -glyph.y_offset,
                 advance: glyph.advance,
                 missing: glyph.missing,
+                face_index: Some(cluster.face_index),
             });
         }
         pen += cluster.advance;

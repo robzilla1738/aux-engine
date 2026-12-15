@@ -4820,6 +4820,26 @@ pub(crate) fn content_intrinsic(
         return Ok((0.0, 0.0));
     }
     let used = resolve(element.style, inherited)?;
+    if matches!(used.display, Display::Flex | Display::InlineFlex) {
+        return crate::flex::inline_intrinsic(element, fonts, inherited);
+    }
+    if matches!(used.display, Display::Grid | Display::InlineGrid) {
+        return crate::grid::inline_intrinsic(element, fonts, inherited);
+    }
+    let mut acc = InlineIntrinsicAcc::new();
+    collect_inline_intrinsic(element, &used, fonts, inherited, &mut acc)?;
+    Ok(acc.finish())
+}
+
+pub(crate) fn flow_content_intrinsic(
+    element: &ElementNode<'_>,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    if element.children.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    let used = resolve(element.style, inherited)?;
     let mut acc = InlineIntrinsicAcc::new();
     collect_inline_intrinsic(element, &used, fonts, inherited, &mut acc)?;
     Ok(acc.finish())

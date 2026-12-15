@@ -166,6 +166,62 @@ pub struct GlyphPlacement {
     pub y: f32,
 }
 
+/// Color interpolation space for general multi-stop gradients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GradientSpace {
+    /// Gamma-encoded sRGB interpolation.
+    Srgb,
+    /// Linear-light sRGB interpolation.
+    LinearSrgb,
+    /// Perceptually uniform Oklab interpolation (CSS Color 4 §12).
+    Oklab,
+}
+
+/// One stop of a multi-stop gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    /// Normalized position along the gradient (`0.0`..=`1.0`, monotonic).
+    pub offset: f32,
+    /// Straight-alpha linear-light stop color.
+    pub color: LinearColor,
+}
+
+/// Geometry of a CSS gradient in device space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientKind {
+    /// Linear gradient from `(x0, y0)` to `(x1, y1)`.
+    Linear {
+        /// Start X.
+        x0: f32,
+        /// Start Y.
+        y0: f32,
+        /// End X.
+        x1: f32,
+        /// End Y.
+        y1: f32,
+    },
+    /// Elliptical/circular radial gradient centered at `(cx, cy)` with radii `(rx, ry)`.
+    Radial {
+        /// Center X.
+        cx: f32,
+        /// Center Y.
+        cy: f32,
+        /// Horizontal radius.
+        rx: f32,
+        /// Vertical radius.
+        ry: f32,
+    },
+    /// Conic gradient centered at `(cx, cy)` starting at `angle_rad` clockwise from 12 o'clock.
+    Conic {
+        /// Center X.
+        cx: f32,
+        /// Center Y.
+        cy: f32,
+        /// Starting angle in radians (clockwise from up).
+        angle_rad: f32,
+    },
+}
+
 /// One raster display command in exact paint order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
@@ -195,6 +251,37 @@ pub enum DisplayCommand {
         fill_rule: FillRule,
         /// Linear-light straight-alpha color.
         color: LinearColor,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
+    /// Arbitrary path filled with a multi-stop linear, radial, or conic gradient.
+    FillGradient {
+        /// Flattenable vector path in device pixels.
+        path: Path,
+        /// Fill rule.
+        fill_rule: FillRule,
+        /// Gradient geometry.
+        kind: GradientKind,
+        /// Sorted color stops.
+        stops: Vec<GradientStop>,
+        /// Whether stops repeat outside `[0, 1]`.
+        repeating: bool,
+        /// Interpolation color space.
+        space: GradientSpace,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
+    /// Applies a `backdrop-filter` chain to the already-painted framebuffer
+    /// inside `rect` (or `mask` when rounded/transformed).
+    ///
+    /// Spec: CSS Filter Effects 2 §2.1.
+    BackdropFilter {
+        /// Bounding rectangle in device pixels.
+        rect: Rect,
+        /// Optional rounded/transformed boundary mask.
+        mask: Option<Path>,
+        /// Ordered backdrop filter operations.
+        filters: Vec<LayerFilter>,
         /// Optional axis-aligned clip rectangle.
         clip: Option<Rect>,
     },
@@ -252,6 +339,17 @@ pub enum DisplayCommand {
         /// Filter applied to the isolated group. `None` leaves the samples.
         filter: LayerFilter,
     },
+    /// Opens an isolated transparent buffer for an analytic path clip.
+    BeginClipLayer,
+    /// Masks the current layer by `path` (`fill_rule`, `clip`) and composites it onto the parent.
+    EndClipLayer {
+        /// Clip mask path in device pixels.
+        path: Path,
+        /// Fill rule for `path`.
+        fill_rule: FillRule,
+        /// Optional axis-aligned outer clip.
+        clip: Option<Rect>,
+    },
 }
 
 /// Filter applied to one isolated layer before its opacity composite.
@@ -281,20 +379,53 @@ pub enum LayerFilter {
         /// Standard deviation in CSS pixels; `0` is the identity.
         radius: f32,
     },
+    /// `brightness(amount)`.
+    Brightness {
+        /// Multiplier (`1` is identity).
+        amount: f32,
+    },
+    /// `contrast(amount)`.
+    Contrast {
+        /// Multiplier (`1` is identity).
+        amount: f32,
+    },
+    /// `saturate(amount)`.
+    Saturate {
+        /// Multiplier (`1` is identity).
+        amount: f32,
+    },
+    /// `sepia(amount)` in `[0, 1]`.
+    Sepia {
+        /// Amount (`0` is identity, `1` is full sepia).
+        amount: f32,
+    },
+    /// `hue-rotate(angle)` in degrees.
+    HueRotate {
+        /// Angle in degrees.
+        degrees: f32,
+    },
+    /// `opacity(amount)` in `[0, 1]`.
+    Opacity {
+        /// Opacity multiplier.
+        amount: f32,
+    },
 }
 
 impl DisplayCommand {
     /// Optional clip attached to this command.
     #[must_use]
     pub const fn clip(&self) -> Option<Rect> {
-        match *self {
+        match self {
             Self::SolidRect { clip, .. }
             | Self::LinearGradientRect { clip, .. }
             | Self::FillPath { clip, .. }
+            | Self::FillGradient { clip, .. }
+            | Self::BackdropFilter { clip, .. }
             | Self::GlyphRun { clip, .. }
             | Self::Image { clip, .. }
-            | Self::RepeatedImage { clip, .. } => clip,
-            Self::BeginLayer | Self::EndLayer { .. } => None,
+            | Self::RepeatedImage { clip, .. }
+            | Self::EndClipLayer { clip, .. } => *clip,
+            Self::BeginLayer | Self::EndLayer { .. } | Self::BeginClipLayer => None,
         }
     }
 }
@@ -341,94 +472,7 @@ impl DisplayScene {
     pub fn validate(&self) -> Result<(), RasterError> {
         let _len = pixel_byte_len(self.width, self.height)?;
         for command in &self.commands {
-            match command {
-                DisplayCommand::SolidRect { rect, clip, .. } => {
-                    validate_rect(*rect, "solid rect")?;
-                    if let Some(clip) = clip {
-                        validate_rect(*clip, "solid rect clip")?;
-                    }
-                }
-                DisplayCommand::LinearGradientRect {
-                    rect,
-                    gradient,
-                    clip,
-                } => {
-                    validate_rect(*rect, "gradient rect")?;
-                    gradient.validate()?;
-                    if let Some(clip) = clip {
-                        validate_rect(*clip, "gradient rect clip")?;
-                    }
-                }
-                DisplayCommand::FillPath { clip, .. } => {
-                    if let Some(clip) = clip {
-                        validate_rect(*clip, "path clip")?;
-                    }
-                }
-                DisplayCommand::GlyphRun { glyphs, clip, .. } => {
-                    if let Some(clip) = clip {
-                        validate_rect(*clip, "glyph run clip")?;
-                    }
-                    for glyph in glyphs {
-                        if !glyph.x.is_finite() || !glyph.y.is_finite() {
-                            return Err(RasterError::Validation(
-                                "glyph placement origins must be finite".into(),
-                            ));
-                        }
-                        let expected = usize::try_from(glyph.mask.width).ok().and_then(|width| {
-                            usize::try_from(glyph.mask.height)
-                                .ok()
-                                .and_then(|height| width.checked_mul(height))
-                        });
-                        if expected != Some(glyph.mask.coverage.len()) {
-                            return Err(RasterError::Validation(
-                                "glyph mask coverage length does not match its dimensions".into(),
-                            ));
-                        }
-                    }
-                }
-                DisplayCommand::Image {
-                    rect,
-                    image,
-                    opacity,
-                    clip,
-                }
-                | DisplayCommand::RepeatedImage {
-                    rect,
-                    image,
-                    opacity,
-                    clip,
-                    ..
-                } => {
-                    validate_rect(*rect, "image rect")?;
-                    if let DisplayCommand::RepeatedImage { tile, .. } = command {
-                        validate_rect(*tile, "image tile")?;
-                        if tile.is_empty()
-                            || !tile.width().is_finite()
-                            || !tile.height().is_finite()
-                        {
-                            return Err(RasterError::Validation(
-                                "image tile dimensions must be positive and finite".into(),
-                            ));
-                        }
-                    }
-                    if !(0.0..=1.0).contains(opacity) {
-                        return Err(RasterError::Validation(
-                            "image opacity must be in [0, 1]".into(),
-                        ));
-                    }
-                    if let Some(clip) = clip {
-                        validate_rect(*clip, "image clip")?;
-                    }
-                    let expected = pixel_byte_len(image.width, image.height)
-                        .map_err(|_| RasterError::Validation("image dimensions overflow".into()))?;
-                    if image.pixels.len() != expected {
-                        return Err(RasterError::Validation(
-                            "image byte length does not match its dimensions".into(),
-                        ));
-                    }
-                }
-                DisplayCommand::BeginLayer | DisplayCommand::EndLayer { .. } => {}
-            }
+            validate_command(command)?;
         }
         validate_layer_stack(&self.commands)
     }
@@ -445,17 +489,240 @@ impl DisplayScene {
     }
 }
 
+fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
+    match command {
+        DisplayCommand::SolidRect { rect, clip, .. } => {
+            validate_rect(*rect, "solid rect")?;
+            if let Some(clip) = clip {
+                validate_rect(*clip, "solid rect clip")?;
+            }
+        }
+        DisplayCommand::LinearGradientRect {
+            rect,
+            gradient,
+            clip,
+        } => {
+            validate_rect(*rect, "gradient rect")?;
+            gradient.validate()?;
+            if let Some(clip) = clip {
+                validate_rect(*clip, "gradient rect clip")?;
+            }
+        }
+        DisplayCommand::FillPath { clip, .. } => {
+            if let Some(clip) = clip {
+                validate_rect(*clip, "path clip")?;
+            }
+        }
+        DisplayCommand::FillGradient {
+            kind, stops, clip, ..
+        } => {
+            validate_gradient_kind(*kind)?;
+            if stops.is_empty() {
+                return Err(RasterError::Validation(
+                    "gradient must have at least one stop".into(),
+                ));
+            }
+            let mut prev = f32::NEG_INFINITY;
+            for stop in stops {
+                if !stop.offset.is_finite() || stop.offset < prev {
+                    return Err(RasterError::Validation(
+                        "gradient stops must be finite and non-decreasing".into(),
+                    ));
+                }
+                prev = stop.offset;
+            }
+            if let Some(clip) = clip {
+                validate_rect(*clip, "gradient clip")?;
+            }
+        }
+        DisplayCommand::BackdropFilter {
+            rect,
+            filters,
+            clip,
+            ..
+        } => {
+            validate_rect(*rect, "backdrop filter rect")?;
+            for filter in filters {
+                validate_layer_filter(*filter)?;
+            }
+            if let Some(clip) = clip {
+                validate_rect(*clip, "backdrop filter clip")?;
+            }
+        }
+        DisplayCommand::GlyphRun { glyphs, clip, .. } => {
+            validate_glyph_run(glyphs, *clip)?;
+        }
+        DisplayCommand::Image {
+            rect,
+            image,
+            opacity,
+            clip,
+        } => validate_image_command(*rect, None, image, *opacity, *clip)?,
+        DisplayCommand::RepeatedImage {
+            rect,
+            tile,
+            image,
+            opacity,
+            clip,
+        } => validate_image_command(*rect, Some(*tile), image, *opacity, *clip)?,
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::BeginClipLayer => {}
+        DisplayCommand::EndClipLayer { clip, .. } => {
+            if let Some(clip) = clip {
+                validate_rect(*clip, "clip layer clip")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_glyph_run(glyphs: &[GlyphPlacement], clip: Option<Rect>) -> Result<(), RasterError> {
+    if let Some(clip) = clip {
+        validate_rect(clip, "glyph run clip")?;
+    }
+    for glyph in glyphs {
+        if !glyph.x.is_finite() || !glyph.y.is_finite() {
+            return Err(RasterError::Validation(
+                "glyph placement origins must be finite".into(),
+            ));
+        }
+        let expected = usize::try_from(glyph.mask.width).ok().and_then(|width| {
+            usize::try_from(glyph.mask.height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        });
+        if expected != Some(glyph.mask.coverage.len()) {
+            return Err(RasterError::Validation(
+                "glyph mask coverage length does not match its dimensions".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_image_command(
+    rect: Rect,
+    tile: Option<Rect>,
+    image: &Image,
+    opacity: f32,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    validate_rect(rect, "image rect")?;
+    if let Some(tile) = tile {
+        validate_rect(tile, "image tile")?;
+        if tile.is_empty() || !tile.width().is_finite() || !tile.height().is_finite() {
+            return Err(RasterError::Validation(
+                "image tile dimensions must be positive and finite".into(),
+            ));
+        }
+    }
+    if !(0.0..=1.0).contains(&opacity) {
+        return Err(RasterError::Validation(
+            "image opacity must be in [0, 1]".into(),
+        ));
+    }
+    if let Some(clip) = clip {
+        validate_rect(clip, "image clip")?;
+    }
+    let expected = pixel_byte_len(image.width, image.height)
+        .map_err(|_| RasterError::Validation("image dimensions overflow".into()))?;
+    if image.pixels.len() != expected {
+        return Err(RasterError::Validation(
+            "image byte length does not match its dimensions".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_gradient_kind(kind: GradientKind) -> Result<(), RasterError> {
+    match kind {
+        GradientKind::Linear { x0, y0, x1, y1 } => {
+            if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                return Err(RasterError::Validation(
+                    "linear gradient endpoints must be finite".into(),
+                ));
+            }
+        }
+        GradientKind::Radial { cx, cy, rx, ry } => {
+            if ![cx, cy, rx, ry].iter().all(|v| v.is_finite()) || rx < 0.0 || ry < 0.0 {
+                return Err(RasterError::Validation(
+                    "radial gradient geometry must be finite and non-negative".into(),
+                ));
+            }
+        }
+        GradientKind::Conic { cx, cy, angle_rad } => {
+            if ![cx, cy, angle_rad].iter().all(|v| v.is_finite()) {
+                return Err(RasterError::Validation(
+                    "conic gradient geometry must be finite".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_layer_filter(filter: LayerFilter) -> Result<(), RasterError> {
+    match filter {
+        LayerFilter::None => {}
+        LayerFilter::Invert { amount } => {
+            if !amount.is_finite() {
+                return Err(RasterError::Validation(
+                    "invert() amount must be finite".into(),
+                ));
+            }
+        }
+        LayerFilter::Grayscale { amount }
+        | LayerFilter::Sepia { amount }
+        | LayerFilter::Opacity { amount } => {
+            if !(0.0..=1.0).contains(&amount) {
+                return Err(RasterError::Validation(
+                    "filter amount must be finite and in [0, 1]".into(),
+                ));
+            }
+        }
+        LayerFilter::Brightness { amount }
+        | LayerFilter::Contrast { amount }
+        | LayerFilter::Saturate { amount } => {
+            if !amount.is_finite() || amount < 0.0 {
+                return Err(RasterError::Validation(
+                    "filter multiplier must be finite and non-negative".into(),
+                ));
+            }
+        }
+        LayerFilter::Blur { radius } => {
+            if !radius.is_finite() || radius < 0.0 {
+                return Err(RasterError::Validation(
+                    "blur() radius must be finite and non-negative".into(),
+                ));
+            }
+        }
+        LayerFilter::HueRotate { degrees } => {
+            if !degrees.is_finite() {
+                return Err(RasterError::Validation(
+                    "hue-rotate() angle must be finite".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenLayer {
+    Effect,
+    Clip,
+}
+
 fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> {
-    let mut depth: u32 = 0;
+    let mut stack: Vec<OpenLayer> = Vec::new();
     for command in commands {
         match command {
             DisplayCommand::BeginLayer => {
-                depth = depth.checked_add(1).ok_or_else(|| {
-                    RasterError::Validation("opacity layer nesting overflows".into())
-                })?;
+                stack.push(OpenLayer::Effect);
             }
             DisplayCommand::EndLayer { opacity, filter } => {
-                if depth == 0 {
+                if stack.pop() != Some(OpenLayer::Effect) {
                     return Err(RasterError::Validation(
                         "opacity layer ended before it began".into(),
                     ));
@@ -465,26 +732,22 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
                         "opacity layer opacity must be finite and in [0, 1]".into(),
                     ));
                 }
-                if let LayerFilter::Invert { amount } = filter
-                    && !amount.is_finite()
-                {
-                    return Err(RasterError::Validation(
-                        "invert() amount must be finite".into(),
-                    ));
+                if !matches!(filter, LayerFilter::Blur { .. }) {
+                    validate_layer_filter(*filter)?;
                 }
-                if let LayerFilter::Grayscale { amount } = filter
-                    && !(0.0..=1.0).contains(amount)
-                {
-                    return Err(RasterError::Validation(
-                        "grayscale() amount must be finite and in [0, 1]".into(),
-                    ));
-                }
-                depth -= 1;
+            }
+            DisplayCommand::BeginClipLayer => {
+                stack.push(OpenLayer::Clip);
+            }
+            DisplayCommand::EndClipLayer { .. } if stack.pop() != Some(OpenLayer::Clip) => {
+                return Err(RasterError::Validation(
+                    "clip layer ended before it began".into(),
+                ));
             }
             _ => {}
         }
     }
-    if depth == 0 {
+    if stack.is_empty() {
         Ok(())
     } else {
         Err(RasterError::Validation(

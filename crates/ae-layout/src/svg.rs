@@ -56,6 +56,9 @@ pub enum SvgDraw {
     Fill(Box<SvgFill>),
     /// A shaped text run with its SVG fill and baseline.
     Text(Box<SvgTextRun>),
+    /// A filled and/or stroked vector path (`<path>`, `<circle>`, `<ellipse>`,
+    /// `<line>`, `<polyline>`, `<polygon>`, `<rect>`, `<use>`).
+    Path(Box<crate::svg_path::SvgPathDraw>),
 }
 
 /// Default object width when no intrinsic dimension exists (CSS Images 3 §4.3.1).

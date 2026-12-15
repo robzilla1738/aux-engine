@@ -84,6 +84,7 @@ use crate::properties::{ClipNodeId, ClipShape, EffectNodeId, TransformNodeId};
 mod box_decoration;
 pub mod effects;
 
+pub use box_decoration::rasterize_svg_draws;
 pub mod text;
 
 /// Computed styles keyed by fragment identity.
@@ -502,7 +503,17 @@ impl Recorder<'_> {
                 self.active_sc = entry.sc_id;
                 self.active_target = PaintTarget::Normal;
             } else {
-                let plan = effects::resolve(style, fragment.rect, &mut self.property_diagnostics);
+                let plan = effects::resolve(
+                    style,
+                    fragment.rect,
+                    [
+                        fragment.border.top,
+                        fragment.border.right,
+                        fragment.border.bottom,
+                        fragment.border.left,
+                    ],
+                    &mut self.property_diagnostics,
+                );
                 let installed = effects::install(
                     &plan,
                     context,
@@ -513,7 +524,8 @@ impl Recorder<'_> {
                 children_context = installed.children;
                 children_suppressed = suppressed || installed.suppress_children;
                 let created_effect = installed.own.effect != context.effect
-                    || installed.own.transform != context.transform;
+                    || installed.own.transform != context.transform
+                    || plan.has_backdrop_filter;
                 let (sc_id, _) = self.enter_stacking_for_style(
                     Some(style.as_ref()),
                     fragment.node,
@@ -542,7 +554,17 @@ impl Recorder<'_> {
         if is_box(&fragment.kind)
             && let Some(style) = style
         {
-            let plan = effects::resolve(style, fragment.rect, &mut self.property_diagnostics);
+            let plan = effects::resolve(
+                style,
+                fragment.rect,
+                [
+                    fragment.border.top,
+                    fragment.border.right,
+                    fragment.border.bottom,
+                    fragment.border.left,
+                ],
+                &mut self.property_diagnostics,
+            );
             let installed = effects::install(
                 &plan,
                 context,
@@ -553,7 +575,8 @@ impl Recorder<'_> {
             children_context = installed.children;
             children_suppressed = suppressed || installed.suppress_children;
             let creates_effect_sc = installed.own.effect != context.effect
-                || installed.own.transform != context.transform;
+                || installed.own.transform != context.transform
+                || plan.has_backdrop_filter;
             let (_, is_sc_root) = self.enter_stacking_for_style(
                 Some(style.as_ref()),
                 fragment.node,

@@ -1,0 +1,1171 @@
+//! SVG 2 vector path data, basic shapes, and affine transform parsing.
+//!
+//! Spec: SVG 2 §8.5 (coordinate system transformations), §9.3 (path data
+//! grammar), §10 (basic shapes), and Appendix F.6.5 (elliptical arc
+//! parameterization and cubic Bezier conversion).
+
+use std::collections::HashMap;
+use std::f64::consts::TAU;
+
+use ae_css::color::{Rgba, parse_color_from_values};
+use ae_css::parse_component_values_str;
+
+use crate::svg::{
+    SvgDraw, SvgLinearGradient, SvgNode, SvgPaint, SvgPreserveAspectRatio, SvgSpread, ViewBox,
+    ViewportTransform,
+};
+use crate::{ConstraintSpace, PhysicalRect, SvgSizing};
+
+const KAPPA: f64 = 0.552_284_749_830_793_6;
+
+/// One cubic-capable path segment in SVG user coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SvgPathOp {
+    /// Start a new subpath at `[x, y]`.
+    MoveTo([f64; 2]),
+    /// Straight line to `[x, y]`.
+    LineTo([f64; 2]),
+    /// Quadratic Bezier with control `c` and endpoint `end`.
+    QuadTo {
+        /// Control point.
+        c: [f64; 2],
+        /// Endpoint.
+        end: [f64; 2],
+    },
+    /// Cubic Bezier with controls `c1`, `c2` and endpoint `end`.
+    CubicTo {
+        /// First control point.
+        c1: [f64; 2],
+        /// Second control point.
+        c2: [f64; 2],
+        /// Endpoint.
+        end: [f64; 2],
+    },
+    /// Close current subpath back to its start.
+    Close,
+}
+
+/// SVG `fill-rule` property (SVG 2 §13.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SvgFillRule {
+    /// Non-zero winding rule.
+    #[default]
+    NonZero,
+    /// Even-odd parity rule.
+    EvenOdd,
+}
+
+/// SVG `stroke-linecap` property (SVG 2 §13.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SvgLineCap {
+    /// Flat cap flush with endpoint.
+    #[default]
+    Butt,
+    /// Semicircular cap of radius `width / 2`.
+    Round,
+    /// Rectangular cap extending by `width / 2`.
+    Square,
+}
+
+/// SVG `stroke-linejoin` property (SVG 2 §13.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SvgLineJoin {
+    /// Sharp corner clipped at `miter_limit`.
+    #[default]
+    Miter,
+    /// Circular corner join.
+    Round,
+    /// Flat beveled corner join.
+    Bevel,
+}
+
+/// Resolved SVG stroke style (SVG 2 §13.5–§13.7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgStroke {
+    /// Stroke paint.
+    pub paint: SvgPaint,
+    /// Stroke width in SVG user units.
+    pub width: f64,
+    /// Endpoint cap style.
+    pub line_cap: SvgLineCap,
+    /// Corner join style.
+    pub line_join: SvgLineJoin,
+    /// Miter ratio limit (`stroke-miterlimit`, initial 4.0).
+    pub miter_limit: f64,
+    /// Stroke opacity in `0.0..=1.0`.
+    pub opacity: f64,
+}
+
+/// One filled and/or stroked vector path inside an SVG viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgPathDraw {
+    /// Path geometry in the element's local user coordinate system.
+    pub ops: Vec<SvgPathOp>,
+    /// Optional fill `(paint, fill_rule, fill_opacity)`.
+    pub fill: Option<(SvgPaint, SvgFillRule, f64)>,
+    /// Optional stroke style.
+    pub stroke: Option<SvgStroke>,
+    /// Cumulative affine matrix `[a, b, c, d, e, f]` mapping local user coords
+    /// into CSS-pixel viewport coords (`x' = a*x + c*y + e, y' = b*x + d*y + f`).
+    pub transform: [f64; 6],
+}
+
+/// Converts a [`ViewportTransform`] into `[a, b, c, d, e, f]`.
+#[must_use]
+pub const fn svg_viewport_affine(vt: ViewportTransform) -> [f64; 6] {
+    [
+        vt.scale_x,
+        0.0,
+        0.0,
+        vt.scale_y,
+        vt.translate_x,
+        vt.translate_y,
+    ]
+}
+
+/// Multiplies two 2D affine matrices `left * right`.
+#[must_use]
+pub fn mul_svg_affine(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
+    [
+        left[0] * right[0] + left[2] * right[1],
+        left[1] * right[0] + left[3] * right[1],
+        left[0] * right[2] + left[2] * right[3],
+        left[1] * right[2] + left[3] * right[3],
+        left[0] * right[4] + left[2] * right[5] + left[4],
+        left[1] * right[4] + left[3] * right[5] + left[5],
+    ]
+}
+
+/// Parses an SVG `transform` attribute list (SVG 2 §8.5).
+#[must_use]
+pub fn parse_svg_transform(raw: &str) -> Option<[f64; 6]> {
+    let mut matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return Some(matrix);
+    }
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let name = rest[..open].trim().trim_start_matches(',').trim();
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(')')?;
+        let args = parse_number_list(&after_open[..close])?;
+        let next = match name {
+            "matrix" if args.len() == 6 => [args[0], args[1], args[2], args[3], args[4], args[5]],
+            "translate" if args.len() == 1 => [1.0, 0.0, 0.0, 1.0, args[0], 0.0],
+            "translate" if args.len() == 2 => [1.0, 0.0, 0.0, 1.0, args[0], args[1]],
+            "scale" if args.len() == 1 => [args[0], 0.0, 0.0, args[0], 0.0, 0.0],
+            "scale" if args.len() == 2 => [args[0], 0.0, 0.0, args[1], 0.0, 0.0],
+            "rotate" if args.len() == 1 => {
+                let (sin, cos) = args[0].to_radians().sin_cos();
+                [cos, sin, -sin, cos, 0.0, 0.0]
+            }
+            "rotate" if args.len() == 3 => {
+                let (sin, cos) = args[0].to_radians().sin_cos();
+                let (cx, cy) = (args[1], args[2]);
+                let tx = cx - cos * cx + sin * cy;
+                let ty = cy - sin * cx - cos * cy;
+                [cos, sin, -sin, cos, tx, ty]
+            }
+            "skewX" if args.len() == 1 => [1.0, 0.0, args[0].to_radians().tan(), 1.0, 0.0, 0.0],
+            "skewY" if args.len() == 1 => [1.0, args[0].to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
+            _ => return None,
+        };
+        matrix = mul_svg_affine(matrix, next);
+        rest = after_open[close + 1..].trim_start_matches([',', ' ', '\t', '\r', '\n']);
+    }
+    Some(matrix)
+}
+
+/// Converts a `<circle cx cy r>` into SVG path operations (SVG 2 §10.3).
+#[must_use]
+pub fn circle_to_svg_ops(cx: f64, cy: f64, r: f64) -> Vec<SvgPathOp> {
+    ellipse_to_svg_ops(cx, cy, r, r)
+}
+
+/// Converts an `<ellipse cx cy rx ry>` into SVG path operations (SVG 2 §10.4).
+#[must_use]
+pub fn ellipse_to_svg_ops(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<SvgPathOp> {
+    if !(rx > 0.0 && ry > 0.0 && cx.is_finite() && cy.is_finite()) {
+        return Vec::new();
+    }
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    vec![
+        SvgPathOp::MoveTo([cx + rx, cy]),
+        SvgPathOp::CubicTo {
+            c1: [cx + rx, cy + ky],
+            c2: [cx + kx, cy + ry],
+            end: [cx, cy + ry],
+        },
+        SvgPathOp::CubicTo {
+            c1: [cx - kx, cy + ry],
+            c2: [cx - rx, cy + ky],
+            end: [cx - rx, cy],
+        },
+        SvgPathOp::CubicTo {
+            c1: [cx - rx, cy - ky],
+            c2: [cx - kx, cy - ry],
+            end: [cx, cy - ry],
+        },
+        SvgPathOp::CubicTo {
+            c1: [cx + kx, cy - ry],
+            c2: [cx + rx, cy - ky],
+            end: [cx + rx, cy],
+        },
+        SvgPathOp::Close,
+    ]
+}
+
+/// Converts a `<line x1 y1 x2 y2>` into SVG path operations (SVG 2 §10.5).
+#[must_use]
+pub fn line_to_svg_ops(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<SvgPathOp> {
+    if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    vec![SvgPathOp::MoveTo([x1, y1]), SvgPathOp::LineTo([x2, y2])]
+}
+
+/// Converts `<polyline>` or `<polygon>` `points` attribute into path operations (SVG 2 §10.6–§10.7).
+#[must_use]
+pub fn poly_to_svg_ops(points: &str, close: bool) -> Option<Vec<SvgPathOp>> {
+    let nums = parse_number_list(points)?;
+    if nums.len() < 2 || nums.len() % 2 != 0 {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(nums.len() / 2 + usize::from(close));
+    for (idx, &pt) in nums.as_chunks::<2>().0.iter().enumerate() {
+        if idx == 0 {
+            ops.push(SvgPathOp::MoveTo(pt));
+        } else {
+            ops.push(SvgPathOp::LineTo(pt));
+        }
+    }
+    if close {
+        ops.push(SvgPathOp::Close);
+    }
+    Some(ops)
+}
+
+/// Converts a `<rect x y width height rx ry>` into SVG path operations (SVG 2 §10.2).
+#[must_use]
+pub fn rect_to_svg_ops(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<SvgPathOp> {
+    if !(w > 0.0 && h > 0.0) {
+        return Vec::new();
+    }
+    let rx = rx.clamp(0.0, w * 0.5);
+    let ry = ry.clamp(0.0, h * 0.5);
+    if rx == 0.0 && ry == 0.0 {
+        return vec![
+            SvgPathOp::MoveTo([x, y]),
+            SvgPathOp::LineTo([x + w, y]),
+            SvgPathOp::LineTo([x + w, y + h]),
+            SvgPathOp::LineTo([x, y + h]),
+            SvgPathOp::Close,
+        ];
+    }
+    let kx = rx * (1.0 - KAPPA);
+    let ky = ry * (1.0 - KAPPA);
+    vec![
+        SvgPathOp::MoveTo([x + rx, y]),
+        SvgPathOp::LineTo([x + w - rx, y]),
+        SvgPathOp::CubicTo {
+            c1: [x + w - kx, y],
+            c2: [x + w, y + ky],
+            end: [x + w, y + ry],
+        },
+        SvgPathOp::LineTo([x + w, y + h - ry]),
+        SvgPathOp::CubicTo {
+            c1: [x + w, y + h - ky],
+            c2: [x + w - kx, y + h],
+            end: [x + w - rx, y + h],
+        },
+        SvgPathOp::LineTo([x + rx, y + h]),
+        SvgPathOp::CubicTo {
+            c1: [x + kx, y + h],
+            c2: [x, y + h - ky],
+            end: [x, y + h - ry],
+        },
+        SvgPathOp::LineTo([x, y + ry]),
+        SvgPathOp::CubicTo {
+            c1: [x, y + ky],
+            c2: [x + kx, y],
+            end: [x + rx, y],
+        },
+        SvgPathOp::Close,
+    ]
+}
+
+/// Parses an SVG 2 §9.3 `d` path data string into absolute path operations.
+#[must_use]
+pub fn parse_svg_path_data(d: &str) -> Option<Vec<SvgPathOp>> {
+    let mut parser = PathParser::new(d);
+    parser.parse_all()
+}
+
+struct PathParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    cur: [f64; 2],
+    subpath_start: [f64; 2],
+    last_cubic_ctrl: Option<[f64; 2]>,
+    last_quad_ctrl: Option<[f64; 2]>,
+}
+
+impl<'a> PathParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+            cur: [0.0, 0.0],
+            subpath_start: [0.0, 0.0],
+            last_cubic_ctrl: None,
+            last_quad_ctrl: None,
+        }
+    }
+
+    fn skip_wsp_comma(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() || b == b',' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn next_number(&mut self) -> Option<f64> {
+        self.skip_wsp_comma();
+        let start = self.pos;
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        if matches!(self.bytes[self.pos], b'+' | b'-') {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            self.pos = start;
+            return None;
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            let exp_start = self.pos;
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let mut exp_digits = false;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                exp_digits = true;
+                self.pos += 1;
+            }
+            if !exp_digits {
+                self.pos = exp_start;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let val: f64 = s.parse().ok()?;
+        val.is_finite().then_some(val)
+    }
+
+    fn next_flag(&mut self) -> Option<bool> {
+        self.skip_wsp_comma();
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                Some(false)
+            }
+            Some(b'1') => {
+                self.pos += 1;
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    fn has_more_args(&mut self) -> bool {
+        self.skip_wsp_comma();
+        matches!(
+            self.bytes.get(self.pos),
+            Some(b'0'..=b'9' | b'+' | b'-' | b'.')
+        )
+    }
+
+    fn parse_all(&mut self) -> Option<Vec<SvgPathOp>> {
+        let mut ops = Vec::new();
+        let mut cmd: Option<u8> = None;
+        loop {
+            self.skip_wsp_comma();
+            if self.pos >= self.bytes.len() {
+                break;
+            }
+            let b = self.bytes[self.pos];
+            if b.is_ascii_alphabetic() {
+                cmd = Some(b);
+                self.pos += 1;
+            } else {
+                cmd?;
+            }
+            let active = cmd?;
+            self.exec_command(active, &mut ops)?;
+        }
+        Some(ops)
+    }
+
+    fn exec_command(&mut self, mut cmd: u8, ops: &mut Vec<SvgPathOp>) -> Option<()> {
+        if matches!(cmd, b'z' | b'Z') {
+            self.cur = self.subpath_start;
+            self.last_cubic_ctrl = None;
+            self.last_quad_ctrl = None;
+            ops.push(SvgPathOp::Close);
+            return Some(());
+        }
+        loop {
+            self.exec_segment(cmd, ops)?;
+            if cmd == b'M' {
+                cmd = b'L';
+            } else if cmd == b'm' {
+                cmd = b'l';
+            }
+            if !self.has_more_args() {
+                break;
+            }
+        }
+        Some(())
+    }
+
+    fn exec_segment(&mut self, cmd: u8, ops: &mut Vec<SvgPathOp>) -> Option<()> {
+        let rel = cmd.is_ascii_lowercase();
+        let pt = |x: f64, y: f64, cur: [f64; 2]| {
+            if rel {
+                [cur[0] + x, cur[1] + y]
+            } else {
+                [x, y]
+            }
+        };
+        match cmd.to_ascii_uppercase() {
+            b'M' => {
+                let end = pt(self.next_number()?, self.next_number()?, self.cur);
+                self.cur = end;
+                self.subpath_start = end;
+                self.last_cubic_ctrl = None;
+                self.last_quad_ctrl = None;
+                ops.push(SvgPathOp::MoveTo(end));
+            }
+            b'L' => {
+                let end = pt(self.next_number()?, self.next_number()?, self.cur);
+                self.cur = end;
+                self.last_cubic_ctrl = None;
+                self.last_quad_ctrl = None;
+                ops.push(SvgPathOp::LineTo(end));
+            }
+            b'H' => {
+                let x = self.next_number()?;
+                let end = [if rel { self.cur[0] + x } else { x }, self.cur[1]];
+                self.cur = end;
+                self.last_cubic_ctrl = None;
+                self.last_quad_ctrl = None;
+                ops.push(SvgPathOp::LineTo(end));
+            }
+            b'V' => {
+                let y = self.next_number()?;
+                let end = [self.cur[0], if rel { self.cur[1] + y } else { y }];
+                self.cur = end;
+                self.last_cubic_ctrl = None;
+                self.last_quad_ctrl = None;
+                ops.push(SvgPathOp::LineTo(end));
+            }
+            b'C' => {
+                let c1 = pt(self.next_number()?, self.next_number()?, self.cur);
+                let c2 = pt(self.next_number()?, self.next_number()?, self.cur);
+                let end = pt(self.next_number()?, self.next_number()?, self.cur);
+                self.cur = end;
+                self.last_cubic_ctrl = Some(c2);
+                self.last_quad_ctrl = None;
+                ops.push(SvgPathOp::CubicTo { c1, c2, end });
+            }
+            b'S' => {
+                let c1 = self.last_cubic_ctrl.map_or(self.cur, |prev| {
+                    [2.0 * self.cur[0] - prev[0], 2.0 * self.cur[1] - prev[1]]
+                });
+                let c2 = pt(self.next_number()?, self.next_number()?, self.cur);
+                let end = pt(self.next_number()?, self.next_number()?, self.cur);
+                self.cur = end;
+                self.last_cubic_ctrl = Some(c2);
+                self.last_quad_ctrl = None;
+                ops.push(SvgPathOp::CubicTo { c1, c2, end });
+            }
+            b'Q' => {
+                let c = pt(self.next_number()?, self.next_number()?, self.cur);
+                let end = pt(self.next_number()?, self.next_number()?, self.cur);
+                self.cur = end;
+                self.last_quad_ctrl = Some(c);
+                self.last_cubic_ctrl = None;
+                ops.push(SvgPathOp::QuadTo { c, end });
+            }
+            b'T' => {
+                let c = self.last_quad_ctrl.map_or(self.cur, |prev| {
+                    [2.0 * self.cur[0] - prev[0], 2.0 * self.cur[1] - prev[1]]
+                });
+                let end = pt(self.next_number()?, self.next_number()?, self.cur);
+                self.cur = end;
+                self.last_quad_ctrl = Some(c);
+                self.last_cubic_ctrl = None;
+                ops.push(SvgPathOp::QuadTo { c, end });
+            }
+            b'A' => {
+                let rx = self.next_number()?;
+                let ry = self.next_number()?;
+                let x_rot = self.next_number()?;
+                let large_arc = self.next_flag()?;
+                let sweep = self.next_flag()?;
+                let end = pt(self.next_number()?, self.next_number()?, self.cur);
+                arc_to_cubics(self.cur, rx, ry, x_rot, large_arc, sweep, end, ops);
+                self.cur = end;
+                self.last_cubic_ctrl = None;
+                self.last_quad_ctrl = None;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+/// Converts an SVG elliptical arc to cubic Bezier segments (SVG 2 Appendix F.6.5).
+#[allow(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn arc_to_cubics(
+    start: [f64; 2],
+    radius_x: f64,
+    radius_y: f64,
+    phi_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    end: [f64; 2],
+    ops: &mut Vec<SvgPathOp>,
+) {
+    if (start[0] - end[0]).abs() < 1e-9 && (start[1] - end[1]).abs() < 1e-9 {
+        return;
+    }
+    let (mut rx, mut ry) = (radius_x.abs(), radius_y.abs());
+    if rx <= 1e-9 || ry <= 1e-9 {
+        ops.push(SvgPathOp::LineTo(end));
+        return;
+    }
+    let phi = phi_deg.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    let dx2 = (start[0] - end[0]) * 0.5;
+    let dy2 = (start[1] - end[1]) * 0.5;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let num = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2).max(0.0);
+    let den = (rx2 * y1p2 + ry2 * x1p2).max(1e-18);
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let coef = sign * (num / den).sqrt();
+    let cxp = coef * ((rx * y1p) / ry);
+    let cyp = coef * -((ry * x1p) / rx);
+
+    let cx = cos_phi * cxp - sin_phi * cyp + f64::midpoint(start[0], end[0]);
+    let cy = sin_phi * cxp + cos_phi * cyp + f64::midpoint(start[1], end[1]);
+
+    let vec_angle = |ux: f64, uy: f64, vx: f64, vy: f64| -> f64 {
+        let dot = ux * vx + uy * vy;
+        let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+        let ratio = if len > 0.0 {
+            (dot / len).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
+        let ang = ratio.acos();
+        if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+    };
+
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+    let theta1 = vec_angle(1.0, 0.0, ux, uy);
+    let mut dtheta = vec_angle(ux, uy, vx, vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += TAU;
+    }
+
+    let segments = ((dtheta.abs() / (std::f64::consts::FRAC_PI_2)).ceil() as usize).max(1);
+    let delta = dtheta / (segments as f64);
+    let t = (4.0 / 3.0) * (delta * 0.25).tan();
+    for seg in 0..segments {
+        let a0 = theta1 + (seg as f64) * delta;
+        let a1 = a0 + delta;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let ep1 = [c0 - t * s0, s0 + t * c0];
+        let ep2 = [c1 + t * s1, s1 - t * c1];
+        let ep_end = [c1, s1];
+        let map = |p: [f64; 2]| {
+            let ex = p[0] * rx;
+            let ey = p[1] * ry;
+            [
+                cos_phi * ex - sin_phi * ey + cx,
+                sin_phi * ex + cos_phi * ey + cy,
+            ]
+        };
+        ops.push(SvgPathOp::CubicTo {
+            c1: map(ep1),
+            c2: map(ep2),
+            end: if seg + 1 == segments {
+                end
+            } else {
+                map(ep_end)
+            },
+        });
+    }
+}
+
+fn parse_number_list(raw: &str) -> Option<Vec<f64>> {
+    let mut p = PathParser::new(raw);
+    let mut out = Vec::new();
+    while let Some(n) = p.next_number() {
+        out.push(n);
+    }
+    p.skip_wsp_comma();
+    if p.pos < p.bytes.len() {
+        return None;
+    }
+    Some(out)
+}
+
+#[derive(Clone)]
+struct DrawState {
+    fill_raw: Option<String>,
+    fill_rule: SvgFillRule,
+    fill_opacity: f64,
+    stroke_raw: Option<String>,
+    stroke_width: f64,
+    stroke_linecap: SvgLineCap,
+    stroke_linejoin: SvgLineJoin,
+    stroke_miterlimit: f64,
+    stroke_opacity: f64,
+    opacity: f64,
+    current_color: Rgba,
+}
+
+impl DrawState {
+    fn root(current_color: Rgba) -> Self {
+        Self {
+            fill_raw: None,
+            fill_rule: SvgFillRule::NonZero,
+            fill_opacity: 1.0,
+            stroke_raw: None,
+            stroke_width: 1.0,
+            stroke_linecap: SvgLineCap::Butt,
+            stroke_linejoin: SvgLineJoin::Miter,
+            stroke_miterlimit: 4.0,
+            stroke_opacity: 1.0,
+            opacity: 1.0,
+            current_color,
+        }
+    }
+
+    fn child(&self, node: &SvgNode<'_>) -> Self {
+        let mut next = self.clone();
+        if let Some(v) = node.attribute("color")
+            && let Some(c) = parse_svg_color(v, next.current_color)
+        {
+            next.current_color = c;
+        }
+        if let Some(v) = node.attribute("fill") {
+            next.fill_raw = Some(v.to_owned());
+        }
+        if let Some(v) = node.attribute("fill-rule") {
+            next.fill_rule = if v.trim().eq_ignore_ascii_case("evenodd") {
+                SvgFillRule::EvenOdd
+            } else {
+                SvgFillRule::NonZero
+            };
+        }
+        if let Some(v) = node
+            .attribute("fill-opacity")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.fill_opacity = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = node.attribute("stroke") {
+            next.stroke_raw = Some(v.to_owned());
+        }
+        if let Some(v) = node
+            .attribute("stroke-width")
+            .and_then(|s| s.trim().trim_end_matches("px").parse::<f64>().ok())
+        {
+            next.stroke_width = v.max(0.0);
+        }
+        if let Some(v) = node.attribute("stroke-linecap") {
+            next.stroke_linecap = match v.trim().to_ascii_lowercase().as_str() {
+                "round" => SvgLineCap::Round,
+                "square" => SvgLineCap::Square,
+                _ => SvgLineCap::Butt,
+            };
+        }
+        if let Some(v) = node.attribute("stroke-linejoin") {
+            next.stroke_linejoin = match v.trim().to_ascii_lowercase().as_str() {
+                "round" => SvgLineJoin::Round,
+                "bevel" => SvgLineJoin::Bevel,
+                _ => SvgLineJoin::Miter,
+            };
+        }
+        if let Some(v) = node
+            .attribute("stroke-miterlimit")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.stroke_miterlimit = v.max(1.0);
+        }
+        if let Some(v) = node
+            .attribute("stroke-opacity")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.stroke_opacity = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = node
+            .attribute("opacity")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            next.opacity *= v.clamp(0.0, 1.0);
+        }
+        next
+    }
+}
+
+/// Converts a full standalone `<svg>` node tree (including `<path>`, basic
+/// shapes, `<g>`, `<use>`, `<defs>`, `<linearGradient>`, `transform`, `viewBox`,
+/// `stroke`, and `fill`) into [`SvgDraw::Path`] commands sized to `(width, height)`.
+#[must_use]
+pub fn collect_svg_node_draws(
+    root: &SvgNode<'_>,
+    viewport_w: f64,
+    viewport_h: f64,
+    current_color: Rgba,
+) -> Vec<SvgDraw> {
+    let view_box = root.attribute("viewBox").and_then(ViewBox::parse);
+    let preserve = root
+        .attribute("preserveAspectRatio")
+        .and_then(SvgPreserveAspectRatio::parse)
+        .unwrap_or(SvgPreserveAspectRatio::DEFAULT);
+    let mut width = viewport_w;
+    let mut height = viewport_h;
+    if !(width > 0.0 && height > 0.0) {
+        let sizing = SvgSizing::from_attributes(root.attributes).unwrap_or(SvgSizing {
+            width: crate::svg::SvgLength::Auto,
+            height: crate::svg::SvgLength::Auto,
+        });
+        let used = sizing.used_size(
+            &ConstraintSpace::horizontal(1280.0),
+            view_box.and_then(ViewBox::ratio),
+        );
+        width = used.width;
+        height = used.height;
+    }
+    let vt = match view_box {
+        Some(vb) if vb.width > 0.0 && vb.height > 0.0 => ViewportTransform::for_viewport(
+            PhysicalRect::new(0.0, 0.0, width, height),
+            vb,
+            preserve,
+        ),
+        _ => ViewportTransform::IDENTITY,
+    };
+    let mut base_tx = svg_viewport_affine(vt);
+    if let Some(t) = root.attribute("transform").and_then(parse_svg_transform) {
+        base_tx = mul_svg_affine(base_tx, t);
+    }
+    let mut defs = HashMap::new();
+    let mut grads = HashMap::new();
+    index_svg_defs(root, &mut defs, &mut grads);
+    let mut out = Vec::new();
+    let state = DrawState::root(current_color).child(root);
+    let mut depth = 0_usize;
+    walk_svg_children(root, &state, base_tx, &defs, &grads, &mut depth, &mut out);
+    out
+}
+
+fn index_svg_defs<'a>(
+    node: &'a SvgNode<'a>,
+    defs: &mut HashMap<&'a str, &'a SvgNode<'a>>,
+    grads: &mut HashMap<&'a str, SvgLinearGradient>,
+) {
+    if let Some(id) = node.attribute("id") {
+        defs.insert(id, node);
+        if node.name == "linearGradient"
+            && let Some(grad) = parse_linear_grad_def(node)
+        {
+            grads.insert(id, grad);
+        }
+    }
+    for child in node.children {
+        index_svg_defs(child, defs, grads);
+    }
+}
+
+fn parse_linear_grad_def(node: &SvgNode<'_>) -> Option<SvgLinearGradient> {
+    let x1 = parse_grad_coord(node.attribute("x1"), 0.0);
+    let y1 = parse_grad_coord(node.attribute("y1"), 0.0);
+    let x2 = parse_grad_coord(node.attribute("x2"), 1.0);
+    let y2 = parse_grad_coord(node.attribute("y2"), 0.0);
+    let mut stops = Vec::new();
+    for child in node.children {
+        if child.name != "stop" {
+            continue;
+        }
+        let offset = child
+            .attribute("offset")
+            .and_then(|s| {
+                let s = s.trim();
+                if let Some(pct) = s.strip_suffix('%') {
+                    pct.trim().parse::<f64>().ok().map(|v| v / 100.0)
+                } else {
+                    s.parse::<f64>().ok()
+                }
+            })
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let mut color = child
+            .attribute("stop-color")
+            .and_then(|s| parse_svg_color(s, Rgba::BLACK))
+            .unwrap_or(Rgba::BLACK);
+        if let Some(op) = child
+            .attribute("stop-opacity")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                color.a *= (op.clamp(0.0, 1.0)) as f32;
+            }
+        }
+        stops.push((offset, color));
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    Some(SvgLinearGradient {
+        units: ViewportTransform::IDENTITY,
+        start: [x1, y1],
+        end: [x2, y2],
+        stops,
+        linear_rgb: false,
+        spread: SvgSpread::Pad,
+    })
+}
+
+fn parse_grad_coord(raw: Option<&str>, default: f64) -> f64 {
+    let Some(s) = raw.map(str::trim) else {
+        return default;
+    };
+    if let Some(pct) = s.strip_suffix('%') {
+        pct.trim().parse::<f64>().map_or(default, |v| v / 100.0)
+    } else {
+        s.parse::<f64>().unwrap_or(default)
+    }
+}
+
+fn walk_svg_children<'a>(
+    parent: &SvgNode<'a>,
+    state: &DrawState,
+    transform: [f64; 6],
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+    grads: &HashMap<&'a str, SvgLinearGradient>,
+    depth: &mut usize,
+    out: &mut Vec<SvgDraw>,
+) {
+    if *depth > 32 {
+        return;
+    }
+    for child in parent.children {
+        walk_svg_node(child, state, transform, defs, grads, depth, out);
+    }
+}
+
+fn walk_svg_node<'a>(
+    node: &SvgNode<'a>,
+    parent_state: &DrawState,
+    parent_tx: [f64; 6],
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+    grads: &HashMap<&'a str, SvgLinearGradient>,
+    depth: &mut usize,
+    out: &mut Vec<SvgDraw>,
+) {
+    if node
+        .attribute("display")
+        .is_some_and(|d| d.trim() == "none")
+    {
+        return;
+    }
+    if matches!(
+        node.name,
+        "defs"
+            | "symbol"
+            | "clipPath"
+            | "mask"
+            | "linearGradient"
+            | "radialGradient"
+            | "title"
+            | "desc"
+            | "metadata"
+            | "style"
+            | "script"
+    ) {
+        return;
+    }
+    let state = parent_state.child(node);
+    let mut tx = parent_tx;
+    if let Some(local) = node.attribute("transform").and_then(parse_svg_transform) {
+        tx = mul_svg_affine(tx, local);
+    }
+    match node.name {
+        "g" | "a" | "svg" => {
+            *depth += 1;
+            walk_svg_children(node, &state, tx, defs, grads, depth, out);
+            *depth -= 1;
+        }
+        "use" => {
+            let x = attr_num(node, "x").unwrap_or(0.0);
+            let y = attr_num(node, "y").unwrap_or(0.0);
+            let use_tx = mul_svg_affine(tx, [1.0, 0.0, 0.0, 1.0, x, y]);
+            let href = node
+                .attribute("href")
+                .or_else(|| node.attribute("xlink:href"))
+                .and_then(|s| s.trim().strip_prefix('#'));
+            if let Some(id) = href
+                && let Some(&target) = defs.get(id)
+            {
+                *depth += 1;
+                if target.name == "symbol" || target.name == "g" {
+                    walk_svg_children(target, &state, use_tx, defs, grads, depth, out);
+                } else {
+                    walk_svg_node(target, &state, use_tx, defs, grads, depth, out);
+                }
+                *depth -= 1;
+            }
+        }
+        _ => {
+            if let Some(ops) = shape_ops(node) {
+                let fill = resolve_paint(state.fill_raw.as_deref(), true, &state, grads)
+                    .map(|p| (p, state.fill_rule, state.fill_opacity * state.opacity));
+                let stroke = if state.stroke_width > 0.0 {
+                    resolve_paint(state.stroke_raw.as_deref(), false, &state, grads).map(|paint| {
+                        SvgStroke {
+                            paint,
+                            width: state.stroke_width,
+                            line_cap: state.stroke_linecap,
+                            line_join: state.stroke_linejoin,
+                            miter_limit: state.stroke_miterlimit,
+                            opacity: state.stroke_opacity * state.opacity,
+                        }
+                    })
+                } else {
+                    None
+                };
+                if fill.is_some() || stroke.is_some() {
+                    out.push(SvgDraw::Path(Box::new(SvgPathDraw {
+                        ops,
+                        fill,
+                        stroke,
+                        transform: tx,
+                    })));
+                }
+            }
+        }
+    }
+}
+
+fn shape_ops(node: &SvgNode<'_>) -> Option<Vec<SvgPathOp>> {
+    match node.name {
+        "path" => node.attribute("d").and_then(parse_svg_path_data),
+        "rect" => {
+            let x = attr_num(node, "x").unwrap_or(0.0);
+            let y = attr_num(node, "y").unwrap_or(0.0);
+            let w = attr_num(node, "width").unwrap_or(0.0);
+            let h = attr_num(node, "height").unwrap_or(0.0);
+            let (rx, ry) = match (attr_num(node, "rx"), attr_num(node, "ry")) {
+                (Some(rx), Some(ry)) => (rx, ry),
+                (Some(rx), None) => (rx, rx),
+                (None, Some(ry)) => (ry, ry),
+                (None, None) => (0.0, 0.0),
+            };
+            Some(rect_to_svg_ops(x, y, w, h, rx, ry))
+        }
+        "circle" => {
+            let cx = attr_num(node, "cx").unwrap_or(0.0);
+            let cy = attr_num(node, "cy").unwrap_or(0.0);
+            let r = attr_num(node, "r").unwrap_or(0.0);
+            Some(circle_to_svg_ops(cx, cy, r))
+        }
+        "ellipse" => {
+            let cx = attr_num(node, "cx").unwrap_or(0.0);
+            let cy = attr_num(node, "cy").unwrap_or(0.0);
+            let rx = attr_num(node, "rx").unwrap_or(0.0);
+            let ry = attr_num(node, "ry").unwrap_or(0.0);
+            Some(ellipse_to_svg_ops(cx, cy, rx, ry))
+        }
+        "line" => {
+            let x1 = attr_num(node, "x1").unwrap_or(0.0);
+            let y1 = attr_num(node, "y1").unwrap_or(0.0);
+            let x2 = attr_num(node, "x2").unwrap_or(0.0);
+            let y2 = attr_num(node, "y2").unwrap_or(0.0);
+            Some(line_to_svg_ops(x1, y1, x2, y2))
+        }
+        "polyline" => node
+            .attribute("points")
+            .and_then(|p| poly_to_svg_ops(p, false)),
+        "polygon" => node
+            .attribute("points")
+            .and_then(|p| poly_to_svg_ops(p, true)),
+        _ => None,
+    }
+}
+
+fn attr_num(node: &SvgNode<'_>, name: &str) -> Option<f64> {
+    node.attribute(name)?
+        .trim()
+        .trim_end_matches("px")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn resolve_paint(
+    raw: Option<&str>,
+    is_fill: bool,
+    state: &DrawState,
+    grads: &HashMap<&str, SvgLinearGradient>,
+) -> Option<SvgPaint> {
+    let val = match raw {
+        None => return is_fill.then_some(SvgPaint::Solid(Rgba::BLACK)),
+        Some(v) => v.trim(),
+    };
+    if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    if let Some(rest) = val.strip_prefix("url(").and_then(|s| s.strip_suffix(')')) {
+        let id = rest.trim().trim_matches(['"', '\'']).strip_prefix('#')?;
+        return grads.get(id).cloned().map(SvgPaint::Linear);
+    }
+    parse_svg_color(val, state.current_color).map(SvgPaint::Solid)
+}
+
+fn parse_svg_color(raw: &str, current: Rgba) -> Option<Rgba> {
+    let values = parse_component_values_str(raw.trim());
+    let color = parse_color_from_values(&values).ok()?;
+    Some(color.resolve(current, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_relative_cubic_arc_and_close_path_commands() -> Result<(), String> {
+        let ops = parse_svg_path_data("M 0,0 l 10 0 a 5 5 0 0 1 5 5 c 0 3 -2 5 -5 5 z")
+            .ok_or("path ops")?;
+        assert!(matches!(
+            ops.first(),
+            Some(SvgPathOp::MoveTo([x, y])) if x.abs() < 1e-6 && y.abs() < 1e-6
+        ));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            SvgPathOp::LineTo([x, y]) if (*x - 10.0).abs() < 1e-6 && y.abs() < 1e-6
+        )));
+        assert!(ops.iter().any(|op| matches!(op, SvgPathOp::CubicTo { .. })));
+        assert!(matches!(ops.last(), Some(SvgPathOp::Close)));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_transform_and_multiplies_affines() -> Result<(), String> {
+        let tr = parse_svg_transform("translate(10 20) scale(2)").ok_or("transform")?;
+        assert!((tr[0] - 2.0).abs() < 1e-6);
+        assert!((tr[3] - 2.0).abs() < 1e-6);
+        assert!((tr[4] - 10.0).abs() < 1e-6);
+        assert!((tr[5] - 20.0).abs() < 1e-6);
+        let rot = parse_svg_transform("rotate(90)").ok_or("rotate")?;
+        assert!(rot[0].abs() < 1e-6);
+        assert!((rot[1] - 1.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn collects_defs_use_gradient_and_stroke_draws() -> Result<(), String> {
+        let stop_a = SvgNode::new("stop", &[("offset", "0%"), ("stop-color", "#ff0000")], &[]);
+        let stop_b = SvgNode::new(
+            "stop",
+            &[("offset", "100%"), ("stop-color", "#0000ff")],
+            &[],
+        );
+        let grad_children = [stop_a, stop_b];
+        let grad = SvgNode::new("linearGradient", &[("id", "g")], &grad_children);
+        let sym_path = SvgNode::new("circle", &[("cx", "12"), ("cy", "12"), ("r", "8")], &[]);
+        let sym_children = [sym_path];
+        let symbol = SvgNode::new(
+            "symbol",
+            &[("id", "dot"), ("viewBox", "0 0 24 24")],
+            &sym_children,
+        );
+        let def_children = [grad, symbol];
+        let defs = SvgNode::new("defs", &[], &def_children);
+        let used = SvgNode::new(
+            "use",
+            &[
+                ("href", "#dot"),
+                ("x", "0"),
+                ("y", "0"),
+                ("width", "24"),
+                ("height", "24"),
+                ("fill", "url(#g)"),
+                ("stroke", "currentColor"),
+                ("stroke-width", "2"),
+            ],
+            &[],
+        );
+        let root_children = [defs, used];
+        let svg = SvgNode::new("svg", &[("viewBox", "0 0 24 24")], &root_children);
+        let draws = collect_svg_node_draws(&svg, 24.0, 24.0, Rgba::new(0.0, 1.0, 0.0, 1.0));
+        assert_eq!(draws.len(), 1);
+        let SvgDraw::Path(path_draw) = &draws[0] else {
+            return Err("expected SvgDraw::Path".to_owned());
+        };
+        assert!(matches!(
+            path_draw.fill,
+            Some((SvgPaint::Linear(_), crate::SvgFillRule::NonZero, _))
+        ));
+        let stroke = path_draw.stroke.as_ref().ok_or("expected stroke")?;
+        assert!((stroke.width - 2.0).abs() < 1e-6);
+        assert!(matches!(stroke.paint, SvgPaint::Solid(_)));
+        Ok(())
+    }
+}

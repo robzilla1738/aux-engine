@@ -360,6 +360,26 @@ impl GenericFamily {
         }
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Serif => 0,
+            Self::SansSerif => 1,
+            Self::Monospace => 2,
+            Self::Cursive => 3,
+            Self::Fantasy => 4,
+            Self::SystemUi => 5,
+            Self::UiSerif => 6,
+            Self::UiSansSerif => 7,
+            Self::UiMonospace => 8,
+            Self::UiRounded => 9,
+            Self::Math => 10,
+            Self::Fangsong => 11,
+            Self::Kai => 12,
+            Self::KhmerMul => 13,
+            Self::Nastaliq => 14,
+        }
+    }
+
     /// Categories a face can stand in for, inferred from its family and
     /// PostScript names.
     ///
@@ -546,6 +566,8 @@ pub struct Face {
     ascent: f64,
     descent: f64,
     line_gap: f64,
+    /// Bitmask of ASCII scalar coverage (0..128) precomputed from `cmap`.
+    ascii_mask: u128,
 }
 
 impl std::fmt::Debug for Face {
@@ -591,6 +613,7 @@ impl Face {
         let postscript = font_name(&font, NameId::POSTSCRIPT_NAME).unwrap_or_default();
         let upem = font.units_per_em();
         let generics = GenericFamily::classify(&family, &postscript);
+        let ascii_mask = ascii_coverage_mask(&font);
         Ok(Self {
             font,
             family,
@@ -603,6 +626,7 @@ impl Face {
             ascent,
             descent,
             line_gap,
+            ascii_mask,
         })
     }
 
@@ -682,6 +706,11 @@ impl Face {
     ///
     #[must_use]
     pub fn covers(&self, text: &str) -> bool {
+        if let [byte] = text.as_bytes()
+            && *byte < 128
+        {
+            return ((self.ascii_mask >> u32::from(*byte)) & 1) != 0;
+        }
         font_covers(&self.font, text)
     }
 
@@ -918,6 +947,8 @@ pub fn builtin_face() -> Result<Face, TextError> {
 #[derive(Debug, Clone)]
 pub struct FontSet {
     faces: Vec<Face>,
+    by_family: std::collections::HashMap<String, Vec<usize>>,
+    by_generic: [Vec<usize>; GenericFamily::ALL.len()],
 }
 
 impl FontSet {
@@ -941,7 +972,15 @@ impl FontSet {
 
     #[must_use]
     pub fn new(faces: Vec<Face>) -> Self {
-        Self { faces }
+        let mut set = Self {
+            faces: Vec::with_capacity(faces.len()),
+            by_family: std::collections::HashMap::new(),
+            by_generic: std::array::from_fn(|_| Vec::new()),
+        };
+        for face in faces {
+            set.push(face);
+        }
+        set
     }
 
     /// Appends a face. Equal matches keep the earlier face.
@@ -949,6 +988,14 @@ impl FontSet {
     /// [`Self::match_family`] breaks ties by document order, so the user-agent
     /// face stays first and an authored `@font-face` is appended after it.
     pub fn push(&mut self, face: Face) {
+        let index = self.faces.len();
+        self.by_family
+            .entry(face.family.to_ascii_lowercase())
+            .or_default()
+            .push(index);
+        for generic in &face.generics {
+            self.by_generic[generic.index()].push(index);
+        }
         self.faces.push(face);
     }
 
@@ -1002,40 +1049,45 @@ impl FontSet {
     #[must_use]
     pub fn face_for_cluster(&self, query: &FontQuery, grapheme: &str) -> Option<(usize, bool)> {
         let primary = self.match_family(query)?;
+        Some(self.face_for_cluster_with_primary(primary, query, grapheme))
+    }
+
+    pub(crate) fn face_covers(&self, index: usize, grapheme: &str) -> bool {
+        self.faces
+            .get(index)
+            .is_some_and(|face| face.covers(grapheme))
+    }
+
+    pub(crate) fn face_for_cluster_with_primary(
+        &self,
+        primary: usize,
+        query: &FontQuery,
+        grapheme: &str,
+    ) -> (usize, bool) {
         // A covering primary is also the face chosen for paint. Unlisted
         // fallback candidates must not displace it solely by weight.
         if self.faces[primary].covers(grapheme) {
-            return Some((primary, false));
+            return (primary, false);
         }
         if let Some(index) = self.best_listed_covering(&query.families, query, grapheme) {
-            return Some((index, false));
+            return (index, false);
         }
         if let Some(index) = self.best_unlisted_covering(&query.families, query, grapheme) {
-            return Some((index, false));
+            return (index, false);
         }
-        Some((primary, !self.faces[primary].covers(grapheme)))
+        (primary, true)
     }
 
     fn best_in_family(&self, family: &str, query: &FontQuery) -> Option<usize> {
         let family = family.trim();
-        let mut matches: Vec<usize> = self
-            .faces
-            .iter()
-            .enumerate()
-            .filter(|(_, face)| face.family.eq_ignore_ascii_case(family_name(family)))
-            .map(|(index, _)| index)
-            .collect();
-        if matches.is_empty() {
-            let generic = GenericFamily::parse(family)?;
-            matches = self
-                .faces
-                .iter()
-                .enumerate()
-                .filter(|(_, face)| face.generics.contains(&generic))
-                .map(|(index, _)| index)
-                .collect();
+        let literal = family_name(family).to_ascii_lowercase();
+        if let Some(matches) = self.by_family.get(&literal)
+            && !matches.is_empty()
+        {
+            return best_match(&self.faces, matches, query);
         }
-        best_match(&self.faces, &matches, query)
+        let generic = GenericFamily::parse(family)?;
+        best_match(&self.faces, &self.by_generic[generic.index()], query)
     }
 
     /// Best covering face from the first listed family that has one.
@@ -1046,14 +1098,20 @@ impl FontSet {
         grapheme: &str,
     ) -> Option<usize> {
         for family in families {
-            let matches: Vec<usize> = self
-                .faces
+            let trimmed = family.trim();
+            let literal = family_name(trimmed).to_ascii_lowercase();
+            let named = self.by_family.get(&literal).map_or(&[][..], Vec::as_slice);
+            let generic = GenericFamily::parse(trimmed)
+                .map_or(&[][..], |g| self.by_generic[g.index()].as_slice());
+            if named.is_empty() && generic.is_empty() {
+                continue;
+            }
+            let candidates = named
                 .iter()
-                .enumerate()
-                .filter(|(_, face)| family_matches(face, family) && face.covers(grapheme))
-                .map(|(index, _)| index)
-                .collect();
-            if let Some(index) = best_match(&self.faces, &matches, query) {
+                .copied()
+                .chain(generic.iter().copied())
+                .filter(|&index| self.faces[index].covers(grapheme));
+            if let Some(index) = best_match_iter(&self.faces, candidates, query) {
                 return Some(index);
             }
         }
@@ -1067,16 +1125,11 @@ impl FontSet {
         query: &FontQuery,
         grapheme: &str,
     ) -> Option<usize> {
-        let matches: Vec<usize> = self
-            .faces
-            .iter()
-            .enumerate()
-            .filter(|(_, face)| {
-                !families.iter().any(|family| family_matches(face, family)) && face.covers(grapheme)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        best_match(&self.faces, &matches, query)
+        let candidates = self.faces.iter().enumerate().filter_map(|(index, face)| {
+            (!families.iter().any(|family| family_matches(face, family)) && face.covers(grapheme))
+                .then_some(index)
+        });
+        best_match_iter(&self.faces, candidates, query)
     }
 }
 
@@ -1106,16 +1159,21 @@ fn has_token(names: &str, token: &str) -> bool {
 }
 
 fn best_match(faces: &[Face], indexes: &[usize], query: &FontQuery) -> Option<usize> {
-    if indexes.is_empty() {
-        return None;
-    }
+    best_match_iter(faces, indexes.iter().copied(), query)
+}
+
+fn best_match_iter(
+    faces: &[Face],
+    indexes: impl Iterator<Item = usize> + Clone,
+    query: &FontQuery,
+) -> Option<usize> {
     let want_italic = query.italic;
     let italic_exists = indexes
-        .iter()
-        .any(|index| faces[*index].italic == want_italic);
+        .clone()
+        .any(|index| faces[index].italic == want_italic);
     let mut best: Option<(usize, (u8, u16), f64)> = None;
     for index in indexes {
-        let face = &faces[*index];
+        let face = &faces[index];
         if italic_exists && face.italic != want_italic {
             continue;
         }
@@ -1126,10 +1184,13 @@ fn best_match(faces: &[Face], indexes: &[usize], query: &FontQuery) -> Option<us
                 rank < best_rank
                     || (rank == best_rank
                         && stretch_prefer(query.stretch, face.stretch, best_stretch))
+                    || (rank == best_rank
+                        && (face.stretch - best_stretch).abs() <= 0.01
+                        && index < best.map_or(usize::MAX, |(i, _, _)| i))
             }
         };
         if replace {
-            best = Some((*index, rank, face.stretch));
+            best = Some((index, rank, face.stretch));
         }
     }
     best.map(|(index, _, _)| index)
@@ -1189,20 +1250,32 @@ fn font_name(font: &Font, id: NameId) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn font_covers(font: &Font, text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return true;
-    }
+fn ascii_coverage_mask(font: &Font) -> u128 {
     let cmap = font.charmap();
-    if chars.len() >= 2 && is_variation_selector(chars[1]) {
+    let mut mask = 0u128;
+    for code in 0u32..128 {
+        if cmap.map_unicode(code).is_some() {
+            mask |= 1u128 << code;
+        }
+    }
+    mask
+}
+
+fn font_covers(font: &Font, text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    let cmap = font.charmap();
+    if let Some(second) = chars.next()
+        && is_variation_selector(second)
+    {
         return cmap
-            .map_unicode_variant(u32::from(chars[0]), u32::from(chars[1]))
+            .map_unicode_variant(u32::from(first), u32::from(second))
             .is_some();
     }
-    chars
-        .iter()
-        .all(|ch| is_default_ignorable(*ch) || cmap.map_unicode(u32::from(*ch)).is_some())
+    text.chars()
+        .all(|ch| is_default_ignorable(ch) || cmap.map_unicode(u32::from(ch)).is_some())
 }
 
 fn is_variation_selector(ch: char) -> bool {
@@ -1234,6 +1307,167 @@ fn css_weight(value: f32) -> u16 {
         whole = whole.saturating_add(1);
     }
     whole.clamp(1, 1000)
+}
+
+struct DecodedWoffTable {
+    tag: [u8; 4],
+    checksum: u32,
+    orig_len: u32,
+    data: Vec<u8>,
+}
+
+fn write_sfnt_from_woff_tables(
+    flavor: u32,
+    num_tables: u16,
+    needed_len: usize,
+    sfnt_dir_end: usize,
+    mut tables: Vec<DecodedWoffTable>,
+) -> Result<Vec<u8>, TextError> {
+    const SFNT_HEADER_LEN: usize = 12;
+    const SFNT_RECORD_LEN: usize = 16;
+
+    // OpenType table records must be ordered by ascending 4-byte tag.
+    tables.sort_by_key(|table| table.tag);
+
+    let mut out = vec![0u8; needed_len];
+    let max_pow2 = num_tables.leading_zeros();
+    let pow2 = 1u16.checked_shl(15 - max_pow2).unwrap_or(1);
+    let search_range = pow2.saturating_mul(16);
+    let entry_selector = u16::try_from(15 - max_pow2).unwrap_or(0);
+    let range_shift = num_tables.saturating_mul(16).saturating_sub(search_range);
+
+    out[0..4].copy_from_slice(&flavor.to_be_bytes());
+    out[4..6].copy_from_slice(&num_tables.to_be_bytes());
+    out[6..8].copy_from_slice(&search_range.to_be_bytes());
+    out[8..10].copy_from_slice(&entry_selector.to_be_bytes());
+    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
+
+    let mut data_offset = sfnt_dir_end;
+    for (index, table) in tables.into_iter().enumerate() {
+        let rec = SFNT_HEADER_LEN + index * SFNT_RECORD_LEN;
+        let offset_u32 = u32::try_from(data_offset).map_err(|_| TextError::FontData)?;
+        out[rec..rec + 4].copy_from_slice(&table.tag);
+        out[rec + 4..rec + 8].copy_from_slice(&table.checksum.to_be_bytes());
+        out[rec + 8..rec + 12].copy_from_slice(&offset_u32.to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&table.orig_len.to_be_bytes());
+
+        let data_len = table.data.len();
+        out[data_offset..data_offset + data_len].copy_from_slice(&table.data);
+        data_offset += (data_len + 3) & !3;
+    }
+
+    Ok(out)
+}
+
+/// Decodes a WOFF 1.0 font container into an OpenType/SFNT byte buffer using the
+/// caller-supplied RFC 1950 zlib decompressor (`inflate`).
+///
+/// Spec: W3C WOFF File Format 1.0 §§4–5 (header, table directory, zlib-compressed
+/// tables reconstructed into 4-byte-aligned OpenType SFNT records).
+///
+/// # Errors
+/// Returns [`TextError::InvalidFont`] when the WOFF signature/reserved header is invalid, or
+/// [`TextError::FontData`] when directory offsets, lengths, or decompressed sizes are corrupt.
+pub fn decode_woff1_with<F, E>(bytes: &[u8], mut inflate: F) -> Result<Vec<u8>, TextError>
+where
+    F: FnMut(&[u8]) -> Result<Vec<u8>, E>,
+{
+    const WOFF_SIGNATURE: u32 = 0x774F_4646; // 'wOFF'
+    const WOFF_HEADER_LEN: usize = 44;
+    const WOFF_ENTRY_LEN: usize = 20;
+    const SFNT_HEADER_LEN: usize = 12;
+    const SFNT_RECORD_LEN: usize = 16;
+    const MAX_DECOMPRESSED_SFNT_BYTES: usize = 64 * 1024 * 1024;
+
+    if bytes.len() < WOFF_HEADER_LEN {
+        return Err(TextError::InvalidFont);
+    }
+    let read_u16 = |offset: usize| -> Result<u16, TextError> {
+        let slice = bytes.get(offset..offset + 2).ok_or(TextError::FontData)?;
+        Ok(u16::from_be_bytes([slice[0], slice[1]]))
+    };
+    let read_u32 = |offset: usize| -> Result<u32, TextError> {
+        let slice = bytes.get(offset..offset + 4).ok_or(TextError::FontData)?;
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+
+    if read_u32(0)? != WOFF_SIGNATURE {
+        return Err(TextError::InvalidFont);
+    }
+    let flavor = read_u32(4)?;
+    let total_len = usize::try_from(read_u32(8)?).map_err(|_| TextError::FontData)?;
+    if total_len != bytes.len() {
+        return Err(TextError::FontData);
+    }
+    let num_tables = read_u16(12)?;
+    if num_tables == 0 || read_u16(14)? != 0 {
+        return Err(TextError::InvalidFont);
+    }
+    let total_sfnt_size = usize::try_from(read_u32(16)?).map_err(|_| TextError::FontData)?;
+    if total_sfnt_size > MAX_DECOMPRESSED_SFNT_BYTES {
+        return Err(TextError::FontData);
+    }
+
+    let table_count = usize::from(num_tables);
+    let dir_end = WOFF_HEADER_LEN
+        .checked_add(
+            table_count
+                .checked_mul(WOFF_ENTRY_LEN)
+                .ok_or(TextError::FontData)?,
+        )
+        .ok_or(TextError::FontData)?;
+    if dir_end > bytes.len() {
+        return Err(TextError::FontData);
+    }
+
+    let sfnt_dir_end = SFNT_HEADER_LEN
+        .checked_add(
+            table_count
+                .checked_mul(SFNT_RECORD_LEN)
+                .ok_or(TextError::FontData)?,
+        )
+        .ok_or(TextError::FontData)?;
+
+    let mut tables = Vec::with_capacity(table_count);
+    let mut needed_len = sfnt_dir_end;
+    for index in 0..table_count {
+        let base = WOFF_HEADER_LEN + index * WOFF_ENTRY_LEN;
+        let tag_slice = bytes.get(base..base + 4).ok_or(TextError::FontData)?;
+        let tag = [tag_slice[0], tag_slice[1], tag_slice[2], tag_slice[3]];
+        let offset = usize::try_from(read_u32(base + 4)?).map_err(|_| TextError::FontData)?;
+        let comp_len = usize::try_from(read_u32(base + 8)?).map_err(|_| TextError::FontData)?;
+        let orig_len_u32 = read_u32(base + 12)?;
+        let orig_len = usize::try_from(orig_len_u32).map_err(|_| TextError::FontData)?;
+        let checksum = read_u32(base + 16)?;
+
+        if comp_len > orig_len || orig_len > MAX_DECOMPRESSED_SFNT_BYTES {
+            return Err(TextError::FontData);
+        }
+        let src_end = offset.checked_add(comp_len).ok_or(TextError::FontData)?;
+        let src = bytes.get(offset..src_end).ok_or(TextError::FontData)?;
+        let data = if comp_len < orig_len {
+            let inflated = inflate(src).map_err(|_| TextError::FontData)?;
+            if inflated.len() != orig_len {
+                return Err(TextError::FontData);
+            }
+            inflated
+        } else {
+            src.to_vec()
+        };
+        let padded = (orig_len + 3) & !3;
+        needed_len = needed_len.checked_add(padded).ok_or(TextError::FontData)?;
+        if needed_len > MAX_DECOMPRESSED_SFNT_BYTES {
+            return Err(TextError::FontData);
+        }
+        tables.push(DecodedWoffTable {
+            tag,
+            checksum,
+            orig_len: orig_len_u32,
+            data,
+        });
+    }
+
+    write_sfnt_from_woff_tables(flavor, num_tables, needed_len, sfnt_dir_end, tables)
 }
 
 #[cfg(test)]
@@ -1754,6 +1988,67 @@ mod tests {
         // A static face has no axes, so instantiation keeps it as it is.
         assert!(!mono.is_variable());
         assert_eq!(mono.instance_line_box(&[]), mono.line_box());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_woff1_container_to_valid_sfnt() -> Result<(), String> {
+        let sfnt = crate::builtin::builtin_mono_font().map_err(|err| err.to_string())?;
+        let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]);
+        let table_count = usize::from(num_tables);
+        let woff_header = 44usize;
+        let woff_dir = table_count * 20;
+        let mut data_offset = woff_header + woff_dir;
+        let mut dir_bytes = Vec::with_capacity(woff_dir);
+        let mut body_bytes = Vec::new();
+
+        for i in 0..table_count {
+            let rec = 12 + i * 16;
+            let tag = &sfnt[rec..rec + 4];
+            let checksum = &sfnt[rec + 4..rec + 8];
+            let offset =
+                u32::from_be_bytes([sfnt[rec + 8], sfnt[rec + 9], sfnt[rec + 10], sfnt[rec + 11]])
+                    as usize;
+            let length = u32::from_be_bytes([
+                sfnt[rec + 12],
+                sfnt[rec + 13],
+                sfnt[rec + 14],
+                sfnt[rec + 15],
+            ]) as usize;
+            let padded = (length + 3) & !3;
+
+            dir_bytes.extend_from_slice(tag);
+            let off_u32 = u32::try_from(data_offset).map_err(|_| "offset overflow".to_owned())?;
+            let len_u32 = u32::try_from(length).map_err(|_| "length overflow".to_owned())?;
+            dir_bytes.extend_from_slice(&off_u32.to_be_bytes());
+            dir_bytes.extend_from_slice(&len_u32.to_be_bytes());
+            dir_bytes.extend_from_slice(&len_u32.to_be_bytes());
+            dir_bytes.extend_from_slice(checksum);
+
+            body_bytes.extend_from_slice(&sfnt[offset..offset + length]);
+            body_bytes.resize(body_bytes.len() + (padded - length), 0);
+            data_offset += padded;
+        }
+
+        let mut woff = Vec::with_capacity(data_offset);
+        let total_woff_u32 =
+            u32::try_from(data_offset).map_err(|_| "woff size overflow".to_owned())?;
+        let total_sfnt_u32 =
+            u32::try_from(sfnt.len()).map_err(|_| "sfnt size overflow".to_owned())?;
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&sfnt[0..4]); // flavor
+        woff.extend_from_slice(&total_woff_u32.to_be_bytes());
+        woff.extend_from_slice(&num_tables.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        woff.extend_from_slice(&total_sfnt_u32.to_be_bytes());
+        woff.resize(woff_header, 0);
+        woff.extend_from_slice(&dir_bytes);
+        woff.extend_from_slice(&body_bytes);
+
+        let decoded = super::decode_woff1_with(&woff, |c| Ok::<Vec<u8>, ()>(c.to_vec()))
+            .map_err(|err| err.to_string())?;
+        let face = Face::from_bytes(&decoded, 0).map_err(|err| err.to_string())?;
+        assert!(face.line_box().0 > 0.0);
         Ok(())
     }
 }

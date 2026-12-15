@@ -47,6 +47,8 @@ pub struct PositionedGlyph {
     pub advance: f64,
     /// The cluster was kept even though the font does not cover it.
     pub missing: bool,
+    /// Index into the [`ae_text::FontSet`] that shaped this glyph (`None` if synthetic).
+    pub face_index: Option<usize>,
 }
 
 /// What a fragment generated.

@@ -428,9 +428,14 @@ impl HybridRasterizer {
                         "image blits rasterize on the CPU reference path; the hybrid GPU path has no texture pipeline yet".into(),
                     ));
                 }
-                DisplayCommand::BeginLayer | DisplayCommand::EndLayer { .. } => {
+                DisplayCommand::BeginLayer
+                | DisplayCommand::EndLayer { .. }
+                | DisplayCommand::BeginClipLayer
+                | DisplayCommand::EndClipLayer { .. }
+                | DisplayCommand::BackdropFilter { .. }
+                | DisplayCommand::FillGradient { .. } => {
                     return Err(RasterError::Unsupported(
-                        "opacity and filter layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen layer pipeline yet".into(),
+                        "opacity, clip, backdrop, and multi-stop gradient layers rasterize on the CPU reference path".into(),
                     ));
                 }
             }

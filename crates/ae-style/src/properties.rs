@@ -575,6 +575,12 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             full,
         ),
         "text-orientation" => (Keywords(&["mixed", "upright", "sideways"]), full),
+        "text-wrap" => (
+            Keywords(&["wrap", "nowrap", "balance", "pretty", "stable"]),
+            full,
+        ),
+        "text-wrap-mode" => (Keywords(&["wrap", "nowrap"]), full),
+        "text-wrap-style" => (Keywords(&["auto", "balance", "stable", "pretty"]), full),
         "list-style-position" => (Keywords(&["inside", "outside"]), full),
         "list-style-type" | "list-style-image" => (Structural, structural),
         "border-collapse" => (Keywords(&["separate", "collapse"]), full),
@@ -782,7 +788,18 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "filter"
         | "backdrop-filter"
         | "mask"
+        | "-webkit-mask"
         | "mask-image"
+        | "-webkit-mask-image"
+        | "mask-size"
+        | "-webkit-mask-size"
+        | "mask-position"
+        | "-webkit-mask-position"
+        | "mask-repeat"
+        | "-webkit-mask-repeat"
+        | "mask-clip"
+        | "mask-origin"
+        | "mask-mode"
         | "counter-reset"
         | "counter-increment"
         | "counter-set"
@@ -806,9 +823,6 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "line-gap-override"
         | "unicode-range"
         | "container"
-        | "text-wrap"
-        | "text-wrap-mode"
-        | "text-wrap-style"
         | "line-clamp"
         | "border-inline"
         | "border-block"
@@ -1487,7 +1501,18 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "filter",
     "backdrop-filter",
     "mask",
+    "-webkit-mask",
     "mask-image",
+    "-webkit-mask-image",
+    "mask-size",
+    "-webkit-mask-size",
+    "mask-position",
+    "-webkit-mask-position",
+    "mask-repeat",
+    "-webkit-mask-repeat",
+    "mask-clip",
+    "mask-origin",
+    "mask-mode",
     "counter-reset",
     "counter-increment",
     "counter-set",

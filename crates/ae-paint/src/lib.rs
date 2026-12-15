@@ -23,6 +23,7 @@ pub use builder::text::{
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
+    rasterize_svg_draws,
 };
 pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{
@@ -31,7 +32,7 @@ pub use display::{
 };
 pub use lower::{
     DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
-    lower_display_list_with_text,
+    lower_display_list_with_text, lower_display_list_with_text_scaled,
 };
 pub use properties::{
     ClipNode, ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect,

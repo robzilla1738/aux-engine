@@ -85,6 +85,7 @@ impl<'a> Canvas<'a> {
             Corners::default(),
             self.style,
             self.source,
+            images,
             diagnostics,
             items,
         );

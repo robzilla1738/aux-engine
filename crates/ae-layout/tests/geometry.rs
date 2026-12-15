@@ -16541,3 +16541,78 @@ fn rtl_collapsed_table_mirrors_start_and_end_borders() -> Result<(), String> {
     near("rtl collapsed col1 x", cells_c[1].rect.x, 0.0)?;
     Ok(())
 }
+
+#[test]
+fn flex_row_item_transfers_definite_height_across_aspect_ratio() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.2 step 3B & §4.5 — a row flex item with
+    // `width: auto`, definite (or stretched) `height`, and `aspect-ratio`
+    // computes its flex base size from the clamped cross size and ratio.
+    let row = styles(&[
+        ("display", "flex"),
+        ("width", "400px"),
+        ("height", "50px"),
+        ("gap", "10px"),
+    ]);
+    let definite_h = styles(&[
+        ("display", "block"),
+        ("width", "auto"),
+        ("height", "44px"),
+        ("aspect-ratio", "30 / 44"),
+    ]);
+    let clamped_h = styles(&[
+        ("display", "block"),
+        ("width", "auto"),
+        ("height", "80px"),
+        ("max-height", "40px"),
+        ("aspect-ratio", "2 / 1"),
+    ]);
+    let stretched = styles(&[
+        ("display", "block"),
+        ("width", "auto"),
+        ("height", "auto"),
+        ("aspect-ratio", "2 / 1"),
+    ]);
+    let root = element(
+        &row,
+        vec![
+            Node::Element(element(&definite_h, Vec::new())),
+            Node::Element(element(&clamped_h, Vec::new())),
+            Node::Element(element(&stretched, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("definite_h w", kids[0].rect.width, 30.0)?;
+    near("definite_h h", kids[0].rect.height, 44.0)?;
+    near("clamped_h w", kids[1].rect.width, 80.0)?;
+    near("clamped_h h", kids[1].rect.height, 40.0)?;
+    near("stretched w", kids[2].rect.width, 100.0)?;
+    near("stretched h", kids[2].rect.height, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_column_item_transfers_definite_width_across_aspect_ratio() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.2 step 3B — a column flex item with
+    // definite `width`, `height: auto`, and `aspect-ratio` transfers its width
+    // into its flex base height.
+    let col = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("width", "200px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("height", "auto"),
+        ("aspect-ratio", "4 / 1"),
+    ]);
+    let root = element(&col, vec![Node::Element(element(&item, Vec::new()))]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let child = &laid.fragment_tree.root.children[0];
+    near("col item w", child.rect.width, 200.0)?;
+    near("col item h", child.rect.height, 50.0)?;
+    Ok(())
+}

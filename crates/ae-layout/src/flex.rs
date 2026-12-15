@@ -641,15 +641,27 @@ fn layout_text_item(
     Ok(block::fragment_box(fragment))
 }
 
+struct FlexItemAxes<'a> {
+    main_spec: &'a Specified,
+    cross_spec: &'a Specified,
+    main_extra: f64,
+    cross_extra: f64,
+    ratio_main: Option<f64>,
+}
+
 fn flex_item_base_and_min<'a>(
     element: &'a ElementNode<'a>,
     used: &UsedStyle,
     ctx: &FlexCtx<'_>,
-    main_spec: &Specified,
-    cross_spec: &Specified,
-    main_extra: f64,
-    cross_extra: f64,
+    axes: &FlexItemAxes<'_>,
 ) -> Result<(f64, f64, Option<f64>), LayoutError> {
+    let FlexItemAxes {
+        main_spec,
+        cross_spec,
+        main_extra,
+        cross_extra,
+        ratio_main,
+    } = *axes;
     let row = ctx.direction.row;
     let main_basis = if row {
         Some(ctx.env.metrics.solved.content)
@@ -672,11 +684,29 @@ fn flex_item_base_and_min<'a>(
         Some(kind) => intrinsic_main(element, used, kind, ctx, row, cross_extra, cross_spec)?,
         None => match definite_main {
             Some(value) => value,
-            None if row => inline_intrinsic()?.1,
+            None if row => {
+                // Spec: CSS Flexbox Level 1 §9.2 step 3B — when the item has an
+                // intrinsic/preferred `aspect-ratio`, a `content`/`auto` flex
+                // basis, and a definite cross size, compute the flex base size
+                // from the used cross size and aspect ratio.
+                if let Some(transferred) = ratio_main {
+                    transferred
+                } else {
+                    inline_intrinsic()?.1
+                }
+            }
             None => {
-                let h = measure_block_main(element, used, ctx, cross_extra, cross_spec)?;
-                measured_block_height = Some(h);
-                h
+                if let Some(transferred) = ratio_main
+                    && (element.children.is_empty()
+                        || used.overflow != crate::used::OverflowAxes::Visible)
+                {
+                    measured_block_height = Some(transferred);
+                    transferred
+                } else {
+                    let h = measure_block_main(element, used, ctx, cross_extra, cross_spec)?;
+                    measured_block_height = Some(h);
+                    h
+                }
             }
         },
     };
@@ -707,13 +737,18 @@ fn flex_item_base_and_min<'a>(
     // Spec: CSS Flexbox Level 1 §4.5 (Automatic Minimum Size of Flex Items).
     // A scroll container has automatic minimum size 0; otherwise an `auto`
     // minimum size resolves along the main axis (inline for row, block height
-    // for column), capped by the item's specified main size and max size.
+    // for column), using the transferred size suggestion for aspect-ratio items
+    // and capping by the item's specified main size and max size.
     let min = match explicit_min {
         Some(value) => value,
         None if establishes_scroll_container(element.style) => 0.0,
         None => {
             let content_min = if row {
-                inline_intrinsic()?.0
+                match ratio_main {
+                    Some(transferred) if element.children.is_empty() => transferred,
+                    Some(transferred) => inline_intrinsic()?.0.min(transferred),
+                    None => inline_intrinsic()?.0,
+                }
             } else if let Some(h) = measured_block_height {
                 h
             } else {
@@ -729,6 +764,38 @@ fn flex_item_base_and_min<'a>(
         }
     };
     Ok((base, min, max))
+}
+
+/// Spec: CSS Flexbox Level 1 §9.2 step 3B & CSS Sizing 4 §5.1 — transfers a
+/// clamped definite (or stretched) cross content size across `aspect-ratio`
+/// into the item's main content size, honoring `box-sizing`.
+fn transferred_main_from_cross(
+    used: &UsedStyle,
+    cross_content: Option<f64>,
+    main_extra: f64,
+    cross_extra: f64,
+    row: bool,
+) -> Option<f64> {
+    let ratio = used.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0)?;
+    let clamped_cross = cross_content?;
+    let transferred = match used.box_sizing {
+        crate::used::BoxSizing::BorderBox => {
+            let outer = clamped_cross + cross_extra;
+            if row {
+                outer * ratio - main_extra
+            } else {
+                outer / ratio - main_extra
+            }
+        }
+        crate::used::BoxSizing::ContentBox => {
+            if row {
+                clamped_cross * ratio
+            } else {
+                clamped_cross / ratio
+            }
+        }
+    };
+    Some(transferred.max(0.0))
 }
 
 fn specified_intrinsic(spec: &Specified) -> Option<Intrinsic> {
@@ -801,15 +868,7 @@ fn flex_item<'a>(
     let cross_extra = axis_padding_border(used, ctx, !row);
     let (margin_main_start, margin_main_end) = axis_margins(used, ctx, ctx.main_axis);
     let (margin_cross_start, margin_cross_end) = axis_margins(used, ctx, ctx.cross_axis);
-    let (base, min, max) = flex_item_base_and_min(
-        element,
-        used,
-        ctx,
-        &main_spec,
-        &cross_spec,
-        main_extra,
-        cross_extra,
-    )?;
+    let align = self_align(element.style, ctx.align)?.in_direction(ctx.direction.row);
     let (cross_min_spec, cross_max_spec) = if row {
         (&used.min_height, &used.max_height)
     } else {
@@ -822,10 +881,44 @@ fn flex_item<'a>(
     // cross-axis auto margin distribution.
     let cross_content = definite_content(&cross_spec, used, cross_extra, cross_basis)
         .map(|size| clamp_size(size, cross_min, cross_max));
+    let stretched_cross = if cross_content.is_none()
+        && matches!(cross_spec, Specified::Auto)
+        && align == Align::Stretch
+        && !margin_cross_start.auto
+        && !margin_cross_end.auto
+        && !ctx.wrap.wrap
+    {
+        ctx.cross_limit.map(|limit| {
+            let avail =
+                (limit - cross_extra - margin_cross_start.fixed - margin_cross_end.fixed).max(0.0);
+            clamp_size(avail, cross_min, cross_max)
+        })
+    } else {
+        None
+    };
+    let ratio_main = transferred_main_from_cross(
+        used,
+        cross_content.or(stretched_cross),
+        main_extra,
+        cross_extra,
+        row,
+    );
+    let (base, min, max) = flex_item_base_and_min(
+        element,
+        used,
+        ctx,
+        &FlexItemAxes {
+            main_spec: &main_spec,
+            cross_spec: &cross_spec,
+            main_extra,
+            cross_extra,
+            ratio_main,
+        },
+    )?;
     Ok(FlexItem {
         index,
         order: used::integer_of(element.style, "order", 0)?,
-        align: self_align(element.style, ctx.align)?.in_direction(ctx.direction.row),
+        align,
         grow: used::number_of(element.style, "flex-grow", 0.0)?,
         shrink: used::number_of(element.style, "flex-shrink", 1.0)?,
         base,

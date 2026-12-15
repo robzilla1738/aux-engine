@@ -5411,7 +5411,14 @@ pub(crate) fn definite_content_width(used: &UsedStyle, basis: Option<f64>) -> Op
                 used.root_font_size,
                 pad_basis,
             );
-        if let Some(h) = content_width_spec(h_spec, used.box_sizing, v_extra) {
+        if let Some(raw_h) = content_width_spec(h_spec, used.box_sizing, v_extra) {
+            let min_h =
+                resolve_specified(&used.min_height, used.font_size, used.root_font_size, None);
+            let max_h =
+                resolve_specified(&used.max_height, used.font_size, used.root_font_size, None);
+            let min_px = content_width_spec(min_h, used.box_sizing, v_extra).unwrap_or(0.0);
+            let max_px = content_width_spec(max_h, used.box_sizing, v_extra);
+            let h = max_px.map_or(raw_h, |m| raw_h.min(m)).max(min_px);
             let transferred = match used.box_sizing {
                 BoxSizing::BorderBox => ((h + v_extra) * ratio - extra).max(0.0),
                 BoxSizing::ContentBox => (h * ratio).max(0.0),

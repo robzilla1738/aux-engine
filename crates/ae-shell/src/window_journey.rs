@@ -25,6 +25,8 @@ pub(crate) enum JourneyStep {
     ScrollDown(f64),
     ScrollUp(f64),
     ClickLink(String),
+    ClickSameOriginLink(Vec<String>),
+    FocusTextInput,
     WaitIdle {
         timeout_ms: u64,
     },
@@ -33,10 +35,16 @@ pub(crate) enum JourneyStep {
     },
     WaitMs(u64),
     SaveScroll,
+    SaveUrl,
     AssertUrl(String),
+    AssertUrlChanged,
+    AssertOriginAllowed(Vec<String>),
     AssertTitle(String),
     AssertText(String),
+    AssertVisibleWordsGte(usize),
+    AssertFocusedValueContains(String),
     AssertScrollGt(i32),
+    AssertScrollOrFocusChanged(i32),
     AssertScrollNear {
         target: i32,
         tolerance: i32,
@@ -92,6 +100,8 @@ pub(crate) fn parse_script(input: &str) -> Result<Vec<JourneyStep>, String> {
             "scroll_down" => JourneyStep::ScrollDown(parse_positive_f64(line_no, cmd, rest)?),
             "scroll_up" => JourneyStep::ScrollUp(parse_positive_f64(line_no, cmd, rest)?),
             "click_link" => JourneyStep::ClickLink(rest.to_owned()),
+            "click_same_origin_link" => JourneyStep::ClickSameOriginLink(parse_csv_list(rest)),
+            "focus_text_input" => JourneyStep::FocusTextInput,
             "wait_idle" => JourneyStep::WaitIdle {
                 timeout_ms: if rest.is_empty() {
                     30_000
@@ -108,39 +118,7 @@ pub(crate) fn parse_script(input: &str) -> Result<Vec<JourneyStep>, String> {
             },
             "wait_ms" => JourneyStep::WaitMs(parse_u64(line_no, cmd, rest)?),
             "save_scroll" => JourneyStep::SaveScroll,
-            "assert_url" => require_arg(line_no, cmd, rest, JourneyStep::AssertUrl)?,
-            "assert_title" => require_arg(line_no, cmd, rest, JourneyStep::AssertTitle)?,
-            "assert_text" => require_arg(line_no, cmd, rest, JourneyStep::AssertText)?,
-            "assert_scroll_gt" => JourneyStep::AssertScrollGt(parse_i32(line_no, cmd, rest)?),
-            "assert_scroll_near" => {
-                let mut parts = rest.split_whitespace();
-                let target = parts
-                    .next()
-                    .ok_or_else(|| format!("line {line_no}: `{cmd}` requires <target> <tol>"))?;
-                let tol = parts
-                    .next()
-                    .ok_or_else(|| format!("line {line_no}: `{cmd}` requires <target> <tol>"))?;
-                JourneyStep::AssertScrollNear {
-                    target: parse_i32(line_no, cmd, target)?,
-                    tolerance: parse_i32(line_no, cmd, tol)?.abs(),
-                }
-            }
-            "assert_scroll_restored" => JourneyStep::AssertScrollRestored {
-                tolerance: if rest.is_empty() {
-                    40
-                } else {
-                    parse_i32(line_no, cmd, rest)?.abs()
-                },
-            },
-            "assert_find_matches_gt" => {
-                let count = rest.parse::<usize>().map_err(|_| {
-                    format!("line {line_no}: `{cmd}` expects integer, got {rest:?}")
-                })?;
-                JourneyStep::AssertFindMatchesGt(count)
-            }
-            "assert_stopped" => JourneyStep::AssertStopped,
-            "assert_error_page" => JourneyStep::AssertErrorPage,
-            "assert_no_error_page" => JourneyStep::AssertNoErrorPage,
+            "save_url" => JourneyStep::SaveUrl,
             "screenshot" => {
                 if rest.is_empty() {
                     return Err(format!("line {line_no}: `screenshot` requires output path"));
@@ -148,11 +126,80 @@ pub(crate) fn parse_script(input: &str) -> Result<Vec<JourneyStep>, String> {
                 JourneyStep::Screenshot(PathBuf::from(rest))
             }
             "close" => JourneyStep::Close,
-            other => return Err(format!("line {line_no}: unknown journey command {other:?}")),
+            other => parse_assert_command(line_no, other, rest)?,
         };
         steps.push(step);
     }
     Ok(steps)
+}
+
+fn parse_assert_command(line_no: usize, cmd: &str, rest: &str) -> Result<JourneyStep, String> {
+    match cmd {
+        "assert_url" => require_arg(line_no, cmd, rest, JourneyStep::AssertUrl),
+        "assert_url_changed" => Ok(JourneyStep::AssertUrlChanged),
+        "assert_origin_allowed" => {
+            let origins = parse_csv_list(rest);
+            if origins.is_empty() {
+                return Err(format!(
+                    "line {line_no}: `{cmd}` requires comma-separated origins"
+                ));
+            }
+            Ok(JourneyStep::AssertOriginAllowed(origins))
+        }
+        "assert_title" => require_arg(line_no, cmd, rest, JourneyStep::AssertTitle),
+        "assert_text" => require_arg(line_no, cmd, rest, JourneyStep::AssertText),
+        "assert_visible_words_gte" => Ok(JourneyStep::AssertVisibleWordsGte(parse_usize(
+            line_no, cmd, rest,
+        )?)),
+        "assert_focused_value_contains" => {
+            require_arg(line_no, cmd, rest, JourneyStep::AssertFocusedValueContains)
+        }
+        "assert_scroll_gt" => Ok(JourneyStep::AssertScrollGt(parse_i32(line_no, cmd, rest)?)),
+        "assert_scroll_or_focus_changed" => Ok(JourneyStep::AssertScrollOrFocusChanged(parse_i32(
+            line_no, cmd, rest,
+        )?)),
+        "assert_scroll_near" => {
+            let mut parts = rest.split_whitespace();
+            let target = parts
+                .next()
+                .ok_or_else(|| format!("line {line_no}: `{cmd}` requires <target> <tol>"))?;
+            let tol = parts
+                .next()
+                .ok_or_else(|| format!("line {line_no}: `{cmd}` requires <target> <tol>"))?;
+            Ok(JourneyStep::AssertScrollNear {
+                target: parse_i32(line_no, cmd, target)?,
+                tolerance: parse_i32(line_no, cmd, tol)?.abs(),
+            })
+        }
+        "assert_scroll_restored" => Ok(JourneyStep::AssertScrollRestored {
+            tolerance: if rest.is_empty() {
+                40
+            } else {
+                parse_i32(line_no, cmd, rest)?.abs()
+            },
+        }),
+        "assert_find_matches_gt" => Ok(JourneyStep::AssertFindMatchesGt(parse_usize(
+            line_no, cmd, rest,
+        )?)),
+        "assert_stopped" => Ok(JourneyStep::AssertStopped),
+        "assert_error_page" => Ok(JourneyStep::AssertErrorPage),
+        "assert_no_error_page" => Ok(JourneyStep::AssertNoErrorPage),
+        other => Err(format!("line {line_no}: unknown journey command {other:?}")),
+    }
+}
+
+fn parse_usize(line_no: usize, cmd: &str, value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .map_err(|_| format!("line {line_no}: `{cmd}` expects integer, got {value:?}"))
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn require_arg(
@@ -289,6 +336,37 @@ mod tests {
             steps[12],
             JourneyStep::AssertScrollRestored { tolerance: 30 }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_journeys_100_compatible_directives() -> Result<(), String> {
+        let steps = parse_script(
+            "save_url\n\
+             click_same_origin_link https://withaux.com, https://www.withaux.com\n\
+             assert_url_changed\n\
+             assert_origin_allowed https://withaux.com, https://www.withaux.com\n\
+             assert_visible_words_gte 10\n\
+             focus_text_input\n\
+             type aux engine\n\
+             assert_focused_value_contains aux engine\n\
+             assert_scroll_or_focus_changed 80\n",
+        )?;
+        assert_eq!(steps.len(), 9);
+        assert_eq!(
+            steps[1],
+            JourneyStep::ClickSameOriginLink(vec![
+                "https://withaux.com".to_owned(),
+                "https://www.withaux.com".to_owned(),
+            ])
+        );
+        assert_eq!(steps[4], JourneyStep::AssertVisibleWordsGte(10));
+        assert_eq!(steps[5], JourneyStep::FocusTextInput);
+        assert_eq!(
+            steps[7],
+            JourneyStep::AssertFocusedValueContains("aux engine".to_owned())
+        );
+        assert_eq!(steps[8], JourneyStep::AssertScrollOrFocusChanged(80));
         Ok(())
     }
 

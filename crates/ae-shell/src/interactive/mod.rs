@@ -1122,6 +1122,84 @@ impl InteractiveBrowser {
         )
     }
 
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible safe `<a href>` navigating to a different URL within
+    /// `allowed_origins` (or the current document's origin when empty).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_same_origin_link_center(
+        &self,
+        allowed_origins: &[String],
+    ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::find_visible_same_origin_link_point(
+            &laid,
+            &document,
+            &frame.url,
+            (frame.viewport_width, frame.viewport_height),
+            document.scroll_offset(),
+            allowed_origins,
+        )
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible enabled text/search `<input>` or `<textarea>` control.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_text_input_center(
+        &self,
+    ) -> Result<Option<(f32, f32, String)>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::find_visible_text_input_point(
+            &laid,
+            &document,
+            (frame.viewport_width, frame.viewport_height),
+            document.scroll_offset(),
+        )
+    }
+
+    /// Returns the currently focused control's value or text in the root document,
+    /// or `None` when no element has DOM focus.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the root document is missing.
+    pub fn focused_control_value(&mut self) -> Result<Option<String>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_mut(root)?;
+        let value = frame.view.embed_mut().with_document_mut(|document| {
+            let Some(slot) = document.focused_element() else {
+                return Ok(None);
+            };
+            if let Ok(val) = document.control_value(slot) {
+                return Ok(Some(val));
+            }
+            Ok(Some(collect_element_text(document, slot)?))
+        })?;
+        Ok(value)
+    }
+
     /// Collects visible text from the root document, skipping non-rendered
     /// subtrees (`head`, `script`, `style`, `noscript`, `template`, `title`,
     /// and `hidden` elements).
@@ -2216,10 +2294,23 @@ fn submission_navigation(
 
 /// Resolves a link `href` against the frame URL, refused for schemes this
 /// shell does not follow and for same-document fragments (not scrolled yet).
+///
+/// Internal shell surfaces (`about:newtab`, `about:aux`, `about:error`,
+/// `about:crash`) may link to built-in `about:newtab`/`about:aux`/`about:reload`
+/// routes; untrusted web origins are never allowed to navigate to `about:`.
 fn resolve_link(frame_url: &str, href: &str) -> Option<String> {
     let trimmed = href.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if frame_url.starts_with("about:") {
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "about:newtab" | "about:aux" | "about:reload"
+        ) {
+            return Some(lower);
+        }
     }
     let base = Url::parse(frame_url).ok()?;
     let target = base.join(trimmed).ok()?;

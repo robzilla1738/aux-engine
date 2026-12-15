@@ -753,6 +753,202 @@ pub(super) fn collect_visible_text(document: &Document) -> Result<String, DomErr
     Ok(out)
 }
 
+/// Returns the normalized origin (`scheme://host[:port]`) of an HTTP(S) URL.
+pub(super) fn url_origin(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let proto = parsed.protocol();
+    if !matches!(proto.as_str(), "http:" | "https:") {
+        return None;
+    }
+    let host = parsed.hostname();
+    if host.is_empty() {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("{proto}//{host}:{port}")),
+        None => Some(format!("{proto}//{host}")),
+    }
+}
+
+fn is_unsafe_journey_href(href_lower: &str) -> bool {
+    [
+        "/download",
+        "/logout",
+        "/signout",
+        "/sign-out",
+        "/login",
+        "/signin",
+        "/sign-in",
+        "/auth",
+        ".dmg",
+        ".pkg",
+        ".zip",
+        ".exe",
+        ".msi",
+        ".tar.gz",
+    ]
+    .iter()
+    .any(|token| href_lower.contains(token))
+}
+
+/// Locates a clickable viewport point `(vx, vy)` for the first visible safe
+/// `<a href>` navigating to a different URL within `allowed_origins` (or the
+/// current document's origin when `allowed_origins` is empty).
+pub(super) fn find_visible_same_origin_link_point(
+    laid: &LaidDocument,
+    document: &Document,
+    frame_url: &str,
+    viewport: (u32, u32),
+    scroll: (i32, i32),
+    allowed_origins: &[String],
+) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+    let default_origin = url_origin(frame_url);
+    let current_no_hash = frame_url.split('#').next().unwrap_or(frame_url);
+    let vw = f64::from(viewport.0);
+    let vh = f64::from(viewport.1);
+    let sx = f64::from(scroll.0);
+    let sy = f64::from(scroll.1);
+
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if is_non_rendered_element(document, slot) {
+            continue;
+        }
+        if document.node_type(slot)? == 1
+            && document.element_local_name(slot)? == "a"
+            && let Some(raw_href) = document.attribute(slot, "href")?
+            && let Some(resolved) = super::resolve_link(frame_url, raw_href)
+        {
+            let target_no_hash = resolved.split('#').next().unwrap_or(&resolved);
+            let target_lower = resolved.to_ascii_lowercase();
+            let origin_ok = url_origin(&resolved).is_some_and(|origin| {
+                if allowed_origins.is_empty() {
+                    default_origin
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(&origin))
+                } else {
+                    allowed_origins
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+                }
+            });
+            if origin_ok
+                && target_no_hash != current_no_hash
+                && !is_unsafe_journey_href(&target_lower)
+            {
+                let text = document.text_content(slot).unwrap_or_default();
+                let text_trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some((vx, vy)) =
+                    clickable_slot_point(laid, document, slot, (vw, vh), (sx, sy))?
+                {
+                    return Ok(Some((vx, vy, resolved, text_trimmed)));
+                }
+            }
+        }
+        push_children_reversed(document, slot, &mut stack)?;
+    }
+    Ok(None)
+}
+
+/// Locates a clickable viewport point `(vx, vy)` for the first visible enabled
+/// text/search `<input>` or `<textarea>` control.
+pub(super) fn find_visible_text_input_point(
+    laid: &LaidDocument,
+    document: &Document,
+    viewport: (u32, u32),
+    scroll: (i32, i32),
+) -> Result<Option<(f32, f32, String)>, InteractionError> {
+    let vw = f64::from(viewport.0);
+    let vh = f64::from(viewport.1);
+    let sx = f64::from(scroll.0);
+    let sy = f64::from(scroll.1);
+
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if is_non_rendered_element(document, slot) {
+            continue;
+        }
+        if document.node_type(slot)? == 1 && document.attribute(slot, "disabled")?.is_none() {
+            let name = document.element_local_name(slot)?;
+            let is_text_input = name == "textarea"
+                || (name == "input"
+                    && matches!(
+                        document
+                            .attribute(slot, "type")?
+                            .map_or("text", |t| t)
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "" | "text" | "search" | "url" | "email" | "tel"
+                    ));
+            if is_text_input
+                && let Some((vx, vy)) =
+                    clickable_slot_point(laid, document, slot, (vw, vh), (sx, sy))?
+            {
+                let label = document
+                    .attribute(slot, "id")?
+                    .or(document.attribute(slot, "name")?)
+                    .unwrap_or(name)
+                    .to_owned();
+                return Ok(Some((vx, vy, label)));
+            }
+        }
+        push_children_reversed(document, slot, &mut stack)?;
+    }
+    Ok(None)
+}
+
+fn clickable_slot_point(
+    laid: &LaidDocument,
+    document: &Document,
+    slot: NodeSlot,
+    viewport: (f64, f64),
+    scroll: (f64, f64),
+) -> Result<Option<(f32, f32)>, InteractionError> {
+    let (vw, vh) = viewport;
+    let (sx, sy) = scroll;
+    let mut rects = Vec::new();
+    collect_border_boxes(&laid.tree.root, slot, &mut rects);
+    if rects.is_empty() {
+        collect_inline_descendant_boxes(&laid.tree.root, document, slot, &mut rects)?;
+    }
+    for rect in rects {
+        if rect.width < 2.0 || rect.height < 2.0 {
+            continue;
+        }
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        let vx = cx - sx;
+        let vy = cy - sy;
+        if vx < 1.0 || vy < 1.0 || vx >= vw - 1.0 || vy >= vh - 1.0 {
+            continue;
+        }
+        if let Some(hit_slot) = hit_test_element(laid, document, cx, cy)?
+            && is_ancestor_or_self(document, slot, hit_slot)?
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            return Ok(Some((vx as f32, vy as f32)));
+        }
+    }
+    Ok(None)
+}
+
+fn push_children_reversed(
+    document: &Document,
+    slot: NodeSlot,
+    stack: &mut Vec<NodeSlot>,
+) -> Result<(), DomError> {
+    let mut child = document.first_child(slot)?;
+    let mut children = Vec::new();
+    while let Some(node) = child {
+        children.push(node);
+        child = document.next_sibling(node)?;
+    }
+    for node in children.into_iter().rev() {
+        stack.push(node);
+    }
+    Ok(())
+}
+
 /// Locates a clickable viewport coordinate `(vx, vy)` for the first visible
 /// `<a href>` matching `query` (by link text or resolved href, case-insensitive).
 ///
@@ -787,41 +983,14 @@ pub(super) fn find_visible_link_point(
             let matches = needle.is_empty()
                 || text_trimmed.to_ascii_lowercase().contains(&needle)
                 || resolved.to_ascii_lowercase().contains(&needle);
-            if matches {
-                let mut rects = Vec::new();
-                collect_border_boxes(&laid.tree.root, slot, &mut rects);
-                if rects.is_empty() {
-                    collect_inline_descendant_boxes(&laid.tree.root, document, slot, &mut rects)?;
-                }
-                for rect in rects {
-                    if rect.width < 2.0 || rect.height < 2.0 {
-                        continue;
-                    }
-                    let cx = rect.x + rect.width * 0.5;
-                    let cy = rect.y + rect.height * 0.5;
-                    let vx = cx - sx;
-                    let vy = cy - sy;
-                    if vx < 1.0 || vy < 1.0 || vx >= vw - 1.0 || vy >= vh - 1.0 {
-                        continue;
-                    }
-                    if let Some(hit_slot) = hit_test_element(laid, document, cx, cy)?
-                        && is_ancestor_or_self(document, slot, hit_slot)?
-                    {
-                        #[allow(clippy::cast_possible_truncation)]
-                        return Ok(Some((vx as f32, vy as f32, resolved, text_trimmed)));
-                    }
-                }
+            if matches
+                && let Some((vx, vy)) =
+                    clickable_slot_point(laid, document, slot, (vw, vh), (sx, sy))?
+            {
+                return Ok(Some((vx, vy, resolved, text_trimmed)));
             }
         }
-        let mut child = document.first_child(slot)?;
-        let mut children = Vec::new();
-        while let Some(node) = child {
-            children.push(node);
-            child = document.next_sibling(node)?;
-        }
-        for node in children.into_iter().rev() {
-            stack.push(node);
-        }
+        push_children_reversed(document, slot, &mut stack)?;
     }
     Ok(None)
 }

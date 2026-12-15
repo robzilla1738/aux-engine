@@ -603,6 +603,84 @@ fn external_stylesheet_layout_controls_hit_testing() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn internal_about_links_resolve_only_from_internal_pages() -> TestResult {
+    let internal_html = "<!doctype html><html><body style=\"margin:0\">\
+                         <a id=\"about\" href=\"about:aux\" style=\"display:block;width:160px;height:40px\">About</a>\
+                         </body></html>";
+    let mut internal = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 320,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "about:newtab",
+        internal_html,
+    )?;
+    let outcome = internal.click_at(20.0, 20.0)?;
+    assert_eq!(
+        outcome.navigation,
+        Some(ClickNavigation::Load("about:aux".to_owned()))
+    );
+    internal.shutdown()?;
+
+    let mut web = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 320,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://untrusted.example/",
+        internal_html,
+    )?;
+    let web_outcome = web.click_at(20.0, 20.0)?;
+    assert_eq!(
+        web_outcome.navigation, None,
+        "web origins must never navigate to internal about: routes"
+    );
+    web.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn visible_same_origin_link_and_text_input_targeting() -> TestResult {
+    let html = "<!doctype html><html><body style=\"margin:0;font-size:16px\">\
+                <a href=\"https://external.other/out\">External</a> \
+                <a href=\"/download/app.dmg\">Download</a> \
+                <a id=\"safe\" href=\"/docs/overview\">Overview</a>\
+                <div><input id=\"search\" type=\"search\" value=\"\"></div>\
+                </body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://app.test/",
+        html,
+    )?;
+    let (lx, ly, href, text) = browser
+        .visible_same_origin_link_center(&["https://app.test".to_owned()])?
+        .ok_or_else(|| failure("expected safe same-origin link"))?;
+    assert_eq!(href, "https://app.test/docs/overview");
+    assert_eq!(text, "Overview");
+    let link_click = browser.click_at(lx, ly)?;
+    assert_eq!(link_click.hit.element_id.as_deref(), Some("safe"));
+
+    let (ix, iy, label) = browser
+        .visible_text_input_center()?
+        .ok_or_else(|| failure("expected visible text input"))?;
+    assert_eq!(label, "search");
+    let _ = browser.click_at(ix, iy)?;
+    assert_eq!(browser.type_into_focused("aux engine")?, "aux engine");
+    assert_eq!(
+        browser.focused_control_value()?.as_deref(),
+        Some("aux engine")
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

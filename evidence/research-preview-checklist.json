@@ -4,14 +4,14 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T09:54:00Z",
+  "updated_utc": "2026-12-15T10:25:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "199d4e53f",
-        "workspace_suites": 219,
-        "workspace_passed": 4229,
+        "commit": "cef532be9",
+        "workspace_suites": 220,
+        "workspace_passed": 4237,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
@@ -19,12 +19,12 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "199d4e53f passed (4229 passed, 219 suites) and pushed; verifying merged preview/runtime-net Increment 2B d4b46c2cd"
+        "note": "cef532be9 passed (4237 passed, 220 suites) and pushed; verifying merged preview/render-eng Phase 5 413be442c"
       },
       "github_actions": {
         "ci_run_id": 49499170296,
-        "perf_lab_run_id": 49507254439,
-        "commit": "5609ce7a9 / b69817e8b",
+        "perf_lab_run_id": 49512056618,
+        "commit": "5609ce7a9 / 199d4e53f",
         "verify_macos_arm64": "success",
         "verify_linux_x86_64": "success",
         "verify_linux_arm64": "success",

@@ -24,7 +24,8 @@ mkdir -p "${STAGE_ROOT}" "$(dirname "${DMG_PATH}")"
 
 APP_DIR="${STAGE_ROOT}/Aux Engine Preview.app"
 DMG_STAGE="$(mktemp -d "${TMPDIR}/dmg-stage.XXXXXX")"
-trap 'rm -rf "${DMG_STAGE}"' EXIT
+TMP_DMG="$(mktemp -u "${STAGE_ROOT}/Aux-Engine-Preview-XXXXXX").dmg"
+trap 'rm -rf "${DMG_STAGE}" "${TMP_DMG}"' EXIT
 
 cp -R "${APP_DIR}" "${DMG_STAGE}/"
 ln -s /Applications "${DMG_STAGE}/Applications"
@@ -41,8 +42,7 @@ Drag "Aux Engine Preview.app" into Applications to install.
 - Experimental public research preview — not intended for sensitive browsing.
 EOF
 
-TMP_DMG="${STAGE_ROOT}/Aux-Engine-Preview-tmp.dmg"
-rm -f "${TMP_DMG}" "${DMG_PATH}"
+rm -f "${DMG_PATH}"
 hdiutil create \
   -volname "Aux Engine Preview" \
   -srcfolder "${DMG_STAGE}" \

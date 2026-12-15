@@ -1189,19 +1189,37 @@ fn unloaded_images_project_alternative_presentation() -> TestResult {
     Ok(())
 }
 
-/// A soft wrap opportunity this formatter has no representation for stays a
-/// typed gap. Element `content` is not one: it lays out as generated boxes.
+/// Still-unsupported replaced elements stay a typed gap.
 #[test]
 fn unsupported_boxes_are_reported() -> TestResult {
-    match arena("<html><body><p>a<wbr>b</p></body></html>") {
+    match arena("<html><body><audio></audio></body></html>") {
         Err(LayoutTreeError::Unsupported { property, value }) => {
             assert_eq!(property, "element");
-            assert_eq!(value, "wbr");
+            assert_eq!(value, "audio");
         }
         other => {
-            return Err(missing(&format!("expected Unsupported for wbr: {other:?}")).into());
+            return Err(missing(&format!("expected Unsupported for audio: {other:?}")).into());
         }
     }
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §4.5.28 & §15.3.2 (`wbr` is a soft line-break opportunity).
+#[test]
+fn wbr_projects_as_soft_wrap_opportunity() -> TestResult {
+    let (_document, arena) = arena(
+        "<html><body style=\"margin:0;font-size:16px\">\
+         <p style=\"margin:0\">superlong<wbr>wordbreak</p>\
+         </body></html>",
+    )?;
+    let wide = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let narrow = arena.layout(&ConstraintSpace::horizontal(60.0))?;
+    assert!(
+        narrow.fragment_tree.root.rect.height > wide.fragment_tree.root.rect.height,
+        "expected <wbr> to wrap at narrow width: wide={}, narrow={}",
+        wide.fragment_tree.root.rect.height,
+        narrow.fragment_tree.root.rect.height
+    );
     Ok(())
 }
 

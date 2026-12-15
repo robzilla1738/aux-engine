@@ -405,9 +405,9 @@ pub(crate) const N_DOM_COMPAT_MODE: u32 = 3163;
 pub(crate) const N_DOM_CHARACTER_SET: u32 = 3164;
 /// `Document.contentType` getter.
 pub(crate) const N_DOM_CONTENT_TYPE: u32 = 3165;
-/// `Document.location` getter (always null: no browsing context).
-pub(crate) const N_DOM_LOCATION: u32 = 3166;
-/// `Document.defaultView` getter (always null: no browsing context).
+/// `Document.referrer` getter (WHATWG HTML §3.1.3).
+pub(crate) const N_DOM_REFERRER: u32 = 3166;
+/// `Document.defaultView` getter (WHATWG HTML §7.3.1).
 pub(crate) const N_DOM_DEFAULT_VIEW: u32 = 3167;
 /// `Element.relList` getter (WHATWG HTML §4.6).
 pub(crate) const N_DOM_REL_LIST: u32 = 3170;
@@ -649,6 +649,8 @@ pub(crate) const N_DOM_TOKEN_LIST_REMOVE: u32 = 1012;
 pub(crate) const N_DOM_TOKEN_LIST_TOGGLE: u32 = 1013;
 /// `DOMTokenList.replace(token, newToken)`.
 pub(crate) const N_DOM_TOKEN_LIST_REPLACE: u32 = 1014;
+/// `DOMTokenList.supports(token)` (WHATWG DOM §7.1).
+pub(crate) const N_DOM_TOKEN_LIST_SUPPORTS: u32 = 3168;
 /// `DOMTokenList.forEach(callback, thisArg)`.
 pub(crate) const N_DOM_TOKEN_LIST_FOR_EACH: u32 = 1015;
 /// `DOMTokenList.prototype.values` / `keys` / `entries` / `@@iterator`.
@@ -6221,7 +6223,7 @@ pub(crate) fn call<'gc>(
         N_DOM_COMPAT_MODE => vm.dom_document_compat_mode(this),
         N_DOM_CHARACTER_SET => vm.dom_document_character_set(this),
         N_DOM_CONTENT_TYPE => vm.dom_document_content_type(this),
-        N_DOM_LOCATION => vm.dom_document_location(this),
+        N_DOM_REFERRER => vm.dom_document_referrer(this),
         N_DOM_DEFAULT_VIEW => vm.dom_document_default_view(this),
         N_DOM_COOKIE => vm.dom_document_cookie(this),
         N_DOM_COOKIE_SET => vm.dom_document_set_cookie(this, arg(0)),
@@ -6349,6 +6351,7 @@ pub(crate) fn call<'gc>(
         N_DOM_TOKEN_LIST_REMOVE => vm.dom_token_list_remove(this, args),
         N_DOM_TOKEN_LIST_TOGGLE => vm.dom_token_list_toggle(this, arg(0), arg(1)),
         N_DOM_TOKEN_LIST_REPLACE => vm.dom_token_list_replace(this, arg(0), arg(1)),
+        N_DOM_TOKEN_LIST_SUPPORTS => vm.dom_token_list_supports(this, args),
         N_DOM_TOKEN_LIST_FOR_EACH => vm.dom_token_list_for_each(this, arg(0), arg(1)),
         N_DOM_TOKEN_LIST_ITERATOR => vm.dom_token_list_iterator(this, "values"),
         N_DOM_TOKEN_LIST_KEYS => vm.dom_token_list_iterator(this, "keys"),
@@ -16149,6 +16152,11 @@ pub(crate) fn install_dom(
                 id: N_DOM_TOKEN_LIST_REPLACE,
                 length: 2,
             },
+            Method {
+                name: "supports",
+                id: N_DOM_TOKEN_LIST_SUPPORTS,
+                length: 1,
+            },
             // `stringifier` (WHATWG DOM §7.1) is `toString` over `value`.
             Method {
                 name: "toString",
@@ -18643,8 +18651,9 @@ pub(crate) fn install_dom(
     // WHATWG DOM §4.5 metadata and browsing-context members. `URL` and
     // `documentURI` are `"about:blank"` (no URL is modelled), `compatMode`
     // reflects the parsed document mode, `characterSet`/`charset`/`inputEncoding`
-    // are `"UTF-8"`, and `location`/`defaultView` are `null` (no browsing
-    // context). `contentType` answers from the host's per-document metadata.
+    // are `"UTF-8"`, `referrer` returns `""`, and `defaultView` resolves to the
+    // browsing context's `Window` (or `null` for detached documents).
+    // `Document.prototype.location` is installed by `navigation::install`.
     for (key, id) in [
         ("URL", N_DOM_URL),
         ("documentURI", N_DOM_DOCUMENT_URI),
@@ -18653,7 +18662,7 @@ pub(crate) fn install_dom(
         ("charset", N_DOM_CHARACTER_SET),
         ("inputEncoding", N_DOM_CHARACTER_SET),
         ("contentType", N_DOM_CONTENT_TYPE),
-        ("location", N_DOM_LOCATION),
+        ("referrer", N_DOM_REFERRER),
         ("defaultView", N_DOM_DEFAULT_VIEW),
     ] {
         def_accessor(scope, document_proto, key, id, function_proto)?;
@@ -21235,6 +21244,14 @@ pub(crate) fn def_gc<'gc>(
     )
 }
 
+fn upsert_prop(props: &mut Vec<Prop>, prop: Prop) {
+    if let Some(existing) = props.iter_mut().find(|entry| entry.key == prop.key) {
+        *existing = prop;
+    } else {
+        props.push(prop);
+    }
+}
+
 pub(crate) fn def_gc_key<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
@@ -21250,7 +21267,7 @@ pub(crate) fn def_gc_key<'gc>(
         prop.writable = writable;
         prop.enumerable = enumerable;
         prop.configurable = configurable;
-        cell.props.push(prop);
+        upsert_prop(&mut cell.props, prop);
     })?;
     Ok(())
 }
@@ -21311,7 +21328,7 @@ fn def_accessor_pair_key_enumerable<'gc>(
         if let Some(setter) = setter {
             prop.setter = token.field(setter);
         }
-        cell.props.push(prop);
+        upsert_prop(&mut cell.props, prop);
     })?;
     Ok(())
 }
@@ -21348,7 +21365,7 @@ pub(crate) fn def_num<'gc>(
         prop.writable = writable;
         prop.enumerable = enumerable;
         prop.configurable = configurable;
-        cell.props.push(prop);
+        upsert_prop(&mut cell.props, prop);
     })?;
     Ok(())
 }

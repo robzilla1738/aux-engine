@@ -153,12 +153,15 @@ fn report_error<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>
     let Some(&error) = args.first() else {
         return Err(vm.type_error("1 argument required, but only 0 present"));
     };
-    let uncanceled = vm.dom_report_error(error)?;
-    if uncanceled {
-        let text = vm.console_format(&[error])?;
-        vm.console_emit(super::ConsoleLevel::Error, text);
-    }
-    Ok(Val::undef())
+    vm.with_native_roots(|vm| {
+        let error_root = vm.root_native(error);
+        let uncanceled = vm.dom_report_error(error_root.get(vm))?;
+        if uncanceled {
+            let text = vm.console_format(&[error_root.get(vm)])?;
+            vm.console_emit(super::ConsoleLevel::Error, text);
+        }
+        Ok(Val::undef())
+    })
 }
 
 /// `queueMicrotask(callback)` (HTML §8.1.5.3).

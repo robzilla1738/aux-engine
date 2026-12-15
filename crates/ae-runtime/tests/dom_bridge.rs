@@ -2247,3 +2247,137 @@ fn xml_http_request_sync_and_async_share_fetch_host_and_progress_events() -> Tes
     );
     Ok(())
 }
+
+/// Spec: WHATWG HTML §7.3.1 (`Document.location`, `Document.defaultView`) and
+/// §3.1.3 (`Document.referrer`).
+#[test]
+fn document_location_default_view_and_referrer() -> Result<(), Box<dyn std::error::Error>> {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.set_url_base("https://app.example.test/docs/intro?tab=1#top")?;
+
+    assert_eq!(
+        window.eval("document.location === window.location")?.value,
+        "true"
+    );
+    assert_eq!(
+        window.eval("document.location.href")?.value,
+        "https://app.example.test/docs/intro?tab=1#top"
+    );
+    assert_eq!(window.eval("document.location.protocol")?.value, "https:");
+    assert_eq!(
+        window.eval("document.location.hostname")?.value,
+        "app.example.test"
+    );
+    assert_eq!(
+        window.eval("document.location.pathname")?.value,
+        "/docs/intro"
+    );
+    assert_eq!(window.eval("document.location.search")?.value, "?tab=1");
+    assert_eq!(window.eval("document.location.hash")?.value, "#top");
+    assert_eq!(
+        window.eval("document.defaultView === window")?.value,
+        "true"
+    );
+    assert_eq!(
+        window
+            .eval("typeof document.referrer === 'string' && document.referrer === ''")?
+            .value,
+        "true"
+    );
+
+    // `[PutForwards=href]` on `Document.location`.
+    window.eval("document.location = '/docs/next#sec'")?;
+    assert_eq!(
+        window.eval("window.location.href")?.value,
+        "https://app.example.test/docs/next#sec"
+    );
+
+    // Documents without a browsing context still report `null` for `location`
+    // and `defaultView`, and assigning `location` is a no-op.
+    assert_eq!(
+        window
+            .eval(
+                "(function () { \
+                   var detached = new Document(); \
+                   var before = detached.location === null && detached.defaultView === null; \
+                   detached.location = '/ignored'; \
+                   return before && detached.location === null && window.location.pathname === '/docs/next'; \
+                 })()"
+            )?
+            .value,
+        "true"
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG DOM §7.1 (`DOMTokenList.prototype.supports`), WHATWG HTML §4.6.6 & §4.8.5.
+#[test]
+fn dom_token_list_supports_validates_tokens_and_attributes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    assert_eq!(
+        window
+            .eval(
+                "(function () { \
+                   var link = document.createElement('link'); \
+                   var iframe = document.createElement('iframe'); \
+                   var div = document.createElement('div'); \
+                   var classThrows = false; \
+                   try { div.classList.supports('x'); } catch (e) { classThrows = e.name === 'TypeError'; } \
+                   var missingArgThrows = false; \
+                   try { link.relList.supports(); } catch (e) { missingArgThrows = e.name === 'TypeError'; } \
+                   return link.relList.supports('prefetch') === true \
+                     && link.relList.supports('MODULEPRELOAD') === true \
+                     && link.relList.supports('not-a-real-rel') === false \
+                     && iframe.sandbox.supports('allow-scripts') === true \
+                     && iframe.sandbox.supports('allow-fake') === false \
+                     && classThrows \
+                     && missingArgThrows; \
+                 })()"
+            )?
+            .value,
+        "true"
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §8.1.6.4 (async page module top-level `await` settles on
+/// subsequent event-loop turns) and GC rooting across `watch_module_evaluation`.
+#[test]
+fn page_module_top_level_await_survives_gc_and_settles_via_timer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    event_loop.window().install_dom()?;
+    event_loop
+        .window()
+        .set_url_base("https://app.example.test/index.html")?;
+    event_loop.window().set_document_html(
+        "<!doctype html><body>\
+         <script type=\"module\">\
+           var garbage = [];\
+           for (var i = 0; i < 4000; i++) { garbage.push({ i: i, s: 'pad-' + i }); }\
+           window.beforeAwait = garbage.length;\
+           await new Promise(function (resolve) { setTimeout(function () { resolve('settled'); }, 5); });\
+           window.afterAwait = 'done';\
+         </script>\
+         </body>",
+    )?;
+    let report = event_loop
+        .window()
+        .run_all_scripts_with(|_| ae_runtime::ClassicScriptLoad::Inert)?;
+    assert_eq!(report.executed, 1);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        event_loop.window().eval("window.beforeAwait")?.value,
+        "4000"
+    );
+    assert_eq!(
+        event_loop.window().eval("typeof window.afterAwait")?.value,
+        "undefined"
+    );
+    event_loop.pump(16)?;
+    assert_eq!(event_loop.window().eval("window.afterAwait")?.value, "done");
+    Ok(())
+}

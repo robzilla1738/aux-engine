@@ -890,10 +890,20 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let len = u64::try_from(rgba.len())
             .map_err(|_| self.range_error("ImageData buffer length overflow"))?;
-        let buffer = self.alloc_buffer(len, None, Some(rgba))?;
-        #[allow(clippy::cast_precision_loss)]
-        let data = self.make_typed(EL_UINT8_CLAMPED, buffer, 0, len as f64, Val::undef())?;
-        self.wrap_existing_image_data(width, height, display_p3, data, new_target)
+        self.with_native_roots(|vm| {
+            let new_target_root = vm.root_native(new_target);
+            let buffer = vm.alloc_buffer(len, None, Some(rgba))?;
+            let buffer_root = vm.root_cell(buffer);
+            #[allow(clippy::cast_precision_loss)]
+            let data = vm.make_typed(
+                EL_UINT8_CLAMPED,
+                buffer_root.get(vm),
+                0,
+                len as f64,
+                Val::undef(),
+            )?;
+            vm.wrap_existing_image_data(width, height, display_p3, data, new_target_root.get(vm))
+        })
     }
 
     fn wrap_existing_image_data(
@@ -904,51 +914,58 @@ impl<'gc> Interp<'gc> {
         data: Val<'gc>,
         new_target: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cache = self
-            .scope
-            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
-            .map_err(fail_gc)?;
-        let proto = self.get_str(Val::from_cell(cache), IMAGE_DATA_PROTO_KEY)?;
-        let obj = self.new_object()?;
-        if let (Some(obj_cell), Some(proto_cell)) = (obj.cell, proto.cell) {
-            self.scope
-                .write_field(obj_cell, |c| &c.proto, Some(proto_cell))
+        self.with_native_roots(|vm| {
+            let data_root = vm.root_native(data);
+            let new_target_root = vm.root_native(new_target);
+            let cache = vm
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
                 .map_err(fail_gc)?;
-            let cs = self.new_string(color_space_str(display_p3))?;
-            self.def_val(
-                obj_cell,
-                &PKey::Str("data".to_owned()),
-                data,
-                false,
-                true,
-                false,
-            )?;
-            self.def_val(
-                obj_cell,
-                &PKey::Str("width".to_owned()),
-                Val::number(f64::from(width)),
-                false,
-                true,
-                true,
-            )?;
-            self.def_val(
-                obj_cell,
-                &PKey::Str("height".to_owned()),
-                Val::number(f64::from(height)),
-                false,
-                true,
-                true,
-            )?;
-            self.def_val(
-                obj_cell,
-                &PKey::Str("colorSpace".to_owned()),
-                cs,
-                false,
-                true,
-                true,
-            )?;
-        }
-        apply_new_target(self, obj, new_target)
+            let proto = vm.get_str(Val::from_cell(cache), IMAGE_DATA_PROTO_KEY)?;
+            let proto_root = vm.root_native(proto);
+            let obj = vm.new_object()?;
+            let obj_root = vm.root_native(obj);
+            let cs = vm.new_string(color_space_str(display_p3))?;
+            let obj_val = obj_root.get(vm);
+            if let (Some(obj_cell), Some(proto_cell)) = (obj_val.cell, proto_root.get(vm).cell) {
+                vm.scope
+                    .write_field(obj_cell, |c| &c.proto, Some(proto_cell))
+                    .map_err(fail_gc)?;
+                vm.def_val(
+                    obj_cell,
+                    &PKey::Str("data".to_owned()),
+                    data_root.get(vm),
+                    false,
+                    true,
+                    false,
+                )?;
+                vm.def_val(
+                    obj_cell,
+                    &PKey::Str("width".to_owned()),
+                    Val::number(f64::from(width)),
+                    false,
+                    true,
+                    true,
+                )?;
+                vm.def_val(
+                    obj_cell,
+                    &PKey::Str("height".to_owned()),
+                    Val::number(f64::from(height)),
+                    false,
+                    true,
+                    true,
+                )?;
+                vm.def_val(
+                    obj_cell,
+                    &PKey::Str("colorSpace".to_owned()),
+                    cs,
+                    false,
+                    true,
+                    true,
+                )?;
+            }
+            apply_new_target(vm, obj_root.get(vm), new_target_root.get(vm))
+        })
     }
 
     /// Parses a WebIDL `CanvasRenderingContext2DSettings` or `ImageDataSettings`

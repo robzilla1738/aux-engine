@@ -3551,6 +3551,99 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(true))
     }
 
+    /// `DOMTokenList.supports(token)` (WHATWG DOM §7.1; supported tokens per
+    /// WHATWG HTML §4.6.6 and §4.8.5).
+    pub(crate) fn dom_token_list_supports(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
+        let Some(&raw_token) = args.first() else {
+            return Err(self.type_error("DOMTokenList.supports requires 1 argument"));
+        };
+        let ns = self.dom_host_call(|host| host.namespace_uri(element))?;
+        let local = self.dom_host_call(|host| host.local_name(element))?;
+        let supported: Option<&[&str]> = if ns.as_deref() == Some(HTML_NAMESPACE_URI) {
+            match (local.as_str(), attr) {
+                ("link", "rel") => Some(&[
+                    "alternate",
+                    "canonical",
+                    "compression-dictionary",
+                    "dns-prefetch",
+                    "expect",
+                    "icon",
+                    "manifest",
+                    "modulepreload",
+                    "next",
+                    "pingback",
+                    "preconnect",
+                    "prefetch",
+                    "preload",
+                    "prev",
+                    "search",
+                    "stylesheet",
+                ]),
+                ("a" | "area", "rel") => Some(&[
+                    "alternate",
+                    "author",
+                    "bookmark",
+                    "external",
+                    "help",
+                    "license",
+                    "next",
+                    "nofollow",
+                    "noopener",
+                    "noreferrer",
+                    "opener",
+                    "prev",
+                    "privacy-policy",
+                    "search",
+                    "tag",
+                    "terms-of-service",
+                ]),
+                ("form", "rel") => Some(&[
+                    "external",
+                    "help",
+                    "license",
+                    "next",
+                    "nofollow",
+                    "noopener",
+                    "noreferrer",
+                    "opener",
+                    "prev",
+                    "search",
+                ]),
+                ("iframe", "sandbox") => Some(&[
+                    "allow-downloads",
+                    "allow-forms",
+                    "allow-modals",
+                    "allow-orientation-lock",
+                    "allow-pointer-lock",
+                    "allow-popups",
+                    "allow-popups-to-escape-sandbox",
+                    "allow-presentation",
+                    "allow-same-origin",
+                    "allow-scripts",
+                    "allow-top-navigation",
+                    "allow-top-navigation-by-user-activation",
+                    "allow-top-navigation-to-custom-protocols",
+                ]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(tokens) = supported else {
+            return Err(self.type_error(&format!(
+                "DOMTokenList has no supported tokens for attribute '{attr}'"
+            )));
+        };
+        let token = self.to_string(raw_token)?.to_ascii_lowercase();
+        Ok(Val::bool(tokens.contains(&token.as_str())))
+    }
+
     /// `DOMTokenList.forEach(callback, thisArg)` (WHATWG Web IDL §3.7.4).
     pub(crate) fn dom_token_list_for_each(
         &mut self,
@@ -3844,20 +3937,36 @@ impl<'gc> Interp<'gc> {
         self.new_string(&content_type)
     }
 
-    /// `Document.location` (WHATWG HTML §7.3). No browsing context exists, so
-    /// every document reports `null`.
-    pub(crate) fn dom_document_location(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    /// `Document.referrer` (WHATWG HTML §3.1.3).
+    pub(crate) fn dom_document_referrer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.dom_document_handle(this)?;
-        Ok(Val::null())
+        self.new_string("")
     }
 
-    /// `Document.defaultView` (WHATWG HTML §7.3). No browsing context
-    /// exists, so every document reports `null`.
+    /// `Document.defaultView` (WHATWG HTML §7.3.1).
+    ///
+    /// Returns the active `Window` for the realm's primary document, the cached
+    /// nested `contentWindow` for an attached frame document, or `null` when
+    /// the document has no browsing context (e.g. `new Document()`,
+    /// `DOMParser`, or `createHTMLDocument`).
     pub(crate) fn dom_document_default_view(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
+        let primary = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        if document == primary {
+            return self.window_object();
+        }
+        let cache_cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("w{document}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
         Ok(Val::null())
     }
 

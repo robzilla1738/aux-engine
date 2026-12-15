@@ -7810,35 +7810,54 @@ impl<'gc> Interp<'gc> {
         map: Val<'gc>,
         iterable: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let adder = self.get_str(map, "set")?;
-        if !self.is_callable(adder)? {
-            return Err(self.type_error("Map set is not a function"));
-        }
-        let iter = self.get_iterator(iterable)?;
-        let iter_next = self.iter_next_method(iter)?;
-        loop {
-            let step = self.iter_step_with(iter, iter_next);
-            let next_item = match step {
-                Ok(None) => return Ok(map),
-                Ok(Some(value)) => value,
-                Err(fail) => return Err(self.close_on_fail(iter, fail)),
-            };
-            if !self.is_object(next_item)? {
-                let fail = self.type_error("Iterator value is not an entry object");
-                return Err(self.close_on_fail(iter, fail));
+        self.with_native_roots(|vm| {
+            let map = vm.root_native(map);
+            let iterable = vm.root_native(iterable);
+            let adder = vm.get_str(map.get(vm), "set")?;
+            if !vm.is_callable(adder)? {
+                return Err(vm.type_error("Map set is not a function"));
             }
-            let key = match self.get_index(next_item, 0) {
-                Ok(key) => key,
-                Err(fail) => return Err(self.close_on_fail(iter, fail)),
-            };
-            let value = match self.get_index(next_item, 1) {
-                Ok(value) => value,
-                Err(fail) => return Err(self.close_on_fail(iter, fail)),
-            };
-            if let Err(fail) = self.call_value(adder, map, &[key, value], CallMode::Call) {
-                return Err(self.close_on_fail(iter, fail));
+            let adder = vm.root_native(adder);
+            let iter = vm.get_iterator(iterable.get(vm))?;
+            let iter = vm.root_native(iter);
+            let iter_next = vm.iter_next_method(iter.get(vm))?;
+            let iter_next = vm.root_native(iter_next);
+            loop {
+                vm.safepoint_poll()?;
+                let step = vm.iter_step_with(iter.get(vm), iter_next.get(vm));
+                let next_item = match step {
+                    Ok(None) => return Ok(map.get(vm)),
+                    Ok(Some(value)) => value,
+                    Err(fail) => return Err(vm.close_on_fail(iter.get(vm), fail)),
+                };
+                if !vm.is_object(next_item)? {
+                    let fail = vm.type_error("Iterator value is not an entry object");
+                    return Err(vm.close_on_fail(iter.get(vm), fail));
+                }
+                let pair_res = vm.with_native_roots(|vm| {
+                    let next_item_root = vm.root_native(next_item);
+                    let key = match vm.get_index(next_item_root.get(vm), 0) {
+                        Ok(key) => key,
+                        Err(fail) => return Err(vm.close_on_fail(iter.get(vm), fail)),
+                    };
+                    let key_root = vm.root_native(key);
+                    let value = match vm.get_index(next_item_root.get(vm), 1) {
+                        Ok(value) => value,
+                        Err(fail) => return Err(vm.close_on_fail(iter.get(vm), fail)),
+                    };
+                    if let Err(fail) = vm.call_value(
+                        adder.get(vm),
+                        map.get(vm),
+                        &[key_root.get(vm), value],
+                        CallMode::Call,
+                    ) {
+                        return Err(vm.close_on_fail(iter.get(vm), fail));
+                    }
+                    Ok(())
+                });
+                pair_res?;
             }
-        }
+        })
     }
 
     /// One iteration step with the next method already captured — the spec's
@@ -7849,16 +7868,20 @@ impl<'gc> Interp<'gc> {
         iter: Val<'gc>,
         next: Val<'gc>,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        let result = self.call_value(next, iter, &[], CallMode::Call)?;
-        if !self.is_object(result)? {
-            return Err(self.type_error("Iterator result is not an object"));
-        }
-        let done_val = self.get_str(result, "done")?;
-        if self.to_boolean(done_val)? {
-            self.mark_closed(iter)?;
-            return Ok(None);
-        }
-        Ok(Some(self.get_str(result, "value")?))
+        self.with_native_roots(|vm| {
+            let iter = vm.root_native(iter);
+            let result = vm.call_value(next, iter.get(vm), &[], CallMode::Call)?;
+            if !vm.is_object(result)? {
+                return Err(vm.type_error("Iterator result is not an object"));
+            }
+            let result = vm.root_native(result);
+            let done_val = vm.get_str(result.get(vm), "done")?;
+            if vm.to_boolean(done_val)? {
+                vm.mark_closed(iter.get(vm))?;
+                return Ok(None);
+            }
+            Ok(Some(vm.get_str(result.get(vm), "value")?))
+        })
     }
     /// Capture the iterator's next method once, as GetIteratorFromMethod does.
     /// ECMA-262 §7.4.2 step 5 stores whatever `next` member exists without
@@ -8152,95 +8175,123 @@ impl<'gc> Interp<'gc> {
         use crate::native::{
             SET_OP_DIFFERENCE, SET_OP_INTERSECTION, SET_OP_SYM_DIFF, SET_OP_UNION,
         };
-        let cell = self.require_set(this)?;
-        let (other_size, has_fn, keys_fn) = self.set_record(other)?;
-        let result_val = self.new_set()?;
-        let Some(result) = result_val.cell else {
-            return Err(self.type_error("Set result allocation produced no object"));
-        };
-        let this_size = self.map_live_count(cell)?;
-        let iterate_this = this_size <= other_size;
-        // union and symmetricDifference always start from a copy of the receiver;
-        // difference copies only on its keys-consuming branch, intersection never.
-        if op == SET_OP_SYM_DIFF || op == SET_OP_UNION || (op == SET_OP_DIFFERENCE && !iterate_this)
-        {
-            self.set_copy_live(cell, result)?;
-        }
-        if iterate_this && (op == SET_OP_INTERSECTION || op == SET_OP_DIFFERENCE) {
-            // Branch iterating the receiver's own elements, consulting `has`.
-            let mut pos = 0usize;
-            loop {
-                let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
-                if pos >= len {
-                    break;
-                }
-                let Some(key) = self.set_live_key(cell, pos)? else {
+        let _ = self.require_set(this)?;
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let other_root = vm.root_native(other);
+            let (other_size, has_fn, keys_fn) = vm.set_record(other_root.get(vm))?;
+            let has_fn = vm.root_native(has_fn);
+            let keys_fn = vm.root_native(keys_fn);
+            let result_val = vm.new_set()?;
+            let result_root = vm.root_native(result_val);
+            let Some(result_cell) = result_val.cell else {
+                return Err(vm.type_error("Set result allocation produced no object"));
+            };
+            let cell = vm.require_set(this_root.get(vm))?;
+            let this_size = vm.map_live_count(cell)?;
+            let iterate_this = this_size <= other_size;
+            // union and symmetricDifference always start from a copy of the receiver;
+            // difference copies only on its keys-consuming branch, intersection never.
+            if op == SET_OP_SYM_DIFF
+                || op == SET_OP_UNION
+                || (op == SET_OP_DIFFERENCE && !iterate_this)
+            {
+                vm.set_copy_live(cell, result_cell)?;
+            }
+            if iterate_this && (op == SET_OP_INTERSECTION || op == SET_OP_DIFFERENCE) {
+                // Branch iterating the receiver's own elements, consulting `has`.
+                let mut pos = 0usize;
+                loop {
+                    vm.safepoint_poll()?;
+                    let cell = vm.require_set(this_root.get(vm))?;
+                    let len = vm.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
+                    if pos >= len {
+                        break;
+                    }
+                    let Some(key) = vm.set_live_key(cell, pos)? else {
+                        pos += 1;
+                        continue;
+                    };
                     pos += 1;
-                    continue;
+                    vm.with_native_roots(|vm| {
+                        let key_root = vm.root_native(key);
+                        let in_other_raw = vm.call_value(
+                            has_fn.get(vm),
+                            other_root.get(vm),
+                            &[key_root.get(vm)],
+                            CallMode::Call,
+                        )?;
+                        let in_other = vm.to_boolean(in_other_raw)?;
+                        let keep = match op {
+                            SET_OP_INTERSECTION => in_other,
+                            SET_OP_DIFFERENCE => !in_other,
+                            _ => false,
+                        };
+                        let result = vm.require_set(result_root.get(vm))?;
+                        let key_val = key_root.get(vm);
+                        if keep && vm.map_find(result, key_val)?.is_none() {
+                            vm.set_push_raw(result, key_val)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                return Ok(result_root.get(vm));
+            }
+            // Branch consuming the set-like's keys iterator.
+            let iter = vm.set_keys_iter(other_root.get(vm), keys_fn.get(vm))?;
+            let iter = vm.root_native(iter);
+            let iter_next = vm.iter_next_method(iter.get(vm))?;
+            let iter_next = vm.root_native(iter_next);
+            loop {
+                vm.safepoint_poll()?;
+                let step = vm.iter_step_with(iter.get(vm), iter_next.get(vm));
+                let next_value = match step {
+                    Ok(None) => break,
+                    Ok(Some(value)) => value,
+                    Err(fail) => return Err(vm.close_on_fail(iter.get(vm), fail)),
                 };
-                pos += 1;
-                let in_other_raw = self.call_value(has_fn, other, &[key], CallMode::Call)?;
-                let in_other = self.to_boolean(in_other_raw)?;
-                let keep = match op {
-                    SET_OP_INTERSECTION => in_other,
-                    SET_OP_DIFFERENCE => !in_other,
-                    _ => false,
+                let key = vm.canonicalize_keyed_key(next_value);
+                let cell = vm.require_set(this_root.get(vm))?;
+                let result = vm.require_set(result_root.get(vm))?;
+                let step_result = match op {
+                    SET_OP_INTERSECTION => {
+                        if vm.map_find(cell, key)?.is_some() && vm.map_find(result, key)?.is_none()
+                        {
+                            vm.set_push_raw(result, key)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    SET_OP_DIFFERENCE => vm.set_remove_key(result, key),
+                    SET_OP_SYM_DIFF => {
+                        // The membership test reads the LIVE receiver — mid-scan
+                        // mutations redirect later keys — while the result edit
+                        // tombstones present keys and appends only keys still
+                        // absent from the result entirely (ECMA-262
+                        // §24.2.4.8 symmetricDifference steps 7-9).
+                        if vm.map_find(cell, key)?.is_some() {
+                            vm.set_remove_key(result, key)
+                        } else if vm.map_find(result, key)?.is_none() {
+                            vm.set_push_raw(result, key)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    // union
+                    _ => {
+                        if vm.map_find(result, key)?.is_none() {
+                            vm.set_push_raw(result, key)
+                        } else {
+                            Ok(())
+                        }
+                    }
                 };
-                if keep && self.map_find(result, key)?.is_none() {
-                    self.set_push_raw(result, key)?;
+                if let Err(fail) = step_result {
+                    return Err(vm.close_on_fail(iter.get(vm), fail));
                 }
             }
-            return Ok(result_val);
-        }
-        // Branch consuming the set-like's keys iterator.
-        let iter = self.set_keys_iter(other, keys_fn)?;
-        let iter_next = self.iter_next_method(iter)?;
-        loop {
-            let step = self.iter_step_with(iter, iter_next);
-            let next_value = match step {
-                Ok(None) => break,
-                Ok(Some(value)) => value,
-                Err(fail) => return Err(self.close_on_fail(iter, fail)),
-            };
-            let key = self.canonicalize_keyed_key(next_value);
-            let step_result = match op {
-                SET_OP_INTERSECTION => {
-                    if self.map_find(cell, key)?.is_some() && self.map_find(result, key)?.is_none()
-                    {
-                        self.set_push_raw(result, key)
-                    } else {
-                        Ok(())
-                    }
-                }
-                SET_OP_DIFFERENCE => self.set_remove_key(result, key),
-                SET_OP_SYM_DIFF => {
-                    // The membership test reads the LIVE receiver — mid-scan
-                    // mutations redirect later keys — while the result edit
-                    // tombstones present keys and appends only keys still
-                    // absent from the result entirely (ECMA-262
-                    // §24.2.4.8 symmetricDifference steps 7-9).
-                    if self.map_find(cell, key)?.is_some() {
-                        self.set_remove_key(result, key)
-                    } else if self.map_find(result, key)?.is_none() {
-                        self.set_push_raw(result, key)
-                    } else {
-                        Ok(())
-                    }
-                }
-                // union
-                _ => {
-                    if self.map_find(result, key)?.is_none() {
-                        self.set_push_raw(result, key)
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
-            if let Err(fail) = step_result {
-                return Err(self.close_on_fail(iter, fail));
-            }
-        }
-        Ok(result_val)
+            Ok(result_root.get(vm))
+        })
     }
 
     /// `Set.prototype.isSubsetOf` / `isSupersetOf` / `isDisjointFrom`
@@ -8253,88 +8304,105 @@ impl<'gc> Interp<'gc> {
         op: u8,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         use crate::native::{SET_OP_IS_DISJOINT, SET_OP_IS_SUBSET};
-        let cell = self.require_set(this)?;
-        let (other_size, has_fn, keys_fn) = self.set_record(other)?;
-        let this_size = self.map_live_count(cell)?;
-        let answer = |value: bool| Ok(Val::bool(value));
-        if op == SET_OP_IS_SUBSET {
-            if this_size > other_size {
-                return answer(false);
-            }
-            let mut pos = 0usize;
-            loop {
-                let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
-                if pos >= len {
-                    break;
+        let _ = self.require_set(this)?;
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let other_root = vm.root_native(other);
+            let (other_size, has_fn, keys_fn) = vm.set_record(other_root.get(vm))?;
+            let has_fn = vm.root_native(has_fn);
+            let keys_fn = vm.root_native(keys_fn);
+            let cell = vm.require_set(this_root.get(vm))?;
+            let this_size = vm.map_live_count(cell)?;
+            let answer = |value: bool| Ok(Val::bool(value));
+            if op == SET_OP_IS_SUBSET {
+                if this_size > other_size {
+                    return answer(false);
                 }
-                let Some(key) = self.set_live_key(cell, pos)? else {
+                let mut pos = 0usize;
+                loop {
+                    vm.safepoint_poll()?;
+                    let cell = vm.require_set(this_root.get(vm))?;
+                    let len = vm.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
+                    if pos >= len {
+                        break;
+                    }
+                    let Some(key) = vm.set_live_key(cell, pos)? else {
+                        pos += 1;
+                        continue;
+                    };
                     pos += 1;
-                    continue;
-                };
-                pos += 1;
-                let present_raw = self.call_value(has_fn, other, &[key], CallMode::Call)?;
-                if !self.to_boolean(present_raw)? {
+                    let present_raw =
+                        vm.call_value(has_fn.get(vm), other_root.get(vm), &[key], CallMode::Call)?;
+                    if !vm.to_boolean(present_raw)? {
+                        return answer(false);
+                    }
+                }
+                return answer(true);
+            }
+            let iterate_this = op == SET_OP_IS_DISJOINT && this_size <= other_size;
+            if op != SET_OP_IS_DISJOINT {
+                // isSupersetOf: small-superset fast path.
+                if this_size < other_size {
                     return answer(false);
                 }
             }
-            return answer(true);
-        }
-        let iterate_this = op == SET_OP_IS_DISJOINT && this_size <= other_size;
-        if op != SET_OP_IS_DISJOINT {
-            // isSupersetOf: small-superset fast path.
-            if this_size < other_size {
-                return answer(false);
-            }
-        }
-        if iterate_this {
-            let mut pos = 0usize;
-            loop {
-                let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
-                if pos >= len {
-                    break;
-                }
-                let Some(key) = self.set_live_key(cell, pos)? else {
+            if iterate_this {
+                let mut pos = 0usize;
+                loop {
+                    vm.safepoint_poll()?;
+                    let cell = vm.require_set(this_root.get(vm))?;
+                    let len = vm.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
+                    if pos >= len {
+                        break;
+                    }
+                    let Some(key) = vm.set_live_key(cell, pos)? else {
+                        pos += 1;
+                        continue;
+                    };
                     pos += 1;
-                    continue;
+                    let overlap_raw =
+                        vm.call_value(has_fn.get(vm), other_root.get(vm), &[key], CallMode::Call)?;
+                    if vm.to_boolean(overlap_raw)? {
+                        return answer(false);
+                    }
+                }
+                return answer(true);
+            }
+            // Consume the keys iterator.
+            let iter = vm.set_keys_iter(other_root.get(vm), keys_fn.get(vm))?;
+            let iter = vm.root_native(iter);
+            let iter_next = vm.iter_next_method(iter.get(vm))?;
+            let iter_next = vm.root_native(iter_next);
+            loop {
+                vm.safepoint_poll()?;
+                let step = vm.iter_step_with(iter.get(vm), iter_next.get(vm));
+                let next_value = match step {
+                    Ok(None) => break,
+                    Ok(Some(value)) => value,
+                    Err(fail) => return Err(vm.close_on_fail(iter.get(vm), fail)),
                 };
-                pos += 1;
-                let overlap_raw = self.call_value(has_fn, other, &[key], CallMode::Call)?;
-                if self.to_boolean(overlap_raw)? {
-                    return answer(false);
+                let key = vm.canonicalize_keyed_key(next_value);
+                let cell = vm.require_set(this_root.get(vm))?;
+                let present = match vm.map_find(cell, key) {
+                    Ok(found) => found.is_some(),
+                    Err(fail) => return Err(vm.close_on_fail(iter.get(vm), fail)),
+                };
+                // isDisjointFrom terminates on overlap; isSupersetOf terminates on a
+                // missing key. Either way the iterator closes before answering false.
+                let terminates = if op == SET_OP_IS_DISJOINT {
+                    present
+                } else {
+                    !present
+                };
+                if terminates {
+                    match vm.iter_close(iter.get(vm)) {
+                        Ok(()) => return answer(false),
+                        Err(close_fail) => return Err(close_fail),
+                    }
                 }
             }
-            return answer(true);
-        }
-        // Consume the keys iterator.
-        let iter = self.set_keys_iter(other, keys_fn)?;
-        let iter_next = self.iter_next_method(iter)?;
-        loop {
-            let step = self.iter_step_with(iter, iter_next);
-            let next_value = match step {
-                Ok(None) => break,
-                Ok(Some(value)) => value,
-                Err(fail) => return Err(self.close_on_fail(iter, fail)),
-            };
-            let key = self.canonicalize_keyed_key(next_value);
-            let present = match self.map_find(cell, key) {
-                Ok(found) => found.is_some(),
-                Err(fail) => return Err(self.close_on_fail(iter, fail)),
-            };
-            // isDisjointFrom terminates on overlap; isSupersetOf terminates on a
-            // missing key. Either way the iterator closes before answering false.
-            let terminates = if op == SET_OP_IS_DISJOINT {
-                present
-            } else {
-                !present
-            };
-            if terminates {
-                match self.iter_close(iter) {
-                    Ok(()) => return answer(false),
-                    Err(close_fail) => return Err(close_fail),
-                }
-            }
-        }
-        answer(true)
+            answer(true)
+        })
     }
 
     /// `Set.prototype.forEach` (ECMA-262 §24.2.3.6). Both callback arguments are the value.
@@ -8344,33 +8412,44 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.require_set(this)?;
+        let _ = self.require_set(this)?;
         if !self.is_callable(callback)? {
             return Err(self.type_error("Set.prototype.forEach callback is not a function"));
         }
-        let mut index = 0usize;
-        loop {
-            let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
-            if index >= len {
-                break;
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let callback = vm.root_native(callback);
+            let this_arg = vm.root_native(this_arg);
+            let mut index = 0usize;
+            loop {
+                vm.safepoint_poll()?;
+                let cell = vm.require_set(this.get(vm))?;
+                let len = vm.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
+                if index >= len {
+                    break;
+                }
+                let empty = vm
+                    .scope
+                    .get(cell)
+                    .map_err(fail_gc)?
+                    .entries_slice()
+                    .get(index)
+                    .is_some_and(|entry| entry.empty);
+                let current = index;
+                index += 1;
+                if empty {
+                    continue;
+                }
+                let value = vm.map_slot(cell, current, true)?;
+                let _called = vm.call_value(
+                    callback.get(vm),
+                    this_arg.get(vm),
+                    &[value, value, this.get(vm)],
+                    CallMode::Call,
+                )?;
             }
-            let empty = self
-                .scope
-                .get(cell)
-                .map_err(fail_gc)?
-                .entries_slice()
-                .get(index)
-                .is_some_and(|entry| entry.empty);
-            let current = index;
-            index += 1;
-            if empty {
-                continue;
-            }
-            let value = self.map_slot(cell, current, true)?;
-            let _called =
-                self.call_value(callback, this_arg, &[value, value, this], CallMode::Call)?;
-        }
-        Ok(Val::undef())
+            Ok(Val::undef())
+        })
     }
 
     /// `AddEntries` for `new Set(iterable)` (ECMA-262 §24.2.1.2).
@@ -8379,22 +8458,32 @@ impl<'gc> Interp<'gc> {
         set: Val<'gc>,
         iterable: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let adder = self.get_str(set, "add")?;
-        if !self.is_callable(adder)? {
-            return Err(self.type_error("Set add is not a function"));
-        }
-        let iter = self.get_iterator(iterable)?;
-        let iter_next = self.iter_next_method(iter)?;
-        loop {
-            let next = match self.iter_step_with(iter, iter_next) {
-                Ok(None) => return Ok(set),
-                Ok(Some(value)) => value,
-                Err(fail) => return Err(self.close_on_fail(iter, fail)),
-            };
-            if let Err(fail) = self.call_value(adder, set, &[next], CallMode::Call) {
-                return Err(self.close_on_fail(iter, fail));
+        self.with_native_roots(|vm| {
+            let set = vm.root_native(set);
+            let iterable = vm.root_native(iterable);
+            let adder = vm.get_str(set.get(vm), "add")?;
+            if !vm.is_callable(adder)? {
+                return Err(vm.type_error("Set add is not a function"));
             }
-        }
+            let adder = vm.root_native(adder);
+            let iter = vm.get_iterator(iterable.get(vm))?;
+            let iter = vm.root_native(iter);
+            let iter_next = vm.iter_next_method(iter.get(vm))?;
+            let iter_next = vm.root_native(iter_next);
+            loop {
+                vm.safepoint_poll()?;
+                let next = match vm.iter_step_with(iter.get(vm), iter_next.get(vm)) {
+                    Ok(None) => return Ok(set.get(vm)),
+                    Ok(Some(value)) => value,
+                    Err(fail) => return Err(vm.close_on_fail(iter.get(vm), fail)),
+                };
+                if let Err(fail) =
+                    vm.call_value(adder.get(vm), set.get(vm), &[next], CallMode::Call)
+                {
+                    return Err(vm.close_on_fail(iter.get(vm), fail));
+                }
+            }
+        })
     }
 
     fn require_set(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {

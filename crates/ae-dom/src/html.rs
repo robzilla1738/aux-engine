@@ -111,6 +111,34 @@ fn escape_attribute(data: &str, out: &mut String) {
     }
 }
 
+/// Spec: W3C DOM Parsing & Serialization §2.2 (XML text node escaping).
+fn escape_xml_text(data: &str, out: &mut String) {
+    for character in data.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(character),
+        }
+    }
+}
+
+/// Spec: W3C DOM Parsing & Serialization §2.2 (XML attribute value escaping).
+fn escape_xml_attribute(data: &str, out: &mut String) {
+    for character in data.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            _ => out.push(character),
+        }
+    }
+}
+
 fn qualified_attribute_name(
     source: &HtmlDocument,
     attribute: &Attribute,
@@ -590,6 +618,119 @@ impl Document {
             }
         }
         Ok(out)
+    }
+
+    /// Serializes `node` using the XML serialization algorithm.
+    ///
+    /// Spec: W3C DOM Parsing & Serialization §2.2 / §4 (`XMLSerializer.serializeToString`).
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot.
+    pub fn serialize_xml(&self, node: NodeSlot) -> Result<String, DomError> {
+        let mut out = String::new();
+        self.serialize_xml_node(node, None, &mut out)?;
+        Ok(out)
+    }
+
+    fn serialize_xml_node(
+        &self,
+        slot: NodeSlot,
+        inherited_ns: Option<&str>,
+        out: &mut String,
+    ) -> Result<(), DomError> {
+        let index = self.must(slot)?;
+        match self.columns.kind[index] {
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
+                for child in self.children(slot) {
+                    self.serialize_xml_node(child, inherited_ns, out)?;
+                }
+            }
+            NodeKind::DocumentType => {
+                self.serialize_doctype(index, out)?;
+            }
+            NodeKind::Text => {
+                let data = self.columns.text[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                escape_xml_text(data, out);
+            }
+            NodeKind::ProcessingInstruction => {
+                let target = self.columns.local_name[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                let data = self.columns.comment[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                out.push_str("<?");
+                out.push_str(target);
+                if !data.is_empty() {
+                    out.push(' ');
+                    out.push_str(data);
+                }
+                out.push_str("?>");
+            }
+            NodeKind::Comment => {
+                let data = self.columns.comment[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                out.push_str("<!--");
+                out.push_str(data);
+                out.push_str("-->");
+            }
+            NodeKind::Element => {
+                let tag = self.element_qualified_name_inner(index)?;
+                let elem_ns = self.element_namespace_uri(slot)?;
+                let prefix = self.columns.prefix[index].as_deref();
+                let attrs = self.attribute_pairs(slot)?;
+                let has_explicit_xmlns = attrs.iter().any(|(name, _)| name == "xmlns");
+                let prefix_decl_name = prefix.map(|p| format!("xmlns:{p}"));
+                let has_explicit_prefix_xmlns = prefix_decl_name
+                    .as_deref()
+                    .is_some_and(|decl| attrs.iter().any(|(name, _)| name == decl));
+                out.push('<');
+                out.push_str(&tag);
+                let next_ns = if let Some(p_decl) = prefix_decl_name.as_deref() {
+                    if !has_explicit_prefix_xmlns && let Some(ns) = elem_ns {
+                        out.push(' ');
+                        out.push_str(p_decl);
+                        out.push_str("=\"");
+                        escape_xml_attribute(ns, out);
+                        out.push('"');
+                    }
+                    inherited_ns
+                } else {
+                    if !has_explicit_xmlns && elem_ns != inherited_ns {
+                        out.push_str(" xmlns=\"");
+                        if let Some(ns) = elem_ns {
+                            escape_xml_attribute(ns, out);
+                        }
+                        out.push('"');
+                    }
+                    elem_ns
+                };
+                for (name, value) in &attrs {
+                    out.push(' ');
+                    out.push_str(name);
+                    out.push_str("=\"");
+                    escape_xml_attribute(value, out);
+                    out.push('"');
+                }
+                let children = self.children(slot);
+                if children.is_empty() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    for child in children {
+                        self.serialize_xml_node(child, next_ns, out)?;
+                    }
+                    out.push_str("</");
+                    out.push_str(&tag);
+                    out.push('>');
+                }
+            }
+            NodeKind::Vacant => return Err(DomError::InvalidNode),
+        }
+        Ok(())
     }
 
     /// Appends the serialization of `roots` and their subtrees to `out`.

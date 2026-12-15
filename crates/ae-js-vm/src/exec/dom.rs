@@ -330,10 +330,11 @@ impl<'gc> Interp<'gc> {
     fn dom_build_fragment(&mut self, args: &[Val<'gc>], document: u64) -> Result<u64, Fail<'gc>> {
         let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
-            let node = self.dom_node_or_text(*value, document)?;
+            let mut node = self.dom_node_or_text(*value, document)?;
             if self.dom_host_call(|host| host.parent(node))?.is_some() {
                 self.dom_pre_remove_node(node)?;
             }
+            node = self.dom_adopt_into_parent(fragment, node)?;
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -1075,6 +1076,75 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// Updates live JS DOM wrappers and event listeners when `adopt_node`
+    /// migrates handles across documents (WHATWG DOM §4.2.3 & §4.5).
+    fn dom_rebind_adopted_handles(&mut self, pairs: &[(u64, u64)]) -> Result<(), Fail<'gc>> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        for &(old_handle, new_handle) in pairs {
+            if old_handle == new_handle {
+                continue;
+            }
+            self.with_native_roots(|vm| {
+                let cache_cell = vm
+                    .scope
+                    .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+                    .map_err(fail_gc)?;
+                let cache_root = vm.root_cell(cache_cell);
+                let old_key = format!("n{old_handle}");
+                let cached = vm.get_str(Val::from_cell(cache_root.get(vm)), &old_key)?;
+                if let Some(cell) = cached.cell
+                    && vm.kind(cell)? == KIND_DOM_NODE
+                {
+                    let cell_root = vm.root_cell(cell);
+                    let new_text = new_handle.to_string();
+                    vm.scope
+                        .mutate_cell(cell_root.get(vm), |object, _| object.text = new_text)
+                        .map_err(fail_gc)?;
+                    let new_key = format!("n{new_handle}");
+                    vm.def_val(
+                        cache_root.get(vm),
+                        &PKey::Str(new_key),
+                        Val::from_cell(cell_root.get(vm)),
+                        true,
+                        false,
+                        false,
+                    )?;
+                    vm.set_str(
+                        Val::from_cell(cache_root.get(vm)),
+                        &old_key,
+                        Val::undef(),
+                        true,
+                    )?;
+                }
+                vm.dom_listeners_rebind_target(&old_handle.to_string(), &new_handle.to_string())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Runs `DomHost::adopt_node` and rebinds JS wrapper identity.
+    fn dom_adopt_for_doc(&mut self, target_doc: u64, handle: u64) -> Result<u64, Fail<'gc>> {
+        let (new_handle, pairs) = self.dom_host_call(|host| host.adopt_node(target_doc, handle))?;
+        self.dom_rebind_adopted_handles(&pairs)?;
+        Ok(new_handle)
+    }
+
+    /// Adopts `node` into `parent`'s node document when they belong to
+    /// different documents (WHATWG DOM §4.2.3 pre-insert step 7 / replace step 10).
+    fn dom_adopt_into_parent(&mut self, parent: u64, node: u64) -> Result<u64, Fail<'gc>> {
+        let target_doc = self.dom_document_of(parent)?;
+        if self.dom_host_call(|host| host.node_type(node))? == NODE_TYPE_DOCUMENT {
+            return Ok(node);
+        }
+        let node_doc = self.dom_document_of(node)?;
+        if node_doc == target_doc {
+            return Ok(node);
+        }
+        self.dom_adopt_for_doc(target_doc, node)
+    }
+
     pub(crate) fn dom_append_child(
         &mut self,
         this: Val<'gc>,
@@ -1082,10 +1152,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
         self.dom_reject_attribute_child(child)?;
-        let child = self.dom_node_argument(child)?;
+        let mut child = self.dom_node_argument(child)?;
         if self.dom_host_call(|host| host.parent(child))?.is_some() {
             self.dom_pre_remove_node(child)?;
         }
+        child = self.dom_adopt_into_parent(parent, child)?;
         self.dom_host_call(|host| host.append_child(parent, child))?;
         self.dom_wrap(child)
     }
@@ -1116,11 +1187,12 @@ impl<'gc> Interp<'gc> {
         }
         let parent = self.dom_handle(this)?;
         self.dom_reject_attribute_child(node)?;
-        let node = self.dom_node_argument(node)?;
+        let mut node = self.dom_node_argument(node)?;
         let child = self.dom_nullable_node_argument(child)?;
         if self.dom_host_call(|host| host.parent(node))?.is_some() {
             self.dom_pre_remove_node(node)?;
         }
+        node = self.dom_adopt_into_parent(parent, node)?;
         let inserted = self.dom_host_call(|host| host.insert_before(parent, node, child))?;
         self.dom_wrap(inserted)
     }
@@ -1138,11 +1210,12 @@ impl<'gc> Interp<'gc> {
         }
         let parent = self.dom_handle(this)?;
         self.dom_reject_attribute_child(node)?;
-        let node = self.dom_node_argument(node)?;
+        let mut node = self.dom_node_argument(node)?;
         let child = self.dom_node_argument(child)?;
         if self.dom_host_call(|host| host.parent(node))?.is_some() {
             self.dom_pre_remove_node(node)?;
         }
+        node = self.dom_adopt_into_parent(parent, node)?;
         self.dom_pre_remove_child_of(parent, child)?;
         let replaced = self.dom_host_call(|host| host.replace_child(parent, node, child))?;
         self.dom_wrap(replaced)
@@ -1187,6 +1260,21 @@ impl<'gc> Interp<'gc> {
         };
         let imported = self.dom_host_call(|host| host.import_node(doc, handle, deep))?;
         self.dom_wrap(imported)
+    }
+
+    /// `Document.prototype.adoptNode(node)` (WHATWG DOM §4.5).
+    pub(crate) fn dom_adopt_node(
+        &mut self,
+        this: Val<'gc>,
+        node: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let doc = self.dom_document_handle(this)?;
+        let handle = self.dom_node_argument(node)?;
+        if self.dom_host_call(|host| host.parent(handle))?.is_some() {
+            self.dom_pre_remove_node(handle)?;
+        }
+        let adopted = self.dom_adopt_for_doc(doc, handle)?;
+        self.dom_wrap(adopted)
     }
 
     pub(crate) fn dom_contains(
@@ -2652,11 +2740,13 @@ impl<'gc> Interp<'gc> {
     /// pre-inserts nothing, which is the zero-argument no-op.
     fn dom_convert_nodes(&mut self, args: &[Val<'gc>], document: u64) -> Result<u64, Fail<'gc>> {
         if let [single] = args {
-            return self.dom_node_or_text(*single, document);
+            let node = self.dom_node_or_text(*single, document)?;
+            return self.dom_adopt_into_parent(document, node);
         }
         let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
             let node = self.dom_node_or_text(*value, document)?;
+            let node = self.dom_adopt_into_parent(fragment, node)?;
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -4279,6 +4369,7 @@ impl<'gc> Interp<'gc> {
         if self.dom_host_call(|host| host.parent(inserted))?.is_some() {
             self.dom_pre_remove_node(inserted)?;
         }
+        let inserted = self.dom_adopt_into_parent(parent, inserted)?;
         self.dom_host_call(|host| host.insert_before(parent, inserted, reference))?;
         self.dom_wrap(inserted)
     }

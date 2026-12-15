@@ -13,11 +13,14 @@
 //! failures (a missing argument or an unsupported `SupportedType`) are
 //! exceptions.
 
-use crate::cell::{JsCell, KIND_DOM_PARSER};
+use crate::cell::{JsCell, KIND_DOM_PARSER, KIND_ORDINARY};
 use crate::native::{DOM_PARSER_PROTO_ROOT, apply_new_target};
 
 use super::exec_run::fail_gc;
-use super::{Fail, Interp, Val};
+use super::{Fail, Interp, Val, host};
+
+const XML_SERIALIZER_BRAND: &str = "XMLSerializer";
+pub(crate) const XML_SERIALIZER_PROTO_KEY: &str = "xmlSerializer.proto";
 
 impl<'gc> Interp<'gc> {
     /// `new DOMParser()` (WHATWG DOM Parsing §3). The object carries no state:
@@ -86,5 +89,57 @@ impl<'gc> Interp<'gc> {
             }
         };
         self.dom_wrap(handle)
+    }
+
+    /// `new XMLSerializer()` (W3C DOM Parsing & Serialization §4).
+    pub(crate) fn xml_serializer_constructor(
+        &mut self,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("Constructor XMLSerializer requires 'new'"));
+        }
+        let cache = self.dom_cache_value()?;
+        let proto = self
+            .get_str(cache, XML_SERIALIZER_PROTO_KEY)?
+            .cell
+            .ok_or_else(|| host("XMLSerializer lost its prototype"))?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_ORDINARY);
+            object.proto = token.field(proto);
+            XML_SERIALIZER_BRAND.clone_into(&mut object.name);
+            object
+        })?;
+        apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    fn xml_serializer_brand(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_ORDINARY {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        if self.scope.get(cell).map_err(fail_gc)?.name != XML_SERIALIZER_BRAND {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(())
+    }
+
+    /// `XMLSerializer.prototype.serializeToString(root)` (W3C DOM Parsing & Serialization §4).
+    pub(crate) fn xml_serializer_serialize_to_string(
+        &mut self,
+        this: Val<'gc>,
+        root: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.xml_serializer_brand(this)?;
+        if arg_count < 1 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let handle = self.dom_node_argument(root)?;
+        let serialized = self.dom_host_call(|host| host.serialize_xml(handle))?;
+        self.new_string(&serialized)
     }
 }

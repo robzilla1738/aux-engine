@@ -1442,6 +1442,34 @@ impl Document {
         node: NodeSlot,
         subtree: bool,
     ) -> Result<NodeSlot, DomError> {
+        self.clone_node_into_impl(dest, node, subtree, None)
+    }
+
+    /// Deep-clones `node`'s subtree into `dest` and returns `(new_root, mapping)`
+    /// containing `(source_slot, dest_slot)` for every cloned node in preorder.
+    ///
+    /// Spec: WHATWG DOM §4.2.3 ("adopt") & §4.5 (`Document.adoptNode`).
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot, [`DomError::NotSupported`]
+    /// for a document or shadow root, or a table allocation error.
+    pub fn clone_subtree_into_with_map(
+        &self,
+        dest: &mut Self,
+        node: NodeSlot,
+    ) -> Result<(NodeSlot, Vec<(NodeSlot, NodeSlot)>), DomError> {
+        let mut mapping = Vec::new();
+        let root = self.clone_node_into_impl(dest, node, true, Some(&mut mapping))?;
+        Ok((root, mapping))
+    }
+
+    fn clone_node_into_impl(
+        &self,
+        dest: &mut Self,
+        node: NodeSlot,
+        subtree: bool,
+        mut mapping: Option<&mut Vec<(NodeSlot, NodeSlot)>>,
+    ) -> Result<NodeSlot, DomError> {
         let index = self.must(node)?;
         let clone = match self.columns.kind[index] {
             NodeKind::Text => {
@@ -1510,17 +1538,25 @@ impl Document {
                 return Err(DomError::NotSupported);
             }
         };
+        if let Some(map) = mapping.as_deref_mut() {
+            map.push((node, clone));
+        }
         if subtree {
             for child in self.children(node) {
-                let child_clone = self.clone_node_into(dest, child, true)?;
+                let child_clone =
+                    self.clone_node_into_impl(dest, child, true, mapping.as_deref_mut())?;
                 dest.append_child(clone, child_clone)?;
             }
             if let Some(source_contents) = self.template_contents(node)? {
                 let clone_contents = dest
                     .template_contents(clone)?
                     .ok_or(DomError::InvalidNode)?;
+                if let Some(map) = mapping.as_deref_mut() {
+                    map.push((source_contents, clone_contents));
+                }
                 for child in self.children(source_contents) {
-                    let child_clone = self.clone_node_into(dest, child, true)?;
+                    let child_clone =
+                        self.clone_node_into_impl(dest, child, true, mapping.as_deref_mut())?;
                     dest.append_child(clone_contents, child_clone)?;
                 }
             }

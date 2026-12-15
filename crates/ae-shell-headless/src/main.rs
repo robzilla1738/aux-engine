@@ -187,11 +187,19 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
         }
     };
     let d = &page.diagnostics;
+    let script_error_messages = json_string_array(&page.script_error_messages);
+    let console_messages = json_string_array(&page.console_messages);
+    let resource_error_messages: Vec<String> = page
+        .resource_errors
+        .iter()
+        .map(|failure| format!("{}: {:?}", failure.reference, failure.reason))
+        .collect();
+    let resource_error_messages = json_string_array(&resource_error_messages);
     format!(
         r#"{{
   "schema":1,"elapsed_us":{elapsed_us},"width":{},"height":{},"png_bytes":{},
-  "scripts_executed":{},"script_errors":{},"reftest_wait":{},
-  "resource_failures":{},"resource_timeouts":{},
+  "scripts_executed":{},"script_errors":{},"script_error_messages":{script_error_messages},"console_messages":{console_messages},"reftest_wait":{},
+  "resource_failures":{},"resource_timeouts":{},"resource_error_messages":{resource_error_messages},
   "stylesheets":{},"inert_stylesheets":{},"resolved_elements":{},
   "fragments":{},"dropped_out_of_flow":{},"missing_element_styles":{},
   "display_items":{},"glyph_runs":{},"scene_commands":{},"unsupported_svg_elements":{}
@@ -406,6 +414,19 @@ fn json_string(text: &str) -> String {
         }
     }
     out.push('"');
+    out
+}
+
+/// Encodes a slice of strings as a JSON array.
+fn json_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_string(item));
+    }
+    out.push(']');
     out
 }
 

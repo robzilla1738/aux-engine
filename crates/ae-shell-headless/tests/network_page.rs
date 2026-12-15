@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use ae_shell_headless::render::{RenderError, RenderOptions, render_url};
+use ae_shell_headless::render::{RenderError, RenderOptions, SharedSubresourceCache, render_url};
 
 type TestError = Box<dyn std::error::Error>;
 
@@ -259,6 +259,7 @@ fn redirect(location: &str) -> Reply {
 
 struct Site {
     address: SocketAddr,
+    files: Arc<Mutex<HashMap<String, Reply>>>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -270,13 +271,21 @@ impl Site {
         listener.set_nonblocking(true)?;
         let files = Arc::new(Mutex::new(files));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_files = Arc::clone(&files);
         let thread_shutdown = Arc::clone(&shutdown);
-        let handle = thread::spawn(move || accept_loop(listener, &files, &thread_shutdown));
+        let handle = thread::spawn(move || accept_loop(listener, &thread_files, &thread_shutdown));
         Ok(Self {
             address,
+            files,
             shutdown,
             handle: Some(handle),
         })
+    }
+
+    fn clear_files(&self) {
+        if let Ok(mut guard) = self.files.lock() {
+            guard.clear();
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -384,4 +393,56 @@ impl Decoded {
         let bytes = &self.rgba[index..index + 4];
         [bytes[0], bytes[1], bytes[2], bytes[3]]
     }
+}
+
+#[test]
+fn shared_subresource_cache_reuses_fetched_assets_across_renders() -> Result<(), TestError> {
+    let mut files = HashMap::new();
+    files.insert(
+        "/index.html".to_owned(),
+        reply(
+            200,
+            "text/html",
+            b"<!doctype html><link rel=stylesheet href=\"style.css\"><div id=css></div><img src=\"pixel.png\" alt=\"\">",
+        ),
+    );
+    files.insert(
+        "/style.css".to_owned(),
+        reply(
+            200,
+            "text/css",
+            b"html,body{margin:0;width:40px;height:32px}#css{position:absolute;left:0;top:0;width:8px;height:8px;background:#00ff00}img{position:absolute;left:8px;top:0;width:8px;height:8px}",
+        ),
+    );
+    files.insert("/pixel.png".to_owned(), reply(200, "image/png", BLUE_PNG));
+    let site = Site::start(files)?;
+
+    let cache = SharedSubresourceCache::new();
+    assert!(cache.is_empty());
+    let mut options = RenderOptions::new(40.0);
+    options.subresource_cache = Some(cache.clone());
+
+    let url = site.url("/index.html");
+    let first = render_url(&url, &options)?;
+    assert_eq!(decode(&first.png)?.pixel(2, 2), [0, 255, 0, 255]);
+    assert_eq!(decode(&first.png)?.pixel(10, 2), [0, 0, 255, 255]);
+    assert!(cache.len() >= 2);
+
+    // Clear all subresources on the server so a second render must rely on
+    // `SharedSubresourceCache` for the stylesheet and image.
+    site.clear_files();
+    let html = "<!doctype html><link rel=stylesheet href=\"style.css\"><div id=css></div><img src=\"pixel.png\" alt=\"\">";
+    options.document_url = Some(url);
+    let second = ae_shell_headless::render::render_html(html, &options)?;
+    assert!(
+        second.resource_errors.is_empty(),
+        "{:?}",
+        second.resource_errors
+    );
+    assert_eq!(decode(&second.png)?.pixel(2, 2), [0, 255, 0, 255]);
+    assert_eq!(decode(&second.png)?.pixel(10, 2), [0, 0, 255, 255]);
+
+    cache.clear();
+    assert!(cache.is_empty());
+    Ok(())
 }

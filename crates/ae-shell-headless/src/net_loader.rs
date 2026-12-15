@@ -120,6 +120,75 @@ enum Slot {
     Failed(ResourceFailure),
 }
 
+/// Thread-safe reusable subresource cache shared across repaints.
+///
+/// Interactive embedders repainting the same document on scroll, input, or
+/// animations can pass one instance on [`crate::render::RenderOptions::subresource_cache`]
+/// so already-fetched stylesheets, scripts, images, and fonts are served
+/// without repeating HTTP/HTTPS requests.
+#[derive(Debug, Clone, Default)]
+pub struct SharedSubresourceCache {
+    entries: Arc<std::sync::Mutex<HashMap<String, Slot>>>,
+}
+
+impl PartialEq for SharedSubresourceCache {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries)
+    }
+}
+
+impl SharedSubresourceCache {
+    /// Creates an empty reusable subresource cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Removes all cached subresources.
+    pub fn clear(&self) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+
+    /// Returns the number of cached subresource URLs.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.len()
+    }
+
+    /// Returns `true` when no subresources are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, key: &str) -> Option<Slot> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(key).cloned()
+    }
+
+    fn insert(&self, key: String, slot: Slot) {
+        const MAX_SHARED_CACHE_ENTRIES: usize = 4096;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < MAX_SHARED_CACHE_ENTRIES || guard.contains_key(&key) {
+            guard.insert(key, slot);
+        }
+    }
+}
+
 /// Fetch budgets and prefetch width for HTTP(S) documents and subresources.
 ///
 /// Every HTTP fetch is bounded. The document has its own budget; subresources
@@ -193,6 +262,7 @@ pub(crate) struct NetLoader {
     /// survive; only prefetch threads ever borrow one.
     workers: RefCell<Vec<HttpClient>>,
     cache: RefCell<HashMap<String, Slot>>,
+    shared_cache: Option<SharedSubresourceCache>,
     failures: RefCell<Vec<ResourceFailure>>,
 }
 
@@ -294,7 +364,22 @@ impl NetLoader {
     /// # Errors
     /// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
     /// with a tuple origin, or when the HTTP client cannot be built.
+    #[allow(dead_code)]
     pub(crate) fn open(document_url: &str, policy: NetworkPolicy) -> Result<Self, NetworkError> {
+        Self::open_with(document_url, policy, None)
+    }
+
+    /// Loader whose base is `document_url`, optionally backed by a shared
+    /// cross-repaint subresource cache.
+    ///
+    /// # Errors
+    /// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
+    /// with a tuple origin, or when the HTTP client cannot be built.
+    pub(crate) fn open_with(
+        document_url: &str,
+        policy: NetworkPolicy,
+        shared_cache: Option<SharedSubresourceCache>,
+    ) -> Result<Self, NetworkError> {
         let base = parse_http_url(document_url)?;
         let (client, partition) = session_for(&base, policy.resource_timeout)?;
         let now = Instant::now();
@@ -311,6 +396,7 @@ impl NetLoader {
             client: RefCell::new(client),
             workers: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
+            shared_cache,
             failures: RefCell::new(Vec::new()),
         })
     }
@@ -440,8 +526,23 @@ impl NetLoader {
         });
         if let Ok(mut cache) = self.cache.try_borrow_mut() {
             for (key, slot) in fetched {
+                if let Some(shared) = &self.shared_cache
+                    && Self::cacheable_in_shared(&slot)
+                {
+                    shared.insert(key.clone(), slot.clone());
+                }
                 cache.entry(key).or_insert(slot);
             }
+        }
+    }
+
+    fn cacheable_in_shared(slot: &Slot) -> bool {
+        match slot {
+            Slot::Ready { .. } => true,
+            Slot::Failed(failure) => !matches!(
+                failure.reason,
+                ResourceFailureReason::Deadline | ResourceFailureReason::Transport(_)
+            ),
         }
     }
 
@@ -456,7 +557,14 @@ impl NetLoader {
             let Ok(key) = resolve_reference(&self.base, href) else {
                 continue;
             };
-            if cache.contains_key(&key) || !seen.insert(key.clone()) {
+            if cache.contains_key(&key)
+                || self
+                    .shared_cache
+                    .as_ref()
+                    .and_then(|shared| shared.get(&key))
+                    .is_some()
+                || !seen.insert(key.clone())
+            {
                 continue;
             }
             keys.push(key);
@@ -472,34 +580,52 @@ impl NetLoader {
     }
 
     fn cached(&self, key: &str) -> Option<Result<ReadyBody, ResourceFailure>> {
-        let cache = self.cache.try_borrow().ok()?;
-        Some(match cache.get(key)? {
-            Slot::Ready { content_type, body } => Ok(ReadyBody {
-                content_type: content_type.clone(),
-                body: body.clone(),
-            }),
-            Slot::Failed(failure) => Err(failure.clone()),
+        if let Ok(cache) = self.cache.try_borrow()
+            && let Some(slot) = cache.get(key)
+        {
+            return Some(match slot {
+                Slot::Ready { content_type, body } => Ok(ReadyBody {
+                    content_type: content_type.clone(),
+                    body: body.clone(),
+                }),
+                Slot::Failed(failure) => Err(failure.clone()),
+            });
+        }
+        let slot = self.shared_cache.as_ref()?.get(key)?;
+        if let Ok(mut cache) = self.cache.try_borrow_mut() {
+            cache.insert(key.to_owned(), slot.clone());
+        }
+        Some(match slot {
+            Slot::Ready { content_type, body } => Ok(ReadyBody { content_type, body }),
+            Slot::Failed(failure) => Err(failure),
         })
     }
 
     fn store_ready(&self, key: &str, body: &ReadyBody) {
+        let slot = Slot::Ready {
+            content_type: body.content_type.clone(),
+            body: body.body.clone(),
+        };
+        if let Some(shared) = &self.shared_cache {
+            shared.insert(key.to_owned(), slot.clone());
+        }
         let Ok(mut cache) = self.cache.try_borrow_mut() else {
             return;
         };
-        cache.insert(
-            key.to_owned(),
-            Slot::Ready {
-                content_type: body.content_type.clone(),
-                body: body.body.clone(),
-            },
-        );
+        cache.insert(key.to_owned(), slot);
     }
 
     fn store_failed(&self, key: &str, failure: &ResourceFailure) {
+        let slot = Slot::Failed(failure.clone());
+        if let Some(shared) = &self.shared_cache
+            && Self::cacheable_in_shared(&slot)
+        {
+            shared.insert(key.to_owned(), slot.clone());
+        }
         let Ok(mut cache) = self.cache.try_borrow_mut() else {
             return;
         };
-        cache.insert(key.to_owned(), Slot::Failed(failure.clone()));
+        cache.insert(key.to_owned(), slot);
     }
 
     fn read_accepted(&self, href: &str, accept: fn(&MimeType) -> bool) -> Option<ReadyBody> {

@@ -439,6 +439,21 @@ export class ChromeOracle {
     screenshotPath: string,
     timeoutMs: number,
   ): Promise<ChromePageCapture> {
+    const first = await this.capturePageAttempt(url, width, height, screenshotPath, timeoutMs);
+    if (first.httpStatus === 0) {
+      await new Promise((done) => setTimeout(done, 750));
+      return await this.capturePageAttempt(url, width, height, screenshotPath, timeoutMs);
+    }
+    return first;
+  }
+
+  private async capturePageAttempt(
+    url: string,
+    width: number,
+    height: number,
+    screenshotPath: string,
+    timeoutMs: number,
+  ): Promise<ChromePageCapture> {
     const started = Date.now();
     const baseResult: ChromePageCapture = {
       ok: false,

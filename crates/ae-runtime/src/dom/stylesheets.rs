@@ -91,6 +91,29 @@ pub trait StylesheetLoader {
     fn resolve_import(&self, parent: Option<&str>, href: &str) -> Option<String> {
         imports::file_reference(parent, href)
     }
+
+    /// Returns the effective base URL of the stylesheet loaded via `href`
+    /// (including any HTTP redirect target resolved during loading).
+    fn sheet_base_url(&self, href: &str) -> Option<String> {
+        self.resolve_import(None, href)
+    }
+
+    /// Resolves a CSS `url(...)` resource reference declared inside a stylesheet
+    /// whose effective URL is `sheet_url`, or `None` to leave it as authored.
+    ///
+    /// Spec: CSS Values and Units Level 4 §4.3.1 (relative URLs inside an
+    /// external stylesheet resolve relative to that stylesheet's URL).
+    fn resolve_sheet_url(&self, sheet_url: &str, href: &str) -> Option<String> {
+        let trimmed = href.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let resolved = imports::file_reference(Some(sheet_url), trimmed)?;
+        match trimmed.find(['?', '#']) {
+            Some(index) => Some(format!("{resolved}{}", &trimmed[index..])),
+            None => Some(resolved),
+        }
+    }
 }
 
 impl<F> StylesheetLoader for F
@@ -764,13 +787,18 @@ fn collect_link_element(
     };
     let media = media_attribute(document, element)?;
     if let Some(override_text) = overrides.get(&element) {
+        let base_url = loader.sheet_base_url(href);
         collected.sheets.push(CollectedSheet {
             host,
             element,
             source: SheetSource::LinkElement,
             ancestor_media: Vec::new(),
             media,
-            sheet: Stylesheet::parse(override_text),
+            sheet: rewrite_sheet_urls(
+                Stylesheet::parse(override_text),
+                base_url.as_deref(),
+                loader,
+            ),
         });
         return Ok(());
     }
@@ -782,14 +810,17 @@ fn collect_link_element(
         title: document.attribute(element, "title")?.map(str::to_owned),
     };
     match loader.load(&request) {
-        Some(text) => collected.sheets.push(CollectedSheet {
-            host,
-            element,
-            source: SheetSource::LinkElement,
-            ancestor_media: Vec::new(),
-            media,
-            sheet: Stylesheet::parse(&text),
-        }),
+        Some(text) => {
+            let base_url = loader.sheet_base_url(href);
+            collected.sheets.push(CollectedSheet {
+                host,
+                element,
+                source: SheetSource::LinkElement,
+                ancestor_media: Vec::new(),
+                media,
+                sheet: rewrite_sheet_urls(Stylesheet::parse(&text), base_url.as_deref(), loader),
+            });
+        }
         None => collected.inert.push(InertStyle::new(
             document,
             element,
@@ -1005,6 +1036,231 @@ fn number_token(value: f64) -> ComponentValue {
         int_value: None,
         has_sign: value < 0.0,
     })
+}
+
+/// Rewrites relative `url(...)` component values in an external or imported
+/// stylesheet against `sheet_url` (CSS Values 4 §4.3.1).
+pub(super) fn rewrite_sheet_urls(
+    sheet: Arc<Stylesheet>,
+    sheet_url: Option<&str>,
+    loader: &dyn StylesheetLoader,
+) -> Arc<Stylesheet> {
+    let Some(sheet_url) = sheet_url else {
+        return sheet;
+    };
+    if !sheet_has_url(&sheet) {
+        return sheet;
+    }
+    let mut owned = (*sheet).clone();
+    let mut changed = false;
+    for rule in &mut owned.style_rules {
+        for declaration in &mut rule.declarations {
+            changed |= rewrite_values_urls(&mut declaration.value, sheet_url, loader);
+        }
+    }
+    for font_face in &mut owned.font_faces {
+        for descriptor in &mut font_face.descriptors {
+            changed |= rewrite_values_urls(&mut descriptor.value, sheet_url, loader);
+        }
+    }
+    for keyframe in owned.keyframes.values_mut() {
+        for block in &mut keyframe.keyframes {
+            for declaration in &mut block.declarations {
+                changed |= rewrite_values_urls(&mut declaration.value, sheet_url, loader);
+            }
+        }
+    }
+    for prop in &mut owned.property_rules {
+        if let Some(initial) = &mut prop.initial_value {
+            changed |= rewrite_values_urls(initial, sheet_url, loader);
+        }
+    }
+    for prop in owned.properties.values_mut() {
+        if let Some(initial) = &mut prop.initial_value {
+            changed |= rewrite_values_urls(initial, sheet_url, loader);
+        }
+    }
+    for scoped in &mut owned.scoped_definitions {
+        if let ae_css::stylesheet::NamedDefinition::Animation(keyframe) = &mut scoped.definition {
+            for block in &mut keyframe.keyframes {
+                for declaration in &mut block.declarations {
+                    changed |= rewrite_values_urls(&mut declaration.value, sheet_url, loader);
+                }
+            }
+        }
+    }
+    for rule in &mut owned.rules {
+        changed |= rewrite_rule_urls(rule, sheet_url, loader);
+    }
+    if changed { Arc::new(owned) } else { sheet }
+}
+
+fn sheet_has_url(sheet: &Stylesheet) -> bool {
+    use ae_css::stylesheet::{CssRule, NamedDefinition};
+
+    fn values_have_url(values: &[ComponentValue]) -> bool {
+        values.iter().any(|cv| match cv {
+            ComponentValue::PreservedToken(Token::Url(_)) => true,
+            ComponentValue::Function { name, value } => {
+                name.eq_ignore_ascii_case("url") || values_have_url(value)
+            }
+            ComponentValue::SimpleBlock { value, .. } => values_have_url(value),
+            ComponentValue::PreservedToken(_) => false,
+        })
+    }
+
+    fn decls_have_url(decls: &[RawDeclaration]) -> bool {
+        decls.iter().any(|d| values_have_url(&d.value))
+    }
+
+    fn rules_have_url(rules: &[CssRule]) -> bool {
+        rules.iter().any(|rule| match rule {
+            CssRule::Unknown(at) => at.block.as_deref().is_some_and(values_have_url),
+            CssRule::LayerBlock { rules, .. }
+            | CssRule::Media { rules, .. }
+            | CssRule::Supports { rules, .. }
+            | CssRule::Container { rules, .. }
+            | CssRule::Scope { rules, .. } => rules_have_url(rules),
+            _ => false,
+        })
+    }
+
+    sheet
+        .style_rules
+        .iter()
+        .any(|r| decls_have_url(&r.declarations))
+        || sheet
+            .font_faces
+            .iter()
+            .any(|f| decls_have_url(&f.descriptors))
+        || sheet
+            .keyframes
+            .values()
+            .any(|k| k.keyframes.iter().any(|b| decls_have_url(&b.declarations)))
+        || sheet
+            .property_rules
+            .iter()
+            .any(|p| p.initial_value.as_deref().is_some_and(values_have_url))
+        || sheet
+            .scoped_definitions
+            .iter()
+            .any(|s| match &s.definition {
+                NamedDefinition::Animation(k) => {
+                    k.keyframes.iter().any(|b| decls_have_url(&b.declarations))
+                }
+                NamedDefinition::Counter(_) => false,
+            })
+        || rules_have_url(&sheet.rules)
+}
+
+fn rewrite_rule_urls(
+    rule: &mut ae_css::stylesheet::CssRule,
+    sheet_url: &str,
+    loader: &dyn StylesheetLoader,
+) -> bool {
+    use ae_css::stylesheet::{CssRule, StyleRuleContent};
+
+    fn rewrite_contents(
+        contents: &mut [StyleRuleContent],
+        sheet_url: &str,
+        loader: &dyn StylesheetLoader,
+    ) -> bool {
+        let mut changed = false;
+        for item in contents {
+            match item {
+                StyleRuleContent::Declaration(decl) => {
+                    changed |= rewrite_values_urls(&mut decl.value, sheet_url, loader);
+                }
+                StyleRuleContent::Rule(rule) => {
+                    changed |= rewrite_rule_urls(rule, sheet_url, loader);
+                }
+            }
+        }
+        changed
+    }
+
+    match rule {
+        CssRule::Style(style_rule) => rewrite_contents(&mut style_rule.contents, sheet_url, loader),
+        CssRule::NestedDeclarations(decls) => decls.iter_mut().fold(false, |acc, d| {
+            acc | rewrite_values_urls(&mut d.value, sheet_url, loader)
+        }),
+        CssRule::LayerBlock { rules, .. }
+        | CssRule::Media { rules, .. }
+        | CssRule::Supports { rules, .. }
+        | CssRule::Container { rules, .. }
+        | CssRule::Scope { rules, .. } => rules.iter_mut().fold(false, |acc, r| {
+            acc | rewrite_rule_urls(r, sheet_url, loader)
+        }),
+        CssRule::StartingStyle(starting) => {
+            rewrite_contents(&mut starting.contents, sheet_url, loader)
+        }
+        CssRule::FontFace(ff) => ff.descriptors.iter_mut().fold(false, |acc, d| {
+            acc | rewrite_values_urls(&mut d.value, sheet_url, loader)
+        }),
+        CssRule::Property(prop) => prop
+            .initial_value
+            .as_mut()
+            .is_some_and(|v| rewrite_values_urls(v, sheet_url, loader)),
+        CssRule::Keyframes(kf) => kf.keyframes.iter_mut().fold(false, |acc, b| {
+            acc | b.declarations.iter_mut().fold(false, |inner, d| {
+                inner | rewrite_values_urls(&mut d.value, sheet_url, loader)
+            })
+        }),
+        CssRule::Unknown(at) => at
+            .block
+            .as_mut()
+            .is_some_and(|b| rewrite_values_urls(b, sheet_url, loader)),
+        CssRule::Import(_)
+        | CssRule::Namespace(_)
+        | CssRule::LayerStatement(_)
+        | CssRule::CounterStyle(_) => false,
+    }
+}
+
+fn rewrite_values_urls(
+    values: &mut [ComponentValue],
+    sheet_url: &str,
+    loader: &dyn StylesheetLoader,
+) -> bool {
+    let mut changed = false;
+    for value in values {
+        match value {
+            ComponentValue::PreservedToken(Token::Url(raw)) => {
+                if let Some(resolved) = rewrite_css_url(raw, sheet_url, loader) {
+                    *raw = resolved;
+                    changed = true;
+                }
+            }
+            ComponentValue::Function { name, value: args } => {
+                if name.eq_ignore_ascii_case("url") {
+                    for arg in args.iter_mut() {
+                        if let ComponentValue::PreservedToken(Token::String(raw)) = arg
+                            && let Some(resolved) = rewrite_css_url(raw, sheet_url, loader)
+                        {
+                            *raw = resolved;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    changed |= rewrite_values_urls(args, sheet_url, loader);
+                }
+            }
+            ComponentValue::SimpleBlock { value: inner, .. } => {
+                changed |= rewrite_values_urls(inner, sheet_url, loader);
+            }
+            ComponentValue::PreservedToken(_) => {}
+        }
+    }
+    changed
+}
+
+fn rewrite_css_url(raw: &str, sheet_url: &str, loader: &dyn StylesheetLoader) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let resolved = loader.resolve_sheet_url(sheet_url, trimmed)?;
+    (resolved != raw).then_some(resolved)
 }
 
 #[cfg(test)]
@@ -1444,6 +1700,55 @@ mod tests {
                 namespace: Some("http://www.w3.org/2000/svg".to_owned())
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn external_stylesheet_urls_resolve_against_stylesheet_url() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        document.set_document_html(
+            "<style>div { background-image: url(doc-bg.png); }</style>
+             <link rel=stylesheet href='assets/css/theme.css'>",
+        )?;
+        let collected = collect_stylesheets(&document, &mut |request: &LinkRequest| {
+            match request
+            .href
+            .as_str()
+        {
+            "assets/css/theme.css" => Some(
+                "@import './sub/font.css';
+                 body { background-image: url(../img/bg.png); clip-path: url(#mask); }"
+                    .to_owned(),
+            ),
+            "assets/css/sub/font.css" => Some(
+                "@font-face { font-family: Test; src: url('../../fonts/test.woff') format('woff'); }"
+                    .to_owned(),
+            ),
+            _ => None,
+        }
+        })?;
+        assert_eq!(collected.sheets().len(), 3);
+        let inline_bg = &collected.sheets()[0].sheet.style_rules[0].declarations[0].value;
+        assert!(matches!(
+            inline_bg.as_slice(),
+            [ComponentValue::PreservedToken(Token::Url(u))] if u == "doc-bg.png"
+        ));
+        let font_src = &collected.sheets()[1].sheet.font_faces[0].descriptors[1].value;
+        assert!(matches!(
+            font_src.first(),
+            Some(ComponentValue::Function { name, value })
+                if name == "url"
+                    && matches!(value.as_slice(), [ComponentValue::PreservedToken(Token::String(s))] if s == "assets/fonts/test.woff")
+        ));
+        let link_decls = &collected.sheets()[2].sheet.style_rules[0].declarations;
+        assert!(matches!(
+            link_decls[0].value.as_slice(),
+            [ComponentValue::PreservedToken(Token::Url(u))] if u == "assets/img/bg.png"
+        ));
+        assert!(matches!(
+            link_decls[1].value.as_slice(),
+            [ComponentValue::PreservedToken(Token::Url(u))] if u == "#mask"
+        ));
         Ok(())
     }
 }

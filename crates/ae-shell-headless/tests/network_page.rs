@@ -446,3 +446,37 @@ fn shared_subresource_cache_reuses_fetched_assets_across_renders() -> Result<(),
     assert!(cache.is_empty());
     Ok(())
 }
+
+#[test]
+fn stylesheet_relative_urls_resolve_against_stylesheet_base_over_http() -> Result<(), TestError> {
+    let mut files = HashMap::new();
+    files.insert(
+        "/pages/article.html".to_owned(),
+        reply(
+            200,
+            "text/html",
+            b"<!doctype html><link rel=stylesheet href=\"/assets/css/theme.css\"><div id=tile></div>",
+        ),
+    );
+    files.insert(
+        "/assets/css/theme.css".to_owned(),
+        reply(
+            200,
+            "text/css",
+            b"html,body{margin:0}#tile{width:16px;height:16px;background-image:url('../img/blue.png')}",
+        ),
+    );
+    files.insert(
+        "/assets/img/blue.png".to_owned(),
+        reply(200, "image/png", BLUE_PNG),
+    );
+    let site = Site::start(files)?;
+    let page = render_url(&site.url("/pages/article.html"), &RenderOptions::new(32.0))?;
+    assert!(
+        page.resource_errors.is_empty(),
+        "{:?}",
+        page.resource_errors
+    );
+    assert_eq!(decode(&page.png)?.pixel(4, 4), [0, 0, 255, 255]);
+    Ok(())
+}

@@ -851,6 +851,13 @@ pub trait DomHost {
     /// `Node.cloneNode(deep)`, WHATWG DOM §4.2.2 and §4.4. The clone is
     /// detached and has no parent, but lives in the same host.
     fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError>;
+    /// `Document.importNode(node, deep)`, WHATWG DOM §4.5.
+    fn import_node(&mut self, doc: u64, handle: u64, deep: bool) -> Result<u64, DomHostError> {
+        let _ = (doc, handle, deep);
+        Err(DomHostError::NotSupported(
+            "importNode requires an owned document".to_owned(),
+        ))
+    }
     /// Spec: WHATWG HTML §4.12.3, the template element's inert contents.
     /// Hosts without template elements have no matching receivers.
     fn template_contents(&mut self, _handle: u64) -> Result<Option<u64>, DomHostError> {
@@ -10098,6 +10105,18 @@ mod dom_tests {
         }
 
         fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError> {
+            self.clone_into(handle, deep)
+        }
+
+        fn import_node(&mut self, doc: u64, handle: u64, deep: bool) -> Result<u64, DomHostError> {
+            if doc != 0 {
+                return Err(DomHostError::NotFound("unknown document".to_owned()));
+            }
+            if matches!(self.nodes[self.any(handle)?].kind, 9 | 11) {
+                return Err(DomHostError::NotSupported(
+                    "importNode cannot import Document or ShadowRoot".to_owned(),
+                ));
+            }
             self.clone_into(handle, deep)
         }
 

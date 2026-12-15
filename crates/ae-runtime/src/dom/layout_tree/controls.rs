@@ -183,18 +183,22 @@ fn apply_control_size(style: &mut ComputedStyle, parts: &ControlParts) {
         );
         return;
     }
-    for (axis, extent, unit) in [
-        ("width", parts.columns, LengthUnit::Ch),
-        ("height", parts.lines, LengthUnit::Lh),
-    ] {
-        if is_auto_size(style.properties.get(axis)) {
-            let value =
-                PropertyValue::LengthPercentage(LengthPercentage::Length(f64::from(extent), unit));
-            if axis == "height" {
-                style.properties.insert("min-height".to_owned(), value);
-            } else {
-                style.properties.insert(axis.to_owned(), value);
-            }
-        }
+    if parts.columns != AUTO_COLUMNS && is_auto_size(style.properties.get("width")) {
+        style.properties.insert(
+            "width".to_owned(),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(
+                f64::from(parts.columns),
+                LengthUnit::Ch,
+            )),
+        );
+    }
+    if is_auto_size(style.properties.get("height")) {
+        style.properties.insert(
+            "min-height".to_owned(),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(
+                f64::from(parts.lines),
+                LengthUnit::Lh,
+            )),
+        );
     }
 }

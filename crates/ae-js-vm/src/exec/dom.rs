@@ -874,18 +874,25 @@ impl<'gc> Interp<'gc> {
         }
         let items = self.dom_collection_value_array(cell)?;
         let length = self.length_of(items)?;
-        let mut index = 0u32;
-        while f64::from(index) < length {
-            let value = self.get_index(items, index)?;
-            self.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(f64::from(index)), this],
-                CallMode::Call,
-            )?;
-            index = index.saturating_add(1);
-        }
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let callback_root = vm.root_native(callback);
+            let this_arg_root = vm.root_native(this_arg);
+            let items_root = vm.root_native(items);
+            let mut index = 0u32;
+            while f64::from(index) < length {
+                let list_val = items_root.get(vm);
+                let value = vm.get_index(list_val, index)?;
+                vm.call_value(
+                    callback_root.get(vm),
+                    this_arg_root.get(vm),
+                    &[value, Val::number(f64::from(index)), this_root.get(vm)],
+                    CallMode::Call,
+                )?;
+                index = index.saturating_add(1);
+            }
+            Ok(Val::undef())
+        })
     }
 
     /// `NodeList.prototype.values`/`keys`/`entries` and `[Symbol.iterator]`,
@@ -1152,6 +1159,27 @@ impl<'gc> Interp<'gc> {
         let deep = self.to_boolean(deep)?;
         let clone = self.dom_host_call(|host| host.clone_node(handle, deep))?;
         self.dom_wrap(clone)
+    }
+
+    /// `Document.prototype.importNode(node, options)` (WHATWG DOM §4.5).
+    pub(crate) fn dom_import_node(
+        &mut self,
+        this: Val<'gc>,
+        node: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let doc = self.dom_document_handle(this)?;
+        let handle = self.dom_node_argument(node)?;
+        let deep = if options.bits == crate::value::undef() {
+            false
+        } else if self.is_object(options)? {
+            let self_only = self.get_str(options, "selfOnly")?;
+            !self.to_boolean(self_only)?
+        } else {
+            self.to_boolean(options)?
+        };
+        let imported = self.dom_host_call(|host| host.import_node(doc, handle, deep))?;
+        self.dom_wrap(imported)
     }
 
     pub(crate) fn dom_contains(
@@ -3529,12 +3557,22 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("DOMTokenList.forEach callback is not callable"));
         }
         let tokens = self.dom_live_token_set(element, attr)?;
-        for (index, token) in tokens.iter().enumerate() {
-            let value = self.new_string(token)?;
-            let index = Val::number(f64::from(u32::try_from(index).unwrap_or(u32::MAX)));
-            self.call_value(callback, this_arg, &[value, index, this], CallMode::Call)?;
-        }
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let callback_root = vm.root_native(callback);
+            let this_arg_root = vm.root_native(this_arg);
+            for (index, token) in tokens.iter().enumerate() {
+                let value = vm.new_string(token)?;
+                let index = Val::number(f64::from(u32::try_from(index).unwrap_or(u32::MAX)));
+                vm.call_value(
+                    callback_root.get(vm),
+                    this_arg_root.get(vm),
+                    &[value, index, this_root.get(vm)],
+                    CallMode::Call,
+                )?;
+            }
+            Ok(Val::undef())
+        })
     }
 
     /// `DOMTokenList.prototype.values`/`keys`/`entries`/`@@iterator`.

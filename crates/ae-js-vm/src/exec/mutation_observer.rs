@@ -326,43 +326,54 @@ impl<'gc> Interp<'gc> {
         let Ok(registry) = self.dom_observer_registry() else {
             return Ok(());
         };
-        let registry = Val::from_cell(registry);
-        let length = self.get_str(registry, "length")?;
-        let length = self.to_length(length)?;
-        let mut index = 0u32;
-        while f64::from(index) < length {
-            let observer = self.get(registry, PKey::Index(index), registry)?;
-            index = index.saturating_add(1);
-            let Some(cell) = observer.cell else {
-                continue;
-            };
-            if self.kind(cell)? != KIND_DOM_OBSERVER {
-                continue;
+        self.with_native_roots(|vm| {
+            let registry_root = vm.root_cell(registry);
+            let registry_val = Val::from_cell(registry_root.get(vm));
+            let length = vm.get_str(registry_val, "length")?;
+            let length = vm.to_length(length)?;
+            let mut index = 0u32;
+            while f64::from(index) < length {
+                let registry_val = Val::from_cell(registry_root.get(vm));
+                let observer = vm.get(registry_val, PKey::Index(index), registry_val)?;
+                index = index.saturating_add(1);
+                let Some(cell) = observer.cell else {
+                    continue;
+                };
+                if vm.kind(cell)? != KIND_DOM_OBSERVER {
+                    continue;
+                }
+                let text = vm.scope.get(cell).map_err(fail_gc)?.text.clone();
+                let Ok(handle) = text.parse::<u64>() else {
+                    continue;
+                };
+                let records = vm.dom_host_call_raw(|host| host.take_records(handle))?;
+                if records.is_empty() {
+                    continue;
+                }
+                let callback = vm
+                    .scope
+                    .read_field(cell, |object| &object.target)
+                    .map_err(fail_gc)?;
+                let Some(callback) = callback else {
+                    continue;
+                };
+                let obs_root = vm.root_native(observer);
+                let cb_root = vm.root_cell(callback);
+                let records = vm.dom_records_array(&records)?;
+                let obs_val = obs_root.get(vm);
+                match vm.call_value(
+                    Val::from_cell(cb_root.get(vm)),
+                    obs_val,
+                    &[records, obs_val],
+                    CallMode::Call,
+                ) {
+                    Ok(_) => {}
+                    Err(Fail::Throw(value)) => vm.dom_report_observer_error(value)?,
+                    Err(fail) => return Err(fail),
+                }
             }
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            let Ok(handle) = text.parse::<u64>() else {
-                continue;
-            };
-            let records = self.dom_host_call_raw(|host| host.take_records(handle))?;
-            if records.is_empty() {
-                continue;
-            }
-            let callback = self
-                .scope
-                .read_field(cell, |object| &object.target)
-                .map_err(fail_gc)?;
-            let Some(callback) = callback else {
-                continue;
-            };
-            let callback = Val::from_cell(callback);
-            let records = self.dom_records_array(&records)?;
-            match self.call_value(callback, observer, &[records, observer], CallMode::Call) {
-                Ok(_) => {}
-                Err(Fail::Throw(value)) => self.dom_report_observer_error(value)?,
-                Err(fail) => return Err(fail),
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Reports a callback exception without aborting the checkpoint.

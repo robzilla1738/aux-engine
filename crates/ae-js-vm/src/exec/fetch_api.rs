@@ -1391,18 +1391,29 @@ impl<'gc> Interp<'gc> {
         if arg_count == 0 || !self.is_callable(callback)? {
             return Err(self.type_error("Headers.forEach callback must be a function"));
         }
-        let mut idx = 0usize;
-        loop {
-            let items = self.headers_sorted_combined(cell)?;
-            let Some((k, v)) = items.get(idx) else {
-                break;
-            };
-            let vv = self.new_string(v)?;
-            let kv = self.new_string(k)?;
-            self.call_value(callback, this_arg, &[vv, kv, this], CallMode::Call)?;
-            idx += 1;
-        }
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let cell_root = vm.root_cell(cell);
+            let this_root = vm.root_native(this);
+            let callback_root = vm.root_native(callback);
+            let this_arg_root = vm.root_native(this_arg);
+            let mut idx = 0usize;
+            loop {
+                let items = vm.headers_sorted_combined(cell_root.get(vm))?;
+                let Some((k, v)) = items.get(idx) else {
+                    break;
+                };
+                let vv = vm.new_string(v)?;
+                let kv = vm.new_string(k)?;
+                vm.call_value(
+                    callback_root.get(vm),
+                    this_arg_root.get(vm),
+                    &[vv, kv, this_root.get(vm)],
+                    CallMode::Call,
+                )?;
+                idx += 1;
+            }
+            Ok(Val::undef())
+        })
     }
 
     fn headers_iterator(&mut self, this: Val<'gc>, mode: u8) -> Result<Val<'gc>, Fail<'gc>> {

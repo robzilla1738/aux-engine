@@ -5,7 +5,7 @@ use ae_css::stylesheet::{CssRule, ImportRule};
 
 use super::{
     CollectedSheet, CollectedStyles, ComponentValue, Document, DomError, LinkRequest, NodeSlot,
-    SheetSource, Stylesheet, StylesheetLoader,
+    SheetSource, Stylesheet, StylesheetLoader, rewrite_sheet_urls,
 };
 
 // Resource limits on untrusted import graphs. A cycle check alone cannot
@@ -104,7 +104,7 @@ pub(super) fn expand(
         {
             graph.path.push(
                 loader
-                    .resolve_import(None, href)
+                    .sheet_base_url(href)
                     .unwrap_or_else(|| href.to_owned()),
             );
         }
@@ -178,6 +178,7 @@ impl ImportGraph {
         if self.bytes > MAX_BYTES {
             return Err(ImportFailureReason::Limit);
         }
+        let sheet_url = loader.sheet_base_url(&request.href).unwrap_or(request.href);
         let mut conditions = owner.ancestor_media.clone();
         conditions.push(owner.media.clone());
         let child = CollectedSheet {
@@ -186,9 +187,9 @@ impl ImportGraph {
             host: owner.host,
             media: request.media,
             ancestor_media: conditions,
-            sheet: Stylesheet::parse(&text),
+            sheet: rewrite_sheet_urls(Stylesheet::parse(&text), Some(&sheet_url), loader),
         };
-        self.path.push(request.href);
+        self.path.push(sheet_url);
         self.visit(child, loader, styles);
         self.path.pop();
         Ok(())

@@ -1365,41 +1365,56 @@ impl<'gc> Interp<'gc> {
         }
         let count = self.length_of_array_like(list)? as usize;
         let entry_proto = self.obs_proto(KEY_RESIZE_ENTRY_PROTO)?;
-        for idx in 0..count {
-            let obs = self.get_str(list, &idx.to_string())?;
-            if obs.cell.is_none() {
-                continue;
-            }
-            let targets = self.get_str(obs, "\0targets")?;
-            let t_len = self.length_of_array_like(targets)? as usize;
-            if t_len == 0 {
-                continue;
-            }
-            let entries = self.new_array()?;
-            let mut e_count = 0usize;
-            for ti in 0..t_len {
-                let rec = self.get_str(targets, &ti.to_string())?;
-                if rec.cell.is_none() {
+        self.with_native_roots(|vm| {
+            let list_root = vm.root_native(list);
+            let entry_proto_root = vm.root_cell(entry_proto);
+            for idx in 0..count {
+                let obs = vm.get_str(list_root.get(vm), &idx.to_string())?;
+                if obs.cell.is_none() {
                     continue;
                 }
-                if let Some(entry_val) = self.sample_resize_target(rec, entry_proto)? {
-                    self.set_str(entries, &e_count.to_string(), entry_val, true)?;
-                    e_count += 1;
+                let obs_root = vm.root_native(obs);
+                let targets = vm.get_str(obs_root.get(vm), "\0targets")?;
+                let t_len = vm.length_of_array_like(targets)? as usize;
+                if t_len == 0 {
+                    continue;
+                }
+                let targets_root = vm.root_native(targets);
+                let entries = vm.new_array()?;
+                let entries_root = vm.root_native(entries);
+                let mut e_count = 0usize;
+                for ti in 0..t_len {
+                    let rec = vm.get_str(targets_root.get(vm), &ti.to_string())?;
+                    if rec.cell.is_none() {
+                        continue;
+                    }
+                    if let Some(entry_val) =
+                        vm.sample_resize_target(rec, entry_proto_root.get(vm))?
+                    {
+                        vm.set_str(entries_root.get(vm), &e_count.to_string(), entry_val, true)?;
+                        e_count += 1;
+                    }
+                }
+                if e_count == 0 {
+                    continue;
+                }
+                let obs_val = obs_root.get(vm);
+                let cb = vm.get_str(obs_val, "\0cb")?;
+                if vm.is_callable(cb)? {
+                    match vm.call_value(
+                        cb,
+                        obs_val,
+                        &[entries_root.get(vm), obs_val],
+                        CallMode::Call,
+                    ) {
+                        Ok(_) => {}
+                        Err(Fail::Throw(err)) => vm.record_observer_throw(err)?,
+                        Err(fail) => return Err(fail),
+                    }
                 }
             }
-            if e_count == 0 {
-                continue;
-            }
-            let cb = self.get_str(obs, "\0cb")?;
-            if self.is_callable(cb)? {
-                match self.call_value(cb, obs, &[entries, obs], CallMode::Call) {
-                    Ok(_) => {}
-                    Err(Fail::Throw(err)) => self.record_observer_throw(err)?,
-                    Err(fail) => return Err(fail),
-                }
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn sample_resize_target(
@@ -1782,28 +1797,41 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         let count = self.length_of_array_like(list)? as usize;
-        for idx in 0..count {
-            let obs = self.get_str(list, &idx.to_string())?;
-            if obs.cell.is_none() {
-                continue;
-            }
-            let queued = self.sample_intersection_observer(obs)?;
-            if queued == 0 {
-                continue;
-            }
-            let records = self.get_str(obs, "\0records")?;
-            let fresh = self.new_array()?;
-            self.set_str(obs, "\0records", fresh, true)?;
-            let cb = self.get_str(obs, "\0cb")?;
-            if self.is_callable(cb)? {
-                match self.call_value(cb, obs, &[records, obs], CallMode::Call) {
-                    Ok(_) => {}
-                    Err(Fail::Throw(err)) => self.record_observer_throw(err)?,
-                    Err(fail) => return Err(fail),
+        self.with_native_roots(|vm| {
+            let list_root = vm.root_native(list);
+            for idx in 0..count {
+                let obs = vm.get_str(list_root.get(vm), &idx.to_string())?;
+                if obs.cell.is_none() {
+                    continue;
+                }
+                let obs_root = vm.root_native(obs);
+                let queued = vm.sample_intersection_observer(obs_root.get(vm))?;
+                if queued == 0 {
+                    continue;
+                }
+                let obs_val = obs_root.get(vm);
+                let records = vm.get_str(obs_val, "\0records")?;
+                let records_root = vm.root_native(records);
+                let fresh = vm.new_array()?;
+                let obs_val = obs_root.get(vm);
+                vm.set_str(obs_val, "\0records", fresh, true)?;
+                let obs_val = obs_root.get(vm);
+                let cb = vm.get_str(obs_val, "\0cb")?;
+                if vm.is_callable(cb)? {
+                    match vm.call_value(
+                        cb,
+                        obs_val,
+                        &[records_root.get(vm), obs_val],
+                        CallMode::Call,
+                    ) {
+                        Ok(_) => {}
+                        Err(Fail::Throw(err)) => vm.record_observer_throw(err)?,
+                        Err(fail) => return Err(fail),
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn record_observer_throw(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {

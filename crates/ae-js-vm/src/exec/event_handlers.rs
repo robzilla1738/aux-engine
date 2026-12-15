@@ -503,16 +503,15 @@ impl<'gc> Interp<'gc> {
         target_key: &str,
         type_name: &str,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        let Ok(root) = self
+        if self
             .scope
             .handle_from_named_root::<JsCell>(DOM_LISTENERS_ROOT)
-        else {
+            .is_err()
+        {
             return Ok(None);
-        };
-        let registry = Val::from_cell(root);
-        let length = self.dom_listener_count(registry)?;
-        for index in 0..length {
-            let record = self.get_str(registry, &index.to_string())?;
+        }
+        let records = self.dom_listener_snapshot(target_key, type_name)?;
+        for record in records {
             if record.cell.is_none() {
                 continue;
             }
@@ -520,13 +519,7 @@ impl<'gc> Interp<'gc> {
             if flags & LISTENER_REMOVED != 0 || flags & LISTENER_IDL_HANDLER == 0 {
                 continue;
             }
-            let rec_key = self.get_str(record, "0")?;
-            let rec_type = self.get_str(record, "1")?;
-            if self.primitive_string(rec_key)?.as_deref() == Some(target_key)
-                && self.primitive_string(rec_type)?.as_deref() == Some(type_name)
-            {
-                return Ok(Some(record));
-            }
+            return Ok(Some(record));
         }
         Ok(None)
     }
@@ -554,27 +547,32 @@ impl<'gc> Interp<'gc> {
             self.set_str(existing, "2", callback, true)?;
             return Ok(());
         }
-        let root = self
-            .scope
-            .handle_from_named_root::<JsCell>(DOM_LISTENERS_ROOT)
-            .map_err(fail_gc)?;
-        let registry = Val::from_cell(root);
-        let record = self.new_array()?;
-        let key_str = self.new_string(target_key)?;
-        let type_str = self.new_string(type_name)?;
-        self.set_str(record, "0", key_str, true)?;
-        self.set_str(record, "1", type_str, true)?;
-        self.set_str(record, "2", callback, true)?;
-        self.set_str(
-            record,
-            RECORD_FLAGS_SLOT,
-            Val::number(f64::from(LISTENER_IDL_HANDLER)),
-            true,
-        )?;
-        self.set_str(record, "4", Val::undef(), true)?;
-        let index = self.dom_listener_count(registry)?;
-        self.set_str(registry, &index.to_string(), record, true)?;
-        Ok(())
+        self.with_native_roots(|vm| {
+            let cb_root = vm.root_native(callback);
+            let root = vm
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_LISTENERS_ROOT)
+                .map_err(fail_gc)?;
+            let reg_root = vm.root_native(Val::from_cell(root));
+            let record = vm.new_array()?;
+            let rec_root = vm.root_native(record);
+            let key_str = vm.new_string(target_key)?;
+            vm.set_str(rec_root.get(vm), "0", key_str, true)?;
+            let type_str = vm.new_string(type_name)?;
+            vm.set_str(rec_root.get(vm), "1", type_str, true)?;
+            vm.set_str(rec_root.get(vm), "2", cb_root.get(vm), true)?;
+            vm.set_str(
+                rec_root.get(vm),
+                RECORD_FLAGS_SLOT,
+                Val::number(f64::from(LISTENER_IDL_HANDLER)),
+                true,
+            )?;
+            vm.set_str(rec_root.get(vm), "4", Val::undef(), true)?;
+            let index = vm.dom_listener_count(reg_root.get(vm))?;
+            vm.set_str(reg_root.get(vm), &index.to_string(), rec_root.get(vm), true)?;
+            vm.dom_listener_bucket_push(reg_root.get(vm), target_key, type_name, rec_root.get(vm))?;
+            Ok(())
+        })
     }
 
     /// Deactivates any active IDL event handler for `(target_key, type_name)`.

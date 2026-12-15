@@ -660,14 +660,14 @@ impl RuntimeDomHost {
     fn layout_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
         let shared = self.shared.try_borrow().ok()?;
         let (vw, vh) = self.view.viewport();
-        // Spec: CSS Transitions 1 §3 / CSSOM View. `cached_layout` and
-        // `cached_styles` sample CSS animations at 0ms and only depend on the
-        // document transition clock while transitions are active. Gating the
+        // Spec: CSS Transitions 1 §3 / CSS Animations 1 §4 / CSSOM View.
+        // `cached_layout` and `cached_styles` depend on the document timeline
+        // while transitions or `@keyframes` animations are active. Gating the
         // timestamp component avoids busting the cache across idle animation
         // frames in `deliver_layout_observers`.
-        let transition_clock = document
-            .has_active_transitions()
-            .then(|| document.transition_time_ms().to_bits());
+        let transition_clock = (document.has_active_transitions()
+            || document.has_active_css_animations())
+        .then(|| document.transition_time_ms().to_bits());
         Some((
             shared.doc_epoch,
             self.style.epoch(),

@@ -569,15 +569,21 @@ impl WindowProxy {
             let more_work = !pending.is_empty() || document.has_active_css_animations();
             (pending, more_work)
         };
-        for (slot, event) in pending {
+        if !pending.is_empty() {
+            let batch: Vec<(u64, &str, &str, f64, &str)> = pending
+                .iter()
+                .map(|(slot, event)| {
+                    (
+                        dom::pack_primary(*slot),
+                        event.kind.type_name(),
+                        event.animation_name.as_str(),
+                        event.elapsed_seconds,
+                        event.pseudo_element.as_str(),
+                    )
+                })
+                .collect();
             self.realm
-                .fire_animation_event(
-                    dom::pack_primary(slot),
-                    event.kind.type_name(),
-                    &event.animation_name,
-                    event.elapsed_seconds,
-                    &event.pseudo_element,
-                )
+                .fire_animation_events_batch(&batch)
                 .map_err(RuntimeError::Realm)?;
         }
         Ok(more_work)

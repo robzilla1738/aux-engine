@@ -339,17 +339,25 @@ impl WebView {
             return Ok(decision);
         }
         self.embed.load_html(html)?;
-        // The document URL is the base for relative form actions and URL
-        // resolution (WHATWG HTML §2.1.3), so a view that navigates by URL
-        // installs it on the fresh document.
+        // The document URL is the base for relative form actions, URL
+        // resolution, `window.location`/`document.location`, and import maps
+        // (WHATWG HTML §2.1.3 & §8.1.6.5), so a view that navigates by URL
+        // installs it on both the document and the script realm.
         if let Ok(parsed) = ae_url::Url::parse(url) {
             self.embed.with_document_mut(|document| {
                 document.set_document_url(parsed);
                 Ok(())
             })?;
+            let _ = self.embed.set_url_base(url);
         }
         url.clone_into(&mut self.url);
         Ok(decision)
+    }
+
+    /// Installs the module source loader used for `<script type="module">` and
+    /// dynamic `import()` inside this view (WHATWG HTML §8.1.6).
+    pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
+        self.embed.set_module_loader(loader);
     }
 
     /// Runs the live document's classic scripts and fires `load`.
@@ -667,6 +675,52 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(snap.marks.len(), 1);
         assert_ne!(snap.rgba, fb);
+        Ok(())
+    }
+
+    #[test]
+    fn web_view_navigate_html_sets_url_base_and_defers_scripts() -> Result<(), String> {
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        let partition = engine.partition(PartitionSpec::ephemeral("nav-base"));
+        let mut view = partition
+            .create_view(
+                HostSurface::Headless {
+                    width: 64,
+                    height: 48,
+                },
+                Box::new(AllowAllDelegate),
+            )
+            .map_err(|e| e.to_string())?;
+        view.set_module_loader(|spec| match spec {
+            "https://app.example/dep.mjs" => Ok("export const tag = 'ok';".to_owned()),
+            other => Err(format!("missing {other}")),
+        });
+        view.navigate_html(
+            "https://app.example/page",
+            "<!doctype html><html><head>\
+             <script type=\"importmap\">{\"imports\":{\"dep\":\"/dep.mjs\"}}</script>\
+             <script defer src=\"/deferred.js\"></script>\
+             <script type=\"module\">import { tag } from 'dep'; window.log.push('mod:' + tag);</script>\
+             </head><body>\
+             <script>window.log = ['inline:' + document.location.href];</script>\
+             </body></html>",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut load = |src: &str| {
+            if src == "/deferred.js" {
+                Some("window.log.push('defer');".to_owned())
+            } else {
+                None
+            }
+        };
+        let report = view
+            .run_page_scripts(&mut load)
+            .map_err(|e| e.to_string())?;
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let log = view
+            .evaluate("window.log.join('|')")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(log, "inline:https://app.example/page|defer|mod:ok");
         Ok(())
     }
 }

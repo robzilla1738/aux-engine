@@ -2659,3 +2659,78 @@ fn html_select_add_remove_item_named_item_and_option_ctor() -> TestResult {
     );
     Ok(())
 }
+
+/// Spec: WHATWG DOM §2.7 & §2.9 — bucketed listener dispatch preserves exact
+/// registration order, duplicate suppression, `removeEventListener`,
+/// `AbortSignal`, and IDL `on*` handlers alongside many unrelated listeners.
+#[test]
+fn event_listener_buckets_preserve_order_dedup_remove_and_idl_handlers() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    assert_eq!(
+        window
+            .eval(
+                "(function () {
+                   var box = document.createElement('div');
+                   document.body.appendChild(box);
+                   for (var i = 0; i < 60; i++) {
+                     document.body.addEventListener('other' + i, function () {});
+                   }
+                   var log = [];
+                   var ac = new AbortController();
+                   function a() { log.push('a'); }
+                   function b() { log.push('b'); }
+                   box.addEventListener('click', a);
+                   box.addEventListener('click', a); // duplicate ignored
+                   box.onclick = function () { log.push('idl'); };
+                   box.addEventListener('click', b, { signal: ac.signal });
+                   box.dispatchEvent(new Event('click', { bubbles: true }));
+                   var first = log.join(',');
+                   log = [];
+                   ac.abort();
+                   box.removeEventListener('click', a);
+                   box.onclick = function () { log.push('idl2'); };
+                   box.dispatchEvent(new Event('click', { bubbles: true }));
+                   var second = log.join(',');
+                   return first === 'a,idl,b' && second === 'idl2';
+                 })()"
+            )?
+            .value,
+        "true"
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG Streams §4.2.4 & WHATWG Encoding §8.5–§8.6 —
+/// `ReadableStream.prototype.pipeThrough` pipes chunks through
+/// `TextEncoderStream` and `TextDecoderStream` and closes cleanly.
+#[test]
+fn readable_stream_pipe_through_text_encoder_and_decoder_streams() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "window.pipeResult = 'pending';
+         (async function () {
+           var src = new ReadableStream({
+             start: function (controller) {
+               controller.enqueue('hello ');
+               controller.enqueue('aux');
+               controller.close();
+             }
+           });
+           var decoded = src
+             .pipeThrough(new TextEncoderStream())
+             .pipeThrough(new TextDecoderStream());
+           var reader = decoded.getReader();
+           var out = '';
+           while (true) {
+             var step = await reader.read();
+             if (step.done) { break; }
+             out += step.value;
+           }
+           window.pipeResult = out;
+         })();",
+    )?;
+    assert_eq!(window.eval("window.pipeResult")?.value, "hello aux");
+    Ok(())
+}

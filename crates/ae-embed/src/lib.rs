@@ -741,6 +741,7 @@ fn collect_pending_scripts(
     document: &Document,
     out: &mut Vec<PendingScript>,
 ) -> Result<(), EmbedError> {
+    let mut deferred = Vec::new();
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
         let is_element = document.node_type(slot).map_err(EmbedError::Document)? == 1;
@@ -766,6 +767,14 @@ fn collect_pending_scripts(
                     .attribute(slot, "nomodule")
                     .map_err(EmbedError::Document)?
                     .is_some();
+                let has_defer = document
+                    .attribute(slot, "defer")
+                    .map_err(EmbedError::Document)?
+                    .is_some();
+                let has_async = document
+                    .attribute(slot, "async")
+                    .map_err(EmbedError::Document)?
+                    .is_some();
                 let src = document
                     .attribute(slot, "src")
                     .map_err(EmbedError::Document)?
@@ -780,34 +789,33 @@ fn collect_pending_scripts(
                         });
                     }
                     Some("module") => {
-                        if let Some(src) = src {
-                            out.push(PendingScript::ModuleExternal(src));
+                        // Spec: WHATWG HTML §4.12.1.1 — non-async module scripts
+                        // are deferred until after parser-inserted classic scripts.
+                        let item = if let Some(src) = src {
+                            PendingScript::ModuleExternal(src)
                         } else {
                             let text = document.text_content(slot).map_err(EmbedError::Document)?;
-                            out.push(PendingScript::ModuleInline(text));
-                        }
-                    }
-                    None | Some("") => {
-                        if has_nomodule {
-                            out.push(PendingScript::Skipped);
-                        } else if let Some(src) = src {
-                            out.push(PendingScript::External(src));
+                            PendingScript::ModuleInline(text)
+                        };
+                        if has_async {
+                            out.push(item);
                         } else {
-                            let text = document.text_content(slot).map_err(EmbedError::Document)?;
-                            out.push(PendingScript::Inline(text));
+                            deferred.push(item);
                         }
                     }
-                    Some(essence) if is_javascript_mime(essence) => {
-                        if has_nomodule {
-                            out.push(PendingScript::Skipped);
-                        } else if let Some(src) = src {
-                            out.push(PendingScript::External(src));
-                        } else {
-                            let text = document.text_content(slot).map_err(EmbedError::Document)?;
-                            out.push(PendingScript::Inline(text));
-                        }
+                    t if t.is_none_or(|e| e.is_empty() || is_javascript_mime(e)) => {
+                        push_classic_script(
+                            document,
+                            slot,
+                            src,
+                            has_nomodule,
+                            has_defer,
+                            has_async,
+                            out,
+                            &mut deferred,
+                        )?;
                     }
-                    Some(_) => {
+                    _ => {
                         out.push(PendingScript::Skipped);
                     }
                 }
@@ -823,6 +831,33 @@ fn collect_pending_scripts(
         for node in children.into_iter().rev() {
             stack.push(node);
         }
+    }
+    out.extend(deferred);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_classic_script(
+    document: &Document,
+    slot: ae_base::NodeSlot,
+    src: Option<String>,
+    has_nomodule: bool,
+    has_defer: bool,
+    has_async: bool,
+    out: &mut Vec<PendingScript>,
+    deferred: &mut Vec<PendingScript>,
+) -> Result<(), EmbedError> {
+    if has_nomodule {
+        out.push(PendingScript::Skipped);
+    } else if let Some(src) = src {
+        if has_defer && !has_async {
+            deferred.push(PendingScript::External(src));
+        } else {
+            out.push(PendingScript::External(src));
+        }
+    } else {
+        let text = document.text_content(slot).map_err(EmbedError::Document)?;
+        out.push(PendingScript::Inline(text));
     }
     Ok(())
 }

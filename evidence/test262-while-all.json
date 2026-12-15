@@ -23,13 +23,13 @@
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
       "tier2-fast-optimizing-jit": "emitted",
-      "tier3-peak-optimizing-compiler": "unavailable"
+      "tier3-peak-optimizing-compiler": "deoptimized"
     },
     "S12.6.2_A14_T2.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
       "tier2-fast-optimizing-jit": "emitted",
-      "tier3-peak-optimizing-compiler": "unavailable"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "S12.6.2_A15.js": {
       "tier0-interpreter": "interpreted",
@@ -1089,56 +1089,55 @@
         ]
       },
       {
-        "baseline": "unavailable",
+        "baseline": "deoptimized",
         "compiled_entries": 0,
-        "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 16",
+        "completion": "Normal",
+        "kind": "deoptimized",
         "refusals": [
+          "below OSR threshold",
           "below OSR threshold"
         ],
         "test_id": "S12.6.2_A14_T1.js",
         "variants": [
           {
-            "baseline": "unavailable",
+            "baseline": "deoptimized",
             "refusals": [
               {
                 "function": 0,
                 "reason": "lowering refused the op at pc 16"
-              },
+              }
+            ],
+            "regions": [
               {
+                "completed": 0,
+                "entries": 0,
                 "function": 1,
                 "function_name": "__func",
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
+                "return_pc": 5,
+                "start_pc": 4
               }
             ],
             "strict": false
-          }
-        ]
-      },
-      {
-        "baseline": "unavailable",
-        "compiled_entries": 0,
-        "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 20",
-        "refusals": [
-          "below OSR threshold"
-        ],
-        "test_id": "S12.6.2_A14_T2.js",
-        "variants": [
+          },
           {
-            "baseline": "unavailable",
+            "baseline": "deoptimized",
             "refusals": [
               {
                 "function": 0,
-                "reason": "lowering refused the op at pc 20"
-              },
-              {
-                "function": 1,
-                "function_name": "__func",
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
+                "reason": "lowering refused the op at pc 18"
               }
             ],
-            "strict": false
+            "regions": [
+              {
+                "completed": 0,
+                "entries": 0,
+                "function": 1,
+                "function_name": "__func",
+                "return_pc": 5,
+                "start_pc": 4
+              }
+            ],
+            "strict": true
           }
         ]
       },
@@ -1631,8 +1630,6 @@
   "divergent_cases": [
     "S12.6.2_A1.js",
     "S12.6.2_A11.js",
-    "S12.6.2_A14_T1.js",
-    "S12.6.2_A14_T2.js",
     "S12.6.2_A2.js",
     "S12.6.2_A3.js",
     "S12.6.2_A4_T1.js",
@@ -1700,17 +1697,17 @@
       "unavailable": 19
     },
     "tier3-peak-optimizing-compiler": {
-      "deoptimized": 2,
-      "emitted": 0,
+      "deoptimized": 3,
+      "emitted": 1,
       "emitted_not_passed": 0,
-      "emitted_passed": 0,
+      "emitted_passed": 1,
       "harness_errors": 0,
       "osr": 0,
       "osr_not_passed": 0,
       "osr_passed": 0,
-      "passed": 0,
+      "passed": 1,
       "total": 38,
-      "unavailable": 36
+      "unavailable": 34
     }
   },
   "variant_traces": {
@@ -2001,15 +1998,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 15,
-              "start_pc": 14
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 36,
-              "start_pc": 35
+              "return_pc": 78,
+              "start_pc": 77
             },
             {
               "completed": 1,
@@ -2022,64 +2012,22 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 78,
-              "start_pc": 77
+              "return_pc": 36,
+              "start_pc": 35
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 2,
-              "start_pc": 1
+              "return_pc": 15,
+              "start_pc": 14
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 11,
-              "start_pc": 10
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 23,
-              "start_pc": 22
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 32,
-              "start_pc": 31
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 44,
-              "start_pc": 43
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 53,
-              "start_pc": 52
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 65,
-              "start_pc": 64
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 74,
-              "start_pc": 73
+              "return_pc": 95,
+              "start_pc": 94
             },
             {
               "completed": 1,
@@ -2092,8 +2040,57 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 95,
-              "start_pc": 94
+              "return_pc": 74,
+              "start_pc": 73
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 64
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 53,
+              "start_pc": 52
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 44,
+              "start_pc": 43
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 32,
+              "start_pc": 31
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 23,
+              "start_pc": 22
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 11,
+              "start_pc": 10
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 2,
+              "start_pc": 1
             }
           ],
           "strict": false
@@ -2112,15 +2109,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 17,
-              "start_pc": 16
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 38,
-              "start_pc": 37
+              "return_pc": 80,
+              "start_pc": 79
             },
             {
               "completed": 1,
@@ -2133,64 +2123,22 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 80,
-              "start_pc": 79
+              "return_pc": 38,
+              "start_pc": 37
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 4,
-              "start_pc": 3
+              "return_pc": 17,
+              "start_pc": 16
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 13,
-              "start_pc": 12
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 25,
-              "start_pc": 24
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 34,
-              "start_pc": 33
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 46,
-              "start_pc": 45
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 55,
-              "start_pc": 54
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 67,
-              "start_pc": 66
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 76,
-              "start_pc": 75
+              "return_pc": 97,
+              "start_pc": 96
             },
             {
               "completed": 1,
@@ -2203,8 +2151,57 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 97,
-              "start_pc": 96
+              "return_pc": 76,
+              "start_pc": 75
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 67,
+              "start_pc": 66
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 55,
+              "start_pc": 54
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 46,
+              "start_pc": 45
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 34,
+              "start_pc": 33
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 25,
+              "start_pc": 24
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 13,
+              "start_pc": 12
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 4,
+              "start_pc": 3
             }
           ],
           "strict": true
@@ -2225,6 +2222,13 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
+              "return_pc": 37,
+              "start_pc": 36
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
               "return_pc": 18,
               "start_pc": 17
             },
@@ -2232,15 +2236,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 37,
-              "start_pc": 34
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 6,
-              "start_pc": 5
+              "return_pc": 33,
+              "start_pc": 32
             },
             {
               "completed": 1,
@@ -2253,8 +2250,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 33,
-              "start_pc": 32
+              "return_pc": 6,
+              "start_pc": 5
             },
             {
               "completed": 0,
@@ -2281,6 +2278,13 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
               "return_pc": 20,
               "start_pc": 19
             },
@@ -2288,15 +2292,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 39,
-              "start_pc": 36
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 8,
-              "start_pc": 7
+              "return_pc": 35,
+              "start_pc": 34
             },
             {
               "completed": 1,
@@ -2309,8 +2306,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 35,
-              "start_pc": 34
+              "return_pc": 8,
+              "start_pc": 7
             },
             {
               "completed": 0,
@@ -2339,8 +2336,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 2,
-              "start_pc": 1
+              "return_pc": 16,
+              "start_pc": 15
             },
             {
               "completed": 1,
@@ -2353,8 +2350,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 16,
-              "start_pc": 15
+              "return_pc": 2,
+              "start_pc": 1
             }
           ],
           "strict": false
@@ -2373,8 +2370,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 4,
-              "start_pc": 3
+              "return_pc": 18,
+              "start_pc": 17
             },
             {
               "completed": 1,
@@ -2387,8 +2384,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 18,
-              "start_pc": 17
+              "return_pc": 4,
+              "start_pc": 3
             }
           ],
           "strict": true
@@ -2397,13 +2394,6 @@
       "S12.6.2_A14_T1.js": [
         {
           "baseline": "emitted",
-          "refusals": [
-            {
-              "function": 1,
-              "function_name": "__func",
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
-            }
-          ],
           "regions": [
             {
               "completed": 1,
@@ -2416,28 +2406,29 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 2,
-              "start_pc": 1
+              "return_pc": 16,
+              "start_pc": 15
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 16,
-              "start_pc": 15
+              "return_pc": 2,
+              "start_pc": 1
+            },
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 1,
+              "function_name": "__func",
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
         },
         {
           "baseline": "emitted",
-          "refusals": [
-            {
-              "function": 1,
-              "function_name": "__func",
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
-            }
-          ],
           "regions": [
             {
               "completed": 1,
@@ -2450,15 +2441,23 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 4,
-              "start_pc": 3
+              "return_pc": 18,
+              "start_pc": 17
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 18,
-              "start_pc": 17
+              "return_pc": 4,
+              "start_pc": 3
+            },
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 1,
+              "function_name": "__func",
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": true
@@ -2467,13 +2466,6 @@
       "S12.6.2_A14_T2.js": [
         {
           "baseline": "emitted",
-          "refusals": [
-            {
-              "function": 1,
-              "function_name": "__func",
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
-            }
-          ],
           "regions": [
             {
               "completed": 1,
@@ -2486,28 +2478,29 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
               "return_pc": 2,
               "start_pc": 1
             },
             {
               "completed": 1,
               "entries": 1,
-              "function": 0,
-              "return_pc": 20,
-              "start_pc": 19
+              "function": 1,
+              "function_name": "__func",
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
         },
         {
           "baseline": "emitted",
-          "refusals": [
-            {
-              "function": 1,
-              "function_name": "__func",
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
-            }
-          ],
           "regions": [
             {
               "completed": 1,
@@ -2520,15 +2513,23 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
               "return_pc": 4,
               "start_pc": 3
             },
             {
               "completed": 1,
               "entries": 1,
-              "function": 0,
-              "return_pc": 22,
-              "start_pc": 21
+              "function": 1,
+              "function_name": "__func",
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": true
@@ -2556,14 +2557,7 @@
               "entries": 1,
               "function": 0,
               "return_pc": 35,
-              "start_pc": 32
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 41,
-              "start_pc": 39
+              "start_pc": 34
             },
             {
               "completed": 0,
@@ -2573,18 +2567,18 @@
               "start_pc": 57
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 0,
+              "entries": 0,
               "function": 0,
-              "return_pc": 1,
-              "start_pc": 0
+              "return_pc": 41,
+              "start_pc": 40
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 5,
-              "start_pc": 4
+              "return_pc": 48,
+              "start_pc": 47
             },
             {
               "completed": 1,
@@ -2597,8 +2591,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 48,
-              "start_pc": 47
+              "return_pc": 5,
+              "start_pc": 4
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 1,
+              "start_pc": 0
             }
           ],
           "strict": false
@@ -2624,14 +2625,7 @@
               "entries": 1,
               "function": 0,
               "return_pc": 37,
-              "start_pc": 34
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 43,
-              "start_pc": 41
+              "start_pc": 36
             },
             {
               "completed": 0,
@@ -2641,18 +2635,18 @@
               "start_pc": 59
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 0,
+              "entries": 0,
               "function": 0,
-              "return_pc": 3,
-              "start_pc": 2
+              "return_pc": 43,
+              "start_pc": 42
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 7,
-              "start_pc": 6
+              "return_pc": 50,
+              "start_pc": 49
             },
             {
               "completed": 1,
@@ -2665,8 +2659,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 50,
-              "start_pc": 49
+              "return_pc": 7,
+              "start_pc": 6
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 3,
+              "start_pc": 2
             }
           ],
           "strict": true
@@ -2694,22 +2695,15 @@
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 23,
-              "start_pc": 21
+              "return_pc": 37,
+              "start_pc": 36
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 37,
-              "start_pc": 35
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 13,
-              "start_pc": 12
+              "return_pc": 23,
+              "start_pc": 22
             },
             {
               "completed": 1,
@@ -2717,6 +2711,13 @@
               "function": 0,
               "return_pc": 27,
               "start_pc": 26
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 13,
+              "start_pc": 12
             }
           ],
           "strict": false
@@ -2742,22 +2743,15 @@
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 25,
-              "start_pc": 23
+              "return_pc": 39,
+              "start_pc": 38
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 39,
-              "start_pc": 37
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 15,
-              "start_pc": 14
+              "return_pc": 25,
+              "start_pc": 24
             },
             {
               "completed": 1,
@@ -2765,6 +2759,13 @@
               "function": 0,
               "return_pc": 29,
               "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 15,
+              "start_pc": 14
             }
           ],
           "strict": true
@@ -2785,22 +2786,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 23,
-              "start_pc": 22
+              "return_pc": 37,
+              "start_pc": 36
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 37,
-              "start_pc": 36
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 29,
-              "start_pc": 27
+              "return_pc": 23,
+              "start_pc": 22
             },
             {
               "completed": 0,
@@ -2810,11 +2804,18 @@
               "start_pc": 42
             },
             {
+              "completed": 0,
+              "entries": 0,
+              "function": 0,
+              "return_pc": 29,
+              "start_pc": 28
+            },
+            {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 3,
-              "start_pc": 2
+              "return_pc": 33,
+              "start_pc": 32
             },
             {
               "completed": 1,
@@ -2827,8 +2828,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 33,
-              "start_pc": 32
+              "return_pc": 3,
+              "start_pc": 2
             }
           ],
           "strict": false
@@ -2847,22 +2848,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 25,
-              "start_pc": 24
+              "return_pc": 39,
+              "start_pc": 38
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 39,
-              "start_pc": 38
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 31,
-              "start_pc": 29
+              "return_pc": 25,
+              "start_pc": 24
             },
             {
               "completed": 0,
@@ -2872,11 +2866,18 @@
               "start_pc": 44
             },
             {
+              "completed": 0,
+              "entries": 0,
+              "function": 0,
+              "return_pc": 31,
+              "start_pc": 30
+            },
+            {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 5,
-              "start_pc": 4
+              "return_pc": 35,
+              "start_pc": 34
             },
             {
               "completed": 1,
@@ -2889,8 +2890,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 35,
-              "start_pc": 34
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": true
@@ -2908,39 +2909,39 @@
               "start_pc": 6
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 52,
+              "start_pc": 51
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 45,
-                  "reason": "__in__do__IN__after__break is not an int32"
+                  "pc": 46,
+                  "reason": "r19 is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 48,
-              "start_pc": 45
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 49,
-                  "reason": "__in__do__after__break is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 52,
-              "start_pc": 49
+              "start_pc": 46
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 5,
-              "start_pc": 4
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
             },
             {
               "completed": 2,
@@ -2953,15 +2954,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 20,
-              "start_pc": 19
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 39,
-              "start_pc": 38
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
@@ -2977,39 +2971,39 @@
               "start_pc": 8
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 54,
+              "start_pc": 53
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 47,
-                  "reason": "__in__do__IN__after__break is not an int32"
+                  "pc": 48,
+                  "reason": "r20 is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 50,
-              "start_pc": 47
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 51,
-                  "reason": "__in__do__after__break is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 54,
-              "start_pc": 51
+              "start_pc": 48
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 7,
-              "start_pc": 6
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
             },
             {
               "completed": 2,
@@ -3022,15 +3016,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 22,
-              "start_pc": 21
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 41,
-              "start_pc": 40
+              "return_pc": 7,
+              "start_pc": 6
             }
           ],
           "strict": true
@@ -3048,46 +3035,32 @@
               "start_pc": 6
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 53,
+              "start_pc": 52
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 45,
-                  "reason": "__in__do__IN__after__break is not an int32"
+                  "pc": 46,
+                  "reason": "r19 is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 48,
-              "start_pc": 45
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 49,
-                  "reason": "__in__do__after__break is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 53,
-              "start_pc": 49
+              "start_pc": 46
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 5,
-              "start_pc": 4
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 11,
-              "start_pc": 10
+              "return_pc": 39,
+              "start_pc": 38
             },
             {
               "completed": 1,
@@ -3100,8 +3073,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 39,
-              "start_pc": 38
+              "return_pc": 11,
+              "start_pc": 10
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
@@ -3117,46 +3097,32 @@
               "start_pc": 8
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 55,
+              "start_pc": 54
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 47,
-                  "reason": "__in__do__IN__after__break is not an int32"
+                  "pc": 48,
+                  "reason": "r20 is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 50,
-              "start_pc": 47
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 51,
-                  "reason": "__in__do__after__break is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 55,
-              "start_pc": 51
+              "start_pc": 48
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 7,
-              "start_pc": 6
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 13,
-              "start_pc": 12
+              "return_pc": 41,
+              "start_pc": 40
             },
             {
               "completed": 1,
@@ -3169,8 +3135,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 41,
-              "start_pc": 40
+              "return_pc": 13,
+              "start_pc": 12
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 7,
+              "start_pc": 6
             }
           ],
           "strict": true
@@ -3188,39 +3161,39 @@
               "start_pc": 6
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 52,
+              "start_pc": 51
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 45,
-                  "reason": "__in__do__IN__after__break is not an int32"
+                  "pc": 46,
+                  "reason": "r19 is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 48,
-              "start_pc": 45
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 49,
-                  "reason": "__in__do__after__break is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 52,
-              "start_pc": 49
+              "start_pc": 46
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 5,
-              "start_pc": 4
+              "return_pc": 39,
+              "start_pc": 38
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 19
             },
             {
               "completed": 2,
@@ -3233,15 +3206,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 20,
-              "start_pc": 19
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 39,
-              "start_pc": 38
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
@@ -3257,39 +3223,39 @@
               "start_pc": 8
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 54,
+              "start_pc": 53
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 47,
-                  "reason": "__in__do__IN__after__break is not an int32"
+                  "pc": 48,
+                  "reason": "r20 is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 50,
-              "start_pc": 47
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 51,
-                  "reason": "__in__do__after__break is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 54,
-              "start_pc": 51
+              "start_pc": 48
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 7,
-              "start_pc": 6
+              "return_pc": 41,
+              "start_pc": 40
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
             },
             {
               "completed": 2,
@@ -3302,15 +3268,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 22,
-              "start_pc": 21
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 41,
-              "start_pc": 40
+              "return_pc": 7,
+              "start_pc": 6
             }
           ],
           "strict": true
@@ -3324,15 +3283,15 @@
               "completed": 10,
               "entries": 10,
               "function": 0,
-              "return_pc": 20,
-              "start_pc": 18
+              "return_pc": 13,
+              "start_pc": 11
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 10,
+              "entries": 10,
               "function": 0,
-              "return_pc": 6,
-              "start_pc": 5
+              "return_pc": 20,
+              "start_pc": 18
             },
             {
               "completed": 10,
@@ -3340,6 +3299,13 @@
               "function": 0,
               "return_pc": 16,
               "start_pc": 15
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 6,
+              "start_pc": 5
             }
           ],
           "strict": false
@@ -3351,15 +3317,15 @@
               "completed": 10,
               "entries": 10,
               "function": 0,
-              "return_pc": 22,
-              "start_pc": 20
+              "return_pc": 15,
+              "start_pc": 13
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 10,
+              "entries": 10,
               "function": 0,
-              "return_pc": 8,
-              "start_pc": 7
+              "return_pc": 22,
+              "start_pc": 20
             },
             {
               "completed": 10,
@@ -3367,6 +3333,13 @@
               "function": 0,
               "return_pc": 18,
               "start_pc": 17
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 8,
+              "start_pc": 7
             }
           ],
           "strict": true
@@ -3387,22 +3360,22 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 18,
-              "start_pc": 15
+              "return_pc": 32,
+              "start_pc": 31
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 32,
-              "start_pc": 31
+              "return_pc": 18,
+              "start_pc": 17
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 24,
-              "start_pc": 22
+              "return_pc": 52,
+              "start_pc": 51
             },
             {
               "completed": 0,
@@ -3415,15 +3388,15 @@
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 52,
-              "start_pc": 50
+              "return_pc": 24,
+              "start_pc": 23
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 14,
-              "start_pc": 13
+              "return_pc": 42,
+              "start_pc": 41
             },
             {
               "completed": 1,
@@ -3436,8 +3409,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 42,
-              "start_pc": 41
+              "return_pc": 14,
+              "start_pc": 13
             }
           ],
           "strict": false
@@ -3456,22 +3429,22 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 20,
-              "start_pc": 17
+              "return_pc": 34,
+              "start_pc": 33
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 34,
-              "start_pc": 33
+              "return_pc": 20,
+              "start_pc": 19
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 26,
-              "start_pc": 24
+              "return_pc": 54,
+              "start_pc": 53
             },
             {
               "completed": 0,
@@ -3484,15 +3457,15 @@
               "completed": 0,
               "entries": 0,
               "function": 0,
-              "return_pc": 54,
-              "start_pc": 52
+              "return_pc": 26,
+              "start_pc": 25
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 16,
-              "start_pc": 15
+              "return_pc": 44,
+              "start_pc": 43
             },
             {
               "completed": 1,
@@ -3505,8 +3478,8 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 44,
-              "start_pc": 43
+              "return_pc": 16,
+              "start_pc": 15
             }
           ],
           "strict": true
@@ -3528,14 +3501,7 @@
               "entries": 1,
               "function": 0,
               "return_pc": 21,
-              "start_pc": 18
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 17,
-              "start_pc": 16
+              "start_pc": 20
             },
             {
               "completed": 1,
@@ -3543,6 +3509,13 @@
               "function": 0,
               "return_pc": 29,
               "start_pc": 28
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 17,
+              "start_pc": 16
             }
           ],
           "strict": false
@@ -3562,14 +3535,7 @@
               "entries": 1,
               "function": 0,
               "return_pc": 23,
-              "start_pc": 20
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 19,
-              "start_pc": 18
+              "start_pc": 22
             },
             {
               "completed": 1,
@@ -3577,6 +3543,13 @@
               "function": 0,
               "return_pc": 31,
               "start_pc": 30
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 19,
+              "start_pc": 18
             }
           ],
           "strict": true
@@ -3598,28 +3571,21 @@
               "entries": 1,
               "function": 0,
               "return_pc": 26,
-              "start_pc": 23
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 32,
-              "start_pc": 30
+              "start_pc": 25
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
               "return_pc": 46,
-              "start_pc": 44
+              "start_pc": 45
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 0,
+              "entries": 0,
               "function": 0,
-              "return_pc": 22,
-              "start_pc": 21
+              "return_pc": 32,
+              "start_pc": 31
             },
             {
               "completed": 1,
@@ -3627,6 +3593,13 @@
               "function": 0,
               "return_pc": 36,
               "start_pc": 35
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 21
             }
           ],
           "strict": false
@@ -3646,28 +3619,21 @@
               "entries": 1,
               "function": 0,
               "return_pc": 28,
-              "start_pc": 25
-            },
-            {
-              "completed": 0,
-              "entries": 0,
-              "function": 0,
-              "return_pc": 34,
-              "start_pc": 32
+              "start_pc": 27
             },
             {
               "completed": 0,
               "entries": 0,
               "function": 0,
               "return_pc": 48,
-              "start_pc": 46
+              "start_pc": 47
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 0,
+              "entries": 0,
               "function": 0,
-              "return_pc": 24,
-              "start_pc": 23
+              "return_pc": 34,
+              "start_pc": 33
             },
             {
               "completed": 1,
@@ -3675,6 +3641,13 @@
               "function": 0,
               "return_pc": 38,
               "start_pc": 37
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 24,
+              "start_pc": 23
             }
           ],
           "strict": true
@@ -3692,20 +3665,6 @@
               "start_pc": 46
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 7,
-                  "reason": "x is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 10,
-              "start_pc": 7
-            },
-            {
               "completed": 1,
               "entries": 1,
               "function": 0,
@@ -3713,18 +3672,25 @@
               "start_pc": 35
             },
             {
-              "completed": 1,
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 8,
+                  "reason": "r2 is not an int32"
+                }
+              ],
+              "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 2,
-              "start_pc": 1
+              "return_pc": 10,
+              "start_pc": 8
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 6,
-              "start_pc": 5
+              "return_pc": 43,
+              "start_pc": 42
             },
             {
               "completed": 1,
@@ -3737,8 +3703,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 43,
-              "start_pc": 42
+              "return_pc": 6,
+              "start_pc": 5
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 2,
+              "start_pc": 1
             }
           ],
           "strict": false
@@ -3754,20 +3727,6 @@
               "start_pc": 48
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 9,
-                  "reason": "x is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 12,
-              "start_pc": 9
-            },
-            {
               "completed": 1,
               "entries": 1,
               "function": 0,
@@ -3775,18 +3734,25 @@
               "start_pc": 37
             },
             {
-              "completed": 1,
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 10,
+                  "reason": "r3 is not an int32"
+                }
+              ],
+              "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 4,
-              "start_pc": 3
+              "return_pc": 12,
+              "start_pc": 10
             },
             {
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 8,
-              "start_pc": 7
+              "return_pc": 45,
+              "start_pc": 44
             },
             {
               "completed": 1,
@@ -3799,8 +3765,15 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 45,
-              "start_pc": 44
+              "return_pc": 8,
+              "start_pc": 7
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 4,
+              "start_pc": 3
             }
           ],
           "strict": true
@@ -3912,7 +3885,7 @@
               "function": 1,
               "function_name": "f",
               "return_pc": 10,
-              "start_pc": 7
+              "start_pc": 9
             },
             {
               "completed": 100000,
@@ -3920,7 +3893,7 @@
               "function": 1,
               "function_name": "f",
               "return_pc": 25,
-              "start_pc": 22
+              "start_pc": 23
             }
           ],
           "strict": true
@@ -3996,36 +3969,86 @@
       ],
       "S12.6.2_A14_T1.js": [
         {
-          "baseline": "unavailable",
+          "baseline": "deoptimized",
           "refusals": [
             {
               "function": 0,
               "reason": "lowering refused the op at pc 16"
-            },
+            }
+          ],
+          "regions": [
             {
+              "completed": 0,
+              "entries": 0,
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 18"
+            }
+          ],
+          "regions": [
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 1,
+              "function_name": "__func",
+              "return_pc": 5,
+              "start_pc": 4
+            }
+          ],
+          "strict": true
         }
       ],
       "S12.6.2_A14_T2.js": [
         {
-          "baseline": "unavailable",
+          "baseline": "emitted",
           "refusals": [
             {
               "function": 0,
               "reason": "lowering refused the op at pc 20"
-            },
+            }
+          ],
+          "regions": [
             {
+              "completed": 1,
+              "entries": 1,
               "function": 1,
               "function_name": "__func",
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
+        },
+        {
+          "baseline": "emitted",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 22"
+            }
+          ],
+          "regions": [
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 1,
+              "function_name": "__func",
+              "return_pc": 5,
+              "start_pc": 4
+            }
+          ],
+          "strict": true
         }
       ],
       "S12.6.2_A2.js": [

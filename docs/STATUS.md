@@ -8,10 +8,10 @@ node (N00) has passed its acceptance review.
 
 | Area | Latest recorded result | Limits |
 | --- | --- | --- |
-| [Workspace](#checkout-and-verification) | 4,151 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
-| [CSS rendering](#measured-rendering) | 672 of 678 reference pairs passed, including 671 exact matches | Four CSS directories from Web Platform Tests (WPT). |
+| [Workspace](#checkout-and-verification) | 4,164 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
+| [CSS rendering](#measured-rendering) | 673 of 678 reference pairs passed, including 672 exact matches | Four CSS directories from Web Platform Tests (WPT). |
 | [JavaScript interpreter](#full-test262-run) | 52,336 of 52,336 runnable Test262 cases passed | Tier 0 only. Excludes staging and fixtures. |
-| [JavaScript compilers](#javascript-call-optimization) | 877 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
+| [JavaScript compilers](#javascript-call-optimization) | 1,050 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
 | [Live sites](#live-site-rendering-breadth) | 46 of 100 URLs produced a PNG, 39 above the non-white pixel threshold | A snapshot of headless rendering. Page accuracy and interaction need separate checks. |
 | [Interactive shell](#interactive-shell-and-multi-surface-replay) | Native macOS window with tabs, input, scrolling and animation | The Wayland replay adapter does not provide a native Linux window. |
 
@@ -29,7 +29,48 @@ the Aux browser. See the [setup instructions](../README.md#run-locally)
 for tool versions and a render check. The [pinned corpora](../corpus-pins.toml)
 live in `.corpora/` by default.
 
-### December 14 integration checks
+### December 14 browser API and rendering update
+
+`cargo xtask verify` passed on macOS arm64 with Rust 1.99.0.
+The workspace run recorded **4,164 passed,
+0 failed and 8 ignored across 218 suites**. The 32-frame animation test
+built styles once. The CLI uses `--builtin-fonts` for pixel comparisons
+and system fonts by default.
+
+The headless loader now decodes gzip and deflate and preserves HTTP reason
+phrases. Fetch checks redirects one hop at a time, including CORS preflights
+and credential handling. Blob and ReadableStream bodies support reader
+locking and byte consumption. The transport still buffers network bodies.
+The FileReader smoke test covers construction and event dispatch only.
+The virtual clipboard is local to a JavaScript realm and does not access
+the operating system clipboard.
+
+Rendering changes include CSS color serialization, stepped math, box
+shadows, transition and animation events, and transformed geometry for
+observers. JavaScript compilation now handles more literal returns,
+floating-point arguments and Boolean properties.
+
+The offline WPT runner produced the following results with the pinned
+corpus on macOS arm64. Each row counts subtests. The runner serves static
+files and substitutes origin components in `.sub` resources. Dynamic
+server handlers and browser automation remain incomplete.
+
+| Directory | Pass | Fail | Error | Unsupported | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `css/css-color` | 12,395 | 71 | 3 | 0 | 12,469 |
+| `dom/abort` | 35 | 0 | 0 | 2 | 37 |
+| `dom/events` | 656 | 100 | 5 | 49 | 810 |
+| `fetch/api/abort` | 64 | 17 | 1 | 15 | 97 |
+| `fetch/api/headers` | 220 | 3 | 2 | 0 | 225 |
+| `fetch/api/request` | 384 | 138 | 0 | 26 | 548 |
+| `fetch/api/response` | 241 | 38 | 1 | 10 | 290 |
+| `intersection-observer` | 125 | 186 | 3 | 23 | 337 |
+| `resize-observer` | 44 | 34 | 4 | 2 | 84 |
+
+Run `target/debug/wpt_dom_runner --tests .corpora/wpt/dom/events --corpus-root .corpora/wpt --out target/dom-events.json`
+after building the workspace. Replace `dom/events` with any directory above.
+
+### Earlier December 14 integration checks
 
 `cargo xtask verify` passed on macOS arm64 with Rust 1.99.0. The
 workspace recorded **4,151 passed,
@@ -60,10 +101,9 @@ including an origin isolation check. These are self-contained patterns
 modeled on React, Next.js, Vue and Svelte. Running production framework
 bundles remains open.
 
-The headless HTTP loader sends the request method, headers and body,
-checks the document origin at every redirect and preserves HTTP error
-responses. The transport runs synchronously behind a promise. Cross-origin
-Fetch, streaming and HTTP reason phrases remain open.
+At that checkpoint, the headless HTTP loader sent the request method, headers and body,
+checked the document origin at every redirect and preserved HTTP error
+responses. The transport ran synchronously behind a promise.
 
 The [Chromium comparison](../tools/compat/README.md) uses `pnpm compat`
 and Chrome for Testing 160.0.8195.7 at 800 × 600. All three classification
@@ -413,7 +453,7 @@ increases in measured differences even inside an allowed range.
 
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
-| [CSS Color](../evidence/reftests/css-color.json) | 317/321 | 316 | 3 / 0 / 1 |
+| [CSS Color](../evidence/reftests/css-color.json) | 318/321 | 317 | 2 / 0 / 1 |
 | [CSS Display](../evidence/reftests/css-display.json) | 224/226 | 224 | 2 / 0 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 114/114 | 114 | 0 / 0 / 0 |
@@ -424,11 +464,12 @@ Inline opacity groups and stacking order fixed `t32-opacity-zorder-c.xht`
 and both `t32-opacity-offscreen-multiple-boxes` cases. Grayscale compositing
 fixed `animation/opacity-animation-ending-correctly-002.html`.
 
-Five pairs still differ and one is skipped.
+The later shadow update made `animation/contrast-color-interpolation.html`
+pixel-identical, bringing the total to **673 passes and 672 exact matches**.
+Four pairs still differ and one is skipped.
 
-- `css-color` still fails `animation/contrast-color-interpolation.html`
-  because the keyframed shadow does not paint. The runner skips
-  `t31-color-text-a.xht` because it requires a mismatch comparison.
+- The runner skips `css-color/t31-color-text-a.xht` because it requires a
+  mismatch comparison.
 - `css-display`: `run-in/run-in-float-between-002.xht` and
   `run-in/run-in-replaced-001.xht` mismatch references that do not match
   shipping browsers either; the upstream inconsistency analysis is pending.
@@ -730,21 +771,27 @@ in every required variant. See the [reproduction guide](EVIDENCE-BUNDLE.md#check
 
 | Directory | Tier 0 | Tier 1 | Tier 2 | Tier 3 | Divergent cases |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 190 | 175 | 14 |
-| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 19 | 0 | 20 |
-| [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 38 | 0 | 44 |
-| [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 35 | 2 | 35 |
-| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 97 | 147 | 135 | 19 |
-| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 24 | 15 | 21 |
-| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 109 | 147 | 134 | 37 |
-| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 105 | 147 | 132 | 38 |
-| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 62 | 130 | 116 | 81 |
-| **Total** | **1,328/1,328** | **377** | **877** | **709** | **309** |
+| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 192 | 178 | 13 |
+| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 19 | 1 | 18 |
+| [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 38 | 1 | 42 |
+| [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 35 | 3 | 33 |
+| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 97 | 179 | 159 | 6 |
+| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 30 | 17 | 19 |
+| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 109 | 171 | 164 | 18 |
+| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 105 | 171 | 166 | 15 |
+| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 62 | 215 | 174 | 15 |
+| **Total** | **1,328/1,328** | **377** | **1,050** | **863** | **179** |
 
 The three native columns overlap. Of the 1,328 cases, 377 ran native code
-in all three tiers, 332 in Tiers 2 and 3 only, and 168 in Tier 2 only.
-That gives **877 distinct cases with native execution** and 451 without.
-Tier 2 `LoadUndef` lowering — undefined provenance admitted only for
+in all three tiers, 486 in Tiers 2 and 3 only, and 187 in Tier 2 only.
+That gives **1,050 distinct cases with native execution** and 278 without.
+The largest increase was in Array.prototype.filter, where Tier 2 went
+from 130 to 215 cases. All nine directories retained every previously
+recorded native pass in each tier.
+
+#### Earlier compiler measurements
+
+At the 877-case checkpoint, Tier 2 `LoadUndef` lowering — undefined provenance admitted only for
 equality consumption, with arithmetic, relational, unary, truthiness, and
 selection on undefined remaining typed refusals — accounts for the gain
 from the previous 745. Tier 2 `GetName` lowering in the linear suffix

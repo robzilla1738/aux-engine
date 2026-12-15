@@ -1,9 +1,9 @@
 {
   "errors": 0,
   "executed": 320,
-  "failed": 3,
+  "failed": 2,
   "harness": "aux-engine/wpt-reftest-runner",
-  "passed": 317,
+  "passed": 318,
   "policy": {
     "background": "#ffffff",
     "channel_threshold": 0,
@@ -20,8 +20,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -42,8 +42,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -64,8 +64,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8",
-        "expected": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8"
+        "actual": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6",
+        "expected": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -86,8 +86,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -102,26 +102,25 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2677,
+      "actual_non_background_pixels": 12677,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4c20ba6638839c5da114f4afcb07efe218dcbb814064bc615b8a81484a01428d",
-        "expected": "4d785f4d2e5a81bb528fe7a441f36c1fd9ec1fd39fdb1176685e8b54c1ec3d25"
+        "actual": "c23758efa03fe14559c7e92341cc2d5b641fbdd7b8c98169ea84b67d0e53a53a",
+        "expected": "c23758efa03fe14559c7e92341cc2d5b641fbdd7b8c98169ea84b67d0e53a53a"
       },
-      "differing_pixels": 10000,
+      "differing_pixels": 0,
       "expected_non_background_pixels": 12677,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
-      "max_channel_delta": 255,
+      "max_channel_delta": 0,
       "name": "animation/contrast-color-interpolation.html",
       "pixel_budget": 0,
-      "reason": "channel delta 255 exceeds threshold 0 (10000 differing pixels)",
-      "status": "fail",
+      "status": "pass",
       "threshold": 0
     },
     {
@@ -175,8 +174,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -197,8 +196,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2a7c9c0b84ccf0ff9c7a2a952df9b8983805ea2e1571e1ea0a60629c1966c02d",
-        "expected": "2a7c9c0b84ccf0ff9c7a2a952df9b8983805ea2e1571e1ea0a60629c1966c02d"
+        "actual": "6ca4ca5b2776d0705bbcce808a777f0c0a9701454181b53683345751d0a1ab38",
+        "expected": "6ca4ca5b2776d0705bbcce808a777f0c0a9701454181b53683345751d0a1ab38"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 125440,
@@ -219,8 +218,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "8cf224e58b0e3eaf96603f5a2c9abce2a1fdc51f0e7b4d536b235f00eb305f17",
-        "expected": "8cf224e58b0e3eaf96603f5a2c9abce2a1fdc51f0e7b4d536b235f00eb305f17"
+        "actual": "7483531d3604e3e8f90560cba069db1853a64550cd2fa8bbdd6968f06b17edf3",
+        "expected": "7483531d3604e3e8f90560cba069db1853a64550cd2fa8bbdd6968f06b17edf3"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 125440,
@@ -241,8 +240,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "dacc5226c0520d2c5ea8f8b8e8a39a7e59514dbf711fba83597a9fc5d09535c0",
-        "expected": "dacc5226c0520d2c5ea8f8b8e8a39a7e59514dbf711fba83597a9fc5d09535c0"
+        "actual": "26d650ed22c609fe5a4096d96d8ddfad9fc80931c6eb9e4d93f6896743db1bb1",
+        "expected": "26d650ed22c609fe5a4096d96d8ddfad9fc80931c6eb9e4d93f6896743db1bb1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 125440,
@@ -263,8 +262,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "16c461b8c40647792e2a06caf74465758b32c3022508e6d384ef2c3c4d86b79c",
-        "expected": "16c461b8c40647792e2a06caf74465758b32c3022508e6d384ef2c3c4d86b79c"
+        "actual": "55662b0fd8a1dafa02184747a388e2c51aa191ec36bb777f13b53d9cf0621041",
+        "expected": "55662b0fd8a1dafa02184747a388e2c51aa191ec36bb777f13b53d9cf0621041"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 125440,
@@ -285,8 +284,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "cfea0e1c9263e5606ee3c1730400318cb94d878b8c856d6a55cd4a7612ec3cca",
-        "expected": "cfea0e1c9263e5606ee3c1730400318cb94d878b8c856d6a55cd4a7612ec3cca"
+        "actual": "e8f071a5bb5983488b71a126ba96748bdd6989c383d422752a75e547f8128582",
+        "expected": "e8f071a5bb5983488b71a126ba96748bdd6989c383d422752a75e547f8128582"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 125440,
@@ -307,8 +306,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "beceb5b251f123c1379c1357f3f4e730c1b5783af50d7c2fff1f398f9c6e47f1",
-        "expected": "beceb5b251f123c1379c1357f3f4e730c1b5783af50d7c2fff1f398f9c6e47f1"
+        "actual": "5cd57ad64a23faef6ca873dfd51fd81a57863fcb95b2910e2de5dab5d12b71a0",
+        "expected": "5cd57ad64a23faef6ca873dfd51fd81a57863fcb95b2910e2de5dab5d12b71a0"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 125440,
@@ -329,8 +328,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "41b2fbe1e3da94437513e85e3caf09d9c38fab4c4f19319b490b30750f2e0000",
-        "expected": "41b2fbe1e3da94437513e85e3caf09d9c38fab4c4f19319b490b30750f2e0000"
+        "actual": "df7fe03c6a06d54665e2253c9eef487b2e3c4cbd3bc06b9ce02e5ce0ec2bf526",
+        "expected": "df7fe03c6a06d54665e2253c9eef487b2e3c4cbd3bc06b9ce02e5ce0ec2bf526"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 125440,
@@ -351,8 +350,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -373,8 +372,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882",
-        "expected": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882"
+        "actual": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160",
+        "expected": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 6428,
@@ -395,8 +394,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f1d0baa344f4d4c8a4f6187842e2056b44b72231dbfdecc6043bb22d88602ec3",
-        "expected": "f1d0baa344f4d4c8a4f6187842e2056b44b72231dbfdecc6043bb22d88602ec3"
+        "actual": "83433cafc6f28095f863b985ecbcc7ea69daa24321590e29cf0fec58f3907c92",
+        "expected": "83433cafc6f28095f863b985ecbcc7ea69daa24321590e29cf0fec58f3907c92"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4281,
@@ -417,8 +416,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882",
-        "expected": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882"
+        "actual": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160",
+        "expected": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 6428,
@@ -439,8 +438,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882",
-        "expected": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882"
+        "actual": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160",
+        "expected": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 6428,
@@ -461,8 +460,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882",
-        "expected": "54e3fcfa71225fded6fc2185a35c6baf8779a880b0ec1763972eeb1935671882"
+        "actual": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160",
+        "expected": "871fdd2fce2260b0d01e80bf6eed00ffbfe59a700b37e7e0c220ac79e569a160"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 6428,
@@ -483,8 +482,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -527,8 +526,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa0449718afae754379b402e7a4013e916002ca5cd6b77c24ec3464e3984e18e",
-        "expected": "fa0449718afae754379b402e7a4013e916002ca5cd6b77c24ec3464e3984e18e"
+        "actual": "cb373673f4e920c022187209f119a0a59526758480fd1fc1dc2204a2844a984c",
+        "expected": "cb373673f4e920c022187209f119a0a59526758480fd1fc1dc2204a2844a984c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 1982,
@@ -549,8 +548,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "de6368b85c05092e78320b6f3a2ba56deb6b7d84c14ac03c048f4b2431dca747",
-        "expected": "de6368b85c05092e78320b6f3a2ba56deb6b7d84c14ac03c048f4b2431dca747"
+        "actual": "1d11054058a681bc685dc515efb230c85b017c6f0c636ecdce361798816e3013",
+        "expected": "1d11054058a681bc685dc515efb230c85b017c6f0c636ecdce361798816e3013"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 1995,
@@ -571,8 +570,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa0449718afae754379b402e7a4013e916002ca5cd6b77c24ec3464e3984e18e",
-        "expected": "fa0449718afae754379b402e7a4013e916002ca5cd6b77c24ec3464e3984e18e"
+        "actual": "cb373673f4e920c022187209f119a0a59526758480fd1fc1dc2204a2844a984c",
+        "expected": "cb373673f4e920c022187209f119a0a59526758480fd1fc1dc2204a2844a984c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 1982,
@@ -769,8 +768,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "12698f8d3db0bc4e6db63a122e3d30ab49004a07cbe2b95ef36aa3578819f1c7",
-        "expected": "12698f8d3db0bc4e6db63a122e3d30ab49004a07cbe2b95ef36aa3578819f1c7"
+        "actual": "66a69285c69bbcfee53d760031a515df437e5770537fd547313f5c6f0594fd8b",
+        "expected": "66a69285c69bbcfee53d760031a515df437e5770537fd547313f5c6f0594fd8b"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 53121,
@@ -791,8 +790,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "12698f8d3db0bc4e6db63a122e3d30ab49004a07cbe2b95ef36aa3578819f1c7",
-        "expected": "12698f8d3db0bc4e6db63a122e3d30ab49004a07cbe2b95ef36aa3578819f1c7"
+        "actual": "66a69285c69bbcfee53d760031a515df437e5770537fd547313f5c6f0594fd8b",
+        "expected": "66a69285c69bbcfee53d760031a515df437e5770537fd547313f5c6f0594fd8b"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 53121,
@@ -857,8 +856,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "79737b9141cb18c7febae0e39b88ff9e10036db25c226437652a1ec008532383",
-        "expected": "79737b9141cb18c7febae0e39b88ff9e10036db25c226437652a1ec008532383"
+        "actual": "eb81fcc98c7b900a1adba9839b52c453789742dca76c6d1d0c70657c85363a41",
+        "expected": "eb81fcc98c7b900a1adba9839b52c453789742dca76c6d1d0c70657c85363a41"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 456422,
@@ -901,8 +900,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -923,8 +922,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -945,8 +944,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "ef37178c9ab82339c51996faaed3971005ea3d5a7126f7108553394188ff1383",
-        "expected": "ef37178c9ab82339c51996faaed3971005ea3d5a7126f7108553394188ff1383"
+        "actual": "80f4744dc1f5e9e04a003764c76b821ea958ddf9383479564677cb463548b4a3",
+        "expected": "80f4744dc1f5e9e04a003764c76b821ea958ddf9383479564677cb463548b4a3"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4671,
@@ -1033,8 +1032,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1055,8 +1054,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1077,8 +1076,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1099,8 +1098,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1121,8 +1120,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "267ec7b0c0f66a235ca49d040a81398f1932573b4d2bba72f6e073056ad099e4",
-        "expected": "267ec7b0c0f66a235ca49d040a81398f1932573b4d2bba72f6e073056ad099e4"
+        "actual": "ffdb59ae4558f26a2bf835c926460ca176a0e8a0c03cf1889ef6c6805c98e583",
+        "expected": "ffdb59ae4558f26a2bf835c926460ca176a0e8a0c03cf1889ef6c6805c98e583"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1143,8 +1142,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "267ec7b0c0f66a235ca49d040a81398f1932573b4d2bba72f6e073056ad099e4",
-        "expected": "267ec7b0c0f66a235ca49d040a81398f1932573b4d2bba72f6e073056ad099e4"
+        "actual": "ffdb59ae4558f26a2bf835c926460ca176a0e8a0c03cf1889ef6c6805c98e583",
+        "expected": "ffdb59ae4558f26a2bf835c926460ca176a0e8a0c03cf1889ef6c6805c98e583"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1165,8 +1164,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a",
-        "expected": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a"
+        "actual": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385",
+        "expected": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1187,8 +1186,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1209,8 +1208,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1231,8 +1230,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1253,8 +1252,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1275,8 +1274,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a",
-        "expected": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a"
+        "actual": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385",
+        "expected": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1297,8 +1296,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1319,8 +1318,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a",
-        "expected": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a"
+        "actual": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385",
+        "expected": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1341,8 +1340,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1363,8 +1362,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1385,8 +1384,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "267ec7b0c0f66a235ca49d040a81398f1932573b4d2bba72f6e073056ad099e4",
-        "expected": "267ec7b0c0f66a235ca49d040a81398f1932573b4d2bba72f6e073056ad099e4"
+        "actual": "ffdb59ae4558f26a2bf835c926460ca176a0e8a0c03cf1889ef6c6805c98e583",
+        "expected": "ffdb59ae4558f26a2bf835c926460ca176a0e8a0c03cf1889ef6c6805c98e583"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1407,8 +1406,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1429,8 +1428,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1451,8 +1450,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1473,8 +1472,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7",
-        "expected": "f9170dc99b48fca933fb049188228f4c77e88f14625c8541465a0116e374f4f7"
+        "actual": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e",
+        "expected": "1a686b661a814be98de9f2d54fc9e5e38a3d0b8b3dd6ac296be63d65dc260f3e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4940,
@@ -1495,8 +1494,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8",
-        "expected": "c99b986faca53ec00cb46ad5e6e0da28a7fe8d8c2e49f5f8606d171f58a396f8"
+        "actual": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5",
+        "expected": "6b5b388d15bb847727db848d9e3f230a26961b3bd7d1762532077d368410fff5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1517,8 +1516,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a",
-        "expected": "2308c77700f6aa3d651a9500d738559055de6f62910974be8f97363c79da929a"
+        "actual": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385",
+        "expected": "f3394584f182de8fbb4593a6b961eb9aa1176869a75b051cfe069741f1e0d385"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41804,
@@ -1539,8 +1538,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1561,8 +1560,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -1583,8 +1582,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -1605,8 +1604,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -1627,8 +1626,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4c33c54deaf3ee95245336e4869c6cce9af87c7a8acfea7d2b5de8cc85b9a7cf",
-        "expected": "4c33c54deaf3ee95245336e4869c6cce9af87c7a8acfea7d2b5de8cc85b9a7cf"
+        "actual": "518a6cdbe25805aeccf299d5a19235664c8dbd4ef51bcdd1b985ee0b3e2a813e",
+        "expected": "518a6cdbe25805aeccf299d5a19235664c8dbd4ef51bcdd1b985ee0b3e2a813e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 480000,
@@ -1649,8 +1648,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "edcc8bc6b3b1194986e69a427b6f23c806d35c4b00e82b30d8944e89ef3656e7",
-        "expected": "edcc8bc6b3b1194986e69a427b6f23c806d35c4b00e82b30d8944e89ef3656e7"
+        "actual": "8eda1ea24c765491d1e669ff08259740c42289c6163a7b8de96f6edb2212dffa",
+        "expected": "8eda1ea24c765491d1e669ff08259740c42289c6163a7b8de96f6edb2212dffa"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 40070,
@@ -1671,8 +1670,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1693,8 +1692,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -1715,8 +1714,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -1737,8 +1736,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -1759,8 +1758,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4c33c54deaf3ee95245336e4869c6cce9af87c7a8acfea7d2b5de8cc85b9a7cf",
-        "expected": "4c33c54deaf3ee95245336e4869c6cce9af87c7a8acfea7d2b5de8cc85b9a7cf"
+        "actual": "518a6cdbe25805aeccf299d5a19235664c8dbd4ef51bcdd1b985ee0b3e2a813e",
+        "expected": "518a6cdbe25805aeccf299d5a19235664c8dbd4ef51bcdd1b985ee0b3e2a813e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 480000,
@@ -1781,8 +1780,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "edcc8bc6b3b1194986e69a427b6f23c806d35c4b00e82b30d8944e89ef3656e7",
-        "expected": "edcc8bc6b3b1194986e69a427b6f23c806d35c4b00e82b30d8944e89ef3656e7"
+        "actual": "8eda1ea24c765491d1e669ff08259740c42289c6163a7b8de96f6edb2212dffa",
+        "expected": "8eda1ea24c765491d1e669ff08259740c42289c6163a7b8de96f6edb2212dffa"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 40070,
@@ -1825,8 +1824,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1847,8 +1846,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1869,8 +1868,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "00c1546ee005c343aff334f8b8c408f067db573ba116032ed844647330c37254",
-        "expected": "00c1546ee005c343aff334f8b8c408f067db573ba116032ed844647330c37254"
+        "actual": "efe7c29e1a0f3931796b1805ab89b0b6df5006a8fe92cd501821d8f89d4e3355",
+        "expected": "efe7c29e1a0f3931796b1805ab89b0b6df5006a8fe92cd501821d8f89d4e3355"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1891,8 +1890,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "00c1546ee005c343aff334f8b8c408f067db573ba116032ed844647330c37254",
-        "expected": "00c1546ee005c343aff334f8b8c408f067db573ba116032ed844647330c37254"
+        "actual": "efe7c29e1a0f3931796b1805ab89b0b6df5006a8fe92cd501821d8f89d4e3355",
+        "expected": "efe7c29e1a0f3931796b1805ab89b0b6df5006a8fe92cd501821d8f89d4e3355"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1913,8 +1912,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1935,8 +1934,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1957,8 +1956,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -1979,8 +1978,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2001,8 +2000,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2023,8 +2022,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2045,8 +2044,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2067,8 +2066,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2089,8 +2088,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "b20eb539ca5c8370b6755b263195383e4022b53be209556b12002339c69d3462",
-        "expected": "b20eb539ca5c8370b6755b263195383e4022b53be209556b12002339c69d3462"
+        "actual": "36b6db9e49c55fc79cafde0f5e193ea761bd4a452530fad9050ffad790ee456f",
+        "expected": "36b6db9e49c55fc79cafde0f5e193ea761bd4a452530fad9050ffad790ee456f"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 42150,
@@ -2111,8 +2110,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "b0cf5b471b5e9794e0d285a3ae685fbc1c3bd054600b8ecf02d78320439b684e",
-        "expected": "b0cf5b471b5e9794e0d285a3ae685fbc1c3bd054600b8ecf02d78320439b684e"
+        "actual": "083d16888b2cc3b0f7523ea5c2d4c04a220d9e23c3f834a7627ba3333f834fca",
+        "expected": "083d16888b2cc3b0f7523ea5c2d4c04a220d9e23c3f834a7627ba3333f834fca"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 42150,
@@ -2133,8 +2132,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "0a1f86cd4866127d317d6c8da82b02b4c1e41116095729cc12d51bee643928f8",
-        "expected": "0a1f86cd4866127d317d6c8da82b02b4c1e41116095729cc12d51bee643928f8"
+        "actual": "cd52014ef250772ef8a037bfc70d35df181389cbf9827051f4e9693f41af524a",
+        "expected": "cd52014ef250772ef8a037bfc70d35df181389cbf9827051f4e9693f41af524a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 42150,
@@ -2155,8 +2154,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "e377271bc5cc982a8ee215bd66a06010bd0f3cde30cf9155f370f3f52dfb3cac",
-        "expected": "e377271bc5cc982a8ee215bd66a06010bd0f3cde30cf9155f370f3f52dfb3cac"
+        "actual": "d45267ca2cd0b530ae5e1cab2368e0204591ad972f61cfacb389941693a5ad78",
+        "expected": "d45267ca2cd0b530ae5e1cab2368e0204591ad972f61cfacb389941693a5ad78"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 11163,
@@ -2177,8 +2176,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2199,8 +2198,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2221,8 +2220,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2243,8 +2242,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2265,8 +2264,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2287,8 +2286,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2309,8 +2308,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2331,8 +2330,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2353,8 +2352,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a30bf4d0ed98c1bd85178d871a96280eb9708262c6b0ad962cd296765f365dc2",
-        "expected": "a30bf4d0ed98c1bd85178d871a96280eb9708262c6b0ad962cd296765f365dc2"
+        "actual": "1dbf67b21f1d7a35d7c3321e370f1bcd69a92a4c99b0879d5fa66461fa85bb2b",
+        "expected": "1dbf67b21f1d7a35d7c3321e370f1bcd69a92a4c99b0879d5fa66461fa85bb2b"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 11163,
@@ -2375,8 +2374,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2397,8 +2396,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -2419,8 +2418,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "cd13243d21b985dd84b297eb6ccede16dd168558beafe5eb79d2b400c342e9d5",
-        "expected": "cd13243d21b985dd84b297eb6ccede16dd168558beafe5eb79d2b400c342e9d5"
+        "actual": "cb240098f8cdf36f6beca83ddc69cd3b0a7df7e5e41e616f313c60bf46fe9f99",
+        "expected": "cb240098f8cdf36f6beca83ddc69cd3b0a7df7e5e41e616f313c60bf46fe9f99"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2441,8 +2440,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "8d1213529d3bd8f4e0406df9a59b8aec6fc3fa3b4febbb482e7f4b306016b138",
-        "expected": "8d1213529d3bd8f4e0406df9a59b8aec6fc3fa3b4febbb482e7f4b306016b138"
+        "actual": "f3218285673bc5c73d45773d095e1fbe785208bde43573407c3a6d2fa2a0a516",
+        "expected": "f3218285673bc5c73d45773d095e1fbe785208bde43573407c3a6d2fa2a0a516"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2463,8 +2462,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "efcfe3ff503c1dda2c404e7990d7f3357815dc2054be369aa95e778a5ca4d120",
-        "expected": "efcfe3ff503c1dda2c404e7990d7f3357815dc2054be369aa95e778a5ca4d120"
+        "actual": "5ffce77ce3d88b9f3edb30248f3b9c7ac918e8d832c52b56a59783dc5e50d974",
+        "expected": "5ffce77ce3d88b9f3edb30248f3b9c7ac918e8d832c52b56a59783dc5e50d974"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2485,8 +2484,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c4e18569ff8ed1a16272c08ebeb409ebd4a9cf475cebed793cb531f3f2fc2ace",
-        "expected": "c4e18569ff8ed1a16272c08ebeb409ebd4a9cf475cebed793cb531f3f2fc2ace"
+        "actual": "afb561659c198cf5a762fed67c4248c629c22054babf6e708bfb0cc192c34ffa",
+        "expected": "afb561659c198cf5a762fed67c4248c629c22054babf6e708bfb0cc192c34ffa"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 13273,
@@ -2507,8 +2506,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2529,8 +2528,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -2551,8 +2550,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -2573,8 +2572,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fce1cc5f9e7686222e4a90bc68f9958ad3b437bc2c64278d5fe3559e480f2531",
-        "expected": "fce1cc5f9e7686222e4a90bc68f9958ad3b437bc2c64278d5fe3559e480f2531"
+        "actual": "f36fbba16ce8eec7cac23f052a16dfbd4fa49c5a8f1313f2dcc220cb9bccc337",
+        "expected": "f36fbba16ce8eec7cac23f052a16dfbd4fa49c5a8f1313f2dcc220cb9bccc337"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2595,8 +2594,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6bf4886247179542a21f8334838a57b1e8b048009ccdc14f538f0a91a00e7d4a",
-        "expected": "6bf4886247179542a21f8334838a57b1e8b048009ccdc14f538f0a91a00e7d4a"
+        "actual": "a021cb2f954c50cf5f1904cfbb289d20a61b71b450e9daaa248c22fbb1edb581",
+        "expected": "a021cb2f954c50cf5f1904cfbb289d20a61b71b450e9daaa248c22fbb1edb581"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2617,8 +2616,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "657d9a29ac9dd2d2e5c0a2d8f49fc3622caf16c3be859c4b02196887a2469623",
-        "expected": "657d9a29ac9dd2d2e5c0a2d8f49fc3622caf16c3be859c4b02196887a2469623"
+        "actual": "ba1bf0e6cc93ee9f99e376cabb66766116f476a70cadd173cdda7d58cdf23c73",
+        "expected": "ba1bf0e6cc93ee9f99e376cabb66766116f476a70cadd173cdda7d58cdf23c73"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2639,8 +2638,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3b1a9b1a3132990f6386402fab9d23679eae8d6013078b9c0d1f312169913a90",
-        "expected": "3b1a9b1a3132990f6386402fab9d23679eae8d6013078b9c0d1f312169913a90"
+        "actual": "62a630595628fa3cdddf5358d419148d6aadff4cf070ec227248945cd8f6c403",
+        "expected": "62a630595628fa3cdddf5358d419148d6aadff4cf070ec227248945cd8f6c403"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2661,8 +2660,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2683,8 +2682,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -2705,8 +2704,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -2727,8 +2726,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2749,8 +2748,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -2771,8 +2770,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -2793,8 +2792,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fce1cc5f9e7686222e4a90bc68f9958ad3b437bc2c64278d5fe3559e480f2531",
-        "expected": "fce1cc5f9e7686222e4a90bc68f9958ad3b437bc2c64278d5fe3559e480f2531"
+        "actual": "f36fbba16ce8eec7cac23f052a16dfbd4fa49c5a8f1313f2dcc220cb9bccc337",
+        "expected": "f36fbba16ce8eec7cac23f052a16dfbd4fa49c5a8f1313f2dcc220cb9bccc337"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2815,8 +2814,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6bf4886247179542a21f8334838a57b1e8b048009ccdc14f538f0a91a00e7d4a",
-        "expected": "6bf4886247179542a21f8334838a57b1e8b048009ccdc14f538f0a91a00e7d4a"
+        "actual": "a021cb2f954c50cf5f1904cfbb289d20a61b71b450e9daaa248c22fbb1edb581",
+        "expected": "a021cb2f954c50cf5f1904cfbb289d20a61b71b450e9daaa248c22fbb1edb581"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2837,8 +2836,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "657d9a29ac9dd2d2e5c0a2d8f49fc3622caf16c3be859c4b02196887a2469623",
-        "expected": "657d9a29ac9dd2d2e5c0a2d8f49fc3622caf16c3be859c4b02196887a2469623"
+        "actual": "ba1bf0e6cc93ee9f99e376cabb66766116f476a70cadd173cdda7d58cdf23c73",
+        "expected": "ba1bf0e6cc93ee9f99e376cabb66766116f476a70cadd173cdda7d58cdf23c73"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2859,8 +2858,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3b1a9b1a3132990f6386402fab9d23679eae8d6013078b9c0d1f312169913a90",
-        "expected": "3b1a9b1a3132990f6386402fab9d23679eae8d6013078b9c0d1f312169913a90"
+        "actual": "62a630595628fa3cdddf5358d419148d6aadff4cf070ec227248945cd8f6c403",
+        "expected": "62a630595628fa3cdddf5358d419148d6aadff4cf070ec227248945cd8f6c403"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -2881,8 +2880,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -2903,8 +2902,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -2925,8 +2924,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -2947,8 +2946,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -2969,8 +2968,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -2991,8 +2990,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4d785f4d2e5a81bb528fe7a441f36c1fd9ec1fd39fdb1176685e8b54c1ec3d25",
-        "expected": "4d785f4d2e5a81bb528fe7a441f36c1fd9ec1fd39fdb1176685e8b54c1ec3d25"
+        "actual": "c23758efa03fe14559c7e92341cc2d5b641fbdd7b8c98169ea84b67d0e53a53a",
+        "expected": "c23758efa03fe14559c7e92341cc2d5b641fbdd7b8c98169ea84b67d0e53a53a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 12677,
@@ -3013,8 +3012,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "850a5809a2ca98576e85fd1a2839438fc1564dc340e438fa971e6311cb8df6b3",
-        "expected": "850a5809a2ca98576e85fd1a2839438fc1564dc340e438fa971e6311cb8df6b3"
+        "actual": "04a1a0f126e6c0fb7bf6e77be1dcc62936eda0aeeabfe9dd9cc04eb4d0aabbef",
+        "expected": "04a1a0f126e6c0fb7bf6e77be1dcc62936eda0aeeabfe9dd9cc04eb4d0aabbef"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 2461,
@@ -3035,8 +3034,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "850a5809a2ca98576e85fd1a2839438fc1564dc340e438fa971e6311cb8df6b3",
-        "expected": "850a5809a2ca98576e85fd1a2839438fc1564dc340e438fa971e6311cb8df6b3"
+        "actual": "04a1a0f126e6c0fb7bf6e77be1dcc62936eda0aeeabfe9dd9cc04eb4d0aabbef",
+        "expected": "04a1a0f126e6c0fb7bf6e77be1dcc62936eda0aeeabfe9dd9cc04eb4d0aabbef"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 2461,
@@ -3057,8 +3056,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4d785f4d2e5a81bb528fe7a441f36c1fd9ec1fd39fdb1176685e8b54c1ec3d25",
-        "expected": "4d785f4d2e5a81bb528fe7a441f36c1fd9ec1fd39fdb1176685e8b54c1ec3d25"
+        "actual": "c23758efa03fe14559c7e92341cc2d5b641fbdd7b8c98169ea84b67d0e53a53a",
+        "expected": "c23758efa03fe14559c7e92341cc2d5b641fbdd7b8c98169ea84b67d0e53a53a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 12677,
@@ -3079,8 +3078,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "39d4364081350cd85c4c1d0951a15500f257e727dc8b13a3a82d15f05b4d8431",
-        "expected": "39d4364081350cd85c4c1d0951a15500f257e727dc8b13a3a82d15f05b4d8431"
+        "actual": "1d72297d720a33105f05b910001d7f057fe4d38b92aae7a0a78c436848f5df41",
+        "expected": "1d72297d720a33105f05b910001d7f057fe4d38b92aae7a0a78c436848f5df41"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 28513,
@@ -3101,8 +3100,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3123,8 +3122,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -3145,8 +3144,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -3167,8 +3166,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "dc06c5f68d2889da4e137734adef3387edb156163ff662682e189b5c0d6c2b5e",
-        "expected": "dc06c5f68d2889da4e137734adef3387edb156163ff662682e189b5c0d6c2b5e"
+        "actual": "34d075048fe0ae1f9e2860e42613e3c9e6eae392ed19d2e32a70f3e8d9a887c9",
+        "expected": "34d075048fe0ae1f9e2860e42613e3c9e6eae392ed19d2e32a70f3e8d9a887c9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3189,8 +3188,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "65e135f6da5447d4da2bdfe4d1a7343759205f4971310d52db6f78414f9d03f5",
-        "expected": "65e135f6da5447d4da2bdfe4d1a7343759205f4971310d52db6f78414f9d03f5"
+        "actual": "54c1011459a3afc914c9805de90d6657a0827b90176a35138fb408218e9e6def",
+        "expected": "54c1011459a3afc914c9805de90d6657a0827b90176a35138fb408218e9e6def"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3211,8 +3210,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "b0fb7370d89a5a34dab4f4275ac435a3e712d9e771bbc04aa50ffe03563452eb",
-        "expected": "b0fb7370d89a5a34dab4f4275ac435a3e712d9e771bbc04aa50ffe03563452eb"
+        "actual": "b6034d710a450a534d1e49bd0c17d0ee17088a3291dbabfd957abe262e18396e",
+        "expected": "b6034d710a450a534d1e49bd0c17d0ee17088a3291dbabfd957abe262e18396e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3233,8 +3232,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f732abb3926954acf59f6632efac28eb94317b8fab3c9e566b18c3321e6152aa",
-        "expected": "f732abb3926954acf59f6632efac28eb94317b8fab3c9e566b18c3321e6152aa"
+        "actual": "0b0cfe09aa8d8cad4dce9cb1bfa1bdc11b64f4a7ec849ab802462995166cd320",
+        "expected": "0b0cfe09aa8d8cad4dce9cb1bfa1bdc11b64f4a7ec849ab802462995166cd320"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3255,8 +3254,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3277,8 +3276,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3299,8 +3298,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "685a5c59f62bb6dc3f9e983c2c99a50e6e4628d833ca93d8260287783f9ac342",
-        "expected": "685a5c59f62bb6dc3f9e983c2c99a50e6e4628d833ca93d8260287783f9ac342"
+        "actual": "f36f581a7b974a96ff6b0958af581ccd6ea534b503be7c9b541823e4e49fbc23",
+        "expected": "f36f581a7b974a96ff6b0958af581ccd6ea534b503be7c9b541823e4e49fbc23"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 44660,
@@ -3321,8 +3320,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -3343,8 +3342,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -3365,8 +3364,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -3387,8 +3386,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3409,8 +3408,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -3431,8 +3430,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -3453,8 +3452,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "580e97765391cefdaa6cf70fc8057caa23e623b79f4aa8b08d5df9a43e45838d",
-        "expected": "580e97765391cefdaa6cf70fc8057caa23e623b79f4aa8b08d5df9a43e45838d"
+        "actual": "5eec498dad30c5bf8bba04203713e42ba57eccbc40e34fb876c20faa514f108f",
+        "expected": "5eec498dad30c5bf8bba04203713e42ba57eccbc40e34fb876c20faa514f108f"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3475,8 +3474,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "284d526b201c91f708ce1c3b6589f35b89c1c72b2a9fa27ac0fe584efe3827b7",
-        "expected": "284d526b201c91f708ce1c3b6589f35b89c1c72b2a9fa27ac0fe584efe3827b7"
+        "actual": "e7d1c7a9cd5819570c8e320d6a48b58b948941f9fc91f1f9e63e36be3927d4a3",
+        "expected": "e7d1c7a9cd5819570c8e320d6a48b58b948941f9fc91f1f9e63e36be3927d4a3"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3497,8 +3496,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f372fef5b107d6d6257779fb5cb8d002d5f9ad6a0dd4c7a159db5019134ffab0",
-        "expected": "f372fef5b107d6d6257779fb5cb8d002d5f9ad6a0dd4c7a159db5019134ffab0"
+        "actual": "892f3bb2bf1392ec5c4f43d54b3787d1fb2c9272bc9da46a5c656d96cd382894",
+        "expected": "892f3bb2bf1392ec5c4f43d54b3787d1fb2c9272bc9da46a5c656d96cd382894"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3519,8 +3518,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "b08bdf530839f16f2fcf9535a345c1c78295229d951fad7ea940e314a9f9a774",
-        "expected": "b08bdf530839f16f2fcf9535a345c1c78295229d951fad7ea940e314a9f9a774"
+        "actual": "6fd9571d98bb10a844e2d3cb740c43d35a8239b05d5fce1ee119c27aae328a1e",
+        "expected": "6fd9571d98bb10a844e2d3cb740c43d35a8239b05d5fce1ee119c27aae328a1e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -3541,8 +3540,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3563,8 +3562,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5",
-        "expected": "3878ee82060e187c35ba9d1ceb95150e9a574c4649a49ee8c1168deecdfe31c5"
+        "actual": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae",
+        "expected": "9122e57c53c7ca0e7525160e54c47523f538cc65e5e173383db1696cf47082ae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -3585,8 +3584,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -3607,8 +3606,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3629,8 +3628,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "685a5c59f62bb6dc3f9e983c2c99a50e6e4628d833ca93d8260287783f9ac342",
-        "expected": "685a5c59f62bb6dc3f9e983c2c99a50e6e4628d833ca93d8260287783f9ac342"
+        "actual": "f36f581a7b974a96ff6b0958af581ccd6ea534b503be7c9b541823e4e49fbc23",
+        "expected": "f36f581a7b974a96ff6b0958af581ccd6ea534b503be7c9b541823e4e49fbc23"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 44660,
@@ -3651,8 +3650,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -3673,8 +3672,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -3695,8 +3694,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8",
-        "expected": "a3de6d0994ed66f3f3fbb8db0a99c7851f4fa7587c3969d81690635ddbb529c8"
+        "actual": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a",
+        "expected": "ec4351a4602e039fcfb19e24cf4305f546c953038f164eb8758463274aa1dd4a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 4660,
@@ -3761,8 +3760,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3783,8 +3782,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3805,8 +3804,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3827,8 +3826,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3849,8 +3848,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3871,8 +3870,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3893,8 +3892,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3915,8 +3914,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3937,8 +3936,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3959,8 +3958,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -3981,8 +3980,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4003,8 +4002,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4025,8 +4024,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -4047,8 +4046,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8",
-        "expected": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8"
+        "actual": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6",
+        "expected": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -4069,8 +4068,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -4091,8 +4090,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4113,8 +4112,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4135,8 +4134,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -4157,8 +4156,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8",
-        "expected": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8"
+        "actual": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6",
+        "expected": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -4179,8 +4178,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -4201,8 +4200,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4223,8 +4222,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "115c595e9a7232a4a3c46482f8e33040787d0129dffabf420819b34bc4341e4b",
-        "expected": "115c595e9a7232a4a3c46482f8e33040787d0129dffabf420819b34bc4341e4b"
+        "actual": "1960074cc96249f524dfe2ce0b29261bd6d11574ffe19bd3477f97cc6914a16d",
+        "expected": "1960074cc96249f524dfe2ce0b29261bd6d11574ffe19bd3477f97cc6914a16d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4245,8 +4244,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "629ac3effcc07d474bf88b2c02284619b34c5e063a070901ec57b80875116b66",
-        "expected": "629ac3effcc07d474bf88b2c02284619b34c5e063a070901ec57b80875116b66"
+        "actual": "12bb3e531759aff58b2ec175cb52b274c7b771b0b71370fc93aceff78e224c4d",
+        "expected": "12bb3e531759aff58b2ec175cb52b274c7b771b0b71370fc93aceff78e224c4d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4267,8 +4266,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "45ae0cdf1037f67209cee5ea9e6ba9e29e1f4409644ceab75d373a7c1168b9e8",
-        "expected": "45ae0cdf1037f67209cee5ea9e6ba9e29e1f4409644ceab75d373a7c1168b9e8"
+        "actual": "f77ff723811c89b778e5ea1097294f36e43ef66349b2c5094add79d0b12af2ed",
+        "expected": "f77ff723811c89b778e5ea1097294f36e43ef66349b2c5094add79d0b12af2ed"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4289,8 +4288,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "aa4fbfdec6ac6124177e65bf58eca1e64f78e011b2a35508daf864c7d34c0b24",
-        "expected": "aa4fbfdec6ac6124177e65bf58eca1e64f78e011b2a35508daf864c7d34c0b24"
+        "actual": "b68a97001d8b6e96253d0830fbbedd05f02d29a47e6c105e959041695bd45dd8",
+        "expected": "b68a97001d8b6e96253d0830fbbedd05f02d29a47e6c105e959041695bd45dd8"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4311,8 +4310,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "97dc56dfcd07e524d869bd8dc903d35cee13c3e2b87bea1bda7fcaabddc2592d",
-        "expected": "97dc56dfcd07e524d869bd8dc903d35cee13c3e2b87bea1bda7fcaabddc2592d"
+        "actual": "c3eb0a05a07b36021a56efa69b69e71c94c0b81c04a959c5226fa18fbc0f4651",
+        "expected": "c3eb0a05a07b36021a56efa69b69e71c94c0b81c04a959c5226fa18fbc0f4651"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4333,8 +4332,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4664702049fe82ad0dde4045487493fbd3233fbea6aadb83af8ffb43abcd8d7d",
-        "expected": "4664702049fe82ad0dde4045487493fbd3233fbea6aadb83af8ffb43abcd8d7d"
+        "actual": "df17d112c7a1bcfc846344bc263bd106b234a77abcd44a050ed3eee5db57f48e",
+        "expected": "df17d112c7a1bcfc846344bc263bd106b234a77abcd44a050ed3eee5db57f48e"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4355,8 +4354,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "0b397527136a4c2b02cc3fa7c5b27595b603e5f32c028849ae9ba391226c1b92",
-        "expected": "0b397527136a4c2b02cc3fa7c5b27595b603e5f32c028849ae9ba391226c1b92"
+        "actual": "e8c16e5e5b0815aebfcc6f873fe33fb892488301f383d4d34e72f016d46d51d0",
+        "expected": "e8c16e5e5b0815aebfcc6f873fe33fb892488301f383d4d34e72f016d46d51d0"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4377,8 +4376,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4483c336de18c813b2e3266065b76502efce151f295ddffc3857753a65799e95",
-        "expected": "4483c336de18c813b2e3266065b76502efce151f295ddffc3857753a65799e95"
+        "actual": "da5c67ed08262e837b2cb59e52f0ce059b08c2b1d12054b3b2819a980e739346",
+        "expected": "da5c67ed08262e837b2cb59e52f0ce059b08c2b1d12054b3b2819a980e739346"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4399,8 +4398,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "d9804e54c4519de367fb99f415ca6f463dfacd08ed1ca5b61b3aab6649ee7bb1",
-        "expected": "d9804e54c4519de367fb99f415ca6f463dfacd08ed1ca5b61b3aab6649ee7bb1"
+        "actual": "e4968758cc4ceb3c08daa9f82522bdeed0f47f233c0b2b17bcc6c26a140690ad",
+        "expected": "e4968758cc4ceb3c08daa9f82522bdeed0f47f233c0b2b17bcc6c26a140690ad"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4421,8 +4420,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "83fe89cf566e4e7312d6975b2fe1918808e612c772fb7f981522febe7b0ee279",
-        "expected": "83fe89cf566e4e7312d6975b2fe1918808e612c772fb7f981522febe7b0ee279"
+        "actual": "4f48f3f03e99fc316bfef2fa454d1fd2bd1b6e18642950571095aa777cf4ccbb",
+        "expected": "4f48f3f03e99fc316bfef2fa454d1fd2bd1b6e18642950571095aa777cf4ccbb"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39691,
@@ -4795,8 +4794,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4817,8 +4816,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4839,8 +4838,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4861,8 +4860,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4883,8 +4882,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4905,8 +4904,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4927,8 +4926,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4949,8 +4948,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4971,8 +4970,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -4993,8 +4992,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5015,8 +5014,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5037,8 +5036,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5059,8 +5058,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5081,8 +5080,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5103,8 +5102,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5125,8 +5124,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5147,8 +5146,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -5169,8 +5168,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -5191,8 +5190,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8",
-        "expected": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8"
+        "actual": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6",
+        "expected": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -5213,8 +5212,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -5279,8 +5278,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "271db45331e36ef712da8f5392b7d296fd79a75b920b471686975083cb91ece6",
-        "expected": "271db45331e36ef712da8f5392b7d296fd79a75b920b471686975083cb91ece6"
+        "actual": "23af7ab44aef8bfe5ca53126e6f8941951fa2295db10aa051b9a917b1fb116ba",
+        "expected": "23af7ab44aef8bfe5ca53126e6f8941951fa2295db10aa051b9a917b1fb116ba"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 1572,
@@ -5308,8 +5307,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1",
-        "expected": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1"
+        "actual": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82",
+        "expected": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 2933,
@@ -5330,8 +5329,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "92cf174c03b5e3ab906564bf648c40c5119ec7a6c2e275d3764c9ea9c8629f99",
-        "expected": "92cf174c03b5e3ab906564bf648c40c5119ec7a6c2e275d3764c9ea9c8629f99"
+        "actual": "918d31ba6610242300e8e56d81e3839ac6829fc1f63bbe8cd1685199dcfdf6de",
+        "expected": "918d31ba6610242300e8e56d81e3839ac6829fc1f63bbe8cd1685199dcfdf6de"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39346,
@@ -5352,8 +5351,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6efded459d213c9df21035ef8f3fb97dbd9b9ddf9e69adc81b825867e7a57c70",
-        "expected": "6efded459d213c9df21035ef8f3fb97dbd9b9ddf9e69adc81b825867e7a57c70"
+        "actual": "fca75950d7a683107b6cae3c6b02ba986314982e1c48d487cff0441d9f2127e6",
+        "expected": "fca75950d7a683107b6cae3c6b02ba986314982e1c48d487cff0441d9f2127e6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 6181,
@@ -5374,8 +5373,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1",
-        "expected": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1"
+        "actual": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82",
+        "expected": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 2933,
@@ -5396,8 +5395,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f768994b80a2a0e81f6d382efac9197a5b754b25e853f338d28dee810a22d353",
-        "expected": "f768994b80a2a0e81f6d382efac9197a5b754b25e853f338d28dee810a22d353"
+        "actual": "a25eada861266d3159b571838e8430d6b778dd96aa84970a32302b978ef5ef3f",
+        "expected": "a25eada861266d3159b571838e8430d6b778dd96aa84970a32302b978ef5ef3f"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 25294,
@@ -5418,8 +5417,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1bc38e93e0181a8aeaf6045b7030e6c49d7c49aeca532c1ab4484bb6e3b7436b",
-        "expected": "1bc38e93e0181a8aeaf6045b7030e6c49d7c49aeca532c1ab4484bb6e3b7436b"
+        "actual": "5e869d72b5b8fc8fdd9654bb1b116294c34e6473d73deeb4cf586e0b18b5e3be",
+        "expected": "5e869d72b5b8fc8fdd9654bb1b116294c34e6473d73deeb4cf586e0b18b5e3be"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 9406,
@@ -5440,8 +5439,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4684e2cbbe7f05543f3d7bf452c68f6e861b3c968e27ead5e3d886c80c6394a8",
-        "expected": "4684e2cbbe7f05543f3d7bf452c68f6e861b3c968e27ead5e3d886c80c6394a8"
+        "actual": "a96871dc29e9386d4268bcc2114a6010d9aca2351fe6af37ad2b6c261141248a",
+        "expected": "a96871dc29e9386d4268bcc2114a6010d9aca2351fe6af37ad2b6c261141248a"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 6293,
@@ -5462,8 +5461,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2ce982aa5ce114bbcd4864106a37b66d885c45d03353b2898f1810f86267e2b4",
-        "expected": "2ce982aa5ce114bbcd4864106a37b66d885c45d03353b2898f1810f86267e2b4"
+        "actual": "b5907f32f679d37e0b47fde17e0e338b20305aa385808dda865f0f6a5d5e0894",
+        "expected": "b5907f32f679d37e0b47fde17e0e338b20305aa385808dda865f0f6a5d5e0894"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 5973,
@@ -5484,8 +5483,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f48517503c63cb02908bdd8b3e03179f93f2dc1489da32fb6eb489b77613db37",
-        "expected": "f48517503c63cb02908bdd8b3e03179f93f2dc1489da32fb6eb489b77613db37"
+        "actual": "d9a6cb31e91b7893d8df6acedd21da3e2f748dab02e43bb479029536541ecffe",
+        "expected": "d9a6cb31e91b7893d8df6acedd21da3e2f748dab02e43bb479029536541ecffe"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 8109,
@@ -5506,8 +5505,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a433913aef8bbe9d13e18b8d166aecddc12f53f981432ee9185106568048c08d",
-        "expected": "a433913aef8bbe9d13e18b8d166aecddc12f53f981432ee9185106568048c08d"
+        "actual": "fe91672770531234a79722e2180468a16ec209091f9c83f7a4b1d952a9d2abae",
+        "expected": "fe91672770531234a79722e2180468a16ec209091f9c83f7a4b1d952a9d2abae"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 7151,
@@ -5528,8 +5527,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "5ac4c3468e9953a0ecf328c247d2e64963d5cbcf93ef7f27f188f6eac00428a4",
-        "expected": "5ac4c3468e9953a0ecf328c247d2e64963d5cbcf93ef7f27f188f6eac00428a4"
+        "actual": "0423701a05965965dcf473b5baa319b95e1243554b456d8d859d698dfb619acc",
+        "expected": "0423701a05965965dcf473b5baa319b95e1243554b456d8d859d698dfb619acc"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 479104,
@@ -5550,8 +5549,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "5d75a7c40ce117fda38d5f0f5fc4db0b14770ff0b360d9504909680538fc13e9",
-        "expected": "5d75a7c40ce117fda38d5f0f5fc4db0b14770ff0b360d9504909680538fc13e9"
+        "actual": "e452042a519f39a9aa1e0d9033aadba4eab49d68e54e22229d249ec744b1ecb0",
+        "expected": "e452042a519f39a9aa1e0d9033aadba4eab49d68e54e22229d249ec744b1ecb0"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 33719,
@@ -5572,8 +5571,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a",
-        "expected": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a"
+        "actual": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14",
+        "expected": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 19860,
@@ -5594,8 +5593,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f8f8edf0e596538ed40a6fff118066895ade45f67473b5e35d06e5c83e06e218",
-        "expected": "f8f8edf0e596538ed40a6fff118066895ade45f67473b5e35d06e5c83e06e218"
+        "actual": "71aac723658edb0dce350bfd7d6cb1660774ddb58e586929eea1c66859b5a140",
+        "expected": "71aac723658edb0dce350bfd7d6cb1660774ddb58e586929eea1c66859b5a140"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 7180,
@@ -5616,8 +5615,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a",
-        "expected": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a"
+        "actual": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14",
+        "expected": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 19860,
@@ -5638,8 +5637,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "7372198c5dc2202733dcb054211693dd170fde50c21f1e507ec34492f53bc5ff",
-        "expected": "7372198c5dc2202733dcb054211693dd170fde50c21f1e507ec34492f53bc5ff"
+        "actual": "297bd65f5fa8327b38098bce91678fd9df88b04bc669aed28b4a1c3dc1e97c42",
+        "expected": "297bd65f5fa8327b38098bce91678fd9df88b04bc669aed28b4a1c3dc1e97c42"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 480000,
@@ -5660,8 +5659,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f8f8edf0e596538ed40a6fff118066895ade45f67473b5e35d06e5c83e06e218",
-        "expected": "f8f8edf0e596538ed40a6fff118066895ade45f67473b5e35d06e5c83e06e218"
+        "actual": "71aac723658edb0dce350bfd7d6cb1660774ddb58e586929eea1c66859b5a140",
+        "expected": "71aac723658edb0dce350bfd7d6cb1660774ddb58e586929eea1c66859b5a140"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 7180,
@@ -5682,8 +5681,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a",
-        "expected": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a"
+        "actual": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14",
+        "expected": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 19860,
@@ -5704,8 +5703,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "cb08cff66b8b0101604133720a58e1df4f639477aea5ce0c16ca82ef51284011",
-        "expected": "cb08cff66b8b0101604133720a58e1df4f639477aea5ce0c16ca82ef51284011"
+        "actual": "ef27934a4ea5c5281c78c74fc201646d45bc7e248329ab1af553aae05fefc75c",
+        "expected": "ef27934a4ea5c5281c78c74fc201646d45bc7e248329ab1af553aae05fefc75c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 18316,
@@ -5726,8 +5725,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a",
-        "expected": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a"
+        "actual": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14",
+        "expected": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 19860,
@@ -5745,17 +5744,17 @@
       "actual_non_background_pixels": 630541,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x1975",
+      "actual_size": "800x2543",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "352d73b9a8f14611e2fe05fb70fbfec4a09d2e35554a3d41f28f242556805a3e",
-        "expected": "352d73b9a8f14611e2fe05fb70fbfec4a09d2e35554a3d41f28f242556805a3e"
+        "actual": "0b8c572006aa7c13a944eb57117a78c0d1a8a46e3ce4ea65260ffc0d03b86ec8",
+        "expected": "0b8c572006aa7c13a944eb57117a78c0d1a8a46e3ce4ea65260ffc0d03b86ec8"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 630541,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x1975",
+      "expected_size": "800x2543",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "t421-rgb-values-meaning-b.xht",
@@ -5770,8 +5769,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1",
-        "expected": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1"
+        "actual": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82",
+        "expected": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 2933,
@@ -5792,8 +5791,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "92cf174c03b5e3ab906564bf648c40c5119ec7a6c2e275d3764c9ea9c8629f99",
-        "expected": "92cf174c03b5e3ab906564bf648c40c5119ec7a6c2e275d3764c9ea9c8629f99"
+        "actual": "918d31ba6610242300e8e56d81e3839ac6829fc1f63bbe8cd1685199dcfdf6de",
+        "expected": "918d31ba6610242300e8e56d81e3839ac6829fc1f63bbe8cd1685199dcfdf6de"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39346,
@@ -5814,8 +5813,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "acc7dbc6dd43fd9299d666b711159adc56d8ed62b53f089563d9611fa3574a81",
-        "expected": "acc7dbc6dd43fd9299d666b711159adc56d8ed62b53f089563d9611fa3574a81"
+        "actual": "ee1a1a499e588fa310c1d2652d413e2dbdbb5a3188b396928ba4518aa54eb4d3",
+        "expected": "ee1a1a499e588fa310c1d2652d413e2dbdbb5a3188b396928ba4518aa54eb4d3"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 7092,
@@ -5836,8 +5835,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1",
-        "expected": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1"
+        "actual": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82",
+        "expected": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 2933,
@@ -5858,8 +5857,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f768994b80a2a0e81f6d382efac9197a5b754b25e853f338d28dee810a22d353",
-        "expected": "f768994b80a2a0e81f6d382efac9197a5b754b25e853f338d28dee810a22d353"
+        "actual": "a25eada861266d3159b571838e8430d6b778dd96aa84970a32302b978ef5ef3f",
+        "expected": "a25eada861266d3159b571838e8430d6b778dd96aa84970a32302b978ef5ef3f"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 25294,
@@ -5880,8 +5879,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "27d4994cedade9328b9fcaaaeab4ea55a6427e62d97d963812e6e4816a4321e0",
-        "expected": "27d4994cedade9328b9fcaaaeab4ea55a6427e62d97d963812e6e4816a4321e0"
+        "actual": "35c17a164ff527ab42161755fd54437bb74a11543ad4685128cb910cbcd78fbb",
+        "expected": "35c17a164ff527ab42161755fd54437bb74a11543ad4685128cb910cbcd78fbb"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 33719,
@@ -5902,8 +5901,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a",
-        "expected": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a"
+        "actual": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14",
+        "expected": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 19860,
@@ -5924,8 +5923,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f8f8edf0e596538ed40a6fff118066895ade45f67473b5e35d06e5c83e06e218",
-        "expected": "f8f8edf0e596538ed40a6fff118066895ade45f67473b5e35d06e5c83e06e218"
+        "actual": "71aac723658edb0dce350bfd7d6cb1660774ddb58e586929eea1c66859b5a140",
+        "expected": "71aac723658edb0dce350bfd7d6cb1660774ddb58e586929eea1c66859b5a140"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 7180,
@@ -5946,8 +5945,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a",
-        "expected": "eeb9967f76d181b7a68af6b4838d239d293d7fc10ec89730102de8c48ea2fb2a"
+        "actual": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14",
+        "expected": "cb7f8b6297425d2750095ce768387f3175376eeb8d51193fac47d973c5a28d14"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 19860,
@@ -5968,8 +5967,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "7372198c5dc2202733dcb054211693dd170fde50c21f1e507ec34492f53bc5ff",
-        "expected": "7372198c5dc2202733dcb054211693dd170fde50c21f1e507ec34492f53bc5ff"
+        "actual": "297bd65f5fa8327b38098bce91678fd9df88b04bc669aed28b4a1c3dc1e97c42",
+        "expected": "297bd65f5fa8327b38098bce91678fd9df88b04bc669aed28b4a1c3dc1e97c42"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 480000,
@@ -5987,17 +5986,17 @@
       "actual_non_background_pixels": 476667,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x996",
+      "actual_size": "800x1276",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "ccfff7aafe9544af8ecd4e9a431121aa18bff743ea94f4b602bf7e18d9e32e4d",
-        "expected": "59bee866242c5d48586cec87887f7ed7fb38cf612f5499860c5cf8943bc63cc1"
+        "actual": "8b6af726bbbefdb8d3682f353809290d77b8057834bb4a99b97e007c98ecbfb3",
+        "expected": "ad366c09d904fc746c6415c3abf1888e109ec35c51c3ff4b93f4948ba71910fb"
       },
       "differing_pixels": 480,
       "expected_non_background_pixels": 476667,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x996",
+      "expected_size": "800x1276",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 61,
       "name": "t422-rgba-values-meaning-b.xht",
@@ -6013,8 +6012,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1",
-        "expected": "1310b2a35ff7de18327099d04f4af9136423549726bafe025678d18a425d40e1"
+        "actual": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82",
+        "expected": "d9c7f3c347ed710650aff1ab0009fa304f05d2d647b4d5b5525c29d6f47b4e82"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 2933,
@@ -6035,8 +6034,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2c1f16017ec817a6443d32c4d452866784ab5711805bf3296d44e7a7e363482f",
-        "expected": "2c1f16017ec817a6443d32c4d452866784ab5711805bf3296d44e7a7e363482f"
+        "actual": "f1b7cab62bf24d2c3b85433e861f5b5d2e80d1f9a09ffa5dc5b4524d34f767b8",
+        "expected": "f1b7cab62bf24d2c3b85433e861f5b5d2e80d1f9a09ffa5dc5b4524d34f767b8"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 479946,
@@ -6057,8 +6056,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "16890f5defd74d99d82c2cac46b65bc4ca2574ce3f809361de3c0ef5b1f2cd3e",
-        "expected": "16890f5defd74d99d82c2cac46b65bc4ca2574ce3f809361de3c0ef5b1f2cd3e"
+        "actual": "84f36f04c046f149b08398b937a6e40ae0a7dd658d6d62099b2bb75abdc740af",
+        "expected": "84f36f04c046f149b08398b937a6e40ae0a7dd658d6d62099b2bb75abdc740af"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 1870,
@@ -6079,8 +6078,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "9840d503ddea7ee6e77e32d41d3d8e86c88fcee11f42427e9049e9d19474f909",
-        "expected": "9840d503ddea7ee6e77e32d41d3d8e86c88fcee11f42427e9049e9d19474f909"
+        "actual": "27bafd19854661a7f264ac72eb848616950db4d8b92cc823760c187ca57e3f74",
+        "expected": "27bafd19854661a7f264ac72eb848616950db4d8b92cc823760c187ca57e3f74"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20217,
@@ -6101,8 +6100,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1ed644617f83ffd71d273b8df9a76bc837bda2dab9fa611409a9e33b6d629089",
-        "expected": "1ed644617f83ffd71d273b8df9a76bc837bda2dab9fa611409a9e33b6d629089"
+        "actual": "c99ee3fc8028381de82e8b58807cafc42da476a2a24c2aa15d1b1864f47b5fd6",
+        "expected": "c99ee3fc8028381de82e8b58807cafc42da476a2a24c2aa15d1b1864f47b5fd6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 7478,
@@ -6123,8 +6122,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bafd66126c6201093f87d3de025be362707f3646c7062d80cb8e5a26aa539e1f",
-        "expected": "bafd66126c6201093f87d3de025be362707f3646c7062d80cb8e5a26aa539e1f"
+        "actual": "f1618172baa80c263e8186d7bc312c3fa0536625febeaca9400fb16a0057f661",
+        "expected": "f1618172baa80c263e8186d7bc312c3fa0536625febeaca9400fb16a0057f661"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 21165,
@@ -6145,8 +6144,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "8ec7e314a3e76dfab63d08400ffadb6ef6cf61bfc77a93d891a98bc0172c5493",
-        "expected": "8ec7e314a3e76dfab63d08400ffadb6ef6cf61bfc77a93d891a98bc0172c5493"
+        "actual": "8ca722855d581f506ab054a0284ed485e4b6c29776daff7f4755513c044d9909",
+        "expected": "8ca722855d581f506ab054a0284ed485e4b6c29776daff7f4755513c044d9909"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20101,
@@ -6167,8 +6166,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "09175e8d00711c93889b1a4b1ec22d60811d0211ed4fb1b3cdf995344a944517",
-        "expected": "09175e8d00711c93889b1a4b1ec22d60811d0211ed4fb1b3cdf995344a944517"
+        "actual": "0d2f94a6581d582938dcd58ca68771a014ad76b1c55f90e67deb5a5780741561",
+        "expected": "0d2f94a6581d582938dcd58ca68771a014ad76b1c55f90e67deb5a5780741561"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20273,
@@ -6189,8 +6188,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6bf3f609e7a41fa51c2197b4deae21f2ffb868f4aa768aa494e86c6cbd63d6c9",
-        "expected": "6bf3f609e7a41fa51c2197b4deae21f2ffb868f4aa768aa494e86c6cbd63d6c9"
+        "actual": "12c39099098c1185cdb40e3ff4a1869beb9c1fef6ea29b1cc6ff572a47f19bb6",
+        "expected": "12c39099098c1185cdb40e3ff4a1869beb9c1fef6ea29b1cc6ff572a47f19bb6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20269,
@@ -6211,8 +6210,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "d0769c8014d15da3b717cb881fef0ddb9904c6b3b67863f0e46114b3b96ef8c1",
-        "expected": "d0769c8014d15da3b717cb881fef0ddb9904c6b3b67863f0e46114b3b96ef8c1"
+        "actual": "156752a21de1e79abe5cf42de8cc5bd96ff4986c286379712cd7dd7781cc95f8",
+        "expected": "156752a21de1e79abe5cf42de8cc5bd96ff4986c286379712cd7dd7781cc95f8"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20209,
@@ -6233,8 +6232,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3bf6b1b329f44cc1218f64317ee7c44cb42edaac24561b305898ebd14039310b",
-        "expected": "3bf6b1b329f44cc1218f64317ee7c44cb42edaac24561b305898ebd14039310b"
+        "actual": "2b36a7c4df3561e44ae5997a69c8183429a7e011332c7e86415a7b8cd7fc68cd",
+        "expected": "2b36a7c4df3561e44ae5997a69c8183429a7e011332c7e86415a7b8cd7fc68cd"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20170,
@@ -6255,8 +6254,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "0622322e0fb6b9bac9b91d3d01b8db70dd382055eb57c02815e2a309c7e88f31",
-        "expected": "0622322e0fb6b9bac9b91d3d01b8db70dd382055eb57c02815e2a309c7e88f31"
+        "actual": "7811b9bcf8d3ce2898a3bb50c3bf47bdee6ba690be4ed39b80827172ca4df7bb",
+        "expected": "7811b9bcf8d3ce2898a3bb50c3bf47bdee6ba690be4ed39b80827172ca4df7bb"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20359,
@@ -6277,8 +6276,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4bce6c58d97d27b7ef155ebf818857497b3f84571ce30179111b8a6e749c516f",
-        "expected": "4bce6c58d97d27b7ef155ebf818857497b3f84571ce30179111b8a6e749c516f"
+        "actual": "80e55329889b24e07da9afd3c8a463ded64aa2333faebd7e9bf0c4d27074850f",
+        "expected": "80e55329889b24e07da9afd3c8a463ded64aa2333faebd7e9bf0c4d27074850f"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 21223,
@@ -6299,8 +6298,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "5795b21748ca257e18f0e8b29e822ed43c65f06629c119015fafdb52a17b31d5",
-        "expected": "5795b21748ca257e18f0e8b29e822ed43c65f06629c119015fafdb52a17b31d5"
+        "actual": "1d4daa1300bdb00e4f3f4a4c652c4b5ea6845761062bd1dfcd15f5de0c3eace5",
+        "expected": "1d4daa1300bdb00e4f3f4a4c652c4b5ea6845761062bd1dfcd15f5de0c3eace5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 21210,
@@ -6321,8 +6320,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "599a622b608a0a6051266228edf23edc6634564a0b4d119a97fe851b7639b7aa",
-        "expected": "599a622b608a0a6051266228edf23edc6634564a0b4d119a97fe851b7639b7aa"
+        "actual": "9b5ebd871f74ae877a04827d846a36d42b3a20d6bc4cc51966f8db890cf4747b",
+        "expected": "9b5ebd871f74ae877a04827d846a36d42b3a20d6bc4cc51966f8db890cf4747b"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 13755,
@@ -6343,8 +6342,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "be9bd7e6a247c4cf38c90b291ae7d71a001eb59354524b317810d7682c3cb04b",
-        "expected": "be9bd7e6a247c4cf38c90b291ae7d71a001eb59354524b317810d7682c3cb04b"
+        "actual": "3bf7d030e30cbd977ba6d98213132a6029254c78177d2fdf1c8f3565a4ed3622",
+        "expected": "3bf7d030e30cbd977ba6d98213132a6029254c78177d2fdf1c8f3565a4ed3622"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 13900,
@@ -6365,8 +6364,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "eb87924d8faac0ec4d0ac0a1eaa11a5db61c65c59827314ed1a633abb79bebc8",
-        "expected": "eb87924d8faac0ec4d0ac0a1eaa11a5db61c65c59827314ed1a633abb79bebc8"
+        "actual": "df01a96130a1b55b2f207f899a214c6f5c8eb580ce064391f3230153cc981af5",
+        "expected": "df01a96130a1b55b2f207f899a214c6f5c8eb580ce064391f3230153cc981af5"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 13938,
@@ -6387,8 +6386,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "294781802c9140a353557fae08ad66bd374e682fa17eacd6784aad5e83e17c24",
-        "expected": "294781802c9140a353557fae08ad66bd374e682fa17eacd6784aad5e83e17c24"
+        "actual": "a94c8e2fa88d4ebb6c1199231ae1826906edf3b0c4be02e6db5b9a4d9879ec1b",
+        "expected": "a94c8e2fa88d4ebb6c1199231ae1826906edf3b0c4be02e6db5b9a4d9879ec1b"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 13853,
@@ -6409,8 +6408,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a38b888dde289798168c1a90fb9355bbf019409ce927325d539ba7e01aa5d0aa",
-        "expected": "a38b888dde289798168c1a90fb9355bbf019409ce927325d539ba7e01aa5d0aa"
+        "actual": "20ff4acf09f09ab3c4c3596178bc13693e8013aab2530e9d020e856d0ae50698",
+        "expected": "20ff4acf09f09ab3c4c3596178bc13693e8013aab2530e9d020e856d0ae50698"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 13796,
@@ -6431,8 +6430,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2fe931357486f8d102564d3d95c696a369238ce9853b34392cf65e912c68479e",
-        "expected": "2fe931357486f8d102564d3d95c696a369238ce9853b34392cf65e912c68479e"
+        "actual": "295fd2c52ba02f8c1bc3eaeedbacd125d832bcd3f262044312f0356e0078f77c",
+        "expected": "295fd2c52ba02f8c1bc3eaeedbacd125d832bcd3f262044312f0356e0078f77c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 14008,
@@ -6453,8 +6452,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "beedc2e4c2c7690ed03170a50a27b375207dd2da6b7c3ce38b30cd445e48b8f2",
-        "expected": "beedc2e4c2c7690ed03170a50a27b375207dd2da6b7c3ce38b30cd445e48b8f2"
+        "actual": "93990aa13091657ef959094a9420fa562c022ed8e681701eb0b2ae8fe93980cb",
+        "expected": "93990aa13091657ef959094a9420fa562c022ed8e681701eb0b2ae8fe93980cb"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39493,
@@ -6475,8 +6474,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "472d341d5aa0a9ea794db5c8f6219846a4f3c227587d0cc3b72f85c7f0823e11",
-        "expected": "472d341d5aa0a9ea794db5c8f6219846a4f3c227587d0cc3b72f85c7f0823e11"
+        "actual": "2f15bccbead04d2b055defade0df66705dc9355795d3b21496a2b762b3fa6d98",
+        "expected": "2f15bccbead04d2b055defade0df66705dc9355795d3b21496a2b762b3fa6d98"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 20217,
@@ -6497,8 +6496,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "1ed644617f83ffd71d273b8df9a76bc837bda2dab9fa611409a9e33b6d629089",
-        "expected": "1ed644617f83ffd71d273b8df9a76bc837bda2dab9fa611409a9e33b6d629089"
+        "actual": "c99ee3fc8028381de82e8b58807cafc42da476a2a24c2aa15d1b1864f47b5fd6",
+        "expected": "c99ee3fc8028381de82e8b58807cafc42da476a2a24c2aa15d1b1864f47b5fd6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 7478,
@@ -6516,17 +6515,17 @@
       "actual_non_background_pixels": 552247,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x1303",
+      "actual_size": "800x1775",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "7b8a861f6e9925ff845d20cb6c74b1bd02bd3e0e4a1b15bc9b670ffca1dba3c5",
-        "expected": "b7a53cb9007124446407eef82f2377a5660bb29c0c15deee36ba529d58c607d1"
+        "actual": "b4351b66f44dd76d581ffe88111db3090682550ee26f8de1e0a7f9e0a6089f6b",
+        "expected": "5eaa3025afa421c25919a3b9362514b9317ee66eb9013f0e45cd80fcb7a847c8"
       },
       "differing_pixels": 576,
       "expected_non_background_pixels": 552247,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x1303",
+      "expected_size": "800x1775",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 61,
       "name": "t425-hsla-values-b.xht",
@@ -6536,20 +6535,20 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 1957504,
+      "actual_non_background_pixels": 1976704,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
-      "actual_size": "800x2448",
+      "actual_size": "800x2472",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a636ed379825a6b898d58e7a91d60d8b0a0de4c66d7e4916b1723241fb70dd73",
-        "expected": "a636ed379825a6b898d58e7a91d60d8b0a0de4c66d7e4916b1723241fb70dd73"
+        "actual": "aac184b44222542dd125025abb7989b76153221ec9bb03a65e2ca6e01ace4a36",
+        "expected": "aac184b44222542dd125025abb7989b76153221ec9bb03a65e2ca6e01ace4a36"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 1957504,
+      "expected_non_background_pixels": 1976704,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
-      "expected_size": "800x2448",
+      "expected_size": "800x2472",
       "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "t43-svg-keywords-a.xht",
@@ -6564,8 +6563,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "2b75ad8e1905ace95cd09938bf5e3d2cc1148c6c95182c8bf2cfab0dde7b38f0",
-        "expected": "2b75ad8e1905ace95cd09938bf5e3d2cc1148c6c95182c8bf2cfab0dde7b38f0"
+        "actual": "0f5751f59aae999688603459dfbc785f1a624d41b634b6672c63ab88a82e32d6",
+        "expected": "0f5751f59aae999688603459dfbc785f1a624d41b634b6672c63ab88a82e32d6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 28464,
@@ -6586,8 +6585,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "8c7805292aafd5c5512e0586a169b06e58fbab3f44abe14502ee536913e85ab2",
-        "expected": "8c7805292aafd5c5512e0586a169b06e58fbab3f44abe14502ee536913e85ab2"
+        "actual": "c2ef4a34b20d3ed731b347d9afda2a6328ed8690d796d6d19dbbcb16c8acfd6f",
+        "expected": "c2ef4a34b20d3ed731b347d9afda2a6328ed8690d796d6d19dbbcb16c8acfd6f"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 14844,
@@ -6608,8 +6607,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "3e3444518a8d9452a3f1b3b2f86485c568923fcb6fdb7deefdb03b4728887af0",
-        "expected": "3e3444518a8d9452a3f1b3b2f86485c568923fcb6fdb7deefdb03b4728887af0"
+        "actual": "2a2aea208af828eefe0e5caa7bf00828b85681eec2efa6a9804b97ab0e06d602",
+        "expected": "2a2aea208af828eefe0e5caa7bf00828b85681eec2efa6a9804b97ab0e06d602"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 12500,
@@ -6630,8 +6629,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab",
-        "expected": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab"
+        "actual": "84a1d7add86501325d6a6e5791ef9b6fe95b8f06b6b0c1def7462131ea877394",
+        "expected": "84a1d7add86501325d6a6e5791ef9b6fe95b8f06b6b0c1def7462131ea877394"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 42904,
@@ -6652,8 +6651,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab",
-        "expected": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab"
+        "actual": "84a1d7add86501325d6a6e5791ef9b6fe95b8f06b6b0c1def7462131ea877394",
+        "expected": "84a1d7add86501325d6a6e5791ef9b6fe95b8f06b6b0c1def7462131ea877394"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 42904,
@@ -6674,8 +6673,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -6696,8 +6695,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2",
-        "expected": "bb4a4280aadedb431136cc6fa76c8dbab2ad340d2a5e4995c308410a087942b2"
+        "actual": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d",
+        "expected": "c69413cb3b4b2df0be2443648af013e6d4d6bd933851c329a8e1bf8ef0ad372d"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -6718,8 +6717,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab",
-        "expected": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab"
+        "actual": "84a1d7add86501325d6a6e5791ef9b6fe95b8f06b6b0c1def7462131ea877394",
+        "expected": "84a1d7add86501325d6a6e5791ef9b6fe95b8f06b6b0c1def7462131ea877394"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 42904,
@@ -6740,8 +6739,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -6762,8 +6761,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -6784,8 +6783,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8",
-        "expected": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8"
+        "actual": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6",
+        "expected": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -6806,8 +6805,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -6828,8 +6827,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -6850,8 +6849,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -6872,8 +6871,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -6894,8 +6893,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8",
-        "expected": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8"
+        "actual": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6",
+        "expected": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -6916,8 +6915,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -6938,8 +6937,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -6960,8 +6959,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266",
-        "expected": "fae9917214c1da2ddaa8a4135af53532178c49528471dc92e435e05871703266"
+        "actual": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1",
+        "expected": "6a90e44b6841cc1e72de079193312bfdb94dca20afb61849869c2c90f4acc4a1"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,
@@ -6982,8 +6981,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32",
-        "expected": "fa6f65cd79d9f7eab0327d534f8126f43f7f861ef406b90913cf82545875fc32"
+        "actual": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c",
+        "expected": "cc1807089c3be64dfc791b88d91b234cd696368cc2f1a26cda82590638ceae7c"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39767,
@@ -7004,8 +7003,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8",
-        "expected": "a3dc5041f113605122351a59f81aaa8922f72446535894d87adc262eb43742a8"
+        "actual": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6",
+        "expected": "d542fcbc1e9e03301be5a717e1c46f5ebb4902e383b30b968174e293ca557ca6"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 443136,
@@ -7026,8 +7025,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b",
-        "expected": "17777bc6c8cf61c120934a260527684ff9d131a2ce5612ff43da5f3d04cd331b"
+        "actual": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da",
+        "expected": "12dbc33774c93046d514c1fad4aa066c88524fd86058b72a3f6c0136551806da"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 41769,
@@ -7048,8 +7047,8 @@
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f",
-        "expected": "229d515d039eebe4c87500460f4d203c26a899230c869aed298b0f52020ede2f"
+        "actual": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9",
+        "expected": "7150f63591d277d5427502618be36c1b1bc00a3995a7da781accb0dd4c3810d9"
       },
       "differing_pixels": 0,
       "expected_non_background_pixels": 39768,

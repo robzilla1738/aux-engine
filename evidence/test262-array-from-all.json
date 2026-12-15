@@ -28,8 +28,8 @@
     "array-like-has-length-but-no-indexes-with-values.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "unavailable"
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "calling-from-valid-1-noStrict.js": {
       "tier0-interpreter": "interpreted",
@@ -59,7 +59,7 @@
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
       "tier2-fast-optimizing-jit": "emitted",
-      "tier3-peak-optimizing-compiler": "unavailable"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "elements-updated-after.js": {
       "tier0-interpreter": "interpreted",
@@ -76,7 +76,7 @@
     "from-string.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
       "tier3-peak-optimizing-compiler": "unavailable"
     },
     "get-iter-method-err.js": {
@@ -88,7 +88,7 @@
     "items-is-arraybuffer.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
       "tier3-peak-optimizing-compiler": "unavailable"
     },
     "items-is-null-throws.js": {
@@ -142,7 +142,7 @@
     "iter-map-fn-return.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
       "tier3-peak-optimizing-compiler": "unavailable"
     },
     "iter-map-fn-this-arg.js": {
@@ -190,7 +190,7 @@
     "iter-set-length.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
       "tier3-peak-optimizing-compiler": "unavailable"
     },
     "mapfn-is-not-callable-typeerror.js": {
@@ -274,7 +274,7 @@
     "source-object-without.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
       "tier3-peak-optimizing-compiler": "unavailable"
     },
     "this-null.js": {
@@ -505,7 +505,7 @@
               {
                 "function": 1,
                 "function_name": "mapFn",
-                "reason": "lowering refused the op at pc 12"
+                "reason": "lowering refused the op at pc 20"
               }
             ],
             "strict": false
@@ -516,7 +516,7 @@
               {
                 "function": 1,
                 "function_name": "mapFn",
-                "reason": "lowering refused the op at pc 12"
+                "reason": "lowering refused the op at pc 20"
               }
             ],
             "strict": true
@@ -2034,15 +2034,15 @@
                 "bailouts": [
                   {
                     "function": 101,
-                    "pc": 4,
-                    "reason": "non-plain receiver for property \"from\""
+                    "pc": 3,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 8,
-                "start_pc": 4
+                "start_pc": 3
               }
             ],
             "strict": false
@@ -2054,15 +2054,15 @@
                 "bailouts": [
                   {
                     "function": 101,
-                    "pc": 6,
-                    "reason": "non-plain receiver for property \"from\""
+                    "pc": 5,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 10,
-                "start_pc": 6
+                "start_pc": 5
               }
             ],
             "strict": true
@@ -2082,15 +2082,15 @@
                 "bailouts": [
                   {
                     "function": 101,
-                    "pc": 4,
-                    "reason": "non-plain receiver for property \"from\""
+                    "pc": 3,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 8,
-                "start_pc": 4
+                "start_pc": 3
               }
             ],
             "strict": false
@@ -2102,263 +2102,15 @@
                 "bailouts": [
                   {
                     "function": 101,
-                    "pc": 6,
-                    "reason": "non-plain receiver for property \"from\""
+                    "pc": 5,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 10,
-                "start_pc": 6
-              }
-            ],
-            "strict": true
-          }
-        ]
-      },
-      {
-        "baseline": "deoptimized",
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "test_id": "array-like-has-length-but-no-indexes-with-values.js",
-        "variants": [
-          {
-            "baseline": "deoptimized",
-            "refusals": [
-              {
-                "function": 1,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 82,
-                    "pc": 98,
-                    "reason": "r55 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 102,
-                "start_pc": 98
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 82,
-                    "pc": 29,
-                    "reason": "r15 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 33,
-                "start_pc": 29
-              }
-            ],
-            "strict": false
-          },
-          {
-            "baseline": "deoptimized",
-            "refusals": [
-              {
-                "function": 1,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 82,
-                    "pc": 100,
-                    "reason": "r56 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 104,
-                "start_pc": 100
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 82,
-                    "pc": 31,
-                    "reason": "r16 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 35,
-                "start_pc": 31
-              }
-            ],
-            "strict": true
-          }
-        ]
-      },
-      {
-        "baseline": "deoptimized",
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "test_id": "from-string.js",
-        "variants": [
-          {
-            "baseline": "deoptimized",
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 113,
-                    "reason": "property \"3\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 117,
-                "start_pc": 113
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 29,
-                    "reason": "r15 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 33,
-                "start_pc": 29
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 50,
-                    "reason": "property \"0\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 54,
-                "start_pc": 50
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 71,
-                    "reason": "property \"1\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 75,
-                "start_pc": 71
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 92,
-                    "reason": "property \"2\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 96,
-                "start_pc": 92
-              }
-            ],
-            "strict": false
-          },
-          {
-            "baseline": "deoptimized",
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 115,
-                    "reason": "property \"3\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 119,
-                "start_pc": 115
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 31,
-                    "reason": "r16 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 35,
-                "start_pc": 31
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 52,
-                    "reason": "property \"0\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 56,
-                "start_pc": 52
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 73,
-                    "reason": "property \"1\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 77,
-                "start_pc": 73
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 94,
-                    "reason": "property \"2\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 98,
-                "start_pc": 94
+                "start_pc": 5
               }
             ],
             "strict": true
@@ -2384,15 +2136,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 16,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 15,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 20,
-                "start_pc": 16
+                "start_pc": 15
               },
               {
                 "completed": 0,
@@ -2417,15 +2169,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 18,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 17,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 22,
-                "start_pc": 18
+                "start_pc": 17
               },
               {
                 "completed": 0,
@@ -2433,54 +2185,6 @@
                 "function": 2,
                 "return_pc": 16,
                 "start_pc": 15
-              }
-            ],
-            "strict": true
-          }
-        ]
-      },
-      {
-        "baseline": "deoptimized",
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "test_id": "items-is-arraybuffer.js",
-        "variants": [
-          {
-            "baseline": "deoptimized",
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 33,
-                    "reason": "r17 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 37,
-                "start_pc": 33
-              }
-            ],
-            "strict": false
-          },
-          {
-            "baseline": "deoptimized",
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 35,
-                    "reason": "r18 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 39,
-                "start_pc": 35
               }
             ],
             "strict": true
@@ -2556,15 +2260,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 8,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 7,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 12,
-                "start_pc": 8
+                "start_pc": 7
               },
               {
                 "completed": 0,
@@ -2593,15 +2297,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 10,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 9,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 14,
-                "start_pc": 10
+                "start_pc": 9
               },
               {
                 "completed": 0,
@@ -2635,15 +2339,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 13,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 12,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 17,
-                "start_pc": 13
+                "start_pc": 12
               },
               {
                 "completed": 0,
@@ -2676,15 +2380,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 15,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 14,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 19,
-                "start_pc": 15
+                "start_pc": 14
               },
               {
                 "completed": 0,
@@ -2724,15 +2428,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 8,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 7,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 12,
-                "start_pc": 8
+                "start_pc": 7
               },
               {
                 "completed": 0,
@@ -2757,15 +2461,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 10,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 9,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 14,
-                "start_pc": 10
+                "start_pc": 9
               },
               {
                 "completed": 0,
@@ -2806,15 +2510,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 32,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 31,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 36,
-                "start_pc": 32
+                "start_pc": 31
               },
               {
                 "completed": 0,
@@ -2847,15 +2551,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 34,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 33,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 38,
-                "start_pc": 34
+                "start_pc": 33
               },
               {
                 "completed": 0,
@@ -2863,168 +2567,6 @@
                 "function": 4,
                 "return_pc": 16,
                 "start_pc": 15
-              }
-            ],
-            "strict": true
-          }
-        ]
-      },
-      {
-        "baseline": "deoptimized",
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "test_id": "iter-map-fn-return.js",
-        "variants": [
-          {
-            "baseline": "deoptimized",
-            "refusals": [
-              {
-                "function": 1,
-                "function_name": "mapFn",
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              },
-              {
-                "function": 2,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              },
-              {
-                "function": 3,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 135,
-                    "reason": "property \"1\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 139,
-                "start_pc": 135
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 61,
-                    "reason": "non-plain receiver for property \"iterator\""
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 65,
-                "start_pc": 61
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 93,
-                    "reason": "r47 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 97,
-                "start_pc": 93
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 114,
-                    "reason": "property \"0\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 118,
-                "start_pc": 114
-              }
-            ],
-            "strict": false
-          },
-          {
-            "baseline": "deoptimized",
-            "refusals": [
-              {
-                "function": 1,
-                "function_name": "mapFn",
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              },
-              {
-                "function": 2,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              },
-              {
-                "function": 3,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 137,
-                    "reason": "property \"1\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 141,
-                "start_pc": 137
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 63,
-                    "reason": "non-plain receiver for property \"iterator\""
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 67,
-                "start_pc": 63
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 95,
-                    "reason": "r48 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 99,
-                "start_pc": 95
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 116,
-                    "reason": "property \"0\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 120,
-                "start_pc": 116
               }
             ],
             "strict": true
@@ -3068,29 +2610,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 52,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 108,
+                    "reason": "property \"1\" is not an int32"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
-                "return_pc": 56,
-                "start_pc": 52
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 82,
-                    "reason": "property \"0\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 86,
-                "start_pc": 82
+                "return_pc": 112,
+                "start_pc": 108
               },
               {
                 "bailouts": [
@@ -3110,15 +2638,29 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 108,
-                    "reason": "property \"1\" is not an int32"
+                    "pc": 82,
+                    "reason": "property \"0\" is not an int32"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
-                "return_pc": 112,
-                "start_pc": 108
+                "return_pc": 86,
+                "start_pc": 82
+              },
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 51,
+                    "reason": "receiver is not an object"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 56,
+                "start_pc": 51
               }
             ],
             "strict": false
@@ -3154,29 +2696,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 54,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 110,
+                    "reason": "property \"1\" is not an int32"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
-                "return_pc": 58,
-                "start_pc": 54
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 84,
-                    "reason": "property \"0\" is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 88,
-                "start_pc": 84
+                "return_pc": 114,
+                "start_pc": 110
               },
               {
                 "bailouts": [
@@ -3196,139 +2724,29 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 110,
-                    "reason": "property \"1\" is not an int32"
+                    "pc": 84,
+                    "reason": "property \"0\" is not an int32"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
-                "return_pc": 114,
-                "start_pc": 110
-              }
-            ],
-            "strict": true
-          }
-        ]
-      },
-      {
-        "baseline": "deoptimized",
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "test_id": "iter-set-length.js",
-        "variants": [
-          {
-            "baseline": "deoptimized",
-            "refusals": [
-              {
-                "function": 1,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              },
-              {
-                "function": 2,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 99,
-                    "reason": "r56 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 103,
-                "start_pc": 99
+                "return_pc": 88,
+                "start_pc": 84
               },
               {
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 11,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 53,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
-                "return_pc": 15,
-                "start_pc": 11
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 50,
-                    "reason": "r27 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 54,
-                "start_pc": 50
-              }
-            ],
-            "strict": false
-          },
-          {
-            "baseline": "deoptimized",
-            "refusals": [
-              {
-                "function": 1,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              },
-              {
-                "function": 2,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 101,
-                    "reason": "r57 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 105,
-                "start_pc": 101
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 13,
-                    "reason": "non-plain receiver for property \"iterator\""
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 17,
-                "start_pc": 13
-              },
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 52,
-                    "reason": "r28 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 56,
-                "start_pc": 52
+                "return_pc": 58,
+                "start_pc": 53
               }
             ],
             "strict": true
@@ -3552,15 +2970,15 @@
                 "bailouts": [
                   {
                     "function": 84,
-                    "pc": 11,
-                    "reason": "non-plain receiver for property \"from\""
+                    "pc": 10,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 15,
-                "start_pc": 11
+                "start_pc": 10
               },
               {
                 "completed": 0,
@@ -3579,15 +2997,15 @@
                 "bailouts": [
                   {
                     "function": 84,
-                    "pc": 13,
-                    "reason": "non-plain receiver for property \"from\""
+                    "pc": 12,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 17,
-                "start_pc": 13
+                "start_pc": 12
               },
               {
                 "completed": 0,
@@ -3749,15 +3167,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 27,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 26,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 31,
-                "start_pc": 27
+                "start_pc": 26
               },
               {
                 "completed": 0,
@@ -3766,6 +3184,14 @@
                 "function_name": "get val",
                 "return_pc": 19,
                 "start_pc": 17
+              },
+              {
+                "completed": 0,
+                "entries": 0,
+                "function": 3,
+                "function_name": "get val",
+                "return_pc": 10,
+                "start_pc": 9
               },
               {
                 "completed": 0,
@@ -3803,15 +3229,15 @@
                 "bailouts": [
                   {
                     "function": 81,
-                    "pc": 29,
-                    "reason": "non-plain receiver for property \"iterator\""
+                    "pc": 28,
+                    "reason": "receiver is not an object"
                   }
                 ],
                 "completed": 0,
                 "entries": 1,
                 "function": 0,
                 "return_pc": 33,
-                "start_pc": 29
+                "start_pc": 28
               },
               {
                 "completed": 0,
@@ -3820,6 +3246,14 @@
                 "function_name": "get val",
                 "return_pc": 19,
                 "start_pc": 17
+              },
+              {
+                "completed": 0,
+                "entries": 0,
+                "function": 3,
+                "function_name": "get val",
+                "return_pc": 10,
+                "start_pc": 9
               },
               {
                 "completed": 0,
@@ -3835,54 +3269,6 @@
                 "function": 4,
                 "return_pc": 16,
                 "start_pc": 15
-              }
-            ],
-            "strict": true
-          }
-        ]
-      },
-      {
-        "baseline": "deoptimized",
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "test_id": "source-object-without.js",
-        "variants": [
-          {
-            "baseline": "deoptimized",
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 41,
-                    "reason": "r23 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 45,
-                "start_pc": 41
-              }
-            ],
-            "strict": false
-          },
-          {
-            "baseline": "deoptimized",
-            "regions": [
-              {
-                "bailouts": [
-                  {
-                    "function": 81,
-                    "pc": 43,
-                    "reason": "r24 is not an int32"
-                  }
-                ],
-                "completed": 0,
-                "entries": 1,
-                "function": 0,
-                "return_pc": 47,
-                "start_pc": 43
               }
             ],
             "strict": true
@@ -3961,32 +3347,6 @@
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: opcode InitName at pc 19 is not lowered",
-        "refusals": [
-          "below OSR threshold"
-        ],
-        "test_id": "array-like-has-length-but-no-indexes-with-values.js",
-        "variants": [
-          {
-            "baseline": "unavailable",
-            "refusals": [
-              {
-                "function": 0,
-                "reason": "opcode InitName at pc 19 is not lowered"
-              },
-              {
-                "function": 1,
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "strict": false
-          }
-        ]
-      },
-      {
-        "baseline": "unavailable",
-        "compiled_entries": 0,
-        "kind": "unavailable",
         "message": "tier3-peak-optimizing-compiler unavailable: control flow at pc 153",
         "refusals": [
           "below OSR threshold"
@@ -4014,33 +3374,6 @@
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: control flow at pc 143",
-        "refusals": [
-          "below OSR threshold"
-        ],
-        "test_id": "elements-deleted-after.js",
-        "variants": [
-          {
-            "baseline": "unavailable",
-            "refusals": [
-              {
-                "function": 0,
-                "reason": "control flow at pc 143"
-              },
-              {
-                "function": 1,
-                "function_name": "mapFn",
-                "reason": "opcode EnterEnv at pc 0 is not lowered"
-              }
-            ],
-            "strict": false
-          }
-        ]
-      },
-      {
-        "baseline": "unavailable",
-        "compiled_entries": 0,
-        "kind": "unavailable",
         "message": "tier3-peak-optimizing-compiler unavailable: control flow at pc 114",
         "refusals": [
           "below OSR threshold"
@@ -4057,7 +3390,7 @@
               {
                 "function": 1,
                 "function_name": "mapFn",
-                "reason": "lowering refused the op at pc 12"
+                "reason": "lowering refused the op at pc 20"
               }
             ],
             "strict": false
@@ -5161,9 +4494,7 @@
     "Array.from-descriptor.js",
     "Array.from-name.js",
     "Array.from_arity.js",
-    "array-like-has-length-but-no-indexes-with-values.js",
     "elements-added-after.js",
-    "elements-deleted-after.js",
     "elements-updated-after.js",
     "from-array.js",
     "from-string.js",
@@ -5216,30 +4547,30 @@
       "unavailable": 0
     },
     "tier2-fast-optimizing-jit": {
-      "deoptimized": 22,
-      "emitted": 24,
+      "deoptimized": 16,
+      "emitted": 30,
       "emitted_not_passed": 0,
-      "emitted_passed": 24,
+      "emitted_passed": 30,
       "harness_errors": 0,
       "osr": 0,
       "osr_not_passed": 0,
       "osr_passed": 0,
-      "passed": 24,
+      "passed": 30,
       "total": 47,
       "unavailable": 1
     },
     "tier3-peak-optimizing-compiler": {
       "deoptimized": 11,
-      "emitted": 15,
+      "emitted": 17,
       "emitted_not_passed": 0,
-      "emitted_passed": 15,
+      "emitted_passed": 17,
       "harness_errors": 0,
       "osr": 0,
       "osr_not_passed": 0,
       "osr_passed": 0,
-      "passed": 15,
+      "passed": 17,
       "total": 47,
-      "unavailable": 21
+      "unavailable": 19
     }
   },
   "variant_traces": {
@@ -5437,7 +4768,7 @@
             {
               "function": 1,
               "function_name": "mapFn",
-              "reason": "lowering refused the op at pc 12"
+              "reason": "lowering refused the op at pc 20"
             }
           ],
           "strict": false
@@ -5448,7 +4779,7 @@
             {
               "function": 1,
               "function_name": "mapFn",
-              "reason": "lowering refused the op at pc 12"
+              "reason": "lowering refused the op at pc 20"
             }
           ],
           "strict": true
@@ -6560,15 +5891,15 @@
               "bailouts": [
                 {
                   "function": 101,
-                  "pc": 4,
-                  "reason": "non-plain receiver for property \"from\""
+                  "pc": 3,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 8,
-              "start_pc": 4
+              "start_pc": 3
             }
           ],
           "strict": false
@@ -6580,15 +5911,15 @@
               "bailouts": [
                 {
                   "function": 101,
-                  "pc": 6,
-                  "reason": "non-plain receiver for property \"from\""
+                  "pc": 5,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 10,
-              "start_pc": 6
+              "start_pc": 5
             }
           ],
           "strict": true
@@ -6602,15 +5933,15 @@
               "bailouts": [
                 {
                   "function": 101,
-                  "pc": 4,
-                  "reason": "non-plain receiver for property \"from\""
+                  "pc": 3,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 8,
-              "start_pc": 4
+              "start_pc": 3
             }
           ],
           "strict": false
@@ -6622,15 +5953,15 @@
               "bailouts": [
                 {
                   "function": 101,
-                  "pc": 6,
-                  "reason": "non-plain receiver for property \"from\""
+                  "pc": 5,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 10,
-              "start_pc": 6
+              "start_pc": 5
             }
           ],
           "strict": true
@@ -6648,32 +5979,18 @@
               "start_pc": 82
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 41,
-                  "reason": "r20 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 45,
-              "start_pc": 41
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 66,
-                  "reason": "r36 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 70,
               "start_pc": 66
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 45,
+              "start_pc": 41
             },
             {
               "completed": 1,
@@ -6697,32 +6014,18 @@
               "start_pc": 84
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 43,
-                  "reason": "r21 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 47,
-              "start_pc": 43
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 68,
-                  "reason": "r37 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 72,
               "start_pc": 68
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 47,
+              "start_pc": 43
             },
             {
               "completed": 1,
@@ -6738,81 +6041,55 @@
       ],
       "array-like-has-length-but-no-indexes-with-values.js": [
         {
-          "baseline": "deoptimized",
-          "refusals": [
-            {
-              "function": 1,
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
-            }
-          ],
+          "baseline": "emitted",
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 98,
-                  "reason": "r55 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 102,
               "start_pc": 98
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 29,
-                  "reason": "r15 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 33,
               "start_pc": 29
+            },
+            {
+              "completed": 5,
+              "entries": 5,
+              "function": 1,
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
         },
         {
-          "baseline": "deoptimized",
-          "refusals": [
-            {
-              "function": 1,
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
-            }
-          ],
+          "baseline": "emitted",
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 100,
-                  "reason": "r56 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 104,
               "start_pc": 100
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 31,
-                  "reason": "r16 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 35,
               "start_pc": 31
+            },
+            {
+              "completed": 5,
+              "entries": 5,
+              "function": 1,
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": true
@@ -6837,172 +6114,25 @@
               "start_pc": 472
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 52,
-                  "reason": "r27 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 56,
-              "start_pc": 52
+              "return_pc": 451,
+              "start_pc": 447
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 73,
-                  "reason": "r40 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 77,
-              "start_pc": 73
+              "return_pc": 422,
+              "start_pc": 418
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 94,
-                  "reason": "r53 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 98,
-              "start_pc": 94
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 115,
-                  "reason": "r66 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 119,
-              "start_pc": 115
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 136,
-                  "reason": "r79 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 140,
-              "start_pc": 136
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 165,
-                  "reason": "r92 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 169,
-              "start_pc": 165
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 194,
-                  "reason": "r111 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 198,
-              "start_pc": 194
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 223,
-                  "reason": "r130 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 227,
-              "start_pc": 223
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 248,
-                  "reason": "property \"thisArg\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 252,
-              "start_pc": 248
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 277,
-                  "reason": "r165 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 281,
-              "start_pc": 277
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 306,
-                  "reason": "r184 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 310,
-              "start_pc": 306
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 335,
-                  "reason": "r203 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 339,
-              "start_pc": 335
+              "return_pc": 393,
+              "start_pc": 389
             },
             {
               "bailouts": [
@@ -7019,46 +6149,95 @@
               "start_pc": 360
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 389,
-                  "reason": "r238 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 393,
-              "start_pc": 389
+              "return_pc": 339,
+              "start_pc": 335
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 310,
+              "start_pc": 306
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 281,
+              "start_pc": 277
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 418,
-                  "reason": "r257 is not an int32"
+                  "pc": 248,
+                  "reason": "property \"thisArg\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 422,
-              "start_pc": 418
+              "return_pc": 252,
+              "start_pc": 248
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 447,
-                  "reason": "r276 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 451,
-              "start_pc": 447
+              "return_pc": 227,
+              "start_pc": 223
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 198,
+              "start_pc": 194
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 169,
+              "start_pc": 165
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 140,
+              "start_pc": 136
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 119,
+              "start_pc": 115
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 98,
+              "start_pc": 94
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 77,
+              "start_pc": 73
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 56,
+              "start_pc": 52
             },
             {
               "completed": 3,
@@ -7099,172 +6278,25 @@
               "start_pc": 474
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 54,
-                  "reason": "r28 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 58,
-              "start_pc": 54
+              "return_pc": 453,
+              "start_pc": 449
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 75,
-                  "reason": "r41 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 79,
-              "start_pc": 75
+              "return_pc": 424,
+              "start_pc": 420
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 96,
-                  "reason": "r54 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 100,
-              "start_pc": 96
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 117,
-                  "reason": "r67 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 121,
-              "start_pc": 117
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 138,
-                  "reason": "r80 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 142,
-              "start_pc": 138
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 167,
-                  "reason": "r93 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 171,
-              "start_pc": 167
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 196,
-                  "reason": "r112 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 200,
-              "start_pc": 196
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 225,
-                  "reason": "r131 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 229,
-              "start_pc": 225
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 250,
-                  "reason": "property \"thisArg\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 254,
-              "start_pc": 250
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 279,
-                  "reason": "r166 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 283,
-              "start_pc": 279
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 308,
-                  "reason": "r185 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 312,
-              "start_pc": 308
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 337,
-                  "reason": "r204 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 341,
-              "start_pc": 337
+              "return_pc": 395,
+              "start_pc": 391
             },
             {
               "bailouts": [
@@ -7281,46 +6313,95 @@
               "start_pc": 362
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 391,
-                  "reason": "r239 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 395,
-              "start_pc": 391
+              "return_pc": 341,
+              "start_pc": 337
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 312,
+              "start_pc": 308
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 283,
+              "start_pc": 279
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 420,
-                  "reason": "r258 is not an int32"
+                  "pc": 250,
+                  "reason": "property \"thisArg\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 424,
-              "start_pc": 420
+              "return_pc": 254,
+              "start_pc": 250
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 449,
-                  "reason": "r277 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 453,
-              "start_pc": 449
+              "return_pc": 229,
+              "start_pc": 225
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 200,
+              "start_pc": 196
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 171,
+              "start_pc": 167
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 142,
+              "start_pc": 138
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 121,
+              "start_pc": 117
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 100,
+              "start_pc": 96
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 79,
+              "start_pc": 75
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 58,
+              "start_pc": 54
             },
             {
               "completed": 3,
@@ -7361,172 +6442,25 @@
               "start_pc": 479
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 59,
-                  "reason": "r30 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 63,
-              "start_pc": 59
+              "return_pc": 458,
+              "start_pc": 454
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 80,
-                  "reason": "r43 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 84,
-              "start_pc": 80
+              "return_pc": 429,
+              "start_pc": 425
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 101,
-                  "reason": "r56 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 105,
-              "start_pc": 101
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 122,
-                  "reason": "r69 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 126,
-              "start_pc": 122
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 143,
-                  "reason": "r82 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 147,
-              "start_pc": 143
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 172,
-                  "reason": "r95 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 176,
-              "start_pc": 172
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 201,
-                  "reason": "r114 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 205,
-              "start_pc": 201
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 230,
-                  "reason": "r133 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 234,
-              "start_pc": 230
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 255,
-                  "reason": "property \"thisArg\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 259,
-              "start_pc": 255
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 284,
-                  "reason": "r168 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 288,
-              "start_pc": 284
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 313,
-                  "reason": "r187 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 317,
-              "start_pc": 313
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 342,
-                  "reason": "r206 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 346,
-              "start_pc": 342
+              "return_pc": 400,
+              "start_pc": 396
             },
             {
               "bailouts": [
@@ -7543,46 +6477,95 @@
               "start_pc": 367
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 396,
-                  "reason": "r241 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 400,
-              "start_pc": 396
+              "return_pc": 346,
+              "start_pc": 342
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 317,
+              "start_pc": 313
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 288,
+              "start_pc": 284
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 425,
-                  "reason": "r260 is not an int32"
+                  "pc": 255,
+                  "reason": "property \"thisArg\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 429,
-              "start_pc": 425
+              "return_pc": 259,
+              "start_pc": 255
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 454,
-                  "reason": "r279 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 458,
-              "start_pc": 454
+              "return_pc": 234,
+              "start_pc": 230
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 205,
+              "start_pc": 201
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 176,
+              "start_pc": 172
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 147,
+              "start_pc": 143
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 126,
+              "start_pc": 122
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 105,
+              "start_pc": 101
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 84,
+              "start_pc": 80
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 63,
+              "start_pc": 59
             },
             {
               "completed": 3,
@@ -7621,172 +6604,25 @@
               "start_pc": 481
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 61,
-                  "reason": "r31 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 65,
-              "start_pc": 61
+              "return_pc": 460,
+              "start_pc": 456
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 82,
-                  "reason": "r44 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 86,
-              "start_pc": 82
+              "return_pc": 431,
+              "start_pc": 427
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 103,
-                  "reason": "r57 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 107,
-              "start_pc": 103
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 124,
-                  "reason": "r70 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 128,
-              "start_pc": 124
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 145,
-                  "reason": "r83 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 149,
-              "start_pc": 145
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 174,
-                  "reason": "r96 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 178,
-              "start_pc": 174
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 203,
-                  "reason": "r115 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 207,
-              "start_pc": 203
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 232,
-                  "reason": "r134 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 236,
-              "start_pc": 232
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 257,
-                  "reason": "property \"thisArg\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 261,
-              "start_pc": 257
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 286,
-                  "reason": "r169 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 290,
-              "start_pc": 286
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 315,
-                  "reason": "r188 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 319,
-              "start_pc": 315
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 344,
-                  "reason": "r207 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 348,
-              "start_pc": 344
+              "return_pc": 402,
+              "start_pc": 398
             },
             {
               "bailouts": [
@@ -7803,46 +6639,95 @@
               "start_pc": 369
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 398,
-                  "reason": "r242 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 402,
-              "start_pc": 398
+              "return_pc": 348,
+              "start_pc": 344
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 319,
+              "start_pc": 315
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 290,
+              "start_pc": 286
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 427,
-                  "reason": "r261 is not an int32"
+                  "pc": 257,
+                  "reason": "property \"thisArg\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 431,
-              "start_pc": 427
+              "return_pc": 261,
+              "start_pc": 257
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 456,
-                  "reason": "r280 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 460,
-              "start_pc": 456
+              "return_pc": 236,
+              "start_pc": 232
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 207,
+              "start_pc": 203
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 178,
+              "start_pc": 174
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 149,
+              "start_pc": 145
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 128,
+              "start_pc": 124
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 107,
+              "start_pc": 103
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 86,
+              "start_pc": 82
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 61
             },
             {
               "completed": 3,
@@ -7876,11 +6761,18 @@
               "start_pc": 12
             },
             {
+              "completed": 7,
+              "entries": 7,
+              "function": 0,
+              "return_pc": 152,
+              "start_pc": 150
+            },
+            {
               "completed": 8,
               "entries": 8,
               "function": 0,
               "return_pc": 121,
-              "start_pc": 119
+              "start_pc": 120
             },
             {
               "completed": 1,
@@ -7890,32 +6782,26 @@
               "start_pc": 107
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 90,
-                  "reason": "r47 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 101,
+              "start_pc": 97
+            },
+            {
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 94,
               "start_pc": 90
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 97,
-                  "reason": "r52 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 101,
-              "start_pc": 97
+              "completed": 7,
+              "entries": 7,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 14,
+              "start_pc": 12
             },
             {
               "completed": 7,
@@ -7931,7 +6817,7 @@
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 54,
-              "start_pc": 51
+              "start_pc": 53
             }
           ],
           "strict": false
@@ -7947,11 +6833,18 @@
               "start_pc": 14
             },
             {
+              "completed": 7,
+              "entries": 7,
+              "function": 0,
+              "return_pc": 154,
+              "start_pc": 152
+            },
+            {
               "completed": 8,
               "entries": 8,
               "function": 0,
               "return_pc": 123,
-              "start_pc": 121
+              "start_pc": 122
             },
             {
               "completed": 1,
@@ -7961,32 +6854,26 @@
               "start_pc": 109
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 92,
-                  "reason": "r48 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 103,
+              "start_pc": 99
+            },
+            {
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 96,
               "start_pc": 92
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 99,
-                  "reason": "r53 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 103,
-              "start_pc": 99
+              "completed": 7,
+              "entries": 7,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 14,
+              "start_pc": 12
             },
             {
               "completed": 7,
@@ -8002,7 +6889,7 @@
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 54,
-              "start_pc": 51
+              "start_pc": 53
             }
           ],
           "strict": true
@@ -8020,25 +6907,11 @@
               "start_pc": 51
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 3,
+              "entries": 3,
               "function": 0,
-              "return_pc": 18,
-              "start_pc": 16
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 23,
-              "start_pc": 21
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 36,
-              "start_pc": 34
+              "return_pc": 142,
+              "start_pc": 140
             },
             {
               "completed": 1,
@@ -8051,15 +6924,36 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 94,
-              "start_pc": 91
+              "return_pc": 36,
+              "start_pc": 34
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 23,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 18,
+              "start_pc": 16
             },
             {
               "completed": 4,
               "entries": 4,
               "function": 0,
               "return_pc": 115,
-              "start_pc": 112
+              "start_pc": 113
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 94,
+              "start_pc": 92
             },
             {
               "completed": 4,
@@ -8076,14 +6970,7 @@
               "start_pc": 100
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 81,
-                  "reason": "r41 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 85,
@@ -8098,34 +6985,36 @@
               "start_pc": 75
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 30,
-                  "reason": "r17 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 3,
+              "entries": 3,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 16,
+              "start_pc": 15
+            },
+            {
+              "completed": 3,
+              "entries": 3,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 57,
+              "start_pc": 53
+            },
+            {
+              "completed": 3,
+              "entries": 3,
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 33,
               "start_pc": 30
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 53,
-                  "reason": "r32 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 3,
+              "entries": 3,
               "function": 1,
               "function_name": "mapFn",
-              "return_pc": 57,
-              "start_pc": 53
+              "return_pc": 83,
+              "start_pc": 82
             }
           ],
           "strict": false
@@ -8141,25 +7030,11 @@
               "start_pc": 53
             },
             {
-              "completed": 1,
-              "entries": 1,
+              "completed": 3,
+              "entries": 3,
               "function": 0,
-              "return_pc": 20,
-              "start_pc": 18
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 25,
-              "start_pc": 23
-            },
-            {
-              "completed": 1,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 38,
-              "start_pc": 36
+              "return_pc": 144,
+              "start_pc": 142
             },
             {
               "completed": 1,
@@ -8172,15 +7047,36 @@
               "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 96,
-              "start_pc": 93
+              "return_pc": 38,
+              "start_pc": 36
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 25,
+              "start_pc": 23
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 20,
+              "start_pc": 18
             },
             {
               "completed": 4,
               "entries": 4,
               "function": 0,
               "return_pc": 117,
-              "start_pc": 114
+              "start_pc": 115
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 96,
+              "start_pc": 94
             },
             {
               "completed": 4,
@@ -8197,14 +7093,7 @@
               "start_pc": 102
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 83,
-                  "reason": "r42 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 87,
@@ -8219,34 +7108,36 @@
               "start_pc": 75
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 30,
-                  "reason": "r17 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 3,
+              "entries": 3,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 16,
+              "start_pc": 15
+            },
+            {
+              "completed": 3,
+              "entries": 3,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 57,
+              "start_pc": 53
+            },
+            {
+              "completed": 3,
+              "entries": 3,
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 33,
               "start_pc": 30
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 53,
-                  "reason": "r32 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 3,
+              "entries": 3,
               "function": 1,
               "function_name": "mapFn",
-              "return_pc": 57,
-              "start_pc": 53
+              "return_pc": 83,
+              "start_pc": 82
             }
           ],
           "strict": true
@@ -8264,11 +7155,18 @@
               "start_pc": 28
             },
             {
+              "completed": 7,
+              "entries": 7,
+              "function": 0,
+              "return_pc": 113,
+              "start_pc": 111
+            },
+            {
               "completed": 8,
               "entries": 8,
               "function": 0,
               "return_pc": 87,
-              "start_pc": 85
+              "start_pc": 86
             },
             {
               "completed": 1,
@@ -8278,32 +7176,26 @@
               "start_pc": 73
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 56,
-                  "reason": "r27 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 67,
+              "start_pc": 63
+            },
+            {
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 60,
               "start_pc": 56
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 63,
-                  "reason": "r32 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 67,
-              "start_pc": 63
+              "completed": 7,
+              "entries": 7,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 14,
+              "start_pc": 12
             },
             {
               "completed": 6,
@@ -8319,7 +7211,7 @@
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 18,
-              "start_pc": 15
+              "start_pc": 16
             },
             {
               "completed": 7,
@@ -8327,7 +7219,7 @@
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 25,
-              "start_pc": 23
+              "start_pc": 24
             }
           ],
           "strict": false
@@ -8343,11 +7235,18 @@
               "start_pc": 30
             },
             {
+              "completed": 7,
+              "entries": 7,
+              "function": 0,
+              "return_pc": 115,
+              "start_pc": 113
+            },
+            {
               "completed": 8,
               "entries": 8,
               "function": 0,
               "return_pc": 89,
-              "start_pc": 87
+              "start_pc": 88
             },
             {
               "completed": 1,
@@ -8357,32 +7256,26 @@
               "start_pc": 75
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 58,
-                  "reason": "r28 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 69,
+              "start_pc": 65
+            },
+            {
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 62,
               "start_pc": 58
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 65,
-                  "reason": "r33 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 69,
-              "start_pc": 65
+              "completed": 7,
+              "entries": 7,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 14,
+              "start_pc": 12
             },
             {
               "completed": 6,
@@ -8398,7 +7291,7 @@
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 18,
-              "start_pc": 15
+              "start_pc": 16
             },
             {
               "completed": 7,
@@ -8406,7 +7299,7 @@
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 25,
-              "start_pc": 23
+              "start_pc": 24
             }
           ],
           "strict": true
@@ -8427,43 +7320,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 36,
-                  "reason": "r18 is not an int32"
+                  "pc": 120,
+                  "reason": "property \"3\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 40,
-              "start_pc": 36
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 57,
-                  "reason": "r31 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 61,
-              "start_pc": 57
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 78,
-                  "reason": "property \"1\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 82,
-              "start_pc": 78
+              "return_pc": 124,
+              "start_pc": 120
             },
             {
               "bailouts": [
@@ -8483,15 +7348,29 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 120,
-                  "reason": "property \"3\" is not an int32"
+                  "pc": 78,
+                  "reason": "property \"1\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 124,
-              "start_pc": 120
+              "return_pc": 82,
+              "start_pc": 78
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 61,
+              "start_pc": 57
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 40,
+              "start_pc": 36
             }
           ],
           "strict": false
@@ -8510,43 +7389,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 38,
-                  "reason": "r19 is not an int32"
+                  "pc": 122,
+                  "reason": "property \"3\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 42,
-              "start_pc": 38
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 59,
-                  "reason": "r32 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 63,
-              "start_pc": 59
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 80,
-                  "reason": "property \"1\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 84,
-              "start_pc": 80
+              "return_pc": 126,
+              "start_pc": 122
             },
             {
               "bailouts": [
@@ -8566,15 +7417,29 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 122,
-                  "reason": "property \"3\" is not an int32"
+                  "pc": 80,
+                  "reason": "property \"1\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 126,
-              "start_pc": 122
+              "return_pc": 84,
+              "start_pc": 80
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 63,
+              "start_pc": 59
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 42,
+              "start_pc": 38
             }
           ],
           "strict": true
@@ -8582,7 +7447,7 @@
       ],
       "from-string.js": [
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "regions": [
             {
               "bailouts": [
@@ -8602,29 +7467,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 29,
-                  "reason": "r15 is not an int32"
+                  "pc": 92,
+                  "reason": "property \"2\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 33,
-              "start_pc": 29
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 50,
-                  "reason": "property \"0\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 54,
-              "start_pc": 50
+              "return_pc": 96,
+              "start_pc": 92
             },
             {
               "bailouts": [
@@ -8644,21 +7495,28 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 92,
-                  "reason": "property \"2\" is not an int32"
+                  "pc": 50,
+                  "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 96,
-              "start_pc": 92
+              "return_pc": 54,
+              "start_pc": 50
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 33,
+              "start_pc": 29
             }
           ],
           "strict": false
         },
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "regions": [
             {
               "bailouts": [
@@ -8678,29 +7536,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 31,
-                  "reason": "r16 is not an int32"
+                  "pc": 94,
+                  "reason": "property \"2\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 35,
-              "start_pc": 31
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 52,
-                  "reason": "property \"0\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 56,
-              "start_pc": 52
+              "return_pc": 98,
+              "start_pc": 94
             },
             {
               "bailouts": [
@@ -8720,15 +7564,22 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 94,
-                  "reason": "property \"2\" is not an int32"
+                  "pc": 52,
+                  "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 98,
-              "start_pc": 94
+              "return_pc": 56,
+              "start_pc": 52
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 35,
+              "start_pc": 31
             }
           ],
           "strict": true
@@ -8748,15 +7599,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 16,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 15,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 20,
-              "start_pc": 16
+              "start_pc": 15
             },
             {
               "completed": 0,
@@ -8781,15 +7632,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 18,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 17,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 22,
-              "start_pc": 18
+              "start_pc": 17
             },
             {
               "completed": 0,
@@ -8804,17 +7655,10 @@
       ],
       "items-is-arraybuffer.js": [
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 33,
-                  "reason": "r17 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 37,
@@ -8824,17 +7668,10 @@
           "strict": false
         },
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 35,
-                  "reason": "r18 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 39,
@@ -8902,15 +7739,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 8,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 7,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 12,
-              "start_pc": 8
+              "start_pc": 7
             },
             {
               "completed": 0,
@@ -8939,15 +7776,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 10,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 9,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 14,
-              "start_pc": 10
+              "start_pc": 9
             },
             {
               "completed": 0,
@@ -8975,15 +7812,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 13,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 12,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 17,
-              "start_pc": 13
+              "start_pc": 12
             },
             {
               "completed": 0,
@@ -9016,15 +7853,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 15,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 14,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 19,
-              "start_pc": 15
+              "start_pc": 14
             },
             {
               "completed": 0,
@@ -9066,18 +7903,11 @@
               "start_pc": 52
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 21,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 25,
-              "start_pc": 21
+              "return_pc": 125,
+              "start_pc": 121
             },
             {
               "bailouts": [
@@ -9097,15 +7927,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 121,
-                  "reason": "r67 is not an int32"
+                  "pc": 20,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 125,
-              "start_pc": 121
+              "return_pc": 25,
+              "start_pc": 20
             },
             {
               "completed": 1,
@@ -9147,18 +7977,11 @@
               "start_pc": 54
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 23,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
-              "return_pc": 27,
-              "start_pc": 23
+              "return_pc": 127,
+              "start_pc": 123
             },
             {
               "bailouts": [
@@ -9178,15 +8001,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 123,
-                  "reason": "r68 is not an int32"
+                  "pc": 22,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 127,
-              "start_pc": 123
+              "return_pc": 27,
+              "start_pc": 22
             },
             {
               "completed": 1,
@@ -9222,15 +8045,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 8,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 7,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 12,
-              "start_pc": 8
+              "start_pc": 7
             },
             {
               "completed": 0,
@@ -9255,15 +8078,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 10,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 9,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 14,
-              "start_pc": 10
+              "start_pc": 9
             },
             {
               "completed": 0,
@@ -9298,15 +8121,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 32,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 31,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 36,
-              "start_pc": 32
+              "start_pc": 31
             },
             {
               "completed": 0,
@@ -9339,15 +8162,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 34,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 33,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 38,
-              "start_pc": 34
+              "start_pc": 33
             },
             {
               "completed": 0,
@@ -9375,14 +8198,7 @@
           ],
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 240,
-                  "reason": "r143 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 244,
@@ -9392,57 +8208,43 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 50,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 217,
+                  "reason": "property \"value\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 54,
-              "start_pc": 50
+              "return_pc": 221,
+              "start_pc": 217
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 80,
-                  "reason": "r42 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 84,
-              "start_pc": 80
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 105,
-                  "reason": "r55 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 109,
-              "start_pc": 105
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 130,
+                  "pc": 210,
                   "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 134,
-              "start_pc": 130
+              "return_pc": 214,
+              "start_pc": 210
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 189,
+              "start_pc": 185
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 164,
+              "start_pc": 160
             },
             {
               "bailouts": [
@@ -9462,57 +8264,43 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 160,
-                  "reason": "r91 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 164,
-              "start_pc": 160
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 185,
-                  "reason": "r107 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 189,
-              "start_pc": 185
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 210,
+                  "pc": 130,
                   "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 214,
-              "start_pc": 210
+              "return_pc": 134,
+              "start_pc": 130
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 109,
+              "start_pc": 105
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 84,
+              "start_pc": 80
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 217,
-                  "reason": "property \"value\" is not an int32"
+                  "pc": 49,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 221,
-              "start_pc": 217
+              "return_pc": 54,
+              "start_pc": 49
             },
             {
               "completed": 2,
@@ -9539,14 +8327,7 @@
           ],
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 242,
-                  "reason": "r144 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 246,
@@ -9556,57 +8337,43 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 52,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 219,
+                  "reason": "property \"value\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 56,
-              "start_pc": 52
+              "return_pc": 223,
+              "start_pc": 219
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 82,
-                  "reason": "r43 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 86,
-              "start_pc": 82
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 107,
-                  "reason": "r56 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 111,
-              "start_pc": 107
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 132,
+                  "pc": 212,
                   "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 136,
-              "start_pc": 132
+              "return_pc": 216,
+              "start_pc": 212
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 191,
+              "start_pc": 187
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 166,
+              "start_pc": 162
             },
             {
               "bailouts": [
@@ -9626,57 +8393,43 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 162,
-                  "reason": "r92 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 166,
-              "start_pc": 162
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 187,
-                  "reason": "r108 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 191,
-              "start_pc": 187
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 212,
+                  "pc": 132,
                   "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 216,
-              "start_pc": 212
+              "return_pc": 136,
+              "start_pc": 132
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 111,
+              "start_pc": 107
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 86,
+              "start_pc": 82
             },
             {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 219,
-                  "reason": "property \"value\" is not an int32"
+                  "pc": 51,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 223,
-              "start_pc": 219
+              "return_pc": 56,
+              "start_pc": 51
             },
             {
               "completed": 2,
@@ -9713,15 +8466,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 18,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 17,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 22,
-              "start_pc": 18
+              "start_pc": 17
             },
             {
               "completed": 1,
@@ -9769,15 +8522,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 20,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 19,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 24,
-              "start_pc": 20
+              "start_pc": 19
             },
             {
               "completed": 1,
@@ -9806,7 +8559,7 @@
       ],
       "iter-map-fn-return.js": [
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "refusals": [
             {
               "function": 1,
@@ -9841,34 +8594,6 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 61,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 65,
-              "start_pc": 61
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 93,
-                  "reason": "r47 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 97,
-              "start_pc": 93
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
                   "pc": 114,
                   "reason": "property \"0\" is not an int32"
                 }
@@ -9878,12 +8603,33 @@
               "function": 0,
               "return_pc": 118,
               "start_pc": 114
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 97,
+              "start_pc": 93
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 60,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 65,
+              "start_pc": 60
             }
           ],
           "strict": false
         },
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "refusals": [
             {
               "function": 1,
@@ -9918,34 +8664,6 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 63,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 67,
-              "start_pc": 63
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 95,
-                  "reason": "r48 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 99,
-              "start_pc": 95
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
                   "pc": 116,
                   "reason": "property \"0\" is not an int32"
                 }
@@ -9955,6 +8673,27 @@
               "function": 0,
               "return_pc": 120,
               "start_pc": 116
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 99,
+              "start_pc": 95
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 62,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 67,
+              "start_pc": 62
             }
           ],
           "strict": true
@@ -9992,34 +8731,6 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 45,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 49,
-              "start_pc": 45
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 77,
-                  "reason": "r41 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 81,
-              "start_pc": 77
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
                   "pc": 98,
                   "reason": "property \"0\" is not an int32"
                 }
@@ -10029,6 +8740,27 @@
               "function": 0,
               "return_pc": 102,
               "start_pc": 98
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 81,
+              "start_pc": 77
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 44,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 49,
+              "start_pc": 44
             },
             {
               "completed": 2,
@@ -10072,34 +8804,6 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 47,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 51,
-              "start_pc": 47
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 79,
-                  "reason": "r42 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 83,
-              "start_pc": 79
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
                   "pc": 100,
                   "reason": "property \"0\" is not an int32"
                 }
@@ -10109,6 +8813,27 @@
               "function": 0,
               "return_pc": 104,
               "start_pc": 100
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 79
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 46,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 51,
+              "start_pc": 46
             },
             {
               "completed": 2,
@@ -10158,34 +8883,6 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 49,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 53,
-              "start_pc": 49
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 79,
-                  "reason": "r42 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 83,
-              "start_pc": 79
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
                   "pc": 100,
                   "reason": "property \"0\" is not an int32"
                 }
@@ -10195,6 +8892,27 @@
               "function": 0,
               "return_pc": 104,
               "start_pc": 100
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 83,
+              "start_pc": 79
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 48,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 53,
+              "start_pc": 48
             },
             {
               "completed": 2,
@@ -10240,34 +8958,6 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 42,
-                  "reason": "non-plain receiver for property \"iterator\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 46,
-              "start_pc": 42
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 72,
-                  "reason": "r39 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 76,
-              "start_pc": 72
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
                   "pc": 93,
                   "reason": "property \"0\" is not an int32"
                 }
@@ -10277,6 +8967,27 @@
               "function": 0,
               "return_pc": 97,
               "start_pc": 93
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 76,
+              "start_pc": 72
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 41,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 46,
+              "start_pc": 41
             },
             {
               "completed": 2,
@@ -10308,15 +9019,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 26,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 25,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 30,
-              "start_pc": 26
+              "start_pc": 25
             },
             {
               "completed": 1,
@@ -10367,15 +9078,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 28,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 27,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 32,
-              "start_pc": 28
+              "start_pc": 27
             },
             {
               "completed": 1,
@@ -10500,29 +9211,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 52,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 108,
+                  "reason": "property \"1\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 56,
-              "start_pc": 52
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 82,
-                  "reason": "property \"0\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 86,
-              "start_pc": 82
+              "return_pc": 112,
+              "start_pc": 108
             },
             {
               "bailouts": [
@@ -10542,15 +9239,29 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 108,
-                  "reason": "property \"1\" is not an int32"
+                  "pc": 82,
+                  "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 112,
-              "start_pc": 108
+              "return_pc": 86,
+              "start_pc": 82
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 51,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 56,
+              "start_pc": 51
             }
           ],
           "strict": false
@@ -10586,29 +9297,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 54,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 110,
+                  "reason": "property \"1\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 58,
-              "start_pc": 54
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 84,
-                  "reason": "property \"0\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 88,
-              "start_pc": 84
+              "return_pc": 114,
+              "start_pc": 110
             },
             {
               "bailouts": [
@@ -10628,15 +9325,29 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 110,
-                  "reason": "property \"1\" is not an int32"
+                  "pc": 84,
+                  "reason": "property \"0\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 114,
-              "start_pc": 110
+              "return_pc": 88,
+              "start_pc": 84
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 53,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 58,
+              "start_pc": 53
             }
           ],
           "strict": true
@@ -10664,15 +9375,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 37,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 36,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 41,
-              "start_pc": 37
+              "start_pc": 36
             },
             {
               "bailouts": [
@@ -10727,15 +9438,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 39,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 38,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 43,
-              "start_pc": 39
+              "start_pc": 38
             },
             {
               "bailouts": [
@@ -10772,7 +9483,7 @@
       ],
       "iter-set-length.js": [
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "refusals": [
             {
               "function": 1,
@@ -10785,52 +9496,38 @@
           ],
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 99,
-                  "reason": "r56 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 103,
               "start_pc": 99
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 54,
+              "start_pc": 50
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 11,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 10,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 15,
-              "start_pc": 11
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 50,
-                  "reason": "r27 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 54,
-              "start_pc": 50
+              "start_pc": 10
             }
           ],
           "strict": false
         },
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "refusals": [
             {
               "function": 1,
@@ -10843,46 +9540,32 @@
           ],
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 101,
-                  "reason": "r57 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 105,
               "start_pc": 101
             },
             {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 56,
+              "start_pc": 52
+            },
+            {
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 13,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 12,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 17,
-              "start_pc": 13
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 52,
-                  "reason": "r28 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 56,
-              "start_pc": 52
+              "start_pc": 12
             }
           ],
           "strict": true
@@ -11082,15 +9765,15 @@
               "bailouts": [
                 {
                   "function": 84,
-                  "pc": 11,
-                  "reason": "non-plain receiver for property \"from\""
+                  "pc": 10,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 15,
-              "start_pc": 11
+              "start_pc": 10
             },
             {
               "completed": 0,
@@ -11109,15 +9792,15 @@
               "bailouts": [
                 {
                   "function": 84,
-                  "pc": 13,
-                  "reason": "non-plain receiver for property \"from\""
+                  "pc": 12,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 17,
-              "start_pc": 13
+              "start_pc": 12
             },
             {
               "completed": 0,
@@ -11215,211 +9898,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 12,
-                  "reason": "non-plain receiver for property \"MAX_VALUE\""
+                  "pc": 214,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 16,
-              "start_pc": 12
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 19,
-                  "reason": "non-plain receiver for property \"MIN_VALUE\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 23,
-              "start_pc": 19
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 26,
-                  "reason": "non-plain receiver for property \"NaN\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 30,
-              "start_pc": 26
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 33,
-                  "reason": "non-plain receiver for property \"NEGATIVE_INFINITY\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 37,
-              "start_pc": 33
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 40,
-                  "reason": "non-plain receiver for property \"POSITIVE_INFINITY\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 44,
-              "start_pc": 40
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 78,
-                  "reason": "r46 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 82,
-              "start_pc": 78
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 85,
-                  "reason": "r51 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 89,
-              "start_pc": 85
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 104,
-                  "reason": "property \"0\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 108,
-              "start_pc": 104
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 111,
-                  "reason": "non-plain receiver for property \"MAX_VALUE\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 115,
-              "start_pc": 111
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 130,
-                  "reason": "property \"1\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 134,
-              "start_pc": 130
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 137,
-                  "reason": "non-plain receiver for property \"MIN_VALUE\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 141,
-              "start_pc": 137
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 156,
-                  "reason": "property \"2\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 160,
-              "start_pc": 156
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 163,
-                  "reason": "non-plain receiver for property \"NaN\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 167,
-              "start_pc": 163
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 182,
-                  "reason": "property \"3\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 186,
-              "start_pc": 182
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 189,
-                  "reason": "non-plain receiver for property \"NEGATIVE_INFINITY\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 193,
-              "start_pc": 189
+              "return_pc": 219,
+              "start_pc": 214
             },
             {
               "bailouts": [
@@ -11439,41 +9926,217 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 215,
-                  "reason": "non-plain receiver for property \"POSITIVE_INFINITY\""
+                  "pc": 188,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 219,
-              "start_pc": 215
+              "return_pc": 193,
+              "start_pc": 188
             },
             {
               "bailouts": [
                 {
-                  "function": 82,
-                  "pc": 53,
-                  "reason": "r32 is not an int32"
+                  "function": 81,
+                  "pc": 182,
+                  "reason": "property \"3\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
+              "function": 0,
+              "return_pc": 186,
+              "start_pc": 182
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 162,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 167,
+              "start_pc": 162
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 156,
+                  "reason": "property \"2\" is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 160,
+              "start_pc": 156
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 136,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 141,
+              "start_pc": 136
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 130,
+                  "reason": "property \"1\" is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 134,
+              "start_pc": 130
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 110,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 115,
+              "start_pc": 110
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 104,
+                  "reason": "property \"0\" is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 108,
+              "start_pc": 104
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 89,
+              "start_pc": 85
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 82,
+              "start_pc": 78
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 39,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 44,
+              "start_pc": 39
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 32,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 37,
+              "start_pc": 32
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 25,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 30,
+              "start_pc": 25
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 18,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 23,
+              "start_pc": 18
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 11,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 16,
+              "start_pc": 11
+            },
+            {
+              "completed": 5,
+              "entries": 5,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 16,
+              "start_pc": 15
+            },
+            {
+              "completed": 5,
+              "entries": 5,
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 57,
               "start_pc": 53
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 30,
-                  "reason": "r17 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 5,
+              "entries": 5,
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 33,
@@ -11496,211 +10159,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 14,
-                  "reason": "non-plain receiver for property \"MAX_VALUE\""
+                  "pc": 216,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 18,
-              "start_pc": 14
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 21,
-                  "reason": "non-plain receiver for property \"MIN_VALUE\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 25,
-              "start_pc": 21
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 28,
-                  "reason": "non-plain receiver for property \"NaN\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 32,
-              "start_pc": 28
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 35,
-                  "reason": "non-plain receiver for property \"NEGATIVE_INFINITY\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 39,
-              "start_pc": 35
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 42,
-                  "reason": "non-plain receiver for property \"POSITIVE_INFINITY\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 46,
-              "start_pc": 42
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 80,
-                  "reason": "r47 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 84,
-              "start_pc": 80
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 87,
-                  "reason": "r52 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 91,
-              "start_pc": 87
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 106,
-                  "reason": "property \"0\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 110,
-              "start_pc": 106
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 113,
-                  "reason": "non-plain receiver for property \"MAX_VALUE\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 117,
-              "start_pc": 113
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 132,
-                  "reason": "property \"1\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 136,
-              "start_pc": 132
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 139,
-                  "reason": "non-plain receiver for property \"MIN_VALUE\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 143,
-              "start_pc": 139
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 158,
-                  "reason": "property \"2\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 162,
-              "start_pc": 158
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 165,
-                  "reason": "non-plain receiver for property \"NaN\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 169,
-              "start_pc": 165
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 184,
-                  "reason": "property \"3\" is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 188,
-              "start_pc": 184
-            },
-            {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 191,
-                  "reason": "non-plain receiver for property \"NEGATIVE_INFINITY\""
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
-              "function": 0,
-              "return_pc": 195,
-              "start_pc": 191
+              "return_pc": 221,
+              "start_pc": 216
             },
             {
               "bailouts": [
@@ -11720,41 +10187,217 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 217,
-                  "reason": "non-plain receiver for property \"POSITIVE_INFINITY\""
+                  "pc": 190,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
-              "return_pc": 221,
-              "start_pc": 217
+              "return_pc": 195,
+              "start_pc": 190
             },
             {
               "bailouts": [
                 {
-                  "function": 82,
-                  "pc": 53,
-                  "reason": "r32 is not an int32"
+                  "function": 81,
+                  "pc": 184,
+                  "reason": "property \"3\" is not an int32"
                 }
               ],
               "completed": 0,
               "entries": 1,
+              "function": 0,
+              "return_pc": 188,
+              "start_pc": 184
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 164,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 169,
+              "start_pc": 164
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 158,
+                  "reason": "property \"2\" is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 162,
+              "start_pc": 158
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 138,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 143,
+              "start_pc": 138
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 132,
+                  "reason": "property \"1\" is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 136,
+              "start_pc": 132
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 112,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 117,
+              "start_pc": 112
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 106,
+                  "reason": "property \"0\" is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 110,
+              "start_pc": 106
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 91,
+              "start_pc": 87
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 84,
+              "start_pc": 80
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 41,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 46,
+              "start_pc": 41
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 34,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 34
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 27,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 32,
+              "start_pc": 27
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 20,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 25,
+              "start_pc": 20
+            },
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 13,
+                  "reason": "receiver is not an object"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 18,
+              "start_pc": 13
+            },
+            {
+              "completed": 5,
+              "entries": 5,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 16,
+              "start_pc": 15
+            },
+            {
+              "completed": 5,
+              "entries": 5,
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 57,
               "start_pc": 53
             },
             {
-              "bailouts": [
-                {
-                  "function": 82,
-                  "pc": 30,
-                  "reason": "r17 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 5,
+              "entries": 5,
               "function": 1,
               "function_name": "mapFn",
               "return_pc": 33,
@@ -11825,15 +10468,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 27,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 26,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 31,
-              "start_pc": 27
+              "start_pc": 26
             },
             {
               "completed": 0,
@@ -11842,6 +10485,14 @@
               "function_name": "get val",
               "return_pc": 19,
               "start_pc": 17
+            },
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 3,
+              "function_name": "get val",
+              "return_pc": 10,
+              "start_pc": 9
             },
             {
               "completed": 0,
@@ -11879,15 +10530,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 29,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 28,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 33,
-              "start_pc": 29
+              "start_pc": 28
             },
             {
               "completed": 0,
@@ -11896,6 +10547,14 @@
               "function_name": "get val",
               "return_pc": 19,
               "start_pc": 17
+            },
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 3,
+              "function_name": "get val",
+              "return_pc": 10,
+              "start_pc": 9
             },
             {
               "completed": 0,
@@ -11927,6 +10586,13 @@
           ],
           "regions": [
             {
+              "completed": 7,
+              "entries": 7,
+              "function": 0,
+              "return_pc": 118,
+              "start_pc": 116
+            },
+            {
               "completed": 8,
               "entries": 8,
               "function": 0,
@@ -11944,15 +10610,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 29,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 28,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 33,
-              "start_pc": 29
+              "start_pc": 28
             },
             {
               "bailouts": [
@@ -11993,15 +10659,16 @@
               "start_pc": 17
             },
             {
-              "bailouts": [
-                {
-                  "function": 84,
-                  "pc": 27,
-                  "reason": "r18 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 8,
+              "entries": 8,
+              "function": 3,
+              "function_name": "get val",
+              "return_pc": 10,
+              "start_pc": 9
+            },
+            {
+              "completed": 8,
+              "entries": 8,
               "function": 3,
               "function_name": "get val",
               "return_pc": 31,
@@ -12020,6 +10687,13 @@
           ],
           "regions": [
             {
+              "completed": 7,
+              "entries": 7,
+              "function": 0,
+              "return_pc": 120,
+              "start_pc": 118
+            },
+            {
               "completed": 8,
               "entries": 8,
               "function": 0,
@@ -12037,15 +10711,15 @@
               "bailouts": [
                 {
                   "function": 81,
-                  "pc": 31,
-                  "reason": "non-plain receiver for property \"iterator\""
+                  "pc": 30,
+                  "reason": "receiver is not an object"
                 }
               ],
               "completed": 0,
               "entries": 1,
               "function": 0,
               "return_pc": 35,
-              "start_pc": 31
+              "start_pc": 30
             },
             {
               "bailouts": [
@@ -12086,15 +10760,16 @@
               "start_pc": 17
             },
             {
-              "bailouts": [
-                {
-                  "function": 84,
-                  "pc": 27,
-                  "reason": "r18 is not an int32"
-                }
-              ],
-              "completed": 0,
-              "entries": 1,
+              "completed": 8,
+              "entries": 8,
+              "function": 3,
+              "function_name": "get val",
+              "return_pc": 10,
+              "start_pc": 9
+            },
+            {
+              "completed": 8,
+              "entries": 8,
               "function": 3,
               "function_name": "get val",
               "return_pc": 31,
@@ -12237,6 +10912,13 @@
           "baseline": "emitted",
           "regions": [
             {
+              "completed": 4,
+              "entries": 4,
+              "function": 0,
+              "return_pc": 110,
+              "start_pc": 108
+            },
+            {
               "completed": 5,
               "entries": 5,
               "function": 0,
@@ -12256,6 +10938,13 @@
         {
           "baseline": "emitted",
           "regions": [
+            {
+              "completed": 4,
+              "entries": 4,
+              "function": 0,
+              "return_pc": 112,
+              "start_pc": 110
+            },
             {
               "completed": 5,
               "entries": 5,
@@ -12279,6 +10968,13 @@
           "baseline": "emitted",
           "regions": [
             {
+              "completed": 4,
+              "entries": 4,
+              "function": 0,
+              "return_pc": 112,
+              "start_pc": 110
+            },
+            {
               "completed": 5,
               "entries": 5,
               "function": 0,
@@ -12299,6 +10995,13 @@
           "baseline": "emitted",
           "regions": [
             {
+              "completed": 4,
+              "entries": 4,
+              "function": 0,
+              "return_pc": 114,
+              "start_pc": 112
+            },
+            {
               "completed": 5,
               "entries": 5,
               "function": 0,
@@ -12318,17 +11021,10 @@
       ],
       "source-object-without.js": [
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 41,
-                  "reason": "r23 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 45,
@@ -12338,17 +11034,10 @@
           "strict": false
         },
         {
-          "baseline": "deoptimized",
+          "baseline": "emitted",
           "regions": [
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 43,
-                  "reason": "r24 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 47,
@@ -12370,14 +11059,7 @@
               "start_pc": 25
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 41,
-                  "reason": "r23 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 45,
@@ -12397,14 +11079,7 @@
               "start_pc": 27
             },
             {
-              "bailouts": [
-                {
-                  "function": 81,
-                  "pc": 43,
-                  "reason": "r24 is not an int32"
-                }
-              ],
-              "completed": 0,
+              "completed": 1,
               "entries": 1,
               "function": 0,
               "return_pc": 47,
@@ -12496,18 +11171,42 @@
       ],
       "array-like-has-length-but-no-indexes-with-values.js": [
         {
-          "baseline": "unavailable",
+          "baseline": "emitted",
           "refusals": [
             {
               "function": 0,
               "reason": "opcode InitName at pc 19 is not lowered"
-            },
+            }
+          ],
+          "regions": [
             {
+              "completed": 5,
+              "entries": 5,
               "function": 1,
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
+              "return_pc": 5,
+              "start_pc": 4
             }
           ],
           "strict": false
+        },
+        {
+          "baseline": "emitted",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "opcode InitName at pc 21 is not lowered"
+            }
+          ],
+          "regions": [
+            {
+              "completed": 5,
+              "entries": 5,
+              "function": 1,
+              "return_pc": 5,
+              "start_pc": 4
+            }
+          ],
+          "strict": true
         }
       ],
       "calling-from-valid-1-noStrict.js": [
@@ -12647,19 +11346,44 @@
       ],
       "elements-deleted-after.js": [
         {
-          "baseline": "unavailable",
+          "baseline": "emitted",
           "refusals": [
             {
               "function": 0,
               "reason": "control flow at pc 143"
-            },
+            }
+          ],
+          "regions": [
             {
+              "completed": 3,
+              "entries": 3,
               "function": 1,
               "function_name": "mapFn",
-              "reason": "opcode EnterEnv at pc 0 is not lowered"
+              "return_pc": 83,
+              "start_pc": 82
             }
           ],
           "strict": false
+        },
+        {
+          "baseline": "emitted",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "control flow at pc 145"
+            }
+          ],
+          "regions": [
+            {
+              "completed": 3,
+              "entries": 3,
+              "function": 1,
+              "function_name": "mapFn",
+              "return_pc": 83,
+              "start_pc": 82
+            }
+          ],
+          "strict": true
         }
       ],
       "elements-updated-after.js": [
@@ -12673,7 +11397,7 @@
             {
               "function": 1,
               "function_name": "mapFn",
-              "reason": "lowering refused the op at pc 12"
+              "reason": "lowering refused the op at pc 20"
             }
           ],
           "strict": false

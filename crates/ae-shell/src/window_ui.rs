@@ -22,6 +22,7 @@ use ae_shell::window_chrome::{
     scrollbar_offset_for_click, truncate,
 };
 use ae_shell::{ClickNavigation, InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
+use ae_shell_headless::render::SharedSubresourceCache;
 
 const DEFAULT_WIDTH: u32 = 1120;
 const DEFAULT_HEIGHT: u32 = 760;
@@ -74,6 +75,7 @@ struct Tab {
     crashed: bool,
     zoom_percent: u32,
     cached_page: Option<CachedPage>,
+    subresource_cache: SharedSubresourceCache,
 }
 
 impl Tab {
@@ -283,6 +285,7 @@ impl Session {
         options.system_fonts = true;
         if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
             options.document_url = Some(tab.url.clone());
+            options.subresource_cache = Some(tab.subresource_cache.clone());
         } else {
             options.document_dir.clone_from(&tab.base_dir);
         }
@@ -404,6 +407,7 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
+            subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.focus = InputFocus::Omnibox;
@@ -462,6 +466,7 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
+            subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
@@ -618,7 +623,10 @@ impl Session {
         self.present(window)
     }
 
-    fn reload(&mut self, window: &mut Window) -> Result<(), String> {
+    fn reload(&mut self, bypass_cache: bool, window: &mut Window) -> Result<(), String> {
+        if bypass_cache {
+            self.active().subresource_cache.clear();
+        }
         let url = self
             .active()
             .pending_reload_url
@@ -756,7 +764,7 @@ impl Session {
             ChromeHit::Forward if self.active().browser.history().can_go_forward() => {
                 self.go_forward(window)
             }
-            ChromeHit::Reload => self.reload(window),
+            ChromeHit::Reload => self.reload(false, window),
             ChromeHit::SecurityBadge => {
                 SecurityKind::from_url(&self.active().url)
                     .summary_note()
@@ -902,7 +910,7 @@ impl Session {
                 let idx = self.active;
                 self.close_tab(idx, window)
             }
-            (Some('r'), _) => self.reload(window),
+            (Some('r'), _) => self.reload(modifiers.shift(), window),
             (Some('f'), _) => {
                 self.find_open = true;
                 self.focus = InputFocus::FindBar;
@@ -1507,6 +1515,7 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
+                    subresource_cache: SharedSubresourceCache::new(),
                 });
             }
             LaunchTarget::Url(url) => {
@@ -1529,6 +1538,7 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
+                    subresource_cache: SharedSubresourceCache::new(),
                 });
             }
             LaunchTarget::NewTab => {
@@ -1544,6 +1554,7 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
+                    subresource_cache: SharedSubresourceCache::new(),
                 });
             }
         }
@@ -2009,5 +2020,15 @@ mod tests {
             super::resolve_initial_theme(None, None, ae_appkit::Appearance::Dark),
             (ThemeMode::Dark, false)
         );
+    }
+
+    #[test]
+    fn shared_subresource_cache_clones_and_clears_across_repaints() {
+        let cache = ae_shell_headless::render::SharedSubresourceCache::new();
+        let cloned = cache.clone();
+        assert!(cache.is_empty());
+        assert_eq!(cache, cloned);
+        cloned.clear();
+        assert_eq!(cache.len(), 0);
     }
 }

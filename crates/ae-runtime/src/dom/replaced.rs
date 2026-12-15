@@ -312,6 +312,53 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, ImageError> {
     }
 }
 
+/// Parses an RFC 2397 `data:` URL into its content type and decoded raw bytes.
+///
+/// Spec: RFC 2397 (`data:[<mediatype>][;<parameter>...][;base64],<data>`) and
+/// WHATWG Fetch (`data:` URLs).
+///
+/// # Errors
+/// Returns a static diagnostic string when the URL scheme is not `data`, lacks
+/// a comma delimiter, or contains an invalid base64 payload.
+pub fn parse_data_url_bytes(text: &str) -> Result<(String, Vec<u8>), &'static str> {
+    let url = Url::parse(text).map_err(|_| "the source is not a valid URL")?;
+    if url.scheme() != "data" {
+        return Err("the source scheme is not data");
+    }
+    let (metadata, after_comma) = text.split_once(',').ok_or("the data: URL has no comma")?;
+    let payload = after_comma
+        .split_once('#')
+        .map_or(after_comma, |(data, _fragment)| data);
+    let after_scheme = metadata.get(5..).unwrap_or_default();
+    let mut parts = after_scheme.split(';');
+    let first = parts.next().map(str::trim).unwrap_or_default();
+    let mut base64 = false;
+    let mut params = Vec::new();
+    for parameter in parts {
+        let trimmed = parameter.trim();
+        if trimmed.eq_ignore_ascii_case("base64") {
+            base64 = true;
+        } else if !trimmed.is_empty() {
+            params.push(trimmed);
+        }
+    }
+    let mut mime = if first.is_empty() {
+        "text/plain".to_owned()
+    } else {
+        first.to_ascii_lowercase()
+    };
+    for param in params {
+        mime.push(';');
+        mime.push_str(param);
+    }
+    let bytes = if base64 {
+        forgiving_base64_decode(payload).ok_or("the base64 payload is invalid")?
+    } else {
+        percent_decode_bytes(payload.as_bytes())
+    };
+    Ok((mime, bytes))
+}
+
 /// Decodes an image carried inline by a `data:` URL.
 ///
 /// Spec: RFC 2397 (`data:[<mediatype>][;<parameter>...][;base64],<data>`) and
@@ -326,27 +373,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, ImageError> {
 /// URL or its base64 payload is malformed, and otherwise the failures
 /// [`decode_image`] reports.
 pub fn decode_data_url(text: &str) -> Result<DecodedImage, ImageError> {
-    let url = Url::parse(text)
-        .map_err(|_| ImageError::InvalidDataUrl("the source is not a valid URL"))?;
-    if url.scheme() != "data" {
-        return Err(ImageError::InvalidDataUrl("the source scheme is not data"));
-    }
-    let (metadata, after_comma) = text
-        .split_once(',')
-        .ok_or(ImageError::InvalidDataUrl("the data: URL has no comma"))?;
-    let payload = after_comma
-        .split_once('#')
-        .map_or(after_comma, |(data, _fragment)| data);
-    let base64 = metadata
-        .split(';')
-        .skip(1)
-        .any(|parameter| parameter.eq_ignore_ascii_case("base64"));
-    let bytes = if base64 {
-        forgiving_base64_decode(payload)
-            .ok_or(ImageError::InvalidDataUrl("the base64 payload is invalid"))?
-    } else {
-        percent_decode_bytes(payload.as_bytes())
-    };
+    let (_mime, bytes) = parse_data_url_bytes(text).map_err(ImageError::InvalidDataUrl)?;
     decode_image(&bytes)
 }
 

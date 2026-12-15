@@ -1818,6 +1818,19 @@ impl DomHost for RuntimeDomHost {
         self.meta_at(index).map(|meta| meta.content_type.clone())
     }
 
+    fn document_cookie(&mut self, document: u64) -> Result<String, DomHostError> {
+        let (index, _) = unpack(document);
+        self.read_at(index, |doc| Ok(doc.cookie_string()))
+    }
+
+    fn document_set_cookie(&mut self, document: u64, cookie: &str) -> Result<(), DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, |doc| {
+            doc.set_cookie(cookie);
+            Ok(())
+        })
+    }
+
     fn create_document(
         &mut self,
         namespace: Option<&str>,

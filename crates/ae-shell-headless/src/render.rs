@@ -233,6 +233,10 @@ pub struct RenderOptions {
     pub animation_pump_budget: Option<std::time::Duration>,
     /// Optional cross-repaint subresource cache for HTTP/HTTPS renders.
     pub subresource_cache: Option<SharedSubresourceCache>,
+    /// Device scale factor for `HiDPI` scene lowering (`1.0` by default).
+    pub device_scale: f64,
+    /// Run a non-destructive interaction probe (scroll, focus, click, links, forms) after layout/render.
+    pub probe_interactions: bool,
 }
 
 impl RenderOptions {
@@ -252,6 +256,8 @@ impl RenderOptions {
             network: NetworkPolicy::default(),
             animation_pump_budget: None,
             subresource_cache: None,
+            device_scale: 1.0,
+            probe_interactions: false,
         }
     }
 
@@ -275,6 +281,8 @@ impl RenderOptions {
             network: NetworkPolicy::default(),
             animation_pump_budget: None,
             subresource_cache: None,
+            device_scale: 1.0,
+            probe_interactions: false,
         }
     }
 }
@@ -307,6 +315,37 @@ pub struct RenderedPage {
     pub script_error_messages: Vec<String>,
     /// Console messages emitted during page execution (`console.error`, etc.).
     pub console_messages: Vec<String>,
+    /// Optional headless interaction probe telemetry (`--probe-interactions`).
+    pub interaction_probe: Option<InteractionProbe>,
+}
+
+/// Results of probing live DOM & JS interactions after page load.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionProbe {
+    /// Initial `window.scrollY` before probing.
+    pub scroll_start_y: i32,
+    /// `window.scrollY` observed after `window.scrollTo(0, 200)`.
+    pub scroll_after_y: i32,
+    /// Focusable controls discovered (`a[href]`, `button`, form controls, `[tabindex]`).
+    pub focusable_count: usize,
+    /// Controls that took focus when `.focus()` was invoked.
+    pub focused_count: usize,
+    /// Interactive controls discovered (`button`, `summary`, toggles, `[role=button]`).
+    pub clickable_count: usize,
+    /// Controls clicked via `.click()`.
+    pub clicked_count: usize,
+    /// Anchor links (`a[href]`) discovered.
+    pub link_count: usize,
+    /// Anchor links with valid non-`javascript:` resolved `.href`.
+    pub valid_link_hrefs: usize,
+    /// Input/textarea/select form controls discovered.
+    pub form_controls_probed: usize,
+    /// Form controls whose value or selection updated under synthetic input events.
+    pub form_controls_updated: usize,
+    /// Exceptions thrown during interaction probe handlers or post-probe microtask/timer pump.
+    pub post_interaction_errors: usize,
+    /// Error messages captured during interaction probing.
+    pub probe_error_messages: Vec<String>,
 }
 
 /// Counters from one pipeline run.
@@ -577,12 +616,19 @@ fn load_page_images(
     })
 }
 
-/// Image URLs named by computed `background-image` / `background` values, in
+/// Image URLs named by computed background and mask image properties, in
 /// style-map order. The paint store resolves each through the loader.
 fn style_image_references(styles: &ae_render_tree::StyleMap) -> Vec<String> {
     let mut hrefs = Vec::new();
     for style in styles.map().values() {
-        for property in ["background-image", "background"] {
+        for property in [
+            "background-image",
+            "background",
+            "mask-image",
+            "-webkit-mask-image",
+            "mask",
+            "-webkit-mask",
+        ] {
             let Some(ae_style::computed::PropertyValue::Tokens(tokens)) = style.get(property)
             else {
                 continue;
@@ -626,20 +672,20 @@ fn collect_canvas_bitmaps(
     canvas
 }
 
-/// Decodes PNG bytes to straight RGBA8, applying an embedded ICC profile.
-/// Decodes one image resource in any container the codec supports.
-///
-/// The loader passes raw bytes; `ae_codec::decode_image` sniffs PNG, JPEG, GIF,
-/// and WebP so a real page's `<img>` sources decode without a per-suffix guess.
+/// Decodes one raster image or standalone `.svg` asset to straight RGBA8.
 fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let image = ae_codec::decode_image(bytes).ok()?;
-    let mut rgba = image.rgba().to_vec();
-    if let Ok(Some(profile)) = ae_codec::extract_icc_profile(bytes)
-        && let Ok(matrix) = ae_codec::parse_icc_profile(&profile)
-    {
-        matrix.apply_rgba(&mut rgba);
+    if let Ok(image) = ae_codec::decode_image(bytes) {
+        let mut rgba = image.rgba().to_vec();
+        if let Ok(Some(profile)) = ae_codec::extract_icc_profile(bytes)
+            && let Ok(matrix) = ae_codec::parse_icc_profile(&profile)
+        {
+            matrix.apply_rgba(&mut rgba);
+        }
+        return Some((image.width(), image.height(), rgba));
     }
-    Some((image.width(), image.height(), rgba))
+    let (width, height, draws) = ae_runtime::dom::svg::rasterizable_svg_draws(bytes)?;
+    let image = ae_paint::rasterize_svg_draws(width, height, &draws)?;
+    Some((image.width, image.height, image.pixels))
 }
 
 /// The first image URL in a `srcset` attribute.
@@ -959,10 +1005,22 @@ impl DocumentView for PageView {
 }
 
 fn wire_window_url_and_fetch(
-    window: &mut ae_runtime::WindowProxy,
+    event_loop: &mut ae_runtime::EventLoop,
     base: &RenderOptions,
     view: &Rc<PageView>,
 ) -> Result<(), RenderError> {
+    let storage_runtime = ae_runtime::WebStorageRuntime::new(ae_base::StoragePartitionId::new(0));
+    let storage_url = base
+        .document_url
+        .as_deref()
+        .filter(|url| ae_url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
+        .unwrap_or("about:blank");
+    if let Ok(context) = storage_runtime.create_top_level_context(storage_url) {
+        event_loop
+            .install_web_storage(&context)
+            .map_err(RenderError::Script)?;
+    }
+    let window = event_loop.window();
     if let Some(doc_url) = &base.document_url {
         window.set_url_base(doc_url).map_err(RenderError::Script)?;
     }
@@ -990,7 +1048,7 @@ fn prepare_document_loop(
         .window()
         .install_dom_with_view(view.clone())
         .map_err(RenderError::Script)?;
-    wire_window_url_and_fetch(event_loop.window(), base, view)?;
+    wire_window_url_and_fetch(&mut event_loop, base, view)?;
     event_loop
         .window()
         .set_document_html(html)
@@ -1215,7 +1273,7 @@ fn prepare_xhtml_document_loop(
         .window()
         .install_xml_document_with_view(document, "application/xhtml+xml", view.clone())
         .map_err(RenderError::Script)?;
-    wire_window_url_and_fetch(event_loop.window(), base, view)?;
+    wire_window_url_and_fetch(&mut event_loop, base, view)?;
     let document_ref = event_loop
         .window()
         .document_ref()
@@ -1501,7 +1559,147 @@ fn render_prepared_document(
     page.script_error_messages.clone_from(&scripts.errors);
     page.console_messages = console_messages;
     page.diagnostics.reftest_wait = has_reftest_wait_class(&document)?;
+    drop(document);
+    if base.probe_interactions {
+        page.interaction_probe = Some(run_interaction_probe(&mut event_loop));
+    }
     Ok(page)
+}
+
+const INTERACTION_PROBE_JS: &str = r"(function () {
+  var errors = [];
+  var scrollStart = Math.round(Number(window.scrollY) || 0);
+  try {
+    if (typeof window.scrollTo === 'function') window.scrollTo(0, 200);
+  } catch (e) { errors.push(String(e)); }
+  var scrollAfter = Math.round(Number(window.scrollY) || 0);
+  var focusables = [];
+  try {
+    focusables = Array.prototype.slice.call(
+      document.querySelectorAll('a[href],button,input,select,textarea,summary,[tabindex]')
+    );
+  } catch (e) { errors.push(String(e)); }
+  var focused = 0;
+  for (var i = 0; i < focusables.length && i < 16; i++) {
+    try {
+      var el = focusables[i];
+      if (!el.disabled && typeof el.focus === 'function') {
+        el.focus();
+        if (document.activeElement === el) focused++;
+      }
+    } catch (e) { errors.push(String(e)); }
+  }
+  var links = [];
+  try {
+    links = Array.prototype.slice.call(document.querySelectorAll('a[href]'));
+  } catch (e) {}
+  var validLinks = 0;
+  for (var j = 0; j < links.length; j++) {
+    var href = String(links[j].href || '');
+    if (href && href.indexOf('javascript:') !== 0) validLinks++;
+  }
+  var clickables = [];
+  try {
+    clickables = Array.prototype.slice.call(
+      document.querySelectorAll('button,summary,input[type=checkbox],input[type=radio],[role=button]')
+    );
+  } catch (e) {}
+  var clicked = 0;
+  for (var k = 0; k < clickables.length && k < 8; k++) {
+    try {
+      var ctl = clickables[k];
+      if (!ctl.disabled && typeof ctl.click === 'function') {
+        ctl.click();
+        clicked++;
+      }
+    } catch (e) { errors.push(String(e)); }
+  }
+  var forms = [];
+  try {
+    forms = Array.prototype.slice.call(
+      document.querySelectorAll('input:not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button]):not([type=hidden]),textarea,select')
+    );
+  } catch (e) {}
+  var updated = 0;
+  for (var m = 0; m < forms.length && m < 8; m++) {
+    try {
+      var field = forms[m];
+      if (field.disabled) continue;
+      if (field.tagName && field.tagName.toLowerCase() === 'select') {
+        if (field.options && field.options.length > 0) {
+          var nextIdx = field.options.length > 1 ? 1 : 0;
+          field.selectedIndex = nextIdx;
+          if (typeof Event === 'function') field.dispatchEvent(new Event('change', { bubbles: true }));
+          updated++;
+        }
+      } else {
+        field.value = 'aux-probe';
+        if (typeof Event === 'function') {
+          field.dispatchEvent(new Event('input', { bubbles: true }));
+          field.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (field.value === 'aux-probe') updated++;
+      }
+    } catch (e) { errors.push(String(e)); }
+  }
+  return [
+    scrollStart, scrollAfter, focusables.length, focused,
+    clickables.length, clicked, links.length, validLinks,
+    forms.length, updated, errors.length
+  ].join('|') + (errors.length ? '\n' + errors.join('\n') : '');
+})()";
+
+fn run_interaction_probe(event_loop: &mut ae_runtime::EventLoop) -> InteractionProbe {
+    let mut probe = InteractionProbe::default();
+    let eval = match event_loop.window().eval(INTERACTION_PROBE_JS) {
+        Ok(outcome) => outcome.value,
+        Err(error) => {
+            probe.post_interaction_errors += 1;
+            probe.probe_error_messages.push(error.to_string());
+            return probe;
+        }
+    };
+    let mut lines = eval.lines();
+    if let Some(summary) = lines.next() {
+        let cols: Vec<&str> = summary.split('|').collect();
+        if cols.len() == 11 {
+            probe.scroll_start_y = cols[0].parse().unwrap_or(0);
+            probe.scroll_after_y = cols[1].parse().unwrap_or(0);
+            probe.focusable_count = cols[2].parse().unwrap_or(0);
+            probe.focused_count = cols[3].parse().unwrap_or(0);
+            probe.clickable_count = cols[4].parse().unwrap_or(0);
+            probe.clicked_count = cols[5].parse().unwrap_or(0);
+            probe.link_count = cols[6].parse().unwrap_or(0);
+            probe.valid_link_hrefs = cols[7].parse().unwrap_or(0);
+            probe.form_controls_probed = cols[8].parse().unwrap_or(0);
+            probe.form_controls_updated = cols[9].parse().unwrap_or(0);
+            probe.post_interaction_errors = cols[10].parse().unwrap_or(0);
+        } else {
+            probe.post_interaction_errors += 1;
+            probe
+                .probe_error_messages
+                .push(format!("unexpected probe output: {summary}"));
+        }
+    } else {
+        probe.post_interaction_errors += 1;
+        probe
+            .probe_error_messages
+            .push("empty probe output".to_owned());
+    }
+    probe.probe_error_messages.extend(lines.map(str::to_owned));
+    match event_loop.pump(1) {
+        Ok(_) => {
+            if let Some(msg) = event_loop.last_exception() {
+                probe.post_interaction_errors += 1;
+                probe.probe_error_messages.push(msg.to_owned());
+            }
+        }
+        Err(error) => {
+            probe.post_interaction_errors += 1;
+            probe.probe_error_messages.push(error.to_string());
+        }
+    }
+    probe
 }
 
 fn run_scripts(
@@ -1682,7 +1880,7 @@ fn prefetch_faces(sheets: &[Arc<Stylesheet>], loader: &dyn PageLoader) {
             let first = descriptors.sources.iter().find_map(|source| match source {
                 FontFaceSource::Url { url, formats, .. }
                     if formats.is_empty()
-                        || formats.iter().any(|format| format_is_sfnt(format)) =>
+                        || formats.iter().any(|format| format_is_supported(format)) =>
                 {
                     Some(url.clone())
                 }
@@ -2200,9 +2398,10 @@ fn rasterize_document_image(
     builder.set_tree_order(document_tree_order(document, &styles).map_err(RenderError::Html)?);
     let display_list = builder.build();
     let mut text = GlyphText::new(Arc::clone(&fonts));
-    let scene = ae_paint::lower_display_list_with_text(
+    let scene = ae_paint::lower_display_list_with_text_scaled(
         width,
         height,
+        base.device_scale,
         base.background,
         &display_list,
         builder.properties(),
@@ -2282,6 +2481,7 @@ fn render_document_with_frames(
         resource_errors,
         script_error_messages: Vec::new(),
         console_messages: Vec::new(),
+        interaction_probe: None,
     })
 }
 
@@ -2369,16 +2569,11 @@ fn install_authored_faces(
             let Some(family) = descriptors.family.clone() else {
                 continue;
             };
-            let Some(bytes) = load_face_bytes(&descriptors.sources, loader) else {
+            if let Some(face) = load_authored_face(&descriptors.sources, loader, &family) {
+                fonts.push(face);
+                installed += 1;
+            } else {
                 skipped += 1;
-                continue;
-            };
-            match Face::from_bytes_named(&bytes, 0, Some(family)) {
-                Ok(face) => {
-                    fonts.push(face);
-                    installed += 1;
-                }
-                Err(_) => skipped += 1,
             }
         }
     }
@@ -2390,27 +2585,46 @@ fn covers_whole_codespace(ranges: &[UnicodeRange]) -> bool {
     ranges.is_empty() || (ranges.len() == 1 && ranges[0] == UnicodeRange::FULL)
 }
 
-/// First `url()` whose `format()` hint this renderer can parse, as raw bytes.
-fn load_face_bytes(sources: &[FontFaceSource], loader: &dyn PageLoader) -> Option<Vec<u8>> {
+const MAX_WOFF1_SFNT_BYTES: usize = 32 * 1024 * 1024;
+
+/// First `url()` source whose font bytes decode (SFNT or WOFF1) in source-list order.
+fn load_authored_face(
+    sources: &[FontFaceSource],
+    loader: &dyn PageLoader,
+    family: &str,
+) -> Option<Face> {
     for source in sources {
         let FontFaceSource::Url { url, formats, .. } = source else {
             continue;
         };
-        if !formats.is_empty() && !formats.iter().any(|format| format_is_sfnt(format)) {
+        if !formats.is_empty() && !formats.iter().any(|format| format_is_supported(format)) {
             continue;
         }
-        if let Some(bytes) = loader.read_bytes(url) {
-            return Some(bytes);
+        let Some(bytes) = loader.read_bytes(url) else {
+            continue;
+        };
+        let sfnt = if bytes.starts_with(b"wOFF") {
+            let Ok(decoded) = ae_text::decode_woff1_with(&bytes, |compressed| {
+                ae_codec::inflate_zlib(compressed, MAX_WOFF1_SFNT_BYTES)
+            }) else {
+                continue;
+            };
+            std::borrow::Cow::Owned(decoded)
+        } else {
+            std::borrow::Cow::Borrowed(bytes.as_slice())
+        };
+        if let Ok(face) = Face::from_bytes_named(&sfnt, 0, Some(family.to_owned())) {
+            return Some(face);
         }
     }
     None
 }
 
-/// `format()` keywords Skrifa can read. `woff` and `woff2` are not among them.
-fn format_is_sfnt(format: &str) -> bool {
+/// `format()` keywords this renderer supports (`woff2` remains unsupported).
+fn format_is_supported(format: &str) -> bool {
     matches!(
         format.to_ascii_lowercase().as_str(),
-        "truetype" | "opentype" | "collection"
+        "truetype" | "opentype" | "collection" | "woff"
     )
 }
 
@@ -2438,9 +2652,11 @@ impl GlyphText {
 
 impl TextProvider for GlyphText {
     fn face_key(&mut self, face: &FontFaceId) -> Option<u32> {
-        // The run carries the identity it was shaped with; matching it again
-        // resolves the same face the layout engine used. Text fragments keep no
-        // face index of their own (see the module gaps).
+        if let Some(index) = face.face_index
+            && index < self.fonts.len()
+        {
+            return u32::try_from(index).ok();
+        }
         let query = FontQuery {
             families: face.families.clone(),
             weight: face.weight,
@@ -4401,6 +4617,226 @@ document.getElementById('t').style.backgroundColor = 'green';
         assert!(
             red > 200 && green < 40 && blue < 40 && alpha > 200,
             "gap pixel ({red}, {green}, {blue}, {alpha})"
+        );
+        Ok(())
+    }
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+            let dir = std::env::temp_dir().join(format!("ae-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inline_svg_paths_shapes_use_and_linear_gradient_paint() -> TestResult {
+        let html = r##"<!doctype html><body style="margin:0">
+          <svg style="display:block" width="60" height="20" viewBox="0 0 60 20">
+            <defs>
+              <linearGradient id="g"><stop offset="0%" stop-color="blue"/><stop offset="100%" stop-color="blue"/></linearGradient>
+              <symbol id="dot"><circle cx="10" cy="10" r="8" fill="url(#g)"/></symbol>
+            </defs>
+            <path d="M0 0 H20 V20 H0 Z" fill="green"/>
+            <use href="#dot" x="20" y="0"/>
+            <line x1="42" y1="10" x2="58" y2="10" stroke="red" stroke-width="6"/>
+          </svg>
+        </body>"##;
+        let page = render_html(html, &options(60.0))?;
+        assert_eq!(page.diagnostics.unsupported_svg_elements, 0);
+        let image = decode(&page)?;
+        assert!(is_green(image.pixel(10, 10)), "path fill should be green");
+        assert!(
+            is_blue(image.pixel(30, 10)),
+            "use+circle+gradient should be blue"
+        );
+        assert!(is_red(image.pixel(50, 10)), "line stroke should be red");
+        Ok(())
+    }
+
+    #[test]
+    fn svg_img_decodes_and_paints_vector_pixels() -> TestResult {
+        let dir = ScopedTempDir::new("svg-img")?;
+        std::fs::write(
+            dir.0.join("icon.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M0 0 H24 V24 H0 Z" fill="#008000"/></svg>"##,
+        )?;
+        let opts = RenderOptions::with_resource_dirs(64.0, Some(dir.0.clone()), None);
+        let page = render_html(
+            r#"<!doctype html><body style="margin:0"><img src="icon.svg"></body>"#,
+            &opts,
+        )?;
+        let image = decode(&page)?;
+        assert_eq!(image.width, 64);
+        assert!(image.height >= 24);
+        assert!(is_green(image.pixel(12, 12)));
+        Ok(())
+    }
+
+    #[test]
+    fn css_mask_image_collects_and_masks_background() -> TestResult {
+        let dir = ScopedTempDir::new("css-mask")?;
+        std::fs::write(
+            dir.0.join("half.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect x="0" y="0" width="10" height="20" fill="black"/></svg>"#,
+        )?;
+        let opts = RenderOptions::with_resource_dirs(40.0, Some(dir.0.clone()), None);
+        let html = r#"<!doctype html><body style="margin:0">
+          <div style="width:20px;height:20px;background-color:green;-webkit-mask-image:url(half.svg);mask-image:url(half.svg)"></div>
+        </body>"#;
+        let page = render_html(html, &opts)?;
+        let image = decode(&page)?;
+        assert!(is_green(image.pixel(4, 10)), "left half must be green");
+        let [r, g, b, _] = image.pixel(16, 10);
+        assert!(
+            r > 200 && g > 200 && b > 200,
+            "right half must be masked out: ({r},{g},{b})"
+        );
+        Ok(())
+    }
+
+    fn wrap_sfnt_as_uncompressed_woff1(sfnt: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]);
+        let table_count = usize::from(num_tables);
+        let woff_header = 44usize;
+        let mut data_offset = woff_header + table_count * 20;
+        let mut dir_bytes = Vec::with_capacity(table_count * 20);
+        let mut body_bytes = Vec::new();
+        for i in 0..table_count {
+            let rec = 12 + i * 16;
+            let offset =
+                u32::from_be_bytes([sfnt[rec + 8], sfnt[rec + 9], sfnt[rec + 10], sfnt[rec + 11]])
+                    as usize;
+            let length = u32::from_be_bytes([
+                sfnt[rec + 12],
+                sfnt[rec + 13],
+                sfnt[rec + 14],
+                sfnt[rec + 15],
+            ]) as usize;
+            let padded = (length + 3) & !3;
+            dir_bytes.extend_from_slice(&sfnt[rec..rec + 4]);
+            dir_bytes.extend_from_slice(&u32::try_from(data_offset)?.to_be_bytes());
+            dir_bytes.extend_from_slice(&u32::try_from(length)?.to_be_bytes());
+            dir_bytes.extend_from_slice(&u32::try_from(length)?.to_be_bytes());
+            dir_bytes.extend_from_slice(&sfnt[rec + 4..rec + 8]);
+            body_bytes.extend_from_slice(&sfnt[offset..offset + length]);
+            body_bytes.resize(body_bytes.len() + (padded - length), 0);
+            data_offset += padded;
+        }
+        let mut woff = Vec::with_capacity(data_offset);
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&sfnt[0..4]);
+        woff.extend_from_slice(&u32::try_from(data_offset)?.to_be_bytes());
+        woff.extend_from_slice(&num_tables.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes());
+        woff.extend_from_slice(&u32::try_from(sfnt.len())?.to_be_bytes());
+        woff.resize(woff_header, 0);
+        woff.extend_from_slice(&dir_bytes);
+        woff.extend_from_slice(&body_bytes);
+        Ok(woff)
+    }
+
+    #[test]
+    fn woff1_font_face_installs_and_renders_glyphs() -> TestResult {
+        let dir = ScopedTempDir::new("woff1")?;
+        let sfnt =
+            std::fs::read(PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/fonts/Ahem.ttf"))?;
+        std::fs::write(
+            dir.0.join("ahem.woff"),
+            wrap_sfnt_as_uncompressed_woff1(&sfnt)?,
+        )?;
+        let opts = RenderOptions::with_resource_dirs(200.0, Some(dir.0.clone()), None);
+        let html = r"<!doctype html><style>
+          @font-face { font-family: AhemWoff; src: url(ahem.woff) format('woff'); }
+          body { margin: 0; font: 40px/1 AhemWoff; color: black; }
+        </style>X";
+        let page = render_html(html, &opts)?;
+        assert_eq!(page.diagnostics.font_faces_installed, 1);
+        assert_eq!(page.diagnostics.font_faces_skipped, 0);
+        let image = decode(&page)?;
+        assert!(
+            image.ink_count(0, 40, 0, 40) > 800,
+            "Ahem WOFF1 glyph must fill em square"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn device_scale_scales_rendered_png_dimensions() -> TestResult {
+        let mut opts = options(40.0);
+        opts.device_scale = 2.0;
+        let page = render_html(
+            r#"<!doctype html><body style="margin:0"><div style="width:40px;height:20px;background:blue"></div></body>"#,
+            &opts,
+        )?;
+        assert_eq!((page.width, page.height), (80, 40));
+        let image = decode(&page)?;
+        assert!(is_blue(image.pixel(70, 30)));
+        Ok(())
+    }
+
+    #[test]
+    fn combobox_select_renders_only_selected_option_not_all_options() -> TestResult {
+        let one = render_html(
+            "<!doctype html><body style='margin:0'><select><option>One</option></select></body>",
+            &options(200.0),
+        )?;
+        let many = render_html(
+            "<!doctype html><body style='margin:0'><select><option selected>One</option><option>Two</option><option>Three</option><option>Four</option></select></body>",
+            &options(200.0),
+        )?;
+        assert_eq!(one.diagnostics.glyph_runs, many.diagnostics.glyph_runs);
+        assert_eq!(one.png, many.png);
+        Ok(())
+    }
+
+    #[test]
+    fn interaction_probe_exercises_scroll_focus_click_links_and_forms() -> TestResult {
+        let mut opts = options(320.0);
+        opts.viewport_height = 200.0;
+        opts.probe_interactions = true;
+        let html = r#"<!doctype html><body style="height:1200px">
+          <a href="https://example.com/docs">Docs</a>
+          <button onclick="document.body.dataset.clicked = 'yes'">Go</button>
+          <input id="q" type="text">
+          <select><option>A</option><option>B</option></select>
+          <script>
+            try { localStorage; } catch (e) { if (e.name !== 'SecurityError') throw e; }
+          </script>
+        </body>"#;
+        let page = render_html(html, &opts)?;
+        assert_eq!(page.diagnostics.script_errors, 0);
+        let probe = page.interaction_probe.ok_or("missing interaction_probe")?;
+        assert_eq!(probe.scroll_after_y, 200);
+        assert!(probe.focused_count >= 3, "{probe:?}");
+        assert_eq!(probe.clicked_count, 1);
+        assert_eq!(probe.valid_link_hrefs, 1);
+        assert_eq!(probe.form_controls_updated, 2);
+        assert_eq!(probe.post_interaction_errors, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn http_origin_render_exposes_functional_web_storage() -> TestResult {
+        let mut opts = options(100.0);
+        opts.document_url = Some("https://example.com/page".to_owned());
+        let page = render_html(
+            "<!doctype html><script>localStorage.setItem('a','b');if(localStorage.getItem('a')!=='b')throw new Error('storage');</script>",
+            &opts,
+        )?;
+        assert_eq!(
+            page.diagnostics.script_errors, 0,
+            "{:?}",
+            page.script_error_messages
         );
         Ok(())
     }

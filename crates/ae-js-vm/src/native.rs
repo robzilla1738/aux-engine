@@ -1238,6 +1238,18 @@ pub(crate) const N_COMPUTED_LIST_IMAGE: u32 = 3048;
 pub(crate) const N_DOCUMENT_FONTS: u32 = 3049;
 /// CSS Font Loading 3 §3.4, `FontFaceSet.ready`.
 pub(crate) const N_FONT_SET_READY: u32 = 3050;
+pub(crate) const N_FONT_SET_SIZE: u32 = 3051;
+pub(crate) const N_FONT_SET_STATUS: u32 = 3052;
+pub(crate) const N_FONT_SET_HAS: u32 = 3053;
+pub(crate) const N_FONT_SET_FOR_EACH: u32 = 3054;
+pub(crate) const N_FONT_SET_VALUES: u32 = 3055;
+pub(crate) const N_FONT_SET_KEYS: u32 = 3056;
+pub(crate) const N_FONT_SET_ENTRIES: u32 = 3057;
+pub(crate) const N_FONT_SET_CHECK: u32 = 3058;
+pub(crate) const N_FONT_SET_LOAD: u32 = 3059;
+/// `Document.cookie` getter/setter (WHATWG HTML §3.1.3).
+pub(crate) const N_DOM_COOKIE: u32 = 4088;
+pub(crate) const N_DOM_COOKIE_SET: u32 = 4089;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -1568,6 +1580,8 @@ pub(crate) const URL_SEARCH_PARAMS_PROTO_ROOT: &str = "web.url.searchParams.prot
 pub(crate) const URL_BASE_ROOT: &str = "web.url.base";
 /// Hidden root of the realm's single `performance` object (WHATWG HTML §8.6).
 pub(crate) const PERF_OBJECT_ROOT: &str = "web.perf.object";
+/// Hidden root of the realm's `[SameObject]` `performance.timing` object.
+pub(crate) const PERF_TIMING_ROOT: &str = "web.perf.timing";
 /// Hidden root holding the most recent `queueMicrotask` callback exception,
 /// mirroring `web.dom.lastError` for listener exceptions.
 pub(crate) const PERF_LAST_ERROR_ROOT: &str = "web.perf.lastError";
@@ -2227,6 +2241,8 @@ pub(crate) struct Boot {
     pub url_base: Root<JsCell>,
     /// The realm's `performance` object (WHATWG HTML §8.6).
     pub performance: Root<JsCell>,
+    /// The realm's `[SameObject]` `performance.timing` object.
+    pub performance_timing: Root<JsCell>,
     /// One-element array retaining the most recent `queueMicrotask` exception.
     pub performance_last_error: Root<JsCell>,
     pub console_counters: Root<JsCell>,
@@ -4943,6 +4959,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         url_search_params_proto: installed_url.search_params_proto,
         url_base: installed_url.base,
         performance: performance.object,
+        performance_timing: performance.timing,
         performance_last_error: performance.last_error,
         console_counters: console.counters,
         console_timers: console.timers,
@@ -5112,6 +5129,9 @@ pub(crate) fn call<'gc>(
         }
         id if crate::exec::navigation::owns(id) => {
             crate::exec::navigation::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::messaging::owns(id) => {
+            crate::exec::messaging::call(vm, id, this, args, new_target, construct)
         }
         id if crate::exec::fetch_api::owns(id) => {
             crate::exec::fetch_api::call(vm, id, callee, this, args, new_target, construct)
@@ -6175,6 +6195,15 @@ pub(crate) fn call<'gc>(
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOCUMENT_FONTS => vm.document_fonts(this),
         N_FONT_SET_READY => vm.font_set_ready(this),
+        N_FONT_SET_SIZE => vm.font_set_size(this),
+        N_FONT_SET_STATUS => vm.font_set_status(this),
+        N_FONT_SET_HAS => vm.font_set_has(this),
+        N_FONT_SET_FOR_EACH => vm.font_set_for_each(this, arg(0)),
+        N_FONT_SET_VALUES => vm.font_set_iter(this, "values"),
+        N_FONT_SET_KEYS => vm.font_set_iter(this, "keys"),
+        N_FONT_SET_ENTRIES => vm.font_set_iter(this, "entries"),
+        N_FONT_SET_CHECK => vm.font_set_check(this),
+        N_FONT_SET_LOAD => vm.font_set_load(this),
         N_DOM_BODY => vm.dom_body(this),
         N_DOM_HEAD => vm.dom_document_head(this),
         N_DOM_DOCUMENT_CTOR => vm.dom_document_constructor(new_target, construct),
@@ -6185,6 +6214,8 @@ pub(crate) fn call<'gc>(
         N_DOM_CONTENT_TYPE => vm.dom_document_content_type(this),
         N_DOM_LOCATION => vm.dom_document_location(this),
         N_DOM_DEFAULT_VIEW => vm.dom_document_default_view(this),
+        N_DOM_COOKIE => vm.dom_document_cookie(this),
+        N_DOM_COOKIE_SET => vm.dom_document_set_cookie(this, arg(0)),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
         N_DOM_INNER_HTML_SET => {
             let value = vm.dom_set_inner_html(this, arg(0))?;
@@ -13472,7 +13503,188 @@ pub(crate) fn install_web_url<'gc>(
 /// Installed `queueMicrotask`/`performance` roots.
 pub(crate) struct InstalledPerformance {
     pub object: Root<JsCell>,
+    pub timing: Root<JsCell>,
     pub last_error: Root<JsCell>,
+}
+
+fn install_performance_timing<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    use crate::exec::perf_api::{N_PERF_TIMING_CONSTRUCT, N_PERF_TIMING_TO_JSON, TIMING_FIELDS};
+
+    let timing_proto = ordinary(scope)?;
+    set_proto(scope, timing_proto, object_proto)?;
+    let timing_ctor = ctor(
+        scope,
+        "PerformanceTiming",
+        0,
+        N_PERF_TIMING_CONSTRUCT,
+        function_proto,
+        timing_proto,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "PerformanceTiming",
+        timing_ctor,
+        true,
+        false,
+        true,
+    )?;
+    install(
+        scope,
+        timing_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "toJSON",
+            id: N_PERF_TIMING_TO_JSON,
+            length: 0,
+        }],
+    )?;
+    def_brand(scope, timing_proto, string_proto, "PerformanceTiming")?;
+
+    let timing = ordinary(scope)?;
+    set_proto(scope, timing, timing_proto)?;
+    let zero_bits = value::float_bits(0.0);
+    for &field in TIMING_FIELDS {
+        def_num(scope, timing, field, zero_bits, true, true, true)?;
+    }
+    Ok(timing)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_channel_messaging<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    cache: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    event_target_proto: Gc<'gc, JsCell>,
+    event_target_ctor: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    use crate::exec::messaging::{
+        N_MSG_CHANNEL_CTOR, N_MSG_PORT_CLOSE, N_MSG_PORT_CTOR, N_MSG_PORT_DELIVER,
+        N_MSG_PORT_ONMESSAGE_GET, N_MSG_PORT_ONMESSAGE_SET, N_MSG_PORT_POST_MESSAGE,
+        N_MSG_PORT_START,
+    };
+
+    let port_proto = ordinary(scope)?;
+    set_proto(scope, port_proto, event_target_proto)?;
+    def_brand(scope, port_proto, string_proto, "MessagePort")?;
+    install(
+        scope,
+        port_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "postMessage",
+                id: N_MSG_PORT_POST_MESSAGE,
+                length: 1,
+            },
+            Method {
+                name: "start",
+                id: N_MSG_PORT_START,
+                length: 0,
+            },
+            Method {
+                name: "close",
+                id: N_MSG_PORT_CLOSE,
+                length: 0,
+            },
+        ],
+    )?;
+    def_dom_accessor(
+        scope,
+        port_proto,
+        "onmessage",
+        N_MSG_PORT_ONMESSAGE_GET,
+        Some(N_MSG_PORT_ONMESSAGE_SET),
+        function_proto,
+    )?;
+    let port_ctor = def_interface(
+        scope,
+        "MessagePort",
+        port_proto,
+        function_proto,
+        Some(event_target_ctor),
+    )?;
+    let _ = ctor(
+        scope,
+        "MessagePort",
+        0,
+        N_MSG_PORT_CTOR,
+        function_proto,
+        port_proto,
+    )?;
+    def_gc(
+        scope,
+        cache,
+        "messagePort.proto",
+        port_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(scope, global, "MessagePort", port_ctor, true, false, true)?;
+
+    let deliver = make_fn(
+        scope,
+        "deliver",
+        2,
+        N_MSG_PORT_DELIVER,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        cache,
+        "messagePort.deliver",
+        deliver,
+        false,
+        false,
+        false,
+    )?;
+
+    let channel_proto = ordinary(scope)?;
+    set_proto(scope, channel_proto, object_proto)?;
+    def_brand(scope, channel_proto, string_proto, "MessageChannel")?;
+    let channel_ctor = def_constructible_interface(
+        scope,
+        "MessageChannel",
+        0,
+        N_MSG_CHANNEL_CTOR,
+        channel_proto,
+        function_proto,
+        None,
+    )?;
+    def_gc(
+        scope,
+        cache,
+        "messageChannel.proto",
+        channel_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "MessageChannel",
+        channel_ctor,
+        true,
+        false,
+        true,
+    )?;
+    Ok(())
 }
 
 /// Installs `queueMicrotask`, the `Performance` interface, and the realm's one
@@ -13495,7 +13707,8 @@ fn install_performance<'gc>(
     array_proto: Gc<'gc, JsCell>,
 ) -> Result<InstalledPerformance, GcError> {
     use crate::exec::perf_api::{
-        N_PERF_CONSTRUCT, N_PERF_NOW, N_PERF_TIME_ORIGIN, N_QUEUE_MICROTASK, N_REPORT_ERROR,
+        N_PERF_CONSTRUCT, N_PERF_GET_ENTRIES, N_PERF_NOOP, N_PERF_NOW, N_PERF_TIME_ORIGIN,
+        N_PERF_TIMING, N_QUEUE_MICROTASK, N_REPORT_ERROR,
     };
 
     let proto = ordinary(scope)?;
@@ -13515,11 +13728,48 @@ fn install_performance<'gc>(
         object_proto,
         string_proto,
         function_proto,
-        &[Method {
-            name: "now",
-            id: N_PERF_NOW,
-            length: 0,
-        }],
+        &[
+            Method {
+                name: "now",
+                id: N_PERF_NOW,
+                length: 0,
+            },
+            Method {
+                name: "getEntries",
+                id: N_PERF_GET_ENTRIES,
+                length: 0,
+            },
+            Method {
+                name: "getEntriesByType",
+                id: N_PERF_GET_ENTRIES,
+                length: 1,
+            },
+            Method {
+                name: "getEntriesByName",
+                id: N_PERF_GET_ENTRIES,
+                length: 1,
+            },
+            Method {
+                name: "mark",
+                id: N_PERF_NOOP,
+                length: 1,
+            },
+            Method {
+                name: "measure",
+                id: N_PERF_NOOP,
+                length: 1,
+            },
+            Method {
+                name: "clearMarks",
+                id: N_PERF_NOOP,
+                length: 0,
+            },
+            Method {
+                name: "clearMeasures",
+                id: N_PERF_NOOP,
+                length: 0,
+            },
+        ],
     )?;
     def_accessor(
         scope,
@@ -13528,7 +13778,11 @@ fn install_performance<'gc>(
         N_PERF_TIME_ORIGIN,
         function_proto,
     )?;
+    def_accessor(scope, proto, "timing", N_PERF_TIMING, function_proto)?;
     def_brand(scope, proto, string_proto, "Performance")?;
+
+    let timing =
+        install_performance_timing(scope, global, object_proto, string_proto, function_proto)?;
 
     let object = ordinary(scope)?;
     set_proto(scope, object, proto)?;
@@ -13563,6 +13817,7 @@ fn install_performance<'gc>(
     })?;
     Ok(InstalledPerformance {
         object: scope.root(object)?,
+        timing: scope.root(timing)?,
         last_error: scope.root(last_error)?,
     })
 }
@@ -18071,6 +18326,16 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
+    install_channel_messaging(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+        event_target_proto,
+        event_target_ctor,
+    )?;
     if let Ok(perf_obj) = scope.handle_from_named_root::<JsCell>(PERF_OBJECT_ROOT)
         && let Some(perf_proto) = scope.read_field(perf_obj, |cell| &cell.proto)?
     {
@@ -18106,6 +18371,73 @@ pub(crate) fn install_dom(
         N_FONT_SET_READY,
         function_proto,
     )?;
+    def_accessor(
+        scope,
+        font_set_proto,
+        "size",
+        N_FONT_SET_SIZE,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        font_set_proto,
+        "status",
+        N_FONT_SET_STATUS,
+        function_proto,
+    )?;
+    install(
+        scope,
+        font_set_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "has",
+                id: N_FONT_SET_HAS,
+                length: 1,
+            },
+            Method {
+                name: "forEach",
+                id: N_FONT_SET_FOR_EACH,
+                length: 1,
+            },
+            Method {
+                name: "values",
+                id: N_FONT_SET_VALUES,
+                length: 0,
+            },
+            Method {
+                name: "keys",
+                id: N_FONT_SET_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "entries",
+                id: N_FONT_SET_ENTRIES,
+                length: 0,
+            },
+            Method {
+                name: "check",
+                id: N_FONT_SET_CHECK,
+                length: 1,
+            },
+            Method {
+                name: "load",
+                id: N_FONT_SET_LOAD,
+                length: 1,
+            },
+        ],
+    )?;
+    let font_set_iter = make_fn(
+        scope,
+        "[Symbol.iterator]",
+        0,
+        N_FONT_SET_VALUES,
+        function_proto,
+        false,
+    )?;
+    def_sym(scope, font_set_proto, SYM_ITERATOR, font_set_iter)?;
     let font_set_ctor = def_interface(
         scope,
         "FontFaceSet",
@@ -18291,6 +18623,14 @@ pub(crate) fn install_dom(
     ] {
         def_accessor(scope, document_proto, key, id, function_proto)?;
     }
+    def_dom_accessor(
+        scope,
+        document_proto,
+        "cookie",
+        N_DOM_COOKIE,
+        Some(N_DOM_COOKIE_SET),
+        function_proto,
+    )?;
     // `XMLDocument.prototype` (WHATWG DOM §4.5): the interface of
     // `createDocument` results. Inherits `Document.prototype`; only the host
     // creates instances, so the constructor stays illegal.

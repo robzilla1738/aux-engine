@@ -139,15 +139,24 @@ impl StylesheetLoader for FilePageLoader {
 
 impl PageLoader for FilePageLoader {
     fn read_text(&self, href: &str) -> Option<String> {
+        if let Some((_mime, bytes)) = decode_data_href(href) {
+            return String::from_utf8(bytes).ok();
+        }
         self.inner.read(href)
     }
 
     fn read_script(&self, href: &str) -> Option<String> {
+        if let Some((_mime, bytes)) = decode_data_href(href) {
+            return String::from_utf8(bytes).ok();
+        }
         let path = self.inner.resolve(href)?;
         std::fs::read_to_string(path).ok()
     }
 
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>> {
+        if let Some((_mime, bytes)) = decode_data_href(href) {
+            return Some(bytes);
+        }
         self.inner.read_bytes(href)
     }
 
@@ -183,6 +192,13 @@ impl PageLoader for FilePageLoader {
     }
 
     fn resolve_key(&self, href: &str) -> Option<String> {
+        if href
+            .trim_start()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            return Some(href.trim().to_owned());
+        }
         self.inner
             .resolve(href)
             .map(|path| path.to_string_lossy().into_owned())
@@ -192,6 +208,13 @@ impl PageLoader for FilePageLoader {
         let document_dir = self.inner.document_dir.clone();
         let server_root = self.inner.server_root.clone();
         Arc::new(move |href: &str| {
+            if href
+                .trim_start()
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+            {
+                return Some(href.trim().to_owned());
+            }
             FileLoader::new(document_dir.clone(), server_root.clone())
                 .resolve(href)
                 .map(|path| path.to_string_lossy().into_owned())
@@ -208,5 +231,17 @@ impl PageLoader for FilePageLoader {
 
     fn collect_sheets(&mut self, document: &Document) -> Result<CollectedStyles, DomError> {
         collect_stylesheets(document, self)
+    }
+}
+
+fn decode_data_href(href: &str) -> Option<(String, Vec<u8>)> {
+    let trimmed = href.trim();
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        ae_runtime::dom::replaced::parse_data_url_bytes(trimmed).ok()
+    } else {
+        None
     }
 }

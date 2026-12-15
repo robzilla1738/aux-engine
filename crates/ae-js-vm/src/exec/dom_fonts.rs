@@ -2,11 +2,84 @@
 //! Font selection is synchronous in the rendering host, but the initial
 //! promise stays pending until its layout and resource loads have finished.
 
+use ae_gc::Gc;
+
 use super::exec_run::fail_gc;
-use super::{Fail, Interp, Val, host};
+use super::{CallMode, Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT_TARGET};
 
 impl<'gc> Interp<'gc> {
+    fn require_font_face_set(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        if let Some(set) = this.cell
+            && self.kind(set)? == KIND_DOM_EVENT_TARGET
+            && self
+                .scope
+                .read_field(set, |object| &object.target)
+                .map_err(fail_gc)?
+                .is_some()
+        {
+            return Ok(set);
+        }
+        Err(self.type_error("Illegal invocation"))
+    }
+
+    /// `get FontFaceSet.prototype.size` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_size(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        Ok(Val::number(0.0))
+    }
+
+    /// `get FontFaceSet.prototype.status` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_status(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        self.new_string("loaded")
+    }
+
+    /// `FontFaceSet.prototype.has(value)` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_has(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        Ok(Val::bool(false))
+    }
+
+    /// `FontFaceSet.prototype.forEach(callback, thisArg)` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_for_each(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("FontFaceSet.forEach callback is not callable"));
+        }
+        Ok(Val::undef())
+    }
+
+    /// `FontFaceSet.prototype.values` / `keys` / `entries` / `[Symbol.iterator]` (CSS Font Loading 3 §3.1).
+    pub(crate) fn font_set_iter(
+        &mut self,
+        this: Val<'gc>,
+        method: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        let empty = self.new_array()?;
+        let iter_fn = self.get_str(empty, method)?;
+        self.call_value(iter_fn, empty, &[], CallMode::Call)
+    }
+
+    /// `FontFaceSet.prototype.check(font, text)` (CSS Font Loading 3 §3.5).
+    pub(crate) fn font_set_check(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        Ok(Val::bool(true))
+    }
+
+    /// `FontFaceSet.prototype.load(font, text)` (CSS Font Loading 3 §3.5).
+    pub(crate) fn font_set_load(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_font_face_set(this)?;
+        let promise = self.new_async_promise()?;
+        let empty = self.new_array()?;
+        self.resolve_promise(promise, empty)?;
+        Ok(Val::from_cell(promise))
+    }
     /// Spec: CSS Font Loading 3 §4, Document.fonts.
     pub(crate) fn document_fonts(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let document = self.dom_document_handle(this)?;

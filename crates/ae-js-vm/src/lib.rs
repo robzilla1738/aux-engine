@@ -1081,6 +1081,16 @@ pub trait DomHost {
     }
     /// The document's content type (WHATWG DOM §4.5 `contentType`).
     fn document_content_type(&mut self, document: u64) -> Result<String, DomHostError>;
+    /// Reads serialized `document.cookie` pairs (WHATWG HTML §3.1.3).
+    fn document_cookie(&mut self, document: u64) -> Result<String, DomHostError> {
+        let _ = document;
+        Ok(String::new())
+    }
+    /// Applies a `document.cookie = ...` string (WHATWG HTML §3.1.3).
+    fn document_set_cookie(&mut self, document: u64, cookie: &str) -> Result<(), DomHostError> {
+        let _ = (document, cookie);
+        Ok(())
+    }
     /// Implements `DOMImplementation.createDocument` (WHATWG DOM §4.5.1): a new
     /// `XMLDocument` whose content type follows `namespace`, with `doctype`
     /// adopted and the root element created from (`namespace`,

@@ -847,15 +847,32 @@ impl Builder<'_> {
     ///
     /// Spec: WHATWG HTML §15.5.14 (the `select` element). Direct text nodes
     /// inside `<select>` are not rendered; only non-`display: none` `<option>`
-    /// and `<optgroup>` children participate in the control's rendered box.
+    /// Builds a `<select>` element matching HTML §4.10.7 / §15.5.12: listboxes
+    /// (`multiple` or `size > 1`) lay out all `<option>` and `<optgroup>`
+    /// children, while single-line drop-downs display only the selected option.
     fn select_control(
         &mut self,
         slot: NodeSlot,
         mut style: Arc<ComputedStyle>,
     ) -> Result<OwnedElement, LayoutTreeError> {
         adjust_atomic_display(Arc::make_mut(&mut style));
+        let is_listbox = self.document.attribute(slot, "multiple")?.is_some()
+            || self
+                .document
+                .attribute(slot, "size")?
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .is_some_and(|n| n > 1);
         let mut children = Vec::new();
-        self.append_select_children(slot, &mut children)?;
+        if is_listbox {
+            self.append_select_children(slot, &mut children)?;
+        } else if let Some(&selected) = self.document.selected_options(slot)?.first() {
+            let child_style = self.style(selected)?;
+            if generates_no_box(self.document, selected, &child_style)? {
+                self.hidden = self.hidden.saturating_add(1);
+            } else {
+                children.push(OwnedNode::Element(self.element(selected, child_style)?));
+            }
+        }
         Ok(OwnedElement {
             name: "select".to_owned(),
             style,

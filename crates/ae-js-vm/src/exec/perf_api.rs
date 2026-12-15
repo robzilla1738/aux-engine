@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use super::{Fail, Interp, Microtask, Val, fail_gc};
 use crate::cell::JsCell;
-use crate::native::{PERF_LAST_ERROR_ROOT, PERF_OBJECT_ROOT};
+use crate::native::{PERF_LAST_ERROR_ROOT, PERF_OBJECT_ROOT, PERF_TIMING_ROOT};
 
 /// First native id owned by this module. Ids stay stable across snapshots, so
 /// the base is append-only and far away from every other subsystem's range.
@@ -32,7 +32,41 @@ pub(crate) const N_PERF_NOW: u32 = N_PERF_BASE + 2;
 pub(crate) const N_PERF_TIME_ORIGIN: u32 = N_PERF_BASE + 3;
 /// `reportError(e)` (HTML §8.1.7.3).
 pub(crate) const N_REPORT_ERROR: u32 = N_PERF_BASE + 4;
-const N_PERF_END: u32 = N_PERF_BASE + 5;
+/// `get Performance.prototype.timing` (Navigation Timing 1 §4.2, legacy).
+pub(crate) const N_PERF_TIMING: u32 = N_PERF_BASE + 5;
+/// `PerformanceTiming` interface object (no constructor).
+pub(crate) const N_PERF_TIMING_CONSTRUCT: u32 = N_PERF_BASE + 6;
+/// `PerformanceTiming.prototype.toJSON()`.
+pub(crate) const N_PERF_TIMING_TO_JSON: u32 = N_PERF_BASE + 7;
+/// `Performance.prototype.getEntries` / `getEntriesByType` / `getEntriesByName`.
+pub(crate) const N_PERF_GET_ENTRIES: u32 = N_PERF_BASE + 8;
+/// `Performance.prototype.mark` / `measure` / `clearMarks` / `clearMeasures`.
+pub(crate) const N_PERF_NOOP: u32 = N_PERF_BASE + 9;
+const N_PERF_END: u32 = N_PERF_BASE + 10;
+
+pub(crate) const TIMING_FIELDS: &[&str] = &[
+    "navigationStart",
+    "unloadEventStart",
+    "unloadEventEnd",
+    "redirectStart",
+    "redirectEnd",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "connectEnd",
+    "secureConnectionStart",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "domLoading",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+];
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
@@ -53,7 +87,7 @@ pub(crate) fn call<'gc>(
         N_REPORT_ERROR => report_error(vm, args),
         // HTML §8.6: `Performance` exposes no constructor, so both the call
         // and the construct form are the Web IDL "Illegal constructor" throw.
-        N_PERF_CONSTRUCT => Err(vm.type_error("Illegal constructor")),
+        N_PERF_CONSTRUCT | N_PERF_TIMING_CONSTRUCT => Err(vm.type_error("Illegal constructor")),
         N_PERF_NOW => {
             performance_receiver(vm, this)?;
             Ok(Val::number(vm.performance.now_ms()))
@@ -62,8 +96,56 @@ pub(crate) fn call<'gc>(
             performance_receiver(vm, this)?;
             Ok(Val::number(vm.performance.time_origin_ms()))
         }
+        N_PERF_TIMING => {
+            performance_receiver(vm, this)?;
+            performance_timing_object(vm)
+        }
+        N_PERF_TIMING_TO_JSON => {
+            let timing = performance_timing_receiver(vm, this)?;
+            let out = vm.new_object()?;
+            for &field in TIMING_FIELDS {
+                let value = vm.get_str(timing, field)?;
+                vm.set_str(out, field, value, false)?;
+            }
+            Ok(out)
+        }
+        N_PERF_GET_ENTRIES => {
+            performance_receiver(vm, this)?;
+            vm.new_array()
+        }
+        N_PERF_NOOP => {
+            performance_receiver(vm, this)?;
+            Ok(Val::undef())
+        }
         _ => Err(super::host("unknown queueMicrotask/performance native id")),
     }
+}
+
+fn performance_timing_object<'gc>(vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let timing = vm
+        .scope
+        .handle_from_named_root::<JsCell>(PERF_TIMING_ROOT)
+        .map_err(fail_gc)?;
+    let timing_val = Val::from_cell(timing);
+    let origin = vm.performance.time_origin_ms().round().max(0.0);
+    for &field in TIMING_FIELDS {
+        vm.set_str(timing_val, field, Val::number(origin), false)?;
+    }
+    Ok(timing_val)
+}
+
+fn performance_timing_receiver<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let timing = vm
+        .scope
+        .handle_from_named_root::<JsCell>(PERF_TIMING_ROOT)
+        .map_err(fail_gc)?;
+    if this.same_object(Val::from_cell(timing)) {
+        return Ok(this);
+    }
+    Err(vm.type_error("Illegal invocation"))
 }
 
 /// `reportError(e)` (HTML §8.1.7.3).
@@ -403,6 +485,35 @@ mod tests {
         let errors = captured.borrow();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("boom"), "{errors:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn performance_timing_and_entries_match_spec_shape() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_performance_clock(1_700_000_000_000.0, || 5.0);
+        assert_eq!(
+            eval(
+                &mut realm,
+                "typeof performance.timing === 'object' && \
+                 performance.timing === performance.timing && \
+                 performance.timing instanceof PerformanceTiming && \
+                 performance.timing.navigationStart === 1700000000000 && \
+                 performance.timing.responseStart === 1700000000000 && \
+                 performance.timing.toJSON().responseStart === 1700000000000 && \
+                 Array.isArray(performance.getEntries()) && \
+                 performance.getEntriesByType('navigation').length === 0",
+            )?,
+            "true"
+        );
+        // Script completion value must survive microtask checkpoint execution.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "(function () { queueMicrotask(function () { return Promise.resolve(99); }); return 'kept'; })()",
+            )?,
+            "kept"
+        );
         Ok(())
     }
 }

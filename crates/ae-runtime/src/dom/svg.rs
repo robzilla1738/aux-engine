@@ -11,15 +11,18 @@ use ae_css::{ComponentValue, Token, parse_component_values_str};
 use ae_dom::{Document, DomError};
 use ae_layout::{
     ConstraintSpace, FragmentTree, PhysicalRect, SvgDraw, SvgFill, SvgLength, SvgNode, SvgRect,
-    SvgSizing, layout_svg_with_sizing,
+    SvgSizing, layout_svg_with_sizing, parse_svg_transform,
 };
 use ae_render_tree::StyleMap;
 use ae_style::computed::PropertyValue;
 
 mod effects;
 mod text;
+mod vector;
 use text::Presentation;
 pub use text::text_char_positions;
+use vector::VectorContext;
+pub use vector::rasterizable_svg_draws;
 
 use super::SVG_NAMESPACE_URI;
 use super::layout_tree::LayoutTreeError;
@@ -128,6 +131,12 @@ struct Viewport<'a> {
     bounds: PhysicalRect,
 }
 
+enum TransformCheck {
+    None,
+    ValidSvg,
+    Unsupported,
+}
+
 impl Viewport<'_> {
     fn draw(
         &self,
@@ -135,81 +144,214 @@ impl Viewport<'_> {
         unsupported: &mut usize,
     ) -> Result<Vec<SvgDraw>, LayoutTreeError> {
         let mut fills = Vec::new();
-        // The outer viewport's CSS transform is handled by the paint tree.
-        // A presentation attribute still requires SVG transform support.
-        if self.has_transform(root, true)? {
-            *unsupported += 1;
-            return Ok(fills);
-        }
+        let root_tx = match self.check_transform(root, true)? {
+            TransformCheck::None => false,
+            TransformCheck::ValidSvg => true,
+            TransformCheck::Unsupported => {
+                *unsupported += 1;
+                return Ok(fills);
+            }
+        };
+        let mut vector_ctx: Option<VectorContext> = None;
         let mut pending = vec![(
             self.document.first_child(root)?,
             self.presentation(root, Presentation::default(), true)?,
+            root_tx,
         )];
         // Bound adversarial many-to-many references, not just the DOM's size.
         let mut budget = 1_000_000usize;
-        while let Some((Some(node), inherited)) = pending.pop() {
+        while let Some((Some(node), inherited, in_transform)) = pending.pop() {
             if let Some(next) = self.document.next_sibling(node)? {
-                pending.push((Some(next), inherited));
+                pending.push((Some(next), inherited, in_transform));
             }
-            if self.document.node_type(node)? != 1
-                || self.document.element_namespace_uri(node)? != Some(SVG_NAMESPACE_URI)
-                || self.hidden(node)
-            {
-                continue;
-            }
-            let contents = self.contents(node)?;
-            if !contents && self.has_transform(node, false)? {
-                *unsupported += 1;
-                continue;
-            }
-            let name = self.document.element_local_name(node)?;
-            let context = self.presentation(node, inherited, contents)?;
-            match name {
-                "g" | "a" | "svg" if name != "svg" || contents => {
-                    if let Some(first) = self.document.first_child(node)? {
-                        pending.push((Some(first), context));
-                    }
-                }
-                "text" if !contents => self.draw_text(
-                    node,
-                    context,
-                    [0.0; 2],
-                    &mut budget,
-                    &mut fills,
-                    unsupported,
-                )?,
-                "use" => self.use_text(node, context, &mut budget, &mut fills, unsupported)?,
-                "text" | "rect" if contents => {}
-                "rect" => {
-                    let Some(shape) = self.rect(node)? else {
-                        continue;
-                    };
-                    let Some(operation) = self.paint(node, shape, context.fill, &mut budget)?
-                    else {
-                        *unsupported += 1;
-                        continue;
-                    };
-                    let Some(output) = operation.shape else {
-                        continue;
-                    };
-                    let Some(regions) = self.clip(node, output, &mut budget)? else {
-                        *unsupported += 1;
-                        continue;
-                    };
-                    if !regions.is_empty() {
-                        fills.push(SvgDraw::Fill(Box::new(SvgFill {
-                            regions,
-                            paint: operation.paint,
-                            lighting: operation.lighting,
-                        })));
-                    }
-                }
-                "defs" | "clipPath" | "symbol" | "title" | "desc" | "style" | "script"
-                | "metadata" | "linearGradient" | "radialGradient" | "filter" | "pattern" => {}
-                _ => *unsupported += 1,
-            }
+            self.draw_element(
+                root,
+                node,
+                inherited,
+                in_transform,
+                &mut pending,
+                &mut vector_ctx,
+                &mut budget,
+                &mut fills,
+                unsupported,
+            )?;
         }
         Ok(fills)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_element<'a>(
+        &self,
+        root: NodeSlot,
+        node: NodeSlot,
+        inherited: Presentation<'a>,
+        in_transform: bool,
+        pending: &mut Vec<(Option<NodeSlot>, Presentation<'a>, bool)>,
+        vector_ctx: &mut Option<VectorContext>,
+        budget: &mut usize,
+        fills: &mut Vec<SvgDraw>,
+        unsupported: &mut usize,
+    ) -> Result<(), LayoutTreeError>
+    where
+        Self: 'a,
+    {
+        if self.document.node_type(node)? != 1
+            || self.document.element_namespace_uri(node)? != Some(SVG_NAMESPACE_URI)
+            || self.hidden(node)
+        {
+            return Ok(());
+        }
+        let contents = self.contents(node)?;
+        let node_tx = if contents {
+            TransformCheck::None
+        } else {
+            self.check_transform(node, false)?
+        };
+        if matches!(node_tx, TransformCheck::Unsupported) {
+            *unsupported += 1;
+            return Ok(());
+        }
+        let branch_tx = in_transform || matches!(node_tx, TransformCheck::ValidSvg);
+        let name = self.document.element_local_name(node)?;
+        let context = self.presentation(node, inherited, contents)?;
+        match name {
+            "g" | "a" | "svg" if name != "svg" || contents => {
+                if let Some(first) = self.document.first_child(node)? {
+                    pending.push((Some(first), context, branch_tx));
+                }
+            }
+            "text" if !contents => {
+                if branch_tx {
+                    *unsupported += 1;
+                } else {
+                    self.draw_text(node, context, [0.0; 2], budget, fills, unsupported)?;
+                }
+            }
+            "use" => {
+                self.draw_use(
+                    root,
+                    node,
+                    context,
+                    branch_tx,
+                    vector_ctx,
+                    budget,
+                    fills,
+                    unsupported,
+                )?;
+            }
+            "text" | "rect" if contents => {}
+            "rect" if !branch_tx && !self.has_vector_stroke(node)? => {
+                self.draw_plain_rect(node, context, budget, fills, unsupported)?;
+            }
+            "path" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "rect" => {
+                let ctx = match vector_ctx.as_mut() {
+                    Some(ctx) => ctx,
+                    None => vector_ctx.insert(VectorContext::build(self, root)?),
+                };
+                ctx.emit_element(self, root, node, fills)?;
+            }
+            "defs" | "clipPath" | "symbol" | "title" | "desc" | "style" | "script" | "metadata"
+            | "linearGradient" | "radialGradient" | "filter" | "pattern" | "stop" | "mask" => {}
+            _ => *unsupported += 1,
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_use<'a>(
+        &self,
+        root: NodeSlot,
+        node: NodeSlot,
+        context: Presentation<'a>,
+        branch_tx: bool,
+        vector_ctx: &mut Option<VectorContext>,
+        budget: &mut usize,
+        fills: &mut Vec<SvgDraw>,
+        unsupported: &mut usize,
+    ) -> Result<(), LayoutTreeError>
+    where
+        Self: 'a,
+    {
+        let text_target = self
+            .use_href_attr(node)?
+            .and_then(|href| href.trim().strip_prefix('#'))
+            .and_then(|id| self.ids.get(&(self.scope, id)).copied())
+            .is_some_and(|target| is_svg(self.document, target, "text").unwrap_or(false));
+        if text_target {
+            if branch_tx {
+                *unsupported += 1;
+            } else {
+                self.use_text(node, context, budget, fills, unsupported)?;
+            }
+        } else if let Some(href) = self.use_href_attr(node)?
+            && !href.trim().starts_with('#')
+        {
+            *unsupported += 1;
+        } else {
+            let ctx = match vector_ctx.as_mut() {
+                Some(ctx) => ctx,
+                None => vector_ctx.insert(VectorContext::build(self, root)?),
+            };
+            ctx.emit_element(self, root, node, fills)?;
+        }
+        Ok(())
+    }
+
+    fn draw_plain_rect(
+        &self,
+        node: NodeSlot,
+        context: Presentation<'_>,
+        budget: &mut usize,
+        fills: &mut Vec<SvgDraw>,
+        unsupported: &mut usize,
+    ) -> Result<(), LayoutTreeError> {
+        let Some(shape) = self.rect(node)? else {
+            return Ok(());
+        };
+        let Some(operation) = self.paint(node, shape, context.fill, budget)? else {
+            *unsupported += 1;
+            return Ok(());
+        };
+        let Some(output) = operation.shape else {
+            return Ok(());
+        };
+        let Some(regions) = self.clip(node, output, budget)? else {
+            *unsupported += 1;
+            return Ok(());
+        };
+        if !regions.is_empty() {
+            fills.push(SvgDraw::Fill(Box::new(SvgFill {
+                regions,
+                paint: operation.paint,
+                lighting: operation.lighting,
+            })));
+        }
+        Ok(())
+    }
+
+    fn check_transform(&self, node: NodeSlot, viewport: bool) -> Result<TransformCheck, DomError> {
+        if let Some(style) = self.styles.style(node)
+            && style.specified.contains("transform")
+            && let Some(transform) = style.get("transform")
+            && !matches!(transform, PropertyValue::Keyword(key) if key == "none")
+        {
+            return Ok(if viewport {
+                TransformCheck::None
+            } else {
+                TransformCheck::Unsupported
+            });
+        }
+        if let Some(raw) = self.document.attribute(node, "transform")? {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                return Ok(if parse_svg_transform(trimmed).is_some() {
+                    TransformCheck::ValidSvg
+                } else {
+                    TransformCheck::Unsupported
+                });
+            }
+        }
+        Ok(TransformCheck::None)
     }
 
     /// Spec: SVG 2 §8.5. A transform changes the coordinate system of the

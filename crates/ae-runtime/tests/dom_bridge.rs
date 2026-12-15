@@ -2,7 +2,7 @@
 //!
 //! Spec: WHATWG HTML §7.3 and WHATWG DOM §4.
 
-use ae_runtime::WindowProxy;
+use ae_runtime::{EventLoop, WindowProxy};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1914,5 +1914,80 @@ fn image_handler_has_its_own_listener_identity_and_position() -> TestResult {
         "#,
     )?;
     assert_eq!(outcome.value, "16|24|same,same,updated,last,last");
+    Ok(())
+}
+
+#[test]
+fn document_cookie_and_font_face_set_methods_work() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    let outcome = window.eval(
+        r#"
+        var empty = document.cookie;
+        document.cookie = "a=1; path=/";
+        document.cookie = "b=2; SameSite=Lax";
+        document.cookie = "secret=x; HttpOnly";
+        var both = document.cookie;
+        document.cookie = "a=10";
+        document.cookie = "b=; Max-Age=0";
+        var updated = document.cookie;
+        var visited = [];
+        document.fonts.forEach(function (face) { visited.push(face); });
+        [
+          empty === "",
+          both,
+          updated,
+          document.fonts.size,
+          document.fonts.status,
+          document.fonts.check("12px sans-serif"),
+          Array.from(document.fonts.values()).length,
+          visited.length
+        ].join("|");
+        "#,
+    )?;
+    assert_eq!(outcome.value, "true|a=1; b=2|a=10|0|loaded|true|0|0");
+    Ok(())
+}
+
+#[test]
+fn message_channel_delivers_tasks_in_fifo_order() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    loop_host.window().eval(
+        r#"
+        var log = [];
+        var ch = new MessageChannel();
+        ch.port1.onmessage = function (ev) {
+          log.push("m:" + ev.data + ":" + (ev instanceof MessageEvent) + ":" + (ev.target === ch.port1));
+        };
+        ch.port2.postMessage("first");
+        ch.port2.postMessage("second");
+        var ch2 = new MessageChannel();
+        var deferred = [];
+        ch2.port1.addEventListener("message", function (ev) { deferred.push(ev.data); });
+        ch2.port2.postMessage("queued");
+        "#,
+    )?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval("log.length + ',' + deferred.length")?
+            .value,
+        "0,0"
+    );
+    loop_host.pump(16)?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval("log.join('|') + '||' + deferred.length")?
+            .value,
+        "m:first:true:true|m:second:true:true||0"
+    );
+    loop_host.window().eval("ch2.port1.start();")?;
+    loop_host.pump(16)?;
+    assert_eq!(
+        loop_host.window().eval("deferred.join(',')")?.value,
+        "queued"
+    );
     Ok(())
 }

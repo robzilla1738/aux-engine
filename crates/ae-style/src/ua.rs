@@ -115,13 +115,15 @@ button, input[type=button i], input[type=submit i], input[type=reset i], input[t
   cursor: default; box-sizing: border-box; text-align: center;
   border: 1px solid ButtonBorder; padding: 2px 6px; background-color: ButtonFace; color: ButtonText;
 }
+/* Spec: WHATWG HTML §15.5.4 — buttons shrink-wrap to content width even under block/flex display. */
+button { width: fit-content; }
 input[type=file i] { border: none; padding: 0; background-color: transparent; }
 /* WHATWG HTML §15.3.1: hidden input controls render nothing. */
 input[type=hidden i] { display: none; }
 img { display: inline; }
 iframe { border: 2px solid #767676; }
-/* Spec: WHATWG HTML §15.3.1 — hidden when scripting is enabled. */
-noscript { display: none; }
+/* Spec: WHATWG HTML §15.3.1 — hidden when scripting is enabled (cannot be overridden by author CSS). */
+noscript { display: none !important; }
 /* Spec: WHATWG HTML §15.3.5 — bidirectional rendering from `dir` attribute. */
 [dir="ltr" i] { direction: ltr; }
 [dir="rtl" i] { direction: rtl; }
@@ -183,9 +185,10 @@ mod tests {
         assert!(
             rule.is_some_and(|rule| rule.declarations.iter().any(|decl| {
                 decl.name == "display"
+                    && decl.important
                     && ae_css::parser::serialize_component_values(&decl.value).trim() == "none"
             })),
-            "expected UA noscript rule to set display: none"
+            "expected UA noscript rule to set display: none !important"
         );
     }
 
@@ -240,5 +243,14 @@ mod tests {
                 .any(|rule| rule.selector_text.split(',').any(|p| p.trim() == "search")),
             "expected UA block rule for <search>"
         );
+        let button_width = sheet.style_rules.iter().any(|rule| {
+            rule.selector_text.trim() == "button"
+                && rule.declarations.iter().any(|decl| {
+                    decl.name == "width"
+                        && ae_css::parser::serialize_component_values(&decl.value).trim()
+                            == "fit-content"
+                })
+        });
+        assert!(button_width, "expected UA width: fit-content on <button>");
     }
 }

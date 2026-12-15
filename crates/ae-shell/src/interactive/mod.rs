@@ -4,7 +4,8 @@
 mod geometry;
 mod replay;
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -209,6 +210,73 @@ impl ViewDelegate for RecordingDelegate {
     }
 }
 
+const MAX_SCRIPT_CACHE_ENTRIES: usize = 96;
+const MAX_SCRIPT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCRIPT_PREFETCH_WORKERS: usize = 8;
+
+/// Bounded per-tab external script cache keyed by resolved HTTP(S) URL.
+///
+/// Scoped to a single [`InteractiveBrowser`] (and its [`StoragePartition`]) so
+/// cached script bodies never cross storage partitions while avoiding redundant
+/// TLS round-trips across same-site navigations.
+#[derive(Debug, Default, Clone)]
+struct ScriptCache {
+    inner: Arc<Mutex<ScriptCacheInner>>,
+}
+
+#[derive(Debug, Clone)]
+enum CachedScript {
+    Hit(String),
+    Refused,
+}
+
+#[derive(Debug, Default)]
+struct ScriptCacheInner {
+    entries: HashMap<String, CachedScript>,
+    total_bytes: usize,
+}
+
+impl ScriptCache {
+    fn get(&self, url: &str) -> Option<CachedScript> {
+        self.inner.lock().ok()?.entries.get(url).cloned()
+    }
+
+    fn insert(&self, url: String, body: Option<String>) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if guard.entries.contains_key(&url) {
+            return;
+        }
+        let body_bytes = body.as_ref().map_or(0, String::len);
+        if body_bytes > MAX_SCRIPT_CACHE_BYTES / 2 {
+            return;
+        }
+        if guard.entries.len() >= MAX_SCRIPT_CACHE_ENTRIES
+            || guard.total_bytes.saturating_add(body_bytes) > MAX_SCRIPT_CACHE_BYTES
+        {
+            guard.entries.clear();
+            guard.total_bytes = 0;
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(body_bytes);
+        let entry = body.map_or(CachedScript::Refused, CachedScript::Hit);
+        guard.entries.insert(url, entry);
+    }
+}
+
+struct CachedLayout {
+    viewport: (u32, u32),
+    laid: Arc<geometry::LaidDocument>,
+}
+
+impl fmt::Debug for CachedLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedLayout")
+            .field("viewport", &self.viewport)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct FrameRuntime {
     url: String,
@@ -217,6 +285,7 @@ struct FrameRuntime {
     viewport_height: u32,
     focus_map: Vec<(u32, NodeSlot)>,
     last_render: Option<FrameRenderReceipt>,
+    cached_layout: RefCell<Option<CachedLayout>>,
 }
 
 /// Locates the built `ae-renderer` binary next to or above the current executable.
@@ -268,6 +337,8 @@ pub struct InteractiveBrowser {
     script_errors: Vec<String>,
     /// Cached external stylesheets for styled hit-testing and geometry queries.
     stylesheets: geometry::StylesheetCache,
+    /// Per-tab bounded cache for prefetched external scripts and ES modules.
+    scripts: ScriptCache,
     /// Whether layout queries include host system fonts (matches headed renderer).
     system_fonts: bool,
     /// When `true`, the embedder rasterizes frames directly via
@@ -389,7 +460,9 @@ impl InteractiveBrowser {
                 "initial navigation was cancelled by delegate".to_owned(),
             ));
         }
-        let script_report = run_view_scripts(&mut view, initial_url, base_dir.as_deref())?;
+        let scripts = ScriptCache::default();
+        let script_report =
+            run_view_scripts(&mut view, initial_url, base_dir.as_deref(), &scripts)?;
 
         let root_frame = kernel.root_frame();
         let focus_map = collect_focusables(&view)?;
@@ -420,6 +493,7 @@ impl InteractiveBrowser {
                 viewport_height: viewport.1,
                 focus_map,
                 last_render: None,
+                cached_layout: RefCell::new(None),
             },
         );
 
@@ -443,6 +517,7 @@ impl InteractiveBrowser {
             scripts_executed: script_report.executed,
             script_errors: script_report.errors,
             stylesheets: Arc::new(Mutex::new(HashMap::new())),
+            scripts,
             system_fonts,
             external_presenter,
         };
@@ -505,7 +580,43 @@ impl InteractiveBrowser {
         expression: &str,
     ) -> Result<String, InteractionError> {
         let frame = self.frame_mut(frame_id)?;
-        Ok(frame.view.evaluate(expression)?)
+        let out = frame.view.evaluate(expression)?;
+        frame.cached_layout.borrow_mut().take();
+        Ok(out)
+    }
+
+    fn frame_layout(
+        &self,
+        frame_id: FrameId,
+    ) -> Result<Arc<geometry::LaidDocument>, InteractionError> {
+        let frame = self.frame_ref(frame_id)?;
+        let viewport = (frame.viewport_width, frame.viewport_height);
+        if let Some(cached) = frame.cached_layout.borrow().as_ref()
+            && cached.viewport == viewport
+        {
+            return Ok(Arc::clone(&cached.laid));
+        }
+        let document =
+            frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("frame has no live document".into())
+            })?;
+        let laid = Arc::new(geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?);
+        *frame.cached_layout.borrow_mut() = Some(CachedLayout {
+            viewport,
+            laid: Arc::clone(&laid),
+        });
+        Ok(laid)
+    }
+
+    fn invalidate_all_layouts(&self) {
+        for frame in self.frames.values() {
+            frame.cached_layout.borrow_mut().take();
+        }
     }
 
     /// Attaches a child `<iframe>` at `rect` in `parent`, assigning a separate
@@ -553,6 +664,7 @@ impl InteractiveBrowser {
                 viewport_height: height,
                 focus_map,
                 last_render: None,
+                cached_layout: RefCell::new(None),
             },
         );
         let receipt = self.composite_frame(child.frame_id)?;
@@ -571,12 +683,7 @@ impl InteractiveBrowser {
             frame.view.embed().document().ok_or_else(|| {
                 InteractionError::InvalidState("frame has no live document".into())
             })?;
-        let laid = geometry::layout_live_document(
-            &document,
-            f64::from(frame.viewport_width),
-            f64::from(frame.viewport_height),
-            &self.layout_context(&frame.url),
-        )?;
+        let laid = self.frame_layout(hit.frame_id)?;
         let element = geometry::hit_test_element(
             &laid,
             &document,
@@ -679,6 +786,7 @@ impl InteractiveBrowser {
         let client_x = f64::from(hit.frame_content_x - scroll_x);
         let client_y = f64::from(hit.frame_content_y - scroll_y);
 
+        let before_loc = self.frame_location_href(frame_id);
         let down_allowed =
             self.fire_mouse_event(frame_id, element, HostMouseEvent::Down, client_x, client_y)?;
         if down_allowed {
@@ -700,16 +808,55 @@ impl InteractiveBrowser {
         self.fire_mouse_event(frame_id, element, HostMouseEvent::Up, client_x, client_y)?;
         let activated =
             self.fire_mouse_event(frame_id, element, HostMouseEvent::Click, client_x, client_y)?;
-        let navigation = if activated {
+        let mut navigation = if activated {
             self.activation_target(frame_id, element)?
         } else {
             None
         };
+        if navigation.is_none() {
+            navigation = self.script_location_navigation(frame_id, before_loc.as_deref())?;
+        }
         Ok(ClickOutcome {
             hit,
             navigation,
             activated,
         })
+    }
+
+    /// Reads the frame's current script `location.href` when a JS realm exists.
+    fn frame_location_href(&mut self, frame_id: FrameId) -> Option<String> {
+        self.evaluate_in_frame(frame_id, "location.href").ok()
+    }
+
+    /// Detects a programmatic `Location` navigation (`location.href = ...`,
+    /// `location.assign(...)`, `location.replace(...)`) initiated by a script
+    /// event handler.
+    ///
+    /// Spec: WHATWG HTML §7.2.4 (`Location` interface). Distinguishes
+    /// `Location` navigations (which reset `history.state` to `null`) from
+    /// stateful same-document `history.pushState(state, ...)` calls (§7.2.2.2)
+    /// so SPA state updates do not trigger redundant full reloads while
+    /// programmatic redirects (such as Turbo Drive / click handlers calling
+    /// `preventDefault()` followed by `location.href = target`) navigate.
+    fn script_location_navigation(
+        &mut self,
+        frame_id: FrameId,
+        before_loc: Option<&str>,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        let Some(after_loc) = self.frame_location_href(frame_id) else {
+            return Ok(None);
+        };
+        if before_loc == Some(after_loc.as_str()) {
+            return Ok(None);
+        }
+        let state_is_null = self
+            .evaluate_in_frame(frame_id, "history.state === null")
+            .is_ok_and(|v| v == "true");
+        if !state_is_null {
+            return Ok(None);
+        }
+        let frame_url = self.frame_ref(frame_id)?.url.clone();
+        Ok(resolve_click_navigation(&frame_url, &after_loc, None))
     }
 
     /// The frame's stored viewport scroll offset in CSS pixels.
@@ -741,6 +888,7 @@ impl InteractiveBrowser {
             .view
             .embed_mut()
             .fire_mouse_event(element, kind, client_x, client_y, 0)?;
+        frame.cached_layout.borrow_mut().take();
         Ok(allowed)
     }
 
@@ -766,6 +914,7 @@ impl InteractiveBrowser {
             }
             Ok(None)
         })?;
+        frame.cached_layout.borrow_mut().take();
         if let Some(submission) = submission {
             return Ok(Some(submission_navigation(submission)?));
         }
@@ -945,6 +1094,7 @@ impl InteractiveBrowser {
             document.set_focus_visible(visible);
             Ok(())
         })?;
+        frame.cached_layout.borrow_mut().take();
         Ok(())
     }
 
@@ -987,6 +1137,7 @@ impl InteractiveBrowser {
             }
             Err(DomError::InvalidState)
         })?;
+        frame.cached_layout.borrow_mut().take();
         let _ = self.composite_frame(focused.frame_id)?;
         Ok(resulting_value)
     }
@@ -1031,6 +1182,7 @@ impl InteractiveBrowser {
             }
             Err(DomError::InvalidState)
         })?;
+        frame.cached_layout.borrow_mut().take();
         let _ = self.composite_frame(focused.frame_id)?;
         Ok(resulting)
     }
@@ -1159,6 +1311,7 @@ impl InteractiveBrowser {
         if let Ok(mut guard) = self.stylesheets.lock() {
             guard.clear();
         }
+        self.invalidate_all_layouts();
     }
 
     /// Computes the CSS-pixel bounding box of `slot` in root-document content
@@ -1175,12 +1328,7 @@ impl InteractiveBrowser {
         let document = frame.view.embed().document().ok_or_else(|| {
             InteractionError::InvalidState("root frame has no live document".into())
         })?;
-        let laid = geometry::layout_live_document(
-            &document,
-            f64::from(frame.viewport_width),
-            f64::from(frame.viewport_height),
-            &self.layout_context(&frame.url),
-        )?;
+        let laid = self.frame_layout(root)?;
         geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)
     }
 
@@ -1199,12 +1347,7 @@ impl InteractiveBrowser {
         let document = frame.view.embed().document().ok_or_else(|| {
             InteractionError::InvalidState("root frame has no live document".into())
         })?;
-        let laid = geometry::layout_live_document(
-            &document,
-            f64::from(frame.viewport_width),
-            f64::from(frame.viewport_height),
-            &self.layout_context(&frame.url),
-        )?;
+        let laid = self.frame_layout(root)?;
         geometry::find_visible_link_point(
             &laid,
             &document,
@@ -1230,12 +1373,7 @@ impl InteractiveBrowser {
         let document = frame.view.embed().document().ok_or_else(|| {
             InteractionError::InvalidState("root frame has no live document".into())
         })?;
-        let laid = geometry::layout_live_document(
-            &document,
-            f64::from(frame.viewport_width),
-            f64::from(frame.viewport_height),
-            &self.layout_context(&frame.url),
-        )?;
+        let laid = self.frame_layout(root)?;
         geometry::find_visible_same_origin_link_point(
             &laid,
             &document,
@@ -1259,12 +1397,7 @@ impl InteractiveBrowser {
         let document = frame.view.embed().document().ok_or_else(|| {
             InteractionError::InvalidState("root frame has no live document".into())
         })?;
-        let laid = geometry::layout_live_document(
-            &document,
-            f64::from(frame.viewport_width),
-            f64::from(frame.viewport_height),
-            &self.layout_context(&frame.url),
-        )?;
+        let laid = self.frame_layout(root)?;
         geometry::find_visible_text_input_point(
             &laid,
             &document,
@@ -1340,6 +1473,7 @@ impl InteractiveBrowser {
                 Ok(())
             })?;
             if frame.view.embed_mut().tick(now_ms)? {
+                frame.cached_layout.borrow_mut().take();
                 worked = true;
             }
         }
@@ -1369,6 +1503,7 @@ impl InteractiveBrowser {
             let frame = self.frame_mut(root)?;
             frame.viewport_width = width;
             frame.viewport_height = height;
+            frame.cached_layout.borrow_mut().take();
         }
         self.viewport = (width, height);
         let _ = self.composite_frame(root)?;
@@ -1478,12 +1613,7 @@ impl InteractiveBrowser {
             let document = frame.view.embed().document().ok_or_else(|| {
                 InteractionError::InvalidState("frame has no live document".into())
             })?;
-            let laid = geometry::layout_live_document(
-                &document,
-                f64::from(frame.viewport_width),
-                f64::from(frame.viewport_height),
-                &self.layout_context(&frame.url),
-            )?;
+            let laid = self.frame_layout(frame_id)?;
             let mut frame_nodes = geometry::flatten_frame_a11y(
                 frame_id,
                 process_id,
@@ -1717,6 +1847,7 @@ impl InteractiveBrowser {
                 viewport_height: height,
                 focus_map,
                 last_render: None,
+                cached_layout: RefCell::new(None),
             },
         );
         let render_receipt = self.composite_frame(frame_id)?;
@@ -1782,7 +1913,8 @@ impl InteractiveBrowser {
                     )),
                 )?;
                 let _ = view.navigate_html(url, html)?;
-                let script_report = run_view_scripts(&mut view, url, self.base_dir.as_deref())?;
+                let script_report =
+                    run_view_scripts(&mut view, url, self.base_dir.as_deref(), &self.scripts)?;
                 self.scripts_executed =
                     self.scripts_executed.saturating_add(script_report.executed);
                 self.script_errors.extend(script_report.errors);
@@ -1812,6 +1944,7 @@ impl InteractiveBrowser {
                         viewport_height: self.viewport.1,
                         focus_map,
                         last_render: None,
+                        cached_layout: RefCell::new(None),
                     },
                 );
                 let receipt = self.composite_frame(root)?;
@@ -1985,6 +2118,7 @@ impl InteractiveBrowser {
                 viewport_height: self.viewport.1,
                 focus_map,
                 last_render: None,
+                cached_layout: RefCell::new(None),
             },
         );
         let receipt = self.composite_frame(root)?;
@@ -2061,12 +2195,7 @@ impl InteractiveBrowser {
             let document = frame.view.embed().document().ok_or_else(|| {
                 InteractionError::InvalidState("frame has no live document".into())
             })?;
-            let laid = geometry::layout_live_document(
-                &document,
-                f64::from(frame.viewport_width),
-                f64::from(frame.viewport_height),
-                &self.layout_context(&frame.url),
-            )?;
+            let laid = self.frame_layout(frame_id)?;
             let metrics = geometry::paint_live_document(
                 &document,
                 &laid,
@@ -2176,6 +2305,7 @@ impl InteractiveBrowser {
                     Ok(())
                 })?;
             }
+            frame.cached_layout.borrow_mut().take();
         }
         Ok(focused_id)
     }
@@ -2319,27 +2449,132 @@ fn is_element_tab_focusable(document: &Document, element: NodeSlot) -> Result<bo
     Ok(document.attribute(element, "tabindex")?.is_some())
 }
 
+/// Collects unique external HTTP(S) `<script src="...">` URLs from `document`
+/// in document order, skipping `nomodule` and non-JavaScript MIME types.
+///
+/// Spec: WHATWG HTML §4.12.1.1 (preparing classic and module scripts).
+fn collect_external_script_urls(document: &Document, document_url: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(document_url) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        let is_elem = document.node_type(slot).ok() == Some(1);
+        if is_elem
+            && document
+                .element_local_name(slot)
+                .is_ok_and(|name| name.eq_ignore_ascii_case("script"))
+        {
+            let has_nomodule = document
+                .attribute(slot, "nomodule")
+                .ok()
+                .flatten()
+                .is_some();
+            let script_type = document.attribute(slot, "type").ok().flatten().map(|raw| {
+                raw.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+            let executable = match script_type.as_deref() {
+                Some("module") => true,
+                None
+                | Some(
+                    ""
+                    | "text/javascript"
+                    | "application/javascript"
+                    | "application/ecmascript"
+                    | "text/ecmascript",
+                ) => !has_nomodule,
+                Some(_) => false,
+            };
+            if executable
+                && let Some(src) = document.attribute(slot, "src").ok().flatten()
+                && let Ok(resolved) = base.join(src)
+                && matches!(resolved.protocol().as_str(), "http:" | "https:")
+            {
+                let href = resolved.href();
+                if seen.insert(href.clone()) {
+                    urls.push(href);
+                }
+            }
+            continue;
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot).ok().flatten();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node).ok().flatten();
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    urls
+}
+
+/// Prefetches uncached external HTTP(S) scripts in parallel with bounded
+/// concurrency into `cache` so sequential script execution avoids serial TLS
+/// round-trips.
+fn prefetch_external_scripts(urls: &[String], cache: &ScriptCache) {
+    let missing: Vec<&str> = urls
+        .iter()
+        .map(String::as_str)
+        .filter(|url| cache.get(url).is_none())
+        .collect();
+    if missing.len() <= 1 {
+        return;
+    }
+    let workers = missing.len().min(MAX_SCRIPT_PREFETCH_WORKERS);
+    let queue = Mutex::new(missing.into_iter());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue_ref = &queue;
+            scope.spawn(move || {
+                loop {
+                    let next = queue_ref.lock().ok().and_then(|mut iter| iter.next());
+                    let Some(url) = next else {
+                        break;
+                    };
+                    let body = ae_shell_headless::net_loader::fetch_script(url).ok();
+                    cache.insert(url.to_owned(), body);
+                }
+            });
+        }
+    });
+}
+
 /// Runs one view's classic scripts, import maps, and ES modules, resolving
 /// external sources against the document URL (or the shell's document directory
-/// for a non-URL base).
+/// for a non-URL base) with parallel prefetch and per-tab script caching.
 fn run_view_scripts(
     view: &mut WebView,
     document_url: &str,
     base_dir: Option<&std::path::Path>,
+    cache: &ScriptCache,
 ) -> Result<ae_embed::ScriptRunReport, InteractionError> {
     let _ = view.embed_mut().set_url_base(document_url);
+    if let Some(document) = view.embed().document() {
+        let urls = collect_external_script_urls(&document, document_url);
+        prefetch_external_scripts(&urls, cache);
+    }
     let doc_url = document_url.to_owned();
     let dir = base_dir.map(std::path::Path::to_path_buf);
+    let mod_cache = cache.clone();
     view.embed_mut().set_module_loader(move |spec| {
-        load_script_source(spec, &doc_url, dir.as_deref())
+        load_script_source(spec, &doc_url, dir.as_deref(), &mod_cache)
             .ok_or_else(|| format!("module load refused: {spec}"))
     });
-    let mut load = |src: &str| load_script_source(src, document_url, base_dir);
+    let mut load = |src: &str| load_script_source(src, document_url, base_dir, cache);
     let report = view.run_page_scripts(&mut load)?;
     Ok(report)
 }
 
-/// Reads one external classic script.
+/// Reads one external classic script or ES module, consulting `cache` first for
+/// HTTP(S) URLs.
 ///
 /// `http`/`https` go through the network loader with the JavaScript MIME gate;
 /// `file` (and a relative reference against a non-URL base) is read from disk.
@@ -2348,6 +2583,7 @@ fn load_script_source(
     src: &str,
     document_url: &str,
     base_dir: Option<&std::path::Path>,
+    cache: &ScriptCache,
 ) -> Option<String> {
     let Ok(base) = Url::parse(document_url) else {
         return base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok());
@@ -2356,7 +2592,18 @@ fn load_script_source(
         return None;
     };
     match resolved.protocol().as_str() {
-        "http:" | "https:" => ae_shell_headless::net_loader::fetch_script(&resolved.href()).ok(),
+        "http:" | "https:" => {
+            let href = resolved.href();
+            if let Some(cached) = cache.get(&href) {
+                return match cached {
+                    CachedScript::Hit(body) => Some(body),
+                    CachedScript::Refused => None,
+                };
+            }
+            let body = ae_shell_headless::net_loader::fetch_script(&href).ok();
+            cache.insert(href, body.clone());
+            body
+        }
         "file:" => {
             let decoded = ae_url::percent_decode_str(resolved.pathname().trim_start_matches('/'));
             std::fs::read_to_string(format!("/{decoded}")).ok()

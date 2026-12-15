@@ -95,6 +95,7 @@ pub const CSSOM_COMPUTED_PROPERTIES: &[&str] = &[
     "inset-block-start",
     "inset-inline-end",
     "inset-inline-start",
+    "isolation",
     "justify-content",
     "justify-items",
     "justify-self",
@@ -646,6 +647,12 @@ impl ComputedStyle {
                         .collect();
                     return filtered.join(", ");
                 }
+                if name == "transform" {
+                    let ctx = value_context(font_px, root_font_px, viewport);
+                    if let Some(serialized) = serialize_cssom_transform(tokens, &ctx) {
+                        return serialized;
+                    }
+                }
                 serialize_component_values(tokens).trim().to_owned()
             }
         }
@@ -715,5 +722,417 @@ impl ComputedStyle {
             }
         }
         Some(self.cssom_property_value(name, root_font_px, viewport))
+    }
+}
+
+const MAT4_IDENTITY: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, // col 0
+    0.0, 1.0, 0.0, 0.0, // col 1
+    0.0, 0.0, 1.0, 0.0, // col 2
+    0.0, 0.0, 0.0, 1.0, // col 3
+];
+
+fn mul_mat4(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let mut out = [0.0; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+fn mat4_2d(a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64) -> [f64; 16] {
+    [
+        a, b, 0.0, 0.0, // col 0
+        c, d, 0.0, 0.0, // col 1
+        0.0, 0.0, 1.0, 0.0, // col 2
+        tx, ty, 0.0, 1.0, // col 3
+    ]
+}
+
+fn parse_transform_number(slice: &[ae_css::parser::ComponentValue]) -> Option<f64> {
+    match ae_css::parser::trim_whitespace_slice(slice) {
+        [
+            ae_css::parser::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Number {
+                value,
+                ..
+            }),
+        ] if value.is_finite() => Some(*value),
+        _ => None,
+    }
+}
+
+fn parse_transform_scale(slice: &[ae_css::parser::ComponentValue]) -> Option<f64> {
+    match ae_css::parser::trim_whitespace_slice(slice) {
+        [
+            ae_css::parser::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Number {
+                value,
+                ..
+            }),
+        ] if value.is_finite() => Some(*value),
+        [
+            ae_css::parser::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Percentage {
+                value,
+                ..
+            }),
+        ] if value.is_finite() => Some(*value / 100.0),
+        _ => None,
+    }
+}
+
+fn parse_transform_length(
+    slice: &[ae_css::parser::ComponentValue],
+    ctx: &ValueContext,
+    allow_percent: bool,
+) -> Option<f64> {
+    let trimmed = ae_css::parser::trim_whitespace_slice(slice);
+    let lp = LengthPercentage::parse(trimmed).ok()?;
+    if matches!(lp, LengthPercentage::Percentage(_)) {
+        return allow_percent.then_some(0.0);
+    }
+    lp.resolve(ctx).filter(|v| v.is_finite())
+}
+
+fn parse_transform_angle_rad(slice: &[ae_css::parser::ComponentValue]) -> Option<f64> {
+    match ae_css::parser::trim_whitespace_slice(slice) {
+        [
+            ae_css::parser::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Number {
+                value,
+                ..
+            }),
+        ] if *value == 0.0 => Some(0.0),
+        [
+            ae_css::parser::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Dimension {
+                value,
+                unit,
+                ..
+            }),
+        ] if value.is_finite() => match unit.to_ascii_lowercase().as_str() {
+            "deg" => Some(value.to_radians()),
+            "rad" => Some(*value),
+            "grad" => Some(*value * std::f64::consts::PI / 200.0),
+            "turn" => Some(*value * std::f64::consts::TAU),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn rotate3d_mat4(ax: f64, ay: f64, az: f64, angle: f64) -> [f64; 16] {
+    let len = (ax * ax + ay * ay + az * az).sqrt();
+    if len <= f64::EPSILON || !len.is_finite() {
+        return MAT4_IDENTITY;
+    }
+    let (ux, uy, uz) = (ax / len, ay / len, az / len);
+    let (sin, cos) = angle.sin_cos();
+    let omc = 1.0 - cos;
+    [
+        omc * ux * ux + cos,
+        omc * ux * uy + uz * sin,
+        omc * ux * uz - uy * sin,
+        0.0,
+        omc * ux * uy - uz * sin,
+        omc * uy * uy + cos,
+        omc * uy * uz + ux * sin,
+        0.0,
+        omc * ux * uz + uy * sin,
+        omc * uy * uz - ux * sin,
+        omc * uz * uz + cos,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+}
+
+fn parse_transform_fn(
+    name: &str,
+    value: &[ae_css::parser::ComponentValue],
+    ctx: &ValueContext,
+) -> Option<[f64; 16]> {
+    let args = ae_css::parser::split_top_level_commas(value);
+    let lower = name.to_ascii_lowercase();
+    parse_2d_transform_fn(lower.as_str(), &args, ctx)
+        .or_else(|| parse_3d_transform_fn(lower.as_str(), &args, ctx))
+}
+
+fn parse_2d_transform_fn(
+    name: &str,
+    args: &[&[ae_css::parser::ComponentValue]],
+    ctx: &ValueContext,
+) -> Option<[f64; 16]> {
+    match name {
+        "matrix" if args.len() == 6 => Some(mat4_2d(
+            parse_transform_number(args[0])?,
+            parse_transform_number(args[1])?,
+            parse_transform_number(args[2])?,
+            parse_transform_number(args[3])?,
+            parse_transform_number(args[4])?,
+            parse_transform_number(args[5])?,
+        )),
+        "translate" if args.len() == 1 || args.len() == 2 => {
+            let tx = parse_transform_length(args[0], ctx, true)?;
+            let ty = if args.len() == 2 {
+                parse_transform_length(args[1], ctx, true)?
+            } else {
+                0.0
+            };
+            Some(mat4_2d(1.0, 0.0, 0.0, 1.0, tx, ty))
+        }
+        "translatex" if args.len() == 1 => Some(mat4_2d(
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            parse_transform_length(args[0], ctx, true)?,
+            0.0,
+        )),
+        "translatey" if args.len() == 1 => Some(mat4_2d(
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            parse_transform_length(args[0], ctx, true)?,
+        )),
+        "scale" if args.len() == 1 || args.len() == 2 => {
+            let sx = parse_transform_scale(args[0])?;
+            let sy = if args.len() == 2 {
+                parse_transform_scale(args[1])?
+            } else {
+                sx
+            };
+            Some(mat4_2d(sx, 0.0, 0.0, sy, 0.0, 0.0))
+        }
+        "scalex" if args.len() == 1 => Some(mat4_2d(
+            parse_transform_scale(args[0])?,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+        )),
+        "scaley" if args.len() == 1 => Some(mat4_2d(
+            1.0,
+            0.0,
+            0.0,
+            parse_transform_scale(args[0])?,
+            0.0,
+            0.0,
+        )),
+        "rotate" | "rotatez" if args.len() == 1 => {
+            let (sin, cos) = parse_transform_angle_rad(args[0])?.sin_cos();
+            Some(mat4_2d(cos, sin, -sin, cos, 0.0, 0.0))
+        }
+        "skew" if args.len() == 1 || args.len() == 2 => {
+            let ax = parse_transform_angle_rad(args[0])?.tan();
+            let ay = if args.len() == 2 {
+                parse_transform_angle_rad(args[1])?.tan()
+            } else {
+                0.0
+            };
+            Some(mat4_2d(1.0, ay, ax, 1.0, 0.0, 0.0))
+        }
+        "skewx" if args.len() == 1 => Some(mat4_2d(
+            1.0,
+            0.0,
+            parse_transform_angle_rad(args[0])?.tan(),
+            1.0,
+            0.0,
+            0.0,
+        )),
+        "skewy" if args.len() == 1 => Some(mat4_2d(
+            1.0,
+            parse_transform_angle_rad(args[0])?.tan(),
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+        )),
+        _ => None,
+    }
+}
+
+fn parse_3d_transform_fn(
+    name: &str,
+    args: &[&[ae_css::parser::ComponentValue]],
+    ctx: &ValueContext,
+) -> Option<[f64; 16]> {
+    match name {
+        "matrix3d" if args.len() == 16 => {
+            let mut m = [0.0; 16];
+            for (slot, arg) in m.iter_mut().zip(args.iter()) {
+                *slot = parse_transform_number(arg)?;
+            }
+            Some(m)
+        }
+        "translatez" if args.len() == 1 => {
+            let mut m = MAT4_IDENTITY;
+            m[14] = parse_transform_length(args[0], ctx, false)?;
+            Some(m)
+        }
+        "translate3d" if args.len() == 3 => {
+            let mut m = MAT4_IDENTITY;
+            m[12] = parse_transform_length(args[0], ctx, true)?;
+            m[13] = parse_transform_length(args[1], ctx, true)?;
+            m[14] = parse_transform_length(args[2], ctx, false)?;
+            Some(m)
+        }
+        "scalez" if args.len() == 1 => {
+            let mut m = MAT4_IDENTITY;
+            m[10] = parse_transform_scale(args[0])?;
+            Some(m)
+        }
+        "scale3d" if args.len() == 3 => {
+            let mut m = MAT4_IDENTITY;
+            m[0] = parse_transform_scale(args[0])?;
+            m[5] = parse_transform_scale(args[1])?;
+            m[10] = parse_transform_scale(args[2])?;
+            Some(m)
+        }
+        "rotatex" if args.len() == 1 => Some(rotate3d_mat4(
+            1.0,
+            0.0,
+            0.0,
+            parse_transform_angle_rad(args[0])?,
+        )),
+        "rotatey" if args.len() == 1 => Some(rotate3d_mat4(
+            0.0,
+            1.0,
+            0.0,
+            parse_transform_angle_rad(args[0])?,
+        )),
+        "rotate3d" if args.len() == 4 => Some(rotate3d_mat4(
+            parse_transform_number(args[0])?,
+            parse_transform_number(args[1])?,
+            parse_transform_number(args[2])?,
+            parse_transform_angle_rad(args[3])?,
+        )),
+        "perspective" if args.len() == 1 => {
+            if matches!(
+                ae_css::parser::trim_whitespace_slice(args[0]),
+                [ae_css::parser::ComponentValue::PreservedToken(
+                    ae_css::tokenizer::Token::Ident(kw)
+                )] if kw.eq_ignore_ascii_case("none")
+            ) {
+                return Some(MAT4_IDENTITY);
+            }
+            let d = parse_transform_length(args[0], ctx, false)?;
+            if d <= 0.0 {
+                return None;
+            }
+            let mut m = MAT4_IDENTITY;
+            m[11] = -1.0 / d;
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+/// Serializes CSS `transform` as resolved `matrix(...)` or `matrix3d(...)` per
+/// CSS Transforms 1 §9 & CSS Transforms 2 §3.
+fn serialize_cssom_transform(
+    tokens: &[ae_css::parser::ComponentValue],
+    ctx: &ValueContext,
+) -> Option<String> {
+    let items: Vec<&ae_css::parser::ComponentValue> = tokens
+        .iter()
+        .filter(|cv| {
+            !matches!(
+                cv,
+                ae_css::parser::ComponentValue::PreservedToken(
+                    ae_css::tokenizer::Token::Whitespace
+                )
+            )
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    if let [ae_css::parser::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Ident(kw))] =
+        items.as_slice()
+        && kw.eq_ignore_ascii_case("none")
+    {
+        return Some("none".to_owned());
+    }
+    let mut acc = MAT4_IDENTITY;
+    for item in items {
+        let ae_css::parser::ComponentValue::Function { name, value } = item else {
+            return None;
+        };
+        let next = parse_transform_fn(name, value, ctx)?;
+        acc = mul_mat4(acc, next);
+    }
+    if !acc.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let is_2d = acc[2].abs() < 1e-7
+        && acc[3].abs() < 1e-7
+        && acc[6].abs() < 1e-7
+        && acc[7].abs() < 1e-7
+        && acc[8].abs() < 1e-7
+        && acc[9].abs() < 1e-7
+        && (acc[10] - 1.0).abs() < 1e-7
+        && acc[11].abs() < 1e-7
+        && acc[14].abs() < 1e-7
+        && (acc[15] - 1.0).abs() < 1e-7;
+    if is_2d {
+        Some(format!(
+            "matrix({}, {}, {}, {}, {}, {})",
+            format_number(acc[0]),
+            format_number(acc[1]),
+            format_number(acc[4]),
+            format_number(acc[5]),
+            format_number(acc[12]),
+            format_number(acc[13]),
+        ))
+    } else {
+        let parts: Vec<String> = acc.iter().map(|v| format_number(*v)).collect();
+        Some(format!("matrix3d({})", parts.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_css::parser::parse_component_values_str;
+
+    #[test]
+    fn cssom_transform_serializes_2d_and_3d_matrices() {
+        // Spec: CSS Transforms 1 §9 & CSS Transforms 2 §3 — `getComputedStyle().transform`
+        // serializes resolved 2D transforms as `matrix(...)` and 3D transforms as `matrix3d(...)`.
+        let mut style = ComputedStyle::default();
+        let eval = |raw: &str, style: &mut ComputedStyle| {
+            style.properties.insert(
+                "transform".to_owned(),
+                PropertyValue::Tokens(parse_component_values_str(raw)),
+            );
+            style.cssom_property_value("transform", 16.0, (1280.0, 800.0))
+        };
+
+        assert_eq!(eval("none", &mut style), "none");
+        assert_eq!(eval("scale(0)", &mut style), "matrix(0, 0, 0, 0, 0, 0)");
+        assert_eq!(
+            eval("translate(10px, 20px) scale(2)", &mut style),
+            "matrix(2, 0, 0, 2, 10, 20)"
+        );
+        assert_eq!(
+            eval("rotate(90deg)", &mut style),
+            "matrix(0, 1, -1, 0, 0, 0)"
+        );
+        assert_eq!(
+            eval("translate3d(10px, 20px, 30px)", &mut style),
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1)"
+        );
+        assert_eq!(
+            eval("translateY(-50%)", &mut style),
+            "matrix(1, 0, 0, 1, 0, 0)"
+        );
     }
 }

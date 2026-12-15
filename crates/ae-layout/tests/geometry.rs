@@ -15969,3 +15969,211 @@ fn table_caption_max_content_does_not_widen_table_with_columns() -> Result<(), S
     )?;
     Ok(())
 }
+
+#[test]
+fn grid_out_of_flow_static_position_honors_alignment() -> Result<(), String> {
+    // Spec: CSS Grid 1 §9.2 — an out-of-flow child of a grid container uses
+    // `align-items`/`align-self` and `justify-items`/`justify-self` for its static position,
+    // even when its containing block is an outer `position: relative` ancestor.
+    let outer = styles(&[("display", "block"), ("position", "relative")]);
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "200px 200px"),
+        ("padding-top", "40px"),
+        ("padding-bottom", "20px"),
+        ("align-items", "center"),
+        ("justify-items", "center"),
+        ("width", "400px"),
+    ]);
+    let in_flow = styles(&[("display", "block"), ("height", "200px")]);
+    let abs_center = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("width", "100px"),
+        ("height", "80px"),
+    ]);
+    let abs_right = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("right", "0px"),
+        ("margin-top", "-20px"),
+        ("width", "120px"),
+        ("height", "60px"),
+    ]);
+    let abs_end = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("align-self", "end"),
+        ("justify-self", "end"),
+        ("width", "50px"),
+        ("height", "30px"),
+    ]);
+    let root = element(
+        &outer,
+        vec![Node::Element(element(
+            &grid_style,
+            vec![
+                Node::Element(element(&in_flow, Vec::new())),
+                Node::Element(element(&abs_center, Vec::new())),
+                Node::Element(element(&abs_right, Vec::new())),
+                Node::Element(element(&abs_end, Vec::new())),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    // Grid content box is x=0..400, y=40..240 (height 200).
+    let centered = find_box(&laid.fragment_tree.root, 100.0, 80.0)?;
+    near("centered x", centered.rect.x, 150.0)?;
+    near("centered y", centered.rect.y, 100.0)?;
+
+    // `right: 0`, vertically centered in y=40..240 => y = 40 + (200 - 60)/2 - 20 = 90.
+    let right_box = find_box(&laid.fragment_tree.root, 120.0, 60.0)?;
+    near("right box x", right_box.rect.x, 280.0)?;
+    near("right box y", right_box.rect.y, 90.0)?;
+
+    // `align-self: end; justify-self: end` => x = 400 - 50 = 350, y = 40 + 200 - 30 = 210.
+    let end_box = find_box(&laid.fragment_tree.root, 50.0, 30.0)?;
+    near("end box x", end_box.rect.x, 350.0)?;
+    near("end box y", end_box.rect.y, 210.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_and_grid_pseudo_anonymous_text_preserves_box_pseudo() -> Result<(), String> {
+    // Spec: CSS Generated Content 3 §2.1 & CSS Flexbox 1 §4 — anonymous text items
+    // inside `display: flex`/`display: grid` pseudo-elements keep `box_pseudo` so
+    // paint resolves the pseudo-element's text color instead of the originating element's.
+    let root_style = styles(&[("display", "block")]);
+    for disp in ["flex", "grid"] {
+        let mut pseudo_style = styles(&[("display", disp), ("width", "120px"), ("height", "32px")]);
+        pseudo_style.box_pseudo = Some(ae_style::computed::BoxPseudo::After);
+        let root = element(
+            &root_style,
+            vec![Node::Element(element(
+                &pseudo_style,
+                vec![Node::Text("Get Started")],
+            ))],
+        );
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        let text_frags = kinds(&laid.fragment_tree.root, &FragmentKind::Text);
+        if text_frags.is_empty() {
+            return Err(format!("expected text fragment inside {disp} pseudo"));
+        }
+        for frag in text_frags {
+            if frag.box_pseudo != Some(ae_style::computed::BoxPseudo::After) {
+                return Err(format!(
+                    "expected BoxPseudo::After on {disp} anonymous text fragment, got {:?}",
+                    frag.box_pseudo
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn column_flex_min_height_expands_flex_grow_items_and_centers_content() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.3 step 6 & §9.7 — an auto-height column flex
+    // container with a definite `min-height` clamps its inner main size to
+    // `min-height` before resolving `flex-grow` and `justify-content`.
+    let hero_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("align-items", "center"),
+        ("min-height", "900px"),
+        ("padding-top", "96px"),
+        ("padding-bottom", "34px"),
+        ("box-sizing", "border-box"),
+    ]);
+    let main_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("flex-grow", "1"),
+        ("justify-content", "center"),
+        ("align-items", "center"),
+        ("width", "100%"),
+    ]);
+    let copy_style = styles(&[
+        ("display", "block"),
+        ("width", "400px"),
+        ("height", "100px"),
+    ]);
+    let works_style = styles(&[("display", "block"), ("width", "400px"), ("height", "40px")]);
+    let root = element(
+        &hero_style,
+        vec![
+            Node::Element(element(
+                &main_style,
+                vec![Node::Element(element(&copy_style, Vec::new()))],
+            )),
+            Node::Element(element(&works_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    near("hero height", laid.fragment_tree.root.rect.height, 900.0)?;
+    let main = &laid.fragment_tree.root.children[0];
+    let works = &laid.fragment_tree.root.children[1];
+    // Inner height = 900 - 96 - 34 = 770; works = 40; main = 730.
+    near("main height", main.rect.height, 730.0)?;
+    near("works y", works.rect.y, 826.0)?;
+    let copy = &main.children[0];
+    // Centered in main [96..826]: 96 + (730 - 100) / 2 = 411.
+    near("copy y", copy.rect.y, 411.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_flex_item_clamps_cross_max_width_before_auto_margins() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.4 step 7 & §8.1 — a column flex item's
+    // definite `width: 100%` is clamped by `max-width` before cross-axis
+    // `margin: 0 auto` distributes free space.
+    let col_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("width", "1440px"),
+    ]);
+    let header_style = styles(&[
+        ("display", "block"),
+        ("width", "100%"),
+        ("max-width", "960px"),
+        ("height", "100px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let root = element(
+        &col_style,
+        vec![Node::Element(element(&header_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    let header = &laid.fragment_tree.root.children[0];
+    near("header width", header.rect.width, 960.0)?;
+    near("header x", header.rect.x, 240.0)?;
+    Ok(())
+}
+
+#[test]
+fn single_line_row_flex_clamps_line_cross_size_to_min_height() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.4 step 10 — a single-line row flex container
+    // with `height: auto` and `min-height: 80px` clamps its line cross size to
+    // `80px`, vertically centering a `20px` item at `y = 30px`.
+    let row_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "center"),
+        ("min-height", "80px"),
+    ]);
+    let item_style = styles(&[("display", "block"), ("width", "50px"), ("height", "20px")]);
+    let root = element(
+        &row_style,
+        vec![Node::Element(element(&item_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    near("row height", laid.fragment_tree.root.rect.height, 80.0)?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("item y", item.rect.y, 30.0)?;
+    Ok(())
+}

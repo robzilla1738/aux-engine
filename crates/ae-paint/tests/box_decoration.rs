@@ -1502,3 +1502,262 @@ fn partial_single_color_rounded_border_paints_rounded_ring() -> TestResult {
     assert_eq!(image.pixel(20, 31), Some([0, 0, 0, 0]));
     Ok(())
 }
+
+#[test]
+fn mask_image_modulates_gradient_background_and_hides_when_unloaded() -> TestResult {
+    // Spec: CSS Masking 1 §§5, 7.4–7.9 — `mask-image: url(...)` modulates gradient
+    // backgrounds (honoring `mask-size`/`mask-repeat`), and an unloaded mask URL
+    // must not leak an unmasked gradient fill.
+    let root_style = styles(&[("padding", "0px")]);
+    // 2x1 mask tile: left pixel opaque, right pixel transparent.
+    let mask = ae_raster::Image::new(2, 1, vec![255, 255, 255, 255, 0, 0, 0, 0])
+        .map_err(|err| err.to_string())?;
+    let mut store = ae_paint::ImagePaintStore {
+        resolve_url: Some(std::sync::Arc::new(|raw| {
+            (raw == "stripe.svg").then(|| "stripe.svg".to_owned())
+        })),
+        ..Default::default()
+    };
+    store
+        .by_url
+        .insert("stripe.svg".to_owned(), std::sync::Arc::new(mask));
+
+    let masked_grad = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        (
+            "background-image",
+            "linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+        ),
+        ("mask-image", "url(stripe.svg)"),
+        ("mask-size", "20px 20px"),
+        ("mask-repeat", "repeat"),
+    ]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&masked_grad, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| masked_grad.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().unresolved_images, 0);
+    let image = rasterize(&list)?;
+    // Tile 0: x=0..10 opaque red-ish, x=10..20 masked transparent; Tile 1: x=20..30 opaque blue-ish, x=30..40 transparent.
+    let p_opaque_left = image.pixel(2, 10).ok_or("pixel out of bounds")?;
+    let p_masked_mid = image.pixel(15, 10).ok_or("pixel out of bounds")?;
+    let p_opaque_right = image.pixel(25, 10).ok_or("pixel out of bounds")?;
+    let p_masked_right = image.pixel(35, 10).ok_or("pixel out of bounds")?;
+    assert!(p_opaque_left[3] > 200 && p_opaque_left[0] > 150);
+    assert_eq!(p_masked_mid[3], 0);
+    assert!(p_opaque_right[3] > 200 && p_opaque_right[2] > 100);
+    assert_eq!(p_masked_right[3], 0);
+
+    // Unloaded mask URL must not leak unmasked gradient pixels.
+    let unloaded_grad = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        (
+            "background-image",
+            "conic-gradient(from 0deg, rgb(255, 0, 255), rgb(0, 255, 255))",
+        ),
+        ("mask-image", "url(missing.svg)"),
+    ]);
+    let tree2 = layout_document(
+        &root_style,
+        vec![Node::Element(element(&unloaded_grad, Vec::new()))],
+    )?;
+    let all2 = fragments(&tree2);
+    let map2 = style_map(&all2, |index, _| {
+        (index == 1).then(|| unloaded_grad.clone())
+    })?;
+    let mut builder2 = ae_paint::DisplayListBuilder::with_images(&tree2, &map2, &store);
+    let list2 = builder2.build();
+    assert_eq!(builder2.diagnostics().unresolved_images, 1);
+    let image2 = rasterize(&list2)?;
+    assert_eq!(image2.pixel(20, 10), Some([0, 0, 0, 0]));
+    Ok(())
+}
+
+#[test]
+fn unspaced_gradient_stops_after_var_substitution_and_isolation_stacking_context() -> TestResult {
+    // Spec: CSS Syntax 3 §5.3 & CSS Images 3 §3.4 — adjacent non-whitespace tokens
+    // such as `#0ae448` followed immediately by `20.74%` (produced by minified
+    // `var(--color)20.74%` or `rgb(10,228,72)20%`) must parse as distinct stop components.
+    let root_style = styles(&[("padding", "0px")]);
+    let mut grad_box = styles(&[("display", "block"), ("width", "40px"), ("height", "20px")]);
+    grad_box.properties.insert(
+        "background-image".to_owned(),
+        ae_style::computed::PropertyValue::Tokens(vec![ae_css::ComponentValue::Function {
+            name: "linear-gradient".to_owned(),
+            value: vec![
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Dimension {
+                    value: 90.0,
+                    int_value: Some(90),
+                    unit: "deg".to_owned(),
+                    has_sign: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Comma),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Hash {
+                    value: "0ae448".to_owned(),
+                    is_id: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Percentage {
+                    value: 20.0,
+                    has_sign: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Comma),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Hash {
+                    value: "abff84".to_owned(),
+                    is_id: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Percentage {
+                    value: 80.0,
+                    has_sign: false,
+                }),
+            ],
+        }]),
+    );
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&grad_box, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| grad_box.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().unresolved_images, 0);
+    let image = rasterize(&list)?;
+    let px = image.pixel(4, 10).ok_or("pixel out of bounds")?;
+    assert!(
+        px[1] > 200 && px[3] == 255,
+        "expected green gradient pixel, got {px:?}"
+    );
+
+    // Spec: CSS Compositing 1 §3.1 — `isolation: isolate` establishes a stacking
+    // context, trapping a `z-index: -1` descendant above the isolated container's
+    // own background rather than behind an outer ancestor's background.
+    let outer = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("background-color", "rgb(0, 0, 255)"),
+    ]);
+    let isolated = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("isolation", "isolate"),
+    ]);
+    let neg_child = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("z-index", "-1"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("background-color", "rgb(0, 200, 0)"),
+    ]);
+    let iso_tree = layout_document(
+        &outer,
+        vec![Node::Element(element(
+            &isolated,
+            vec![Node::Element(element(&neg_child, Vec::new()))],
+        ))],
+    )?;
+    let iso_frags = fragments(&iso_tree);
+    let iso_map = style_map(&iso_frags, |index, _| match index {
+        0 => Some(outer.clone()),
+        1 => Some(isolated.clone()),
+        2 => Some(neg_child.clone()),
+        _ => None,
+    })?;
+    let mut iso_builder = ae_paint::DisplayListBuilder::new(&iso_tree, &iso_map);
+    let iso_list = iso_builder.build();
+    let iso_img = rasterize(&iso_list)?;
+    assert_eq!(iso_img.pixel(10, 10), Some([0, 200, 0, 255]));
+    Ok(())
+}
+
+#[test]
+fn svg_radial_and_object_bounding_box_linear_gradients_rasterize_across_shape() -> TestResult {
+    // Spec: SVG 2 §13.2.2–§13.2.3 — `objectBoundingBox` `<linearGradient>` spans
+    // the full shape width (not 0..1px), and `<radialGradient>` paints center-to-edge.
+    use ae_css::color::Rgba;
+    use ae_layout::{SvgNode, collect_svg_node_draws};
+
+    let l0 = SvgNode::new("stop", &[("offset", "0%"), ("stop-color", "#ff0000")], &[]);
+    let l1 = SvgNode::new(
+        "stop",
+        &[("offset", "100%"), ("stop-color", "#0000ff")],
+        &[],
+    );
+    let l_stops = [l0, l1];
+    let lin = SvgNode::new("linearGradient", &[("id", "lg")], &l_stops);
+    let r0 = SvgNode::new(
+        "stop",
+        &[("offset", "0%"), ("style", "stop-color: currentColor")],
+        &[],
+    );
+    let r1 = SvgNode::new(
+        "stop",
+        &[("offset", "100%"), ("stop-color", "#000000")],
+        &[],
+    );
+    let r_stops = [r0, r1];
+    let rad = SvgNode::new("radialGradient", &[("id", "rg")], &r_stops);
+    let def_children = [lin, rad];
+    let defs = SvgNode::new("defs", &[], &def_children);
+    let top_rect = SvgNode::new(
+        "rect",
+        &[
+            ("x", "0"),
+            ("y", "0"),
+            ("width", "40"),
+            ("height", "20"),
+            ("fill", "url(#lg)"),
+        ],
+        &[],
+    );
+    let bot_rect = SvgNode::new(
+        "rect",
+        &[
+            ("x", "0"),
+            ("y", "20"),
+            ("width", "40"),
+            ("height", "20"),
+            ("style", "fill: url(#rg)"),
+        ],
+        &[],
+    );
+    let children = [defs, top_rect, bot_rect];
+    let svg = SvgNode::new("svg", &[("viewBox", "0 0 40 40")], &children);
+    let draws = collect_svg_node_draws(&svg, 40.0, 40.0, Rgba::new(0.0, 1.0, 0.0, 1.0));
+    let image = ae_paint::rasterize_svg_draws(40, 40, &draws).ok_or("rasterize svg")?;
+
+    // Linear gradient spans 0..40px: left pixel is red, right pixel is blue.
+    let left = image.pixel(2, 10).ok_or("left pixel")?;
+    let right = image.pixel(38, 10).ok_or("right pixel")?;
+    assert!(
+        left[0] > 200 && left[2] < 50,
+        "expected red left, got {left:?}"
+    );
+    assert!(
+        right[2] > 200 && right[0] < 50,
+        "expected blue right, got {right:?}"
+    );
+
+    // Radial gradient uses currentColor (green) at center (20, 30) and black at corners (1, 21).
+    let center = image.pixel(20, 30).ok_or("center pixel")?;
+    let corner = image.pixel(1, 21).ok_or("corner pixel")?;
+    assert!(
+        center[1] > 200 && center[3] == 255,
+        "expected green center, got {center:?}"
+    );
+    assert!(
+        corner[1] < 30 && corner[3] == 255,
+        "expected dark corner, got {corner:?}"
+    );
+    Ok(())
+}

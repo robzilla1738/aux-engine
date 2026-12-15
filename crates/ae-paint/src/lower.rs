@@ -222,6 +222,79 @@ fn scale_dimension(dim: u32, scale: f64) -> Result<u32, PaintError> {
     Ok(scaled as u32)
 }
 
+struct LowerCaches {
+    clips: HashMap<ClipNodeId, Arc<ResolvedClip>>,
+    empty_clip: Arc<ResolvedClip>,
+    root_opacity: HashMap<EffectNodeId, f32>,
+    baked_opacity: HashMap<EffectNodeId, f32>,
+}
+
+impl LowerCaches {
+    fn new() -> Self {
+        Self {
+            clips: HashMap::new(),
+            empty_clip: Arc::new(ResolvedClip {
+                rect: None,
+                complex: Vec::new(),
+            }),
+            root_opacity: HashMap::new(),
+            baked_opacity: HashMap::new(),
+        }
+    }
+
+    fn root_opacity(
+        &mut self,
+        trees: &PaintPropertyTrees,
+        effect: EffectNodeId,
+    ) -> Result<f32, PaintError> {
+        if let Some(&cached) = self.root_opacity.get(&effect) {
+            return Ok(cached);
+        }
+        let value = trees.effects.opacity_to_root(effect)?;
+        self.root_opacity.insert(effect, value);
+        Ok(value)
+    }
+
+    fn baked_opacity(
+        &mut self,
+        trees: &PaintPropertyTrees,
+        effect: EffectNodeId,
+        layers: &HashSet<EffectNodeId>,
+    ) -> Result<f32, PaintError> {
+        if let Some(&cached) = self.baked_opacity.get(&effect) {
+            return Ok(cached);
+        }
+        let value = baked_opacity(trees, effect, layers)?;
+        self.baked_opacity.insert(effect, value);
+        Ok(value)
+    }
+
+    fn resolved_clip(
+        &mut self,
+        item: &DisplayItem,
+        trees: &PaintPropertyTrees,
+        has_scale: bool,
+        scale_tx: AffineTransform,
+    ) -> Result<Arc<ResolvedClip>, PaintError> {
+        let Some(clip_id) = item.clip else {
+            return Ok(Arc::clone(&self.empty_clip));
+        };
+        if let Some(cached) = self.clips.get(&clip_id) {
+            return Ok(Arc::clone(cached));
+        }
+        let mut resolved = resolve_clip(item, trees)?;
+        if has_scale {
+            resolved.rect = resolved.rect.map(|r| scale_tx.transform_rect_bounds(r));
+            for (_, path) in &mut resolved.complex {
+                *path = path.transformed(scale_tx);
+            }
+        }
+        let shared = Arc::new(resolved);
+        self.clips.insert(clip_id, Arc::clone(&shared));
+        Ok(shared)
+    }
+}
+
 fn lower_with(
     width: u32,
     height: u32,
@@ -251,29 +324,27 @@ fn lower_with(
     let layers = isolation_layers(display_list, trees)?;
     let mut commands = Vec::with_capacity(display_list.items.len());
     let mut cursor = LayerCursor::default();
+    let mut caches = LowerCaches::new();
+    let mut last_scope: Option<(EffectNodeId, Option<ClipNodeId>)> = None;
     for item in &display_list.items {
-        if trees.effects.opacity_to_root(item.effect)? == 0.0 {
+        if caches.root_opacity(trees, item.effect)? == 0.0 {
             continue;
         }
-        let mut resolved_clip = resolve_clip(item, trees)?;
-        if has_scale {
-            resolved_clip.rect = resolved_clip
-                .rect
-                .map(|r| scale_tx.transform_rect_bounds(r));
-            for (_, path) in &mut resolved_clip.complex {
-                *path = path.transformed(scale_tx);
-            }
+        let resolved_clip = caches.resolved_clip(item, trees, has_scale, scale_tx)?;
+        let scope_key = (item.effect, item.clip);
+        if last_scope != Some(scope_key) {
+            sync_scopes(
+                &mut cursor,
+                item.effect,
+                &resolved_clip.complex,
+                resolved_clip.rect,
+                trees,
+                &layers,
+                &mut commands,
+            )?;
+            last_scope = Some(scope_key);
         }
-        sync_scopes(
-            &mut cursor,
-            item.effect,
-            &resolved_clip.complex,
-            resolved_clip.rect,
-            trees,
-            &layers,
-            &mut commands,
-        )?;
-        let opacity = baked_opacity(trees, item.effect, &layers)?;
+        let opacity = caches.baked_opacity(trees, item.effect, &layers)?;
         let item_clip = if resolved_clip.complex.is_empty() {
             resolved_clip.rect
         } else {

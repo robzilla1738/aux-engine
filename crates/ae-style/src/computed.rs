@@ -88,9 +88,10 @@ impl PropertyValue {
 /// Text of a `::before` or `::after` whose `content` is one or more strings.
 ///
 /// CSS Generated Content 3 generates the box only when the computed value is not
-/// `none`. `normal` on these pseudos computes to `none`. Keywords such as
-/// `open-quote` and `attr()` stay unimplemented and return `None` so the caller
-/// does not invent a box. An empty string still generates a box.
+/// `none`. `normal` on these pseudos computes to `none`. `attr()` is resolved into
+/// string tokens during style resolution against the originating element; unsupported
+/// components return `None` so the caller does not invent a box. An empty string
+/// still generates a box.
 #[must_use]
 pub fn generated_string_content(style: &ComputedStyle) -> Option<String> {
     let PropertyValue::Tokens(tokens) = style.get("content")? else {
@@ -324,6 +325,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "transform" | "translate" | "rotate" | "scale" => "none",
         "content" => "normal",
         "cursor" => "auto",
+        "isolation" => "auto",
         "top" | "right" | "bottom" | "left" => "auto",
         "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
         | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"

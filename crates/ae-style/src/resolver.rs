@@ -1280,6 +1280,7 @@ impl StyleResolver {
             markers::list_hints(&mut style, element);
             suppress_unusual_contents(&mut style, element);
         }
+        resolve_content_attr(&mut style, element);
         // CSS Display Level 4 §4 (`display-visibility`): `none` forces the
         // element's own computed display to `none`, independent of cascade
         // priority and before blockification or layout box construction.
@@ -3405,6 +3406,83 @@ fn suppress_unusual_contents(style: &mut Arc<ComputedStyle>, element: &impl Elem
             PropertyValue::Keyword("none".to_owned()),
         );
     }
+}
+
+/// Evaluates `attr()` functions in computed `content` against the originating
+/// element's attributes after style-sharing lookup so distinct elements sharing
+/// a pseudo rule path never cross-contaminate cached `content` strings.
+///
+/// Spec: CSS Values 4 §4.3 (`attr()`), CSS Generated Content 3 §2.1.
+fn resolve_content_attr(style: &mut Arc<ComputedStyle>, element: &impl Element) {
+    use crate::computed::PropertyValue;
+    let Some(PropertyValue::Tokens(tokens)) = style.get("content") else {
+        return;
+    };
+    let has_attr = tokens.iter().any(|token| {
+        matches!(
+            token,
+            ComponentValue::Function { name, .. } if name.eq_ignore_ascii_case("attr")
+        )
+    });
+    if !has_attr {
+        return;
+    }
+    let mut resolved = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    for token in tokens {
+        if let ComponentValue::Function { name, value } = token
+            && name.eq_ignore_ascii_case("attr")
+            && let Some(text) = eval_content_attr_args(value, element)
+        {
+            resolved.push(ComponentValue::PreservedToken(Token::String(text)));
+            changed = true;
+            continue;
+        }
+        resolved.push(token.clone());
+    }
+    if changed {
+        Arc::make_mut(style)
+            .properties
+            .insert("content".to_owned(), PropertyValue::Tokens(resolved));
+    }
+}
+
+fn eval_content_attr_args(args: &[ComponentValue], element: &impl Element) -> Option<String> {
+    let parts = ae_css::parser::split_top_level_commas(args);
+    if parts.is_empty() || parts.len() > 2 {
+        return None;
+    }
+    let head: Vec<&ComponentValue> = parts[0]
+        .iter()
+        .filter(|cv| !matches!(cv, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    let attr_name = match head.as_slice() {
+        [ComponentValue::PreservedToken(Token::Ident(name))] => name.as_str(),
+        [
+            ComponentValue::PreservedToken(Token::Ident(name)),
+            ComponentValue::PreservedToken(Token::Ident(ty)),
+        ] if ty.eq_ignore_ascii_case("string") => name.as_str(),
+        _ => return None,
+    };
+    let fallback = if let Some(raw_fallback) = parts.get(1) {
+        let fb: Vec<&ComponentValue> = raw_fallback
+            .iter()
+            .filter(|cv| !matches!(cv, ComponentValue::PreservedToken(Token::Whitespace)))
+            .collect();
+        match fb.as_slice() {
+            [] => String::new(),
+            [ComponentValue::PreservedToken(Token::String(text))] => text.clone(),
+            _ => return None,
+        }
+    } else {
+        String::new()
+    };
+    let value = element.attribute(attr_name).or_else(|| {
+        (element.namespace() == "http://www.w3.org/1999/xhtml")
+            .then(|| element.attribute(&attr_name.to_ascii_lowercase()))
+            .flatten()
+    });
+    Some(value.unwrap_or(fallback))
 }
 
 fn is_custom_ident(tokens: &[ComponentValue]) -> bool {
@@ -5759,6 +5837,75 @@ mod probe_regressions {
         assert!((h2_style.font_size_px().unwrap_or(0.0) - 113.92).abs() < 0.01);
         assert_eq!(h1_style.viewport_width, Some(1280.0));
         assert_eq!(h1_style.viewport_height, Some(800.0));
+    }
+
+    #[test]
+    fn content_attr_resolves_per_element_without_poisoning_style_sharing() {
+        // Spec: CSS Values 4 §4.3 & CSS Generated Content 3 §2.1 — `content: attr(...)`
+        // resolves against each originating element's attribute (defaulting to "" or
+        // explicit fallback when absent) without breaking shared pseudo styles.
+        let tree = Rc::new(TestTree::new());
+        let root = tree.add("div", None);
+        let btn_a = tree.add("button", Some(root));
+        tree.element(btn_a).set_attr("text", "Get Started");
+        let btn_b = tree.add("button", Some(root));
+        tree.element(btn_b).set_attr("text", "Learn More");
+        let btn_c = tree.add("button", Some(root));
+
+        let sheet = Stylesheet::parse(
+            "button::before { content: attr(text); } \
+             button::after { content: \"[\" attr(text, \"default\") \"]\"; }",
+        );
+        let mut resolver = StyleResolver::new(&[sheet], MediaEnvironment::default());
+
+        let a_el = tree.element(btn_a);
+        let b_el = tree.element(btn_b);
+        let c_el = tree.element(btn_c);
+        let a_style = resolver.resolve(&a_el);
+        let b_style = resolver.resolve(&b_el);
+        let c_style = resolver.resolve(&c_el);
+
+        let a_before = resolver.resolve_before(&a_el, &a_style);
+        let b_before = resolver.resolve_before(&b_el, &b_style);
+        let c_before = resolver.resolve_before(&c_el, &c_style);
+        assert_eq!(
+            a_before
+                .as_deref()
+                .and_then(crate::computed::generated_string_content)
+                .as_deref(),
+            Some("Get Started")
+        );
+        assert_eq!(
+            b_before
+                .as_deref()
+                .and_then(crate::computed::generated_string_content)
+                .as_deref(),
+            Some("Learn More")
+        );
+        assert_eq!(
+            c_before
+                .as_deref()
+                .and_then(crate::computed::generated_string_content)
+                .as_deref(),
+            Some("")
+        );
+
+        let a_after = resolver.resolve_after(&a_el, &a_style);
+        let c_after = resolver.resolve_after(&c_el, &c_style);
+        assert_eq!(
+            a_after
+                .as_deref()
+                .and_then(crate::computed::generated_string_content)
+                .as_deref(),
+            Some("[Get Started]")
+        );
+        assert_eq!(
+            c_after
+                .as_deref()
+                .and_then(crate::computed::generated_string_content)
+                .as_deref(),
+            Some("[default]")
+        );
     }
 
     fn custom_ident(style: &ComputedStyle, name: &str) -> Option<String> {

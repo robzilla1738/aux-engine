@@ -40,6 +40,7 @@ const BUILD_COMMIT: &str = match option_env!("AE_BUILD_COMMIT") {
     None => "preview",
 };
 const MAX_CLOSED_TABS: usize = 16;
+const MAX_SCROLL_CACHED_FRAMES: usize = 4;
 
 /// Initial tab target passed on the CLI or from app launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,11 +69,12 @@ struct ClosedTab {
 
 #[derive(Debug, Clone)]
 struct CachedPage {
-    frame: ae_shell_headless::render::LiveFrame,
+    frame: Rc<ae_shell_headless::render::LiveFrame>,
     zoom_percent: u32,
     width: u32,
     page_height: u32,
     dpr_bits: u64,
+    scroll: (i32, i32),
 }
 
 struct PendingNavigation {
@@ -99,6 +101,9 @@ struct Tab {
     crashed: bool,
     zoom_percent: u32,
     cached_page: Option<CachedPage>,
+    /// Bounded LRU of recent scroll-position frames for the current DOM state,
+    /// cleared on any DOM/navigation/animation/resize/zoom invalidation.
+    scroll_frames: Vec<CachedPage>,
     subresource_cache: SharedSubresourceCache,
 }
 
@@ -149,6 +154,14 @@ impl Tab {
 
     fn invalidate_cache(&mut self) {
         self.cached_page = None;
+        self.scroll_frames.clear();
+    }
+
+    /// Invalidates only the active frame pointer after a pure viewport scroll
+    /// so recently rendered scroll positions for the unchanged DOM can be
+    /// reused without full CPU re-rasterization.
+    fn invalidate_for_scroll(&mut self) {
+        self.cached_page = None;
     }
 }
 
@@ -181,7 +194,7 @@ enum InputFocus {
 struct CachedChrome {
     state: ChromeState,
     dpr_bits: u64,
-    image: Image,
+    image: Rc<Image>,
 }
 
 #[derive(Debug, Default)]
@@ -214,6 +227,7 @@ struct Session {
     spinner_phase: f32,
     counters: Counters,
     cached_chrome: Option<CachedChrome>,
+    chrome_subresource_cache: SharedSubresourceCache,
     content_height: Cell<f64>,
     animated: Cell<bool>,
     last_anim_present: Instant,
@@ -304,7 +318,7 @@ impl Session {
         }
     }
 
-    fn ensure_active_page(&mut self) -> Result<ae_shell_headless::render::LiveFrame, String> {
+    fn ensure_active_page(&mut self) -> Result<Rc<ae_shell_headless::render::LiveFrame>, String> {
         let width = self.width;
         let page_h = self.page_height_pts();
         let zoom = self.active().zoom_percent;
@@ -316,7 +330,21 @@ impl Session {
             && cached.zoom_percent == zoom
             && cached.dpr_bits == dpr_bits
         {
-            return Ok(cached.frame.clone());
+            return Ok(Rc::clone(&cached.frame));
+        }
+        let root = self.active().browser.root_frame();
+        let requested_scroll = self.active().browser.frame_scroll(root).unwrap_or((0, 0));
+        if let Some(pos) = self.active().scroll_frames.iter().position(|entry| {
+            entry.width == width
+                && entry.page_height == page_h
+                && entry.zoom_percent == zoom
+                && entry.dpr_bits == dpr_bits
+                && entry.scroll == requested_scroll
+        }) {
+            let hit = self.active().scroll_frames[pos].clone();
+            let frame = Rc::clone(&hit.frame);
+            self.active_mut().cached_page = Some(hit);
+            return Ok(frame);
         }
         let (logical_w, logical_h, device_scale) = page_render_dimensions(width, page_h, dpr, zoom);
         let tab = self.active();
@@ -325,56 +353,71 @@ impl Session {
         options.device_scale = device_scale;
         options.canvas_covers_viewport = true;
         options.system_fonts = true;
+        options.subresource_cache = Some(tab.subresource_cache.clone());
         if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
             options.document_url = Some(tab.url.clone());
-            options.subresource_cache = Some(tab.subresource_cache.clone());
         } else {
             options.document_dir.clone_from(&tab.base_dir);
         }
-        let frame = tab
-            .browser
-            .with_root_document(|document| {
-                ae_shell_headless::render::render_live_document_view(document, &options)
-            })
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-        self.active_mut().cached_page = Some(CachedPage {
-            frame: frame.clone(),
+        let frame = Rc::new(
+            tab.browser
+                .with_root_document(|document| {
+                    ae_shell_headless::render::render_live_document_view(document, &options)
+                })
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?,
+        );
+        let entry = CachedPage {
+            frame: Rc::clone(&frame),
             zoom_percent: zoom,
             width,
             page_height: page_h,
             dpr_bits,
-        });
+            scroll: frame.scroll,
+        };
+        let tab_mut = self.active_mut();
+        tab_mut.cached_page = Some(entry.clone());
+        if !frame.has_active_animations {
+            tab_mut.scroll_frames.retain(|e| {
+                !(e.width == width
+                    && e.page_height == page_h
+                    && e.zoom_percent == zoom
+                    && e.dpr_bits == dpr_bits
+                    && e.scroll == entry.scroll)
+            });
+            if tab_mut.scroll_frames.len() >= MAX_SCROLL_CACHED_FRAMES {
+                tab_mut.scroll_frames.remove(0);
+            }
+            tab_mut.scroll_frames.push(entry);
+        }
         Ok(frame)
     }
 
-    fn chrome_image(&mut self, state: &ChromeState) -> Result<Image, String> {
+    fn chrome_image(&mut self, state: &ChromeState) -> Result<Rc<Image>, String> {
         let dpr = self.dpr;
         let dpr_bits = dpr.to_bits();
         if let Some(cached) = &self.cached_chrome
             && cached.dpr_bits == dpr_bits
             && &cached.state == state
         {
-            return Ok(cached.image.clone());
+            return Ok(Rc::clone(&cached.image));
         }
         let html = chrome_html_scaled(state, dpr);
-        let mut options = ae_shell_headless::render::RenderOptions::new(state.width * dpr);
-        options.viewport_height = state.total_height() * dpr;
-        options.canvas_covers_viewport = true;
-        options.system_fonts = true;
-        let page = ae_shell_headless::render::render_html(&html, &options)
-            .map_err(|error| format!("chrome render failed: {error}"))?;
-        let decoded = ae_codec::decode_png(&page.png)
-            .map_err(|error| format!("chrome decode failed: {error}"))?;
-        let mut img = Image::new(decoded.width(), decoded.height(), decoded.rgba().to_vec())
-            .map_err(|error| error.to_string())?;
+        let mut img = render_ui_html_rgba(
+            &html,
+            state.width * dpr,
+            state.total_height() * dpr,
+            &self.chrome_subresource_cache,
+        )
+        .map_err(|error| format!("chrome render failed: {error}"))?;
         paint_chrome_overlays(&mut img, state, dpr);
+        let shared = Rc::new(img);
         self.cached_chrome = Some(CachedChrome {
             state: state.clone(),
             dpr_bits,
-            image: img.clone(),
+            image: Rc::clone(&shared),
         });
-        Ok(img)
+        Ok(shared)
     }
 
     fn present(&mut self, window: &mut Window) -> Result<(), String> {
@@ -425,15 +468,12 @@ impl Session {
                 self.dpr,
                 self.theme,
             );
-            let mut options = ae_shell_headless::render::RenderOptions::new(rect.2 * self.dpr);
-            options.viewport_height = rect.3 * self.dpr;
-            options.canvas_covers_viewport = true;
-            options.system_fonts = true;
-            if let Ok(rendered) = ae_shell_headless::render::render_html(&html, &options)
-                && let Ok(decoded) = ae_codec::decode_png(&rendered.png)
-                && let Ok(overlay) =
-                    Image::new(decoded.width(), decoded.height(), decoded.rgba().to_vec())
-            {
+            if let Ok(overlay) = render_ui_html_rgba(
+                &html,
+                rect.2 * self.dpr,
+                rect.3 * self.dpr,
+                &self.chrome_subresource_cache,
+            ) {
                 composite_overlay(
                     &mut frame,
                     &overlay,
@@ -623,6 +663,7 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
+            scroll_frames: Vec::new(),
             subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
@@ -655,6 +696,7 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
+            scroll_frames: Vec::new(),
             subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
@@ -714,6 +756,7 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
+            scroll_frames: Vec::new(),
             subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
@@ -1271,7 +1314,7 @@ impl Session {
                     .browser
                     .scroll_to(0, target_y)
                     .map_err(|error| error.to_string())?;
-                self.active_mut().invalidate_cache();
+                self.active_mut().invalidate_for_scroll();
             }
             return self.present(window);
         }
@@ -1283,19 +1326,24 @@ impl Session {
             .browser
             .click_at(lx, ly)
             .map_err(|error| error.to_string())?;
-        self.active_mut().invalidate_cache();
         if let Some(navigation) = outcome.navigation {
             match navigation {
                 ClickNavigation::NewTab(target) => {
+                    self.active_mut().invalidate_cache();
                     return self.open_url_in_new_tab(&target, window);
                 }
                 ClickNavigation::Load(target) if modifiers.command() => {
+                    self.active_mut().invalidate_cache();
                     return self.open_url_in_new_tab(&target, window);
                 }
                 ClickNavigation::Load(target) => {
+                    // Preserve the cached old page frame while the toolbar loading
+                    // indicator animates so clicking a link never re-rasterizes the
+                    // outgoing page at 2x Retina right before replacing it.
                     return self.load_url_in_active(&target, window);
                 }
                 ClickNavigation::Fragment(target) => {
+                    self.active_mut().invalidate_for_scroll();
                     return self.navigate_active_fragment(&target, window);
                 }
                 ClickNavigation::Post { .. } => {
@@ -1309,8 +1357,11 @@ impl Session {
                     let tab = self.active_mut();
                     tab.loading = false;
                     tab.loading_progress = None;
+                    tab.invalidate_cache();
                 }
             }
+        } else {
+            self.active_mut().invalidate_cache();
         }
         self.present(window)
     }
@@ -1790,14 +1841,14 @@ impl Session {
             KeyCode::Up => -64.0,
             KeyCode::Home => {
                 let _ = self.active_mut().browser.scroll_to(0, 0);
-                self.active_mut().invalidate_cache();
+                self.active_mut().invalidate_for_scroll();
                 return self.present(window);
             }
             KeyCode::End => {
                 #[allow(clippy::cast_possible_truncation)]
                 let max_y = self.content_height.get().round() as i32;
                 let _ = self.active_mut().browser.scroll_to(0, max_y);
-                self.active_mut().invalidate_cache();
+                self.active_mut().invalidate_for_scroll();
                 return self.present(window);
             }
             _ => return Ok(()),
@@ -1808,7 +1859,7 @@ impl Session {
             .scroll_at(20.0, 20.0, 0.0, dy)
             .is_ok()
         {
-            self.active_mut().invalidate_cache();
+            self.active_mut().invalidate_for_scroll();
             return self.present(window);
         }
         Ok(())
@@ -1953,6 +2004,26 @@ fn page_render_dimensions(width: u32, page_h: u32, dpr: f64, zoom_percent: u32) 
     };
     let device_scale = (effective_dpr * scale).clamp(1.0, 4.0);
     (logical_w, logical_h, device_scale)
+}
+
+/// Rasterizes internal shell UI HTML (chrome toolbar or context menu) directly
+/// to RGBA without PNG encode/decode round-trips, reusing `cache` for fonts.
+fn render_ui_html_rgba(
+    html: &str,
+    width_px: f64,
+    height_px: f64,
+    cache: &SharedSubresourceCache,
+) -> Result<Image, String> {
+    let mut doc = ae_dom::Document::new().map_err(|err| err.to_string())?;
+    doc.set_document_html(html).map_err(|err| err.to_string())?;
+    let mut options = ae_shell_headless::render::RenderOptions::new(width_px);
+    options.viewport_height = height_px;
+    options.canvas_covers_viewport = true;
+    options.system_fonts = true;
+    options.subresource_cache = Some(cache.clone());
+    let live = ae_shell_headless::render::render_live_document_view(&doc, &options)
+        .map_err(|err| err.to_string())?;
+    Ok(live.image)
 }
 
 /// Resizes/upscales `page` (`1x` or `zoom`-sized) into `(target_w, target_h)` and
@@ -2202,6 +2273,7 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
+                    scroll_frames: Vec::new(),
                     subresource_cache: SharedSubresourceCache::new(),
                 });
             }
@@ -2228,6 +2300,7 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
+                    scroll_frames: Vec::new(),
                     subresource_cache: SharedSubresourceCache::new(),
                 });
             }
@@ -2247,6 +2320,7 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
+                    scroll_frames: Vec::new(),
                     subresource_cache: SharedSubresourceCache::new(),
                 });
             }
@@ -2332,6 +2406,7 @@ fn build_session(
         spinner_phase: 0.0,
         counters: Counters::default(),
         cached_chrome: None,
+        chrome_subresource_cache: SharedSubresourceCache::new(),
         content_height: Cell::new(0.0),
         animated: Cell::new(false),
         last_anim_present: Instant::now(),
@@ -3279,11 +3354,15 @@ fn idle_tick(
     } else {
         Duration::from_millis(500)
     };
-    let anim_due = session.animated.get()
+    let anim_due = !session.active().loading
+        && session.animated.get()
         && ((!is_network && !reduced) || session.last_anim_present.elapsed() >= anim_interval);
-    if ticked || scrolled || anim_due {
+    if ticked || anim_due {
         session.active_mut().invalidate_cache();
         session.last_anim_present = Instant::now();
+        session.present(handle)?;
+    } else if scrolled {
+        session.active_mut().invalidate_for_scroll();
         session.present(handle)?;
     }
     Ok(())

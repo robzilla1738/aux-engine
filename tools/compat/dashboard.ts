@@ -283,15 +283,22 @@ function renderNativeSection(
   </div>`;
   }
 
+  const headlessById = new Map(headlessResults.map((r) => [r.site.id, r]));
   const summaryRows = nativeReports
     .map((report) => {
       const s = summarizeNativeJourneyReport(report);
+      const passedOnRec = report.journeys.filter((j) => {
+        if (j.status !== "passed") return false;
+        const h = headlessById.get(j.id);
+        return h !== undefined && h.desktop.recognizablyCorrect;
+      }).length;
       return `
       <tr>
         <td><b>${escapeHtml(report.runLabel)}</b></td>
         <td><code>${escapeHtml(report.engineSha.slice(0, 9))}</code> · ${escapeHtml(report.shellTarget)}</td>
         <td class="num">${s.allPassed} / ${s.allDenominator}</td>
         <td class="num">${s.matchedReachablePassed} / ${s.matchedReachableDenominator} (${s.matchedReachablePassRatePct.toFixed(1)}%)</td>
+        <td class="num">${headlessById.size > 0 ? `${passedOnRec} / ${s.allDenominator}` : "n/a"}</td>
         <td class="num">${s.zeroScriptErrorsCount} / ${s.allDenominator}</td>
         <td class="num">${s.navigationOkCount} / ${s.allDenominator}</td>
         <td class="num">${s.inputOkCount} / ${s.allDenominator}</td>
@@ -301,7 +308,6 @@ function renderNativeSection(
     .join("\n");
 
   const latest = nativeReports[nativeReports.length - 1];
-  const headlessById = new Map(headlessResults.map((r) => [r.site.id, r]));
   const parityRows = latest.journeys
     .map((n) => {
       const h = headlessById.get(n.id);
@@ -336,6 +342,7 @@ function renderNativeSection(
         <th>Engine SHA / Target</th>
         <th class="num">All Passed</th>
         <th class="num">Matched Reachable</th>
+        <th class="num">Passed on Recognizable</th>
         <th class="num">Zero Script Err</th>
         <th class="num">Nav OK</th>
         <th class="num">Input OK</th>

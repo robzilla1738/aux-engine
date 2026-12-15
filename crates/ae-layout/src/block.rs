@@ -1918,6 +1918,18 @@ fn filter_groups(value: Option<&PropertyValue>) -> bool {
     }
 }
 
+/// Whether a non-replaced inline declares a visible `background-color` that
+/// must paint behind nested inline elements and `::before`/`::after` text
+/// (CSS Backgrounds 3 §3.2, CSS Pseudo-Elements 4 §2.2).
+fn inline_has_background(style: &ComputedStyle) -> bool {
+    match style.get("background-color") {
+        Some(PropertyValue::Color(rgba)) => rgba.a > 0.0,
+        Some(PropertyValue::DynamicColor(_)) => true,
+        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("currentcolor"),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn push_inline<'a>(
     element: &'a ElementNode<'a>,
@@ -2001,10 +2013,16 @@ fn push_inline<'a>(
         edges.push(rel_edge(path, is_relative, &used, emit.fonts, emit.basis));
     }
     let mut groups = emit.effect_groups.to_vec();
-    if inline_effect_group(element.style)
+    let is_effect_group = inline_effect_group(element.style);
+    if is_effect_group && let Some(slot) = element.node {
+        groups.push(slot);
+    }
+    let mut nested_groups = groups.clone();
+    if !is_effect_group
+        && inline_has_background(element.style)
         && let Some(slot) = element.node
     {
-        groups.push(slot);
+        nested_groups.push(slot);
     }
     let before = items.len();
     for (index, child) in element.children.iter().enumerate() {
@@ -2036,7 +2054,7 @@ fn push_inline<'a>(
                         fonts: emit.fonts,
                         basis: emit.basis,
                         ancestors: &edges,
-                        effect_groups: &groups,
+                        effect_groups: &nested_groups,
                     },
                 )?;
             }

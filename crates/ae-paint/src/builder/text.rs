@@ -753,7 +753,7 @@ fn push_solid(
 /// A block's background is already the element's box. Painting it again on the
 /// run would composite a translucent color twice. `display: inline` is the span
 /// case that generates no box of its own.
-fn inline_background(style: &ComputedStyle) -> Option<LinearColor> {
+pub(super) fn inline_background(style: &ComputedStyle) -> Option<LinearColor> {
     if !is_inline_display(style) {
         return None;
     }
@@ -1718,6 +1718,64 @@ mod tests {
             super::text_fill_color(&style, fallback)
                 .map_err(|_| "currentcolor failed".to_owned())?,
             fallback
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_ancestor_background_paints_behind_nested_inline_and_after_pseudo() -> TestResult {
+        // Spec: CSS Backgrounds 3 §3.2 & CSS Pseudo-Elements 4 §2.2 — a
+        // non-replaced inline's `background-color` paints underneath nested
+        // inline elements and `::after` generated text fragments.
+        let root_style = styles(&[("display", "block"), ("font-family", "Aux Mono")]);
+        let span_slot = NodeSlot::new(10, 0);
+        let span_style = styles(&[
+            ("font-family", "Aux Mono"),
+            ("background-color", "rgb(38, 38, 38)"),
+            ("color", "rgb(255, 255, 255)"),
+        ]);
+        let mut after_style =
+            styles(&[("font-family", "Aux Mono"), ("color", "rgb(255, 255, 255)")]);
+        after_style.box_pseudo = Some(ae_style::computed::BoxPseudo::After);
+
+        let after_el = ElementNode {
+            node: Some(span_slot),
+            first_line: None,
+            marker: None,
+            name: "span",
+            style: &after_style,
+            children: vec![Node::Text("adjective")],
+        };
+        let span_el = ElementNode {
+            node: Some(span_slot),
+            first_line: None,
+            marker: None,
+            name: "span",
+            style: &span_style,
+            children: vec![Node::Element(after_el)],
+        };
+        let tree = layout_document(&root_style, vec![Node::Element(span_el)])?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, fragment| match fragment.kind {
+            FragmentKind::Block => Some(root_style.clone()),
+            FragmentKind::Effect => Some(span_style.clone()),
+            FragmentKind::Text => Some(after_style.clone()),
+            _ => None,
+        })?;
+        let list = DisplayListBuilder::new(&tree, &map).build();
+        let solid_pos = list
+            .items
+            .iter()
+            .position(|item| matches!(item.kind, DisplayItemKind::SolidRect { .. }))
+            .ok_or_else(|| "expected inline ancestor SolidRect background".to_owned())?;
+        let glyph_pos = list
+            .items
+            .iter()
+            .position(|item| matches!(item.kind, DisplayItemKind::GlyphRun(_)))
+            .ok_or_else(|| "expected ::after GlyphRun".to_owned())?;
+        assert!(
+            solid_pos < glyph_pos,
+            "ancestor inline background must paint before ::after glyphs"
         );
         Ok(())
     }

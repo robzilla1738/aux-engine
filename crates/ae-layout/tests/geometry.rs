@@ -16417,3 +16417,127 @@ fn grid_spanning_item_crossing_flexible_tracks_uses_zero_automatic_minimum() -> 
     near("explicit-min content width", body_min.rect.width, 470.0)?;
     Ok(())
 }
+
+#[test]
+fn rtl_table_orders_columns_and_colspan_right_to_left() -> Result<(), String> {
+    // Spec: CSS 2.2 §17.2.1 & CSS Writing Modes 3 §2.2 — in a `direction: rtl`
+    // table, logical column 0 sits at the right (inline-start) edge and
+    // subsequent columns progress right-to-left, including `colspan` cells and
+    // collapsed border conflict resolution.
+    let table = styles(&[
+        ("display", "table"),
+        ("direction", "rtl"),
+        ("table-layout", "fixed"),
+        ("width", "340px"),
+        ("border-spacing", "10px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let c0 = styles(&[
+        ("display", "table-cell"),
+        ("width", "100px"),
+        ("height", "20px"),
+    ]);
+    let c1 = styles(&[
+        ("display", "table-cell"),
+        ("width", "80px"),
+        ("height", "20px"),
+    ]);
+    let c2 = styles(&[
+        ("display", "table-cell"),
+        ("width", "120px"),
+        ("height", "20px"),
+    ]);
+    let span_style = span_styles(
+        &[("display", "table-cell"), ("height", "20px")],
+        Some("2"),
+        None,
+    );
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&c0, Vec::new())),
+                    Node::Element(element(&c1, Vec::new())),
+                    Node::Element(element(&c2, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&span_style, Vec::new())),
+                    Node::Element(element(&c2, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    // 340px total = 10 + 120(c2) + 10 + 80(c1) + 10 + 100(c0) + 10
+    near("rtl col0 x", cells[0].rect.x, 230.0)?;
+    near("rtl col0 w", cells[0].rect.width, 100.0)?;
+    near("rtl col1 x", cells[1].rect.x, 140.0)?;
+    near("rtl col1 w", cells[1].rect.width, 80.0)?;
+    near("rtl col2 x", cells[2].rect.x, 10.0)?;
+    near("rtl col2 w", cells[2].rect.width, 120.0)?;
+    // Row 2: colspan=2 covers col0 + col1 => [140 .. 330] (width 190); col2 at [10 .. 130]
+    near("rtl colspan x", cells[3].rect.x, 140.0)?;
+    near("rtl colspan w", cells[3].rect.width, 190.0)?;
+    near("rtl row2 col2 x", cells[4].rect.x, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn rtl_collapsed_table_mirrors_start_and_end_borders() -> Result<(), String> {
+    // Spec: CSS 2.2 §17.6.2 & CSS Writing Modes 3 §2.2 — in a `direction: rtl`
+    // collapsing-border table, logical column 0 sits at the right edge and its
+    // right border conflicts with the table's outer right border.
+    let collapsed = styles(&[
+        ("display", "table"),
+        ("direction", "rtl"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-collapse", "collapse"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let right_heavy = styles(&[
+        ("display", "table-cell"),
+        ("height", "20px"),
+        ("border-right-style", "solid"),
+        ("border-right-width", "6px"),
+        ("border-left-style", "solid"),
+        ("border-left-width", "2px"),
+    ]);
+    let plain = styles(&[
+        ("display", "table-cell"),
+        ("height", "20px"),
+        ("border-right-style", "solid"),
+        ("border-right-width", "2px"),
+        ("border-left-style", "solid"),
+        ("border-left-width", "2px"),
+    ]);
+    let root_c = element(
+        &collapsed,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(&right_heavy, Vec::new())),
+                Node::Element(element(&plain, Vec::new())),
+            ],
+        ))],
+    );
+    let laid_c = layout(&root_c, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let cells_c = table_cells(&laid_c.fragment_tree.root);
+    near("rtl collapsed col0 x", cells_c[0].rect.x, 100.0)?;
+    near(
+        "rtl collapsed col0 right half",
+        cells_c[0].border.right,
+        3.0,
+    )?;
+    near("rtl collapsed col0 left half", cells_c[0].border.left, 1.0)?;
+    near("rtl collapsed col1 x", cells_c[1].rect.x, 0.0)?;
+    Ok(())
+}

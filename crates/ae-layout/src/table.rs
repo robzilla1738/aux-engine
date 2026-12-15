@@ -164,7 +164,14 @@ fn collapse_border_limits(
     let rows = collect_rows(element, &child_inherited, &RowPlace::root(), false)?;
     let declared = collect_columns(element, &child_inherited, None)?;
     let count = column_count(&rows).max(declared.boxes.len());
-    let borders = collapse_borders(&rows, &declared, borders_of(element.style, style)?, count);
+    let rtl = style.direction == ae_text::BaseDirection::Rtl;
+    let borders = collapse_borders(
+        &rows,
+        &declared,
+        borders_of(element.style, style)?,
+        count,
+        rtl,
+    );
     let (cap_min, cap_max) = caption_limits(element, &child_inherited, fonts)?;
     if count == 0 {
         if cap_max <= flow::EPS {
@@ -349,6 +356,7 @@ fn column_widths(
         used::keyword_of(element.style, "table-layout", "auto")? == "fixed" && basis.is_some();
     let from_rows = row_column_count(rows, fixed && !declared.boxes.is_empty());
     let count = from_rows.max(declared.boxes.len());
+    let rtl = env.style.direction == ae_text::BaseDirection::Rtl;
     if count == 0 {
         return Ok(ColumnLayout {
             widths: Vec::new(),
@@ -361,6 +369,7 @@ fn column_widths(
                     &declared,
                     borders_of(element.style, env.style)?,
                     0,
+                    rtl,
                 )),
             },
         });
@@ -373,6 +382,7 @@ fn column_widths(
             &declared,
             borders_of(element.style, env.style)?,
             count,
+            rtl,
         )),
     };
     let widths = if fixed {
@@ -488,6 +498,7 @@ fn place(
             content,
             share,
             start_y,
+            rtl: env.style.direction == ae_text::BaseDirection::Rtl,
         },
         state,
         &mut containers,
@@ -536,6 +547,7 @@ struct RowFlow<'a> {
     content: f64,
     share: f64,
     start_y: f64,
+    rtl: bool,
 }
 
 /// Lays out and packs every row into its fragment. Returns the row fragments.
@@ -568,12 +580,14 @@ fn place_rows(
                 columns: &grid.columns,
                 heights,
                 origin_x: flow.origin_x,
+                content: flow.content,
                 y,
                 gap_x: grid.gap_x,
                 gap_y: grid.gap_y,
                 share: flow.share,
                 row: index,
                 stretch: grid.collapse.is_some(),
+                rtl: flow.rtl,
             },
             &mut row_box,
             containers,
@@ -674,6 +688,7 @@ struct PlacedCell {
     margin_block: f64,
     index: usize,
     column: usize,
+    col_span: usize,
     row_span: usize,
 }
 
@@ -767,6 +782,7 @@ fn lay_row(
             margin_block,
             index: cell.index,
             column: cell.column,
+            col_span: cell.colspan,
             row_span: cell.rowspan,
         });
     }
@@ -821,6 +837,7 @@ struct Pack<'a> {
     columns: &'a [f64],
     heights: &'a [f64],
     origin_x: f64,
+    content: f64,
     y: f64,
     gap_x: f64,
     gap_y: f64,
@@ -829,6 +846,9 @@ struct Pack<'a> {
     /// Collapsing model: every cell stretches to the rows it covers so the
     /// cells and their half borders tile the grid (CSS 2.2 §17.6.2).
     stretch: bool,
+    /// Spec: CSS 2.2 §17.2.1 & CSS Writing Modes 3 §2.2 — in `direction: rtl`,
+    /// logical column 0 is placed at the inline-start (right) edge.
+    rtl: bool,
 }
 
 fn pack_cells(
@@ -840,14 +860,34 @@ fn pack_cells(
 ) {
     let mut pending = std::mem::take(cells);
     let mut offsets = Vec::with_capacity(pack.columns.len());
-    let mut x = pack.origin_x + pack.gap_x;
-    for width in pack.columns {
-        offsets.push(x);
-        x += width + pack.gap_x;
+    if pack.rtl {
+        let total = pack.columns.iter().sum::<f64>()
+            + pack.gap_x * unit_px(pack.columns.len().saturating_add(1));
+        let mut right = pack.origin_x + pack.content.max(total) - pack.gap_x;
+        for width in pack.columns {
+            let left = right - width;
+            offsets.push(left);
+            right = left - pack.gap_x;
+        }
+    } else {
+        let mut x = pack.origin_x + pack.gap_x;
+        for width in pack.columns {
+            offsets.push(x);
+            x += width + pack.gap_x;
+        }
     }
     pending.sort_by_key(|cell| cell.column);
     for cell in pending {
-        let Some(&x) = offsets.get(cell.column) else {
+        let col_index = if pack.rtl {
+            let end = (cell.column + cell.col_span.max(1)).min(offsets.len());
+            if end == 0 {
+                continue;
+            }
+            end - 1
+        } else {
+            cell.column
+        };
+        let Some(&x) = offsets.get(col_index) else {
             continue;
         };
         place_packed(cell, pack, row, x, row_box, containers);
@@ -2169,6 +2209,7 @@ struct CollapseBorders {
     horizontal: Vec<Vec<f64>>,
     columns: usize,
     rows: usize,
+    rtl: bool,
 }
 
 impl CollapseBorders {
@@ -2181,12 +2222,13 @@ impl CollapseBorders {
         let end_row = (row + cell.rowspan).clamp(row, self.rows);
         let start_column = cell.column.min(self.columns);
         let end_column = (cell.column + cell.colspan).min(self.columns);
-        let mut left = 0.0_f64;
-        let mut right = 0.0_f64;
+        let mut start = 0.0_f64;
+        let mut end = 0.0_f64;
         for boundary in row..end_row.max(row + 1).min(self.rows) {
-            left = left.max(self.vertical[boundary][start_column]);
-            right = right.max(self.vertical[boundary][end_column]);
+            start = start.max(self.vertical[boundary][start_column]);
+            end = end.max(self.vertical[boundary][end_column]);
         }
+        let (left, right) = if self.rtl { (end, start) } else { (start, end) };
         let mut top = 0.0_f64;
         let mut bottom = 0.0_f64;
         for column in start_column..end_column {
@@ -2208,12 +2250,13 @@ fn collapse_borders(
     columns: &CollectedColumns,
     table: BorderSides,
     count: usize,
+    rtl: bool,
 ) -> CollapseBorders {
     let row_count = rows.len();
     let mut vertical = vec![vec![0.0_f64; count + 1]; row_count];
     for (row_index, row) in rows.iter().enumerate() {
         for (boundary, slot) in vertical[row_index].iter_mut().enumerate() {
-            *slot = vertical_half(row, row_index, columns, table, boundary, count);
+            *slot = vertical_half(row, row_index, columns, table, boundary, count, rtl);
         }
     }
     let groups = row_group_spans(rows);
@@ -2228,7 +2271,16 @@ fn collapse_borders(
         horizontal,
         columns: count,
         rows: row_count,
+        rtl,
     }
+}
+
+const fn inline_start_border(sides: BorderSides, rtl: bool) -> BorderValue {
+    if rtl { sides.right } else { sides.left }
+}
+
+const fn inline_end_border(sides: BorderSides, rtl: bool) -> BorderValue {
+    if rtl { sides.left } else { sides.right }
 }
 
 /// Half of the winning border at one vertical grid line of one row.
@@ -2239,26 +2291,57 @@ fn vertical_half(
     table: BorderSides,
     boundary: usize,
     count: usize,
+    rtl: bool,
 ) -> f64 {
     let mut candidates = Vec::new();
     if boundary == 0 {
-        push_candidate(&mut candidates, table.left, Origin::Table, 0);
-        push_candidate(&mut candidates, row.borders.left, Origin::Row, row_index);
+        push_candidate(
+            &mut candidates,
+            inline_start_border(table, rtl),
+            Origin::Table,
+            0,
+        );
+        push_candidate(
+            &mut candidates,
+            inline_start_border(row.borders, rtl),
+            Origin::Row,
+            row_index,
+        );
         if let Some(group) = row.group_borders {
-            push_candidate(&mut candidates, group.left, Origin::RowGroup, row_index);
+            push_candidate(
+                &mut candidates,
+                inline_start_border(group, rtl),
+                Origin::RowGroup,
+                row_index,
+            );
         }
     }
     if boundary == count {
-        push_candidate(&mut candidates, table.right, Origin::Table, count);
-        push_candidate(&mut candidates, row.borders.right, Origin::Row, row_index);
+        push_candidate(
+            &mut candidates,
+            inline_end_border(table, rtl),
+            Origin::Table,
+            count,
+        );
+        push_candidate(
+            &mut candidates,
+            inline_end_border(row.borders, rtl),
+            Origin::Row,
+            row_index,
+        );
         if let Some(group) = row.group_borders {
-            push_candidate(&mut candidates, group.right, Origin::RowGroup, row_index);
+            push_candidate(
+                &mut candidates,
+                inline_end_border(group, rtl),
+                Origin::RowGroup,
+                row_index,
+            );
         }
     }
     if boundary < columns.boxes.len() {
         push_candidate(
             &mut candidates,
-            columns.boxes[boundary].borders.left,
+            inline_start_border(columns.boxes[boundary].borders, rtl),
             Origin::Column,
             boundary,
         );
@@ -2266,7 +2349,7 @@ fn vertical_half(
     if boundary > 0 && boundary - 1 < columns.boxes.len() {
         push_candidate(
             &mut candidates,
-            columns.boxes[boundary - 1].borders.right,
+            inline_end_border(columns.boxes[boundary - 1].borders, rtl),
             Origin::Column,
             boundary - 1,
         );
@@ -2275,7 +2358,7 @@ fn vertical_half(
         if boundary == group.start {
             push_candidate(
                 &mut candidates,
-                group.borders.left,
+                inline_start_border(group.borders, rtl),
                 Origin::ColumnGroup,
                 group.start,
             );
@@ -2283,7 +2366,7 @@ fn vertical_half(
         if boundary == group.end {
             push_candidate(
                 &mut candidates,
-                group.borders.right,
+                inline_end_border(group.borders, rtl),
                 Origin::ColumnGroup,
                 group.start,
             );
@@ -2293,7 +2376,7 @@ fn vertical_half(
         if cell.column == boundary {
             push_candidate(
                 &mut candidates,
-                cell.borders.left,
+                inline_start_border(cell.borders, rtl),
                 Origin::Cell,
                 cell.column,
             );
@@ -2301,7 +2384,7 @@ fn vertical_half(
         if cell.column + cell.colspan == boundary {
             push_candidate(
                 &mut candidates,
-                cell.borders.right,
+                inline_end_border(cell.borders, rtl),
                 Origin::Cell,
                 cell.column,
             );

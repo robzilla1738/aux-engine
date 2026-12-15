@@ -938,8 +938,10 @@ fn place_item_float(
 
 /// Nests `fragment` inside one effect fragment per grouping ancestor, outer first.
 fn wrap_effect_groups(mut fragment: Fragment, groups: &[NodeSlot]) -> Fragment {
+    let content_box = fragment.inline_content_box;
     for slot in groups.iter().rev() {
         let mut wrapper = Fragment::new(FragmentKind::Effect, fragment.rect, Some(*slot));
+        wrapper.inline_content_box = content_box;
         wrapper.children.push(fragment);
         fragment = wrapper;
     }

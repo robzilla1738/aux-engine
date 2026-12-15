@@ -5,13 +5,16 @@
 //! [`crate::net_loader::NetLoader`] is the HTTP sibling: the same operations,
 //! with references resolved against the document URL.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 use ae_paint::UrlResolver;
 use ae_runtime::dom::stylesheets::{
     CollectedStyles, FileLoader, LinkRequest, StylesheetLoader, collect_stylesheets,
+    collect_stylesheets_with_overrides,
 };
 
 /// Why one subresource was not supplied to layout or paint.
@@ -110,6 +113,20 @@ pub(crate) trait PageLoader: StylesheetLoader {
     /// # Errors
     /// Returns the DOM error from stylesheet collection.
     fn collect_sheets(&mut self, document: &Document) -> Result<CollectedStyles, DomError>;
+    /// Collects author sheets, applying any CSSOM rule-list overrides (`style.sheet.insertRule`).
+    ///
+    /// # Errors
+    /// Returns the DOM error from stylesheet collection.
+    fn collect_sheets_with_overrides(
+        &mut self,
+        document: &Document,
+        overrides: &HashMap<NodeSlot, String>,
+    ) -> Result<CollectedStyles, DomError> {
+        if overrides.is_empty() {
+            return self.collect_sheets(document);
+        }
+        self.collect_sheets(document)
+    }
 }
 
 /// Filesystem adapter around [`FileLoader`].
@@ -231,6 +248,14 @@ impl PageLoader for FilePageLoader {
 
     fn collect_sheets(&mut self, document: &Document) -> Result<CollectedStyles, DomError> {
         collect_stylesheets(document, self)
+    }
+
+    fn collect_sheets_with_overrides(
+        &mut self,
+        document: &Document,
+        overrides: &HashMap<NodeSlot, String>,
+    ) -> Result<CollectedStyles, DomError> {
+        collect_stylesheets_with_overrides(document, self, overrides)
     }
 }
 

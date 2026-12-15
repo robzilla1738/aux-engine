@@ -627,6 +627,20 @@ impl WindowProxy {
             .map_or(0, dom::StyleInvalidation::builds)
     }
 
+    /// Active CSSOM stylesheet overrides (`style.sheet.insertRule` / `deleteRule`)
+    /// and `adoptedStyleSheets` for the primary document.
+    ///
+    /// Spec: CSSOM §6.4.3 & Constructable Stylesheets (`adoptedStyleSheets`).
+    #[must_use]
+    pub fn cssom_state(
+        &self,
+    ) -> (
+        std::collections::HashMap<ae_base::NodeSlot, String>,
+        dom::AdoptedSheetMap,
+    ) {
+        dom::primary_cssom_state(self.shared_dom.as_ref())
+    }
+
     /// Whether the document's computed style is marked stale.
     ///
     /// Spec: WHATWG HTML, "update the rendering" and CSSOM §5.2. A mutation, a

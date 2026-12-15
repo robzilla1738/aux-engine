@@ -2819,3 +2819,91 @@ fn readable_stream_pipe_to_survives_gc_churn_and_error_paths() -> TestResult {
     );
     Ok(())
 }
+
+/// Spec: CSSOM View §6.5 (`Element.prototype.{scroll,scrollTo,scrollBy,scrollIntoView}`),
+/// WHATWG DOM §4.4 (`Node.prototype.compareDocumentPosition`), WHATWG HTML §3.2.6 / §6.1 /
+/// §6.6.2 / §8.8.1 (`HTMLElement` reflected attributes, `document.hasFocus`, `NavigatorID`),
+/// and `O(1)` indexed `JsCell` property/binding tables (> 16 entries + mutation/deletion).
+#[test]
+fn element_scroll_compare_doc_pos_html_attrs_has_focus_navigator_and_indexed_tables() -> TestResult
+{
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    assert_eq!(
+        window
+            .eval(
+                "(function () {
+                   document.body.innerHTML = '<div id=\"wrap\"><button id=\"a\" title=\"hello\" lang=\"en\" dir=\"ltr\" hidden accesskey=\"k\" nonce=\"n1\">A</button><span id=\"b\">B</span></div>';
+                   var wrap = document.getElementById('wrap');
+                   var a = document.getElementById('a');
+                   var b = document.getElementById('b');
+                   var detached = document.createElement('p');
+                   var scrollOk = typeof a.scroll === 'function'
+                     && typeof a.scrollTo === 'function'
+                     && typeof a.scrollBy === 'function'
+                     && typeof a.scrollIntoView === 'function';
+                   a.scrollTo({ left: 10, top: 20, behavior: 'smooth' });
+                   a.scrollBy(5, 5);
+                   a.scrollIntoView();
+                   var posOk = a.compareDocumentPosition(a) === 0
+                     && a.compareDocumentPosition(b) === Node.DOCUMENT_POSITION_FOLLOWING
+                     && b.compareDocumentPosition(a) === Node.DOCUMENT_POSITION_PRECEDING
+                     && wrap.compareDocumentPosition(a) === (Node.DOCUMENT_POSITION_CONTAINED_BY | Node.DOCUMENT_POSITION_FOLLOWING)
+                     && a.compareDocumentPosition(wrap) === (Node.DOCUMENT_POSITION_CONTAINS | Node.DOCUMENT_POSITION_PRECEDING)
+                     && (a.compareDocumentPosition(detached) & Node.DOCUMENT_POSITION_DISCONNECTED) !== 0
+                     && Node.prototype.DOCUMENT_POSITION_FOLLOWING === 4;
+                   var attrsOk = a.title === 'hello' && a.lang === 'en' && a.dir === 'ltr'
+                     && a.hidden === true && a.accessKey === 'k' && a.nonce === 'n1'
+                     && b.title === '' && b.hidden === false;
+                   a.title = 'updated';
+                   a.hidden = false;
+                   var attrsMutOk = a.getAttribute('title') === 'updated' && !a.hasAttribute('hidden');
+                   var focusNavOk = document.hasFocus() === true
+                     && typeof navigator.appVersion === 'string' && navigator.appVersion.length > 0
+                     && navigator.appCodeName === 'Mozilla' && navigator.appName === 'Netscape'
+                     && navigator.cookieEnabled === true && navigator.onLine === true;
+                   var big = {};
+                   for (var i = 0; i < 32; i++) { big['k' + i] = i; }
+                   delete big.k5;
+                   delete big.k20;
+                   big.k20 = 200;
+                   var idxOk = big.k0 === 0 && big.k5 === undefined && big.k20 === 200 && big.k31 === 31;
+                   return [scrollOk, posOk, attrsOk, attrsMutOk, focusNavOk, idxOk].join(',');
+                 })()"
+            )?
+            .value,
+        "true,true,true,true,true,true"
+    );
+    Ok(())
+}
+
+/// Spec: ECMA-262 §22.1.3 & Aux Engine SPEC §9 — freezing `%String.prototype%`
+/// keeps it a String exotic object whose methods and custom properties are
+/// traced and updated across moving GC compaction.
+#[test]
+fn frozen_string_prototype_retains_methods_and_custom_objects_across_gc() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval(
+                "(function () {
+                   String.prototype.__auxPayload = { tag: 'live-across-gc', n: 42 };
+                   Object.freeze(String.prototype);
+                   for (var i = 0; i < 40000; i += 1) {
+                     ({ i: i, s: 'churn-' + i });
+                   }
+                   return [
+                     typeof String.prototype,
+                     'hello'.toUpperCase(),
+                     String.prototype.__auxPayload.tag,
+                     String.prototype.__auxPayload.n
+                   ].join('|');
+                 })()"
+            )?
+            .value,
+        "object|HELLO|live-across-gc|42"
+    );
+    Ok(())
+}

@@ -878,6 +878,14 @@ impl PageLoader for NetLoader {
     ) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, ae_dom::DomError> {
         ae_runtime::dom::stylesheets::collect_stylesheets(document, self)
     }
+
+    fn collect_sheets_with_overrides(
+        &mut self,
+        document: &ae_dom::Document,
+        overrides: &std::collections::HashMap<ae_base::NodeSlot, String>,
+    ) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, ae_dom::DomError> {
+        ae_runtime::dom::stylesheets::collect_stylesheets_with_overrides(document, self, overrides)
+    }
 }
 
 /// Fetches the main resource, checks status and content type, and decodes it.

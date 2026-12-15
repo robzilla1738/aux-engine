@@ -1111,6 +1111,10 @@ pub trait DomHost {
     ) -> Result<u64, DomHostError>;
     /// `Element.getAttribute(name)`; `None` means no such attribute.
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError>;
+    /// `[[CryptographicNonce]]` of `handle` (WHATWG HTML §3.2.6.6).
+    fn cryptographic_nonce(&mut self, handle: u64) -> Result<String, DomHostError> {
+        Ok(self.get_attribute(handle, "nonce")?.unwrap_or_default())
+    }
     /// `Element.getAttributeNS(namespace, localName)`, WHATWG DOM §4.9.
     fn get_attribute_ns(
         &mut self,

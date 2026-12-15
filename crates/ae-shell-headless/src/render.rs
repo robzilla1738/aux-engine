@@ -121,8 +121,10 @@ use ae_raster::{
 };
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
-use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
-use ae_runtime::dom::{DocumentView, DomHostError};
+use ae_runtime::dom::stylesheets::{
+    NoLoader, collect_stylesheets, collect_stylesheets_with_overrides,
+};
+use ae_runtime::dom::{AdoptedSheetMap, DocumentView, DomHostError};
 
 use crate::net_loader::{self, NetLoader};
 pub use crate::net_loader::{NetworkError, NetworkPolicy};
@@ -502,25 +504,9 @@ impl std::error::Error for RenderError {
 fn system_faces() -> &'static [Face] {
     static FACES: std::sync::OnceLock<Vec<Face>> = std::sync::OnceLock::new();
     FACES.get_or_init(|| {
-        let mut faces = Vec::new();
-        if let Ok(system) = ae_text::discover_system_fonts() {
-            for family in ["sans-serif", "serif", "monospace"] {
-                for weight in [400u16, 700u16] {
-                    for italic in [false, true] {
-                        let query = FontQuery {
-                            families: vec![family.to_owned()],
-                            weight,
-                            italic,
-                            ..Default::default()
-                        };
-                        if let Ok(face) = ae_text::load_matching_face(&system, &query) {
-                            faces.push(face);
-                        }
-                    }
-                }
-            }
-        }
-        faces
+        ae_text::discover_system_fonts()
+            .map(|system| ae_text::load_standard_system_faces(&system))
+            .unwrap_or_default()
     })
 }
 
@@ -763,6 +749,12 @@ fn collect_img_urls(
                     .attribute(node, "srcset")?
                     .and_then(srcset_first_candidate),
             }
+        } else if document.element_local_name(node)? == "video" {
+            // Spec: WHATWG HTML §4.8.9 (`poster` frame for `<video>` elements).
+            document
+                .attribute(node, "poster")?
+                .filter(|src| !src.trim().is_empty())
+                .map(str::to_owned)
         } else {
             None
         };
@@ -945,6 +937,8 @@ type CachedFontSet = (FontSetKey, Arc<FontSet>, usize, usize);
 struct PageRenderCaches {
     decoded_images: HashMap<String, Arc<ae_raster::scene::Image>>,
     font_set: Option<CachedFontSet>,
+    cssom_overrides: HashMap<NodeSlot, String>,
+    adopted_sheets: AdoptedSheetMap,
 }
 
 /// CSSOM and paint share one loader. A classic script releases the loader
@@ -973,16 +967,40 @@ impl DocumentView for PageView {
     }
 
     fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
+        self.styles_with_cssom(document, &HashMap::new(), &HashMap::new())
+    }
+
+    fn styles_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<StyleMap, DomHostError> {
         let mut opened = self
             .opened
             .try_borrow_mut()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
-        resolve_styles(document, &self.options, opened.as_page())
-            .map(|page| page.styles)
-            .map_err(|error| DomHostError::Host(error.to_string()))
+        resolve_styles(
+            document,
+            &self.options,
+            opened.as_page(),
+            sheet_overrides,
+            adopted_sheets,
+        )
+        .map(|page| page.styles)
+        .map_err(|error| DomHostError::Host(error.to_string()))
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
+        self.layout_with_cssom(document, &HashMap::new(), &HashMap::new())
+    }
+
+    fn layout_with_cssom(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment), DomHostError> {
         let mut opened = self
             .opened
             .try_borrow_mut()
@@ -995,6 +1013,8 @@ impl DocumentView for PageView {
             .caches
             .try_borrow_mut()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
+        caches.cssom_overrides.clone_from(sheet_overrides);
+        caches.adopted_sheets.clone_from(adopted_sheets);
         layout_page_with_frames(
             document,
             &self.options,
@@ -1601,11 +1621,14 @@ fn render_prepared_document(
         .into_iter()
         .map(|record| format!("{:?}: {}", record.level, record.text))
         .collect();
+    let (cssom_overrides, adopted_sheets) = event_loop.window().cssom_state();
     let document = event_loop.window().document().ok_or(RenderError::Script(
         ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
     ))?;
     let frames = view.frames.borrow().clone();
     let mut caches = view.caches.borrow_mut();
+    caches.cssom_overrides = cssom_overrides;
+    caches.adopted_sheets = adopted_sheets;
     let mut page = render_document_with_caches(
         &document,
         base,
@@ -1998,7 +2021,7 @@ fn prefetch_faces(sheets: &[Arc<Stylesheet>], loader: &dyn PageLoader) {
     for sheet in sheets {
         for rule in &sheet.font_faces {
             let descriptors = rule.parse_descriptors();
-            if !descriptors.is_valid() || !covers_whole_codespace(&descriptors.unicode_ranges) {
+            if !descriptors.is_valid() {
                 continue;
             }
             // Only the first readable source is installed, so only that one is
@@ -2047,13 +2070,19 @@ pub fn render_xhtml(xhtml: &str, base: &RenderOptions) -> Result<RenderedPage, R
 fn collect_page_sheets(
     document: &Document,
     loader: Option<&mut dyn PageLoader>,
+    cssom_overrides: &HashMap<NodeSlot, String>,
 ) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, RenderError> {
     let Some(loader) = loader else {
-        return collect_stylesheets(document, &mut NoLoader).map_err(RenderError::Styles);
+        return if cssom_overrides.is_empty() {
+            collect_stylesheets(document, &mut NoLoader)
+        } else {
+            collect_stylesheets_with_overrides(document, &mut NoLoader, cssom_overrides)
+        }
+        .map_err(RenderError::Styles);
     };
     prefetch_sheets(document, loader).map_err(RenderError::Html)?;
     let mut collected = loader
-        .collect_sheets(document)
+        .collect_sheets_with_overrides(document, cssom_overrides)
         .map_err(RenderError::Styles)?;
     let loader: &dyn PageLoader = loader;
     collected.apply_color_profiles(&|href| loader.read_bytes(href));
@@ -2201,14 +2230,27 @@ fn resolve_styles(
     document: &Document,
     base: &RenderOptions,
     loader: Option<&mut dyn PageLoader>,
+    cssom_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
 ) -> Result<Cascade, RenderError> {
     // External stylesheets resolve against the file roots or the document URL
     // when the host supplied one; otherwise every `<link>` stays inert.
     // ICC color profiles (`@color-profile`) resolve the same way.
-    let collected = collect_page_sheets(document, loader)?;
+    let collected = collect_page_sheets(document, loader, cssom_overrides)?;
     let media = media_environment(base);
-    let sheets = collected.sheets_matching(&media);
-    let shadow_sheets = collected.shadow_sheets_matching(&media);
+    let mut sheets = collected.sheets_matching(&media);
+    if let Some(adopted) = adopted_sheets.get(&None) {
+        sheets.extend(adopted.iter().cloned());
+    }
+    let mut shadow_sheets = collected.shadow_sheets_matching(&media);
+    for (scope, extra) in adopted_sheets {
+        if let Some(host) = *scope {
+            shadow_sheets
+                .entry(host)
+                .or_default()
+                .extend(extra.iter().cloned());
+        }
+    }
     let sheet_count = sheets.len() + shadow_sheets.values().map(Vec::len).sum::<usize>();
     // Spec: CSS Animations 1 §4.9. A running animation advances on the document
     // timeline, and this document has exactly one host-driven clock: the event
@@ -2355,12 +2397,20 @@ fn layout_page_with_frames(
         )));
     }
 
+    let empty_overrides = HashMap::new();
+    let empty_adopted = HashMap::new();
+    let (cssom_overrides, adopted_sheets) = match caches.as_deref() {
+        Some(caches) => (&caches.cssom_overrides, &caches.adopted_sheets),
+        None => (&empty_overrides, &empty_adopted),
+    };
     let mut cascade = resolve_styles(
         document,
         base,
         loader
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
+        cssom_overrides,
+        adopted_sheets,
     )?;
     let page_loader = loader.as_deref();
     let (font_cache, image_cache) = match caches {
@@ -2759,11 +2809,9 @@ fn assemble_fonts(
 
 /// Loads each valid `@font-face` whose `src` this renderer can read.
 ///
-/// A rule whose `unicode-range` is not the whole codespace is skipped: the
-/// matcher has no per-face range, and installing the face would paint glyphs
-/// the descriptor excludes. `local()` and unsupported `format()` hints are
-/// skipped the same way. The first parseable `url()` wins, which is the
-/// source-list order in CSS Fonts Level 4 §4.3.
+/// Spec: CSS Fonts Level 4 §4.3 (`src` source-list order) and §4.5
+/// (`unicode-range` per-face coverage). `local()` and unsupported `format()`
+/// hints are skipped and counted. The first parseable `url()` wins.
 fn install_authored_faces(
     fonts: &mut FontSet,
     sheets: &[Arc<Stylesheet>],
@@ -2777,14 +2825,18 @@ fn install_authored_faces(
             if !descriptors.is_valid() {
                 continue;
             }
-            if !covers_whole_codespace(&descriptors.unicode_ranges) {
-                skipped += 1;
-                continue;
-            }
             let Some(family) = descriptors.family.clone() else {
                 continue;
             };
-            if let Some(face) = load_authored_face(&descriptors.sources, loader, &family) {
+            if let Some(mut face) = load_authored_face(&descriptors.sources, loader, &family) {
+                if !covers_whole_codespace(&descriptors.unicode_ranges) {
+                    let ranges = descriptors
+                        .unicode_ranges
+                        .iter()
+                        .map(|r| (r.start, r.end))
+                        .collect();
+                    face = face.with_unicode_ranges(ranges);
+                }
                 fonts.push(face);
                 installed += 1;
             } else {
@@ -5123,6 +5175,48 @@ document.getElementById('t').style.backgroundColor = 'green';
             frame.content_height
         );
         assert_eq!(frame.scroll, (0, 300));
+        Ok(())
+    }
+
+    /// Spec: CSSOM §6.4.3 (`CSSStyleSheet.insertRule`) & Constructable
+    /// Stylesheets (`Document.adoptedStyleSheets`) — rules injected via CSSOM
+    /// after clearing `<style>` text (e.g. styled-components speedy mode) and
+    /// adopted stylesheets must survive into the final rendered cascade.
+    #[test]
+    fn cssom_insert_rule_and_adopted_stylesheets_paint_in_rendered_page() -> TestResult {
+        let html = "<!doctype html>\
+            <style id=\"sc\">#a { background: rgb(255, 0, 0); }</style>\
+            <body style=\"margin:0\">\
+              <div id=\"a\" style=\"width:40px;height:40px\"></div>\
+              <div id=\"b\" style=\"width:40px;height:40px\"></div>\
+              <script>\
+                var st = document.getElementById('sc');\
+                st.textContent = '';\
+                st.sheet.insertRule('#a { background: rgb(0, 180, 0); }', 0);\
+                var adopted = new CSSStyleSheet();\
+                adopted.replaceSync('#b { background: rgb(0, 0, 220); }');\
+                document.adoptedStyleSheets = [adopted];\
+              </script>\
+            </body>";
+        let page = render_html(html, &options(100.0))?;
+        assert_eq!(
+            page.diagnostics.script_errors, 0,
+            "{:?}",
+            page.script_error_messages
+        );
+        let img = ae_codec::decode_png(&page.png)?;
+        let w = usize::try_from(img.width())?;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w + x) * 4;
+            [
+                img.rgba()[i],
+                img.rgba()[i + 1],
+                img.rgba()[i + 2],
+                img.rgba()[i + 3],
+            ]
+        };
+        assert_eq!(px(20, 20), [0, 180, 0, 255]);
+        assert_eq!(px(20, 60), [0, 0, 220, 255]);
         Ok(())
     }
 }

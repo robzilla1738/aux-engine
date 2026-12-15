@@ -672,7 +672,7 @@ fn def_enum_accessor<'gc>(
         if let Some(setter) = setter {
             prop.setter = token.field(setter);
         }
-        cell.props.push(prop);
+        cell.push_prop(prop);
     })
 }
 

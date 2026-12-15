@@ -3,6 +3,7 @@
 //! Spec: ECMA-262 §8.1 (environment records), §13.1–§13.15 (statements and
 //! expressions), §14 (functions), §15 (classes), Annex B.3.3 (sloppy block functions).
 
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
 use ae_js_syntax::{
@@ -748,6 +749,10 @@ struct FuncMeta {
 #[derive(Default)]
 struct Compiler {
     constants: Vec<Constant>,
+    string_pool: HashMap<String, u32>,
+    units_pool: HashMap<Vec<u16>, u32>,
+    number_pool: HashMap<u64, u32>,
+    bigint_pool: HashMap<String, u32>,
     functions: Vec<ByteFunc>,
     current: usize,
     env_depth: u32,
@@ -890,15 +895,15 @@ impl Compiler {
     }
 
     fn intern_string(&mut self, text: &str) -> Result<u32, CompileError> {
-        if let Some(index) = self
-            .constants
-            .iter()
-            .position(|constant| matches!(constant, Constant::String(found) if found == text))
-        {
-            return u32::try_from(index).map_err(|_| err("constant pool overflow"));
+        if let Some(&index) = self.string_pool.get(text) {
+            return Ok(index);
         }
-        self.constants.push(Constant::String(text.to_owned()));
-        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+        let index =
+            u32::try_from(self.constants.len()).map_err(|_| err("constant pool overflow"))?;
+        let owned = text.to_owned();
+        self.constants.push(Constant::String(owned.clone()));
+        self.string_pool.insert(owned, index);
+        Ok(index)
     }
 
     fn load_units(&mut self, units: &[u16]) -> Result<u32, CompileError> {
@@ -909,32 +914,39 @@ impl Compiler {
     }
 
     fn intern_units(&mut self, units: &[u16]) -> Result<u32, CompileError> {
-        if let Some(index) = self
-            .constants
-            .iter()
-            .position(|constant| matches!(constant, Constant::Wtf16(found) if found == units))
-        {
-            return u32::try_from(index).map_err(|_| err("constant pool overflow"));
+        if let Some(&index) = self.units_pool.get(units) {
+            return Ok(index);
         }
-        self.constants.push(Constant::Wtf16(units.to_vec()));
-        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+        let index =
+            u32::try_from(self.constants.len()).map_err(|_| err("constant pool overflow"))?;
+        let owned = units.to_vec();
+        self.constants.push(Constant::Wtf16(owned.clone()));
+        self.units_pool.insert(owned, index);
+        Ok(index)
     }
 
     fn intern_number(&mut self, value: f64) -> Result<u32, CompileError> {
+        let bits = value.to_bits();
+        if let Some(&index) = self.number_pool.get(&bits) {
+            return Ok(index);
+        }
+        let index =
+            u32::try_from(self.constants.len()).map_err(|_| err("constant pool overflow"))?;
         self.constants.push(Constant::Number(value));
-        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+        self.number_pool.insert(bits, index);
+        Ok(index)
     }
 
     fn intern_bigint(&mut self, text: &str) -> Result<u32, CompileError> {
-        if let Some(index) = self
-            .constants
-            .iter()
-            .position(|constant| matches!(constant, Constant::BigInt(found) if found == text))
-        {
-            return u32::try_from(index).map_err(|_| err("constant pool overflow"));
+        if let Some(&index) = self.bigint_pool.get(text) {
+            return Ok(index);
         }
-        self.constants.push(Constant::BigInt(text.to_owned()));
-        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+        let index =
+            u32::try_from(self.constants.len()).map_err(|_| err("constant pool overflow"))?;
+        let owned = text.to_owned();
+        self.constants.push(Constant::BigInt(owned.clone()));
+        self.bigint_pool.insert(owned, index);
+        Ok(index)
     }
 
     fn load_string(&mut self, text: &str) -> Result<u32, CompileError> {

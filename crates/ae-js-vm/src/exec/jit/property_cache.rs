@@ -291,9 +291,7 @@ impl PropertyCache {
 /// The own property slot whose name is exactly `key`, in insertion order.
 fn lookup(object: &JsCell, key: &str) -> Option<u32> {
     object
-        .props
-        .iter()
-        .position(|prop| matches!(&prop.key, Key::Str(text) if text == key))
+        .prop_pos_str(key)
         .and_then(|index| u32::try_from(index).ok())
 }
 
@@ -340,7 +338,7 @@ mod tests {
     fn object(props: &[(&str, f64)]) -> JsCell {
         let mut cell = JsCell::ordinary();
         for (name, value) in props {
-            cell.props.push(Prop::data(
+            cell.push_prop(Prop::data(
                 Key::Str((*name).to_owned()),
                 value::float_bits(*value),
             ));
@@ -414,13 +412,12 @@ mod tests {
         for width in 0..POLYMORPHIC_LIMIT {
             let mut cell = JsCell::ordinary();
             for index in 0..width {
-                cell.props.push(Prop::data(
+                cell.push_prop(Prop::data(
                     Key::Str(format!("p{index}")),
                     value::float_bits(0.0),
                 ));
             }
-            cell.props
-                .push(Prop::data(Key::Str("x".to_owned()), value::float_bits(1.0)));
+            cell.push_prop(Prop::data(Key::Str("x".to_owned()), value::float_bits(1.0)));
             assert!(cache.resolve(&cell, "x", PropertySiteKind::Load).is_ok());
         }
         let third = object(&[("q", 0.0), ("x", 3.0)]);

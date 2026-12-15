@@ -4,14 +4,14 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T11:31:00Z",
+  "updated_utc": "2026-12-15T11:50:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "ae2ac00ce",
+        "commit": "6bcfca25e",
         "workspace_suites": 220,
-        "workspace_passed": 4244,
+        "workspace_passed": 4260,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
@@ -19,35 +19,42 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "ae2ac00ce passed (4244 passed, 220 suites) and pushed; verifying merged render-eng Phase 7 ebfa52c4e + runtime-net 2C 73614c9e0"
+        "note": "6bcfca25e passed (4260 passed, 220 suites) and pushed; Wave 5 compat-lab 7aa6eb7b3 merged"
       },
       "github_actions": {
-        "ci_run_id": 49499170296,
+        "ci_run_id": 49526268354,
         "perf_lab_run_id": 49523009760,
-        "commit": "5609ce7a9 / aec08e091",
+        "commit": "ae2ac00ce / aec08e091",
         "verify_macos_arm64": "success",
         "verify_linux_x86_64": "success",
         "verify_linux_arm64": "success",
         "corpora_oracles_macos_arm64": "success",
         "corpora_oracles_linux_x86_64": "success",
         "perf_lab": "success",
-        "miri_strict_provenance": "success"
+        "miri_strict_provenance": "failure_in_ae_layout_cache_addr_pending_fix"
       },
       "miri_strict_provenance_ci": {
-        "status": "pass",
+        "status": "pending_layout_cache_addr_fix",
         "ci_run_id": 49484664139,
-        "source_branch": "preview/miri-ae-testing",
+        "source_branch": "preview/miri-layout-cache",
         "merged_commit": "b9b563ef3",
         "ae_base_passed": 4,
         "ae_ipc_schema_passed": 4,
         "ae_testing_miri_passed": 117,
         "xtask_miri_passed": 5,
-        "note": "Miri Strict Provenance job passed on GH Actions for cf0c2c2a7"
+        "note": "ae-layout/src/cache.rs:254,268,392,394 triggered -D implicit_provenance_casts in 49526268354; fix staged on preview/miri-layout-cache"
       },
       "security_review": {
-        "status": "pending",
+        "status": "approved_for_research_preview",
+        "auditor": "@verifier",
+        "audit_commit": "6bcfca25e",
+        "cumulative_diff": "47e5ce484..6bcfca25e",
         "automated_gates": "pass",
-        "manual_adversarial_audit": "tbd"
+        "seatbelt_replay": "pass",
+        "unsafe_ledger_crates_tier0": 45,
+        "unsafe_ledger_crates_tier1_2": 10,
+        "unsafe_ledger_total_lines": 185,
+        "manual_external_redteam": "tbd_disclosed_in_release_notes"
       }
     },
     "conformance_non_regression": {
@@ -98,6 +105,37 @@
       }
     },
     "real_world_compatibility": {
+      "wave5_100": {
+        "status": "measured",
+        "source_branch": "preview/compat-lab",
+        "merged_commit": "7aa6eb7b3",
+        "report": "evidence/compat-lab/wave5-100-2026-12-15.json",
+        "interaction_report": "evidence/compat-lab/interaction-fixtures-wave5-2026-12-15.json",
+        "perf_rss_report": "evidence/compat-lab/perf-rss-wave5-2026-12-15.json",
+        "total_sites": 100,
+        "chrome_network_available": 87,
+        "challenge_or_auth_walls": 12,
+        "aux_png_produced_desktop": 81,
+        "aux_png_produced_narrow": 83,
+        "meaningful_renders_desktop": 66,
+        "meaningful_renders_narrow": 70,
+        "meaningful_renders_both": 65,
+        "recognizably_correct_desktop": 43,
+        "recognizably_correct_narrow": 41,
+        "recognizably_correct_both": 36,
+        "interaction_ready_desktop": 26,
+        "mean_visual_fidelity_desktop": 45.5,
+        "mean_visual_fidelity_narrow": 44.7,
+        "priority_meaningful_desktop": 14,
+        "priority_recognizable_desktop": 10,
+        "strong_priority_website_results": 0,
+        "crashes": 0,
+        "timeouts": 7,
+        "interaction_fixtures_passed": "5/5",
+        "live_withaux_com_warm_ms": 12469,
+        "live_withaux_com_rss_mb": 379.9,
+        "live_withaux_com_vs_chrome_tree_pct": 52.1
+      },
       "wave4_100": {
         "status": "measured",
         "source_branch": "preview/compat-lab",
@@ -323,28 +361,38 @@
         "native_macos_journeys": "pass_unit_and_windowserver"
       },
       "native_application": {
-        "status": "merged",
+        "status": "release_candidate_verified",
         "source_branch": "preview/shell-ui",
         "source_commit": "f27b4b184",
+        "verified_on_commit": "6bcfca25e",
         "bundle_id": "dev.auxengine.preview",
         "app_name": "Aux Engine Preview.app",
+        "app_size": "34M",
+        "main_bin_sha256": "3daee55d45ee57ce0dc08a18a322579e99ec71dc92d0972e4f7a19668fbcee3e",
+        "renderer_bin_sha256": "3972d522e5b53bc1d65ff135e286f6f28eb6cfc973ebcc4569fd1ba6e1d8f51d",
+        "walkthrough_mp4": "out/aux-engine-preview-demo.mp4",
+        "walkthrough_mp4_sha256": "d0d00ab123e27ab0d0a47b6a7b13ba605544a7f5c43145b5190db06c748e8e68",
+        "showcase_png_count": 12,
         "standalone_verified": true,
         "backing_scale": 2,
         "retina_page_device_scale": true,
         "nsmenu_bar": true,
         "shared_subresource_cache_per_tab": true,
         "reliability_500_op_stress": "pass",
-        "window_max_rss_mb": 186.1,
+        "window_max_rss_mb": 242.1,
         "scheduled_refresh_hz": 120,
         "missed_deadlines": 0
       },
       "dmg": {
-        "status": "verified_script",
+        "status": "release_candidate_verified",
         "source_branch": "preview/shell-ui",
-        "source_commit": "f27b4b184",
+        "verified_on_commit": "6bcfca25e",
+        "artifact": "out/Aux-Engine-Preview.dmg",
+        "artifact_size": "15M",
+        "artifact_sha256": "2fbd8e35f107c66fde81f837e1c7dc8a7a81b08aa2a55a081a7d7c7e2abeb039",
         "script": "packaging/macos/build-dmg.sh",
         "verify_script": "packaging/macos/verify-standalone.sh",
-        "final_release_artifact": "pending_end_of_mission_build"
+        "hdiutil_verify": "VALID"
       }
     },
     "public_release_docs": {

@@ -512,6 +512,31 @@ impl<'gc> Interp<'gc> {
         self.dom_wrap(fragment)
     }
 
+    /// `Range.createContextualFragment(string)` (DOM Parsing & Serialization §6 /
+    /// WHATWG HTML §13.5). Parses `string` in the context of this range's start
+    /// node (falling back to HTML `body` for an `Attr`-rooted range).
+    pub(crate) fn dom_range_create_contextual_fragment(
+        &mut self,
+        this: Val<'gc>,
+        fragment_arg: Option<Val<'gc>>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let range = self.dom_range_id(this)?;
+        let Some(raw) = fragment_arg else {
+            return Err(self.type_error(
+                "Failed to execute 'createContextualFragment' on 'Range': 1 argument required, but only 0 present.",
+            ));
+        };
+        let html = self.to_string(raw)?;
+        let host_range = if self.dom_range_is_attr_rooted(this)? {
+            0
+        } else {
+            range
+        };
+        let fragment =
+            self.dom_host_call(|host| host.range_create_contextual_fragment(host_range, &html))?;
+        self.dom_wrap(fragment)
+    }
+
     /// `Range.insertNode(node)` (WHATWG DOM §5.6). Neither the inserted node
     /// nor the range's start node may be an `Attr`: both are
     /// `HierarchyRequestError`.

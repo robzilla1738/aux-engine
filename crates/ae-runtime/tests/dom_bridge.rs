@@ -2987,3 +2987,31 @@ fn css_style_in_operator_multi_doc_range_and_link_reflected_attrs() -> TestResul
     );
     Ok(())
 }
+
+/// Spec: W3C Screen Orientation API §4 (`interface ScreenOrientation : EventTarget`).
+#[test]
+fn screen_orientation_is_a_working_event_target() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval(
+                "(function () {
+                   var o = window.screen.orientation;
+                   var fired = [];
+                   function onChange(e) {
+                     fired.push([e.type, e.target === o, e.currentTarget === o].join(':'));
+                   }
+                   o.addEventListener('change', onChange);
+                   o.dispatchEvent(new Event('change'));
+                   o.removeEventListener('change', onChange);
+                   o.dispatchEvent(new Event('change'));
+                   return [o instanceof EventTarget, o instanceof ScreenOrientation, fired.join('|')].join(',');
+                 })()"
+            )?
+            .value,
+        "true,true,change:true:true"
+    );
+    Ok(())
+}

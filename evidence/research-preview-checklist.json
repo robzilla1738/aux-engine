@@ -4,7 +4,7 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T09:32:00Z",
+  "updated_utc": "2026-12-15T09:38:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
@@ -19,7 +19,7 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "b69817e8b passed (4224 passed, 219 suites) and pushed; verifying merged compat-lab Wave 3 e64b8fe60 + render-eng Phase 4 c61d61636"
+        "note": "b69817e8b passed (4224 passed, 219 suites) and pushed; verifying merged compat-lab e64b8fe60 + render-eng c61d61636 + shell-ui f27b4b184"
       },
       "github_actions": {
         "ci_run_id": 49499170296,
@@ -288,22 +288,23 @@
       "native_application": {
         "status": "merged",
         "source_branch": "preview/shell-ui",
-        "source_commit": "a63bad400",
+        "source_commit": "f27b4b184",
         "bundle_id": "dev.auxengine.preview",
         "app_name": "Aux Engine Preview.app",
         "standalone_verified": true,
         "backing_scale": 2,
+        "retina_page_device_scale": true,
         "nsmenu_bar": true,
         "shared_subresource_cache_per_tab": true,
         "reliability_500_op_stress": "pass",
-        "window_max_rss_mb": 188.1,
+        "window_max_rss_mb": 186.1,
         "scheduled_refresh_hz": 120,
         "missed_deadlines": 0
       },
       "dmg": {
         "status": "verified_script",
         "source_branch": "preview/shell-ui",
-        "source_commit": "a63bad400",
+        "source_commit": "f27b4b184",
         "script": "packaging/macos/build-dmg.sh",
         "verify_script": "packaging/macos/verify-standalone.sh",
         "final_release_artifact": "pending_end_of_mission_build"

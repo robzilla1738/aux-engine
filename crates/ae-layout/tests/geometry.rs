@@ -16072,3 +16072,108 @@ fn flex_and_grid_pseudo_anonymous_text_preserves_box_pseudo() -> Result<(), Stri
     }
     Ok(())
 }
+
+#[test]
+fn column_flex_min_height_expands_flex_grow_items_and_centers_content() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.3 step 6 & §9.7 — an auto-height column flex
+    // container with a definite `min-height` clamps its inner main size to
+    // `min-height` before resolving `flex-grow` and `justify-content`.
+    let hero_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("align-items", "center"),
+        ("min-height", "900px"),
+        ("padding-top", "96px"),
+        ("padding-bottom", "34px"),
+        ("box-sizing", "border-box"),
+    ]);
+    let main_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("flex-grow", "1"),
+        ("justify-content", "center"),
+        ("align-items", "center"),
+        ("width", "100%"),
+    ]);
+    let copy_style = styles(&[
+        ("display", "block"),
+        ("width", "400px"),
+        ("height", "100px"),
+    ]);
+    let works_style = styles(&[("display", "block"), ("width", "400px"), ("height", "40px")]);
+    let root = element(
+        &hero_style,
+        vec![
+            Node::Element(element(
+                &main_style,
+                vec![Node::Element(element(&copy_style, Vec::new()))],
+            )),
+            Node::Element(element(&works_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    near("hero height", laid.fragment_tree.root.rect.height, 900.0)?;
+    let main = &laid.fragment_tree.root.children[0];
+    let works = &laid.fragment_tree.root.children[1];
+    // Inner height = 900 - 96 - 34 = 770; works = 40; main = 730.
+    near("main height", main.rect.height, 730.0)?;
+    near("works y", works.rect.y, 826.0)?;
+    let copy = &main.children[0];
+    // Centered in main [96..826]: 96 + (730 - 100) / 2 = 411.
+    near("copy y", copy.rect.y, 411.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_flex_item_clamps_cross_max_width_before_auto_margins() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.4 step 7 & §8.1 — a column flex item's
+    // definite `width: 100%` is clamped by `max-width` before cross-axis
+    // `margin: 0 auto` distributes free space.
+    let col_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("width", "1440px"),
+    ]);
+    let header_style = styles(&[
+        ("display", "block"),
+        ("width", "100%"),
+        ("max-width", "960px"),
+        ("height", "100px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let root = element(
+        &col_style,
+        vec![Node::Element(element(&header_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    let header = &laid.fragment_tree.root.children[0];
+    near("header width", header.rect.width, 960.0)?;
+    near("header x", header.rect.x, 240.0)?;
+    Ok(())
+}
+
+#[test]
+fn single_line_row_flex_clamps_line_cross_size_to_min_height() -> Result<(), String> {
+    // Spec: CSS Flexbox Level 1 §9.4 step 10 — a single-line row flex container
+    // with `height: auto` and `min-height: 80px` clamps its line cross size to
+    // `80px`, vertically centering a `20px` item at `y = 30px`.
+    let row_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "center"),
+        ("min-height", "80px"),
+    ]);
+    let item_style = styles(&[("display", "block"), ("width", "50px"), ("height", "20px")]);
+    let root = element(
+        &row_style,
+        vec![Node::Element(element(&item_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    near("row height", laid.fragment_tree.root.rect.height, 80.0)?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("item y", item.rect.y, 30.0)?;
+    Ok(())
+}

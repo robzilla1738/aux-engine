@@ -33,10 +33,40 @@ pub(crate) fn layout(
     env: &BoxEnv<'_>,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
-    let ctx = FlexCtx::new(element, env)?;
+    let mut ctx = FlexCtx::new(element, env)?;
     let mut items = collect(element, &ctx)?;
     items.sort_by_key(|item| (item.order, item.index));
-    let lines = pack(&items, ctx.main_limit, ctx.wrap.wrap, ctx.main_gap);
+    let pack_limit = ctx.main_limit.or(if ctx.direction.row {
+        None
+    } else {
+        ctx.env.metrics.max_height
+    });
+    let lines = pack(&items, pack_limit, ctx.wrap.wrap, ctx.main_gap);
+    // Spec: CSS Flexbox Level 1 §9.3 step 6 & §9.7 — when a column flex container
+    // has an indefinite main size (`height: auto`) but a definite `min-height` or
+    // `max-height`, clamp the container's inner main size against those bounds
+    // before resolving flexible lengths, auto margins, and `justify-content`.
+    if ctx.main_limit.is_none()
+        && !ctx.direction.row
+        && (ctx.env.metrics.min_height > EPS || ctx.env.metrics.max_height.is_some())
+    {
+        let hyp_main = lines
+            .iter()
+            .map(|line| {
+                let items_sum: f64 = line.iter().map(|idx| outer_main(&items[*idx])).sum();
+                let gaps = ctx.main_gap * unit_px(line.len().saturating_sub(1));
+                items_sum + gaps
+            })
+            .fold(0.0_f64, f64::max);
+        let clamped = clamp_size(
+            hyp_main,
+            ctx.env.metrics.min_height,
+            ctx.env.metrics.max_height,
+        );
+        if (clamped - hyp_main).abs() > EPS {
+            ctx.main_limit = Some(clamped);
+        }
+    }
     let flexed: Vec<Vec<f64>> = lines
         .iter()
         .map(|line| flex_line(&items, line, ctx.main_limit, ctx.main_gap))
@@ -168,13 +198,16 @@ impl<'a> FlexCtx<'a> {
         let wrap = flex_wrap(element.style)?;
         let style = env.style;
         let metrics = env.metrics;
+        let definite_height = metrics
+            .content_height
+            .map(|h| clamp_size(h, metrics.min_height, metrics.max_height));
         let main_basis = if direction.row {
             Some(metrics.solved.content)
         } else {
-            metrics.content_height
+            definite_height
         };
         let cross_basis = if direction.row {
-            metrics.content_height
+            definite_height
         } else {
             Some(metrics.solved.content)
         };
@@ -369,6 +402,8 @@ struct FlexItem<'a> {
     border_padding_main: f64,
     border_padding_cross: f64,
     cross_content: Option<f64>,
+    cross_min: f64,
+    cross_max: Option<f64>,
 }
 
 fn flex_direction(style: &ComputedStyle) -> Result<Direction, LayoutError> {
@@ -573,6 +608,8 @@ fn flex_text_item<'a>(
         border_padding_main: 0.0,
         border_padding_cross: 0.0,
         cross_content: None,
+        cross_min: 0.0,
+        cross_max: None,
     })
 }
 
@@ -773,6 +810,18 @@ fn flex_item<'a>(
         main_extra,
         cross_extra,
     )?;
+    let (cross_min_spec, cross_max_spec) = if row {
+        (&used.min_height, &used.max_height)
+    } else {
+        (&used.min_width, &used.max_width)
+    };
+    let cross_min = definite_content(cross_min_spec, used, cross_extra, cross_basis).unwrap_or(0.0);
+    let cross_max = definite_content(cross_max_spec, used, cross_extra, cross_basis);
+    // Spec: CSS Flexbox Level 1 §9.4 step 7 — clamp a definite cross size to
+    // the item's min/max cross-size properties before line cross sizing and
+    // cross-axis auto margin distribution.
+    let cross_content = definite_content(&cross_spec, used, cross_extra, cross_basis)
+        .map(|size| clamp_size(size, cross_min, cross_max));
     Ok(FlexItem {
         index,
         order: used::integer_of(element.style, "order", 0)?,
@@ -789,7 +838,9 @@ fn flex_item<'a>(
         margin_cross_end,
         border_padding_main: main_extra,
         border_padding_cross: cross_extra,
-        cross_content: definite_content(&cross_spec, used, cross_extra, cross_basis),
+        cross_content,
+        cross_min,
+        cross_max,
         content: ItemContent::Element(element),
     })
 }
@@ -817,10 +868,15 @@ fn measure_block_main(
     let cross_basis = Some(ctx.env.metrics.solved.content);
     let (cross_start, cross_end) = axis_margins(used, ctx, ctx.cross_axis);
     let fixed_cross_margins = cross_start.fixed + cross_end.fixed;
-    let forced_cross = definite_content(cross_spec, used, cross_extra, cross_basis).or_else(|| {
-        ctx.cross_limit
-            .map(|limit| (limit - cross_extra - fixed_cross_margins).max(0.0))
-    });
+    let cross_min =
+        definite_content(&used.min_width, used, cross_extra, cross_basis).unwrap_or(0.0);
+    let cross_max = definite_content(&used.max_width, used, cross_extra, cross_basis);
+    let forced_cross = definite_content(cross_spec, used, cross_extra, cross_basis)
+        .or_else(|| {
+            ctx.cross_limit
+                .map(|limit| (limit - cross_extra - fixed_cross_margins).max(0.0))
+        })
+        .map(|width| clamp_size(width, cross_min, cross_max));
     let laid = block::layout_in_context(
         element,
         ctx.env,
@@ -1335,10 +1391,37 @@ fn line_cross_sizes(
     }
     if let Some(limit) = limit {
         sizes[0] = limit;
+    } else if single_definite
+        && !sizes.is_empty()
+        && ctx.direction.row
+        && (ctx.env.metrics.min_height > EPS || ctx.env.metrics.max_height.is_some())
+    {
+        // Spec: CSS Flexbox Level 1 §9.4 step 10 — a single-line flex container
+        // with an indefinite cross size clamps its sole line's cross size to the
+        // container's computed min/max cross-size properties.
+        sizes[0] = clamp_size(
+            sizes[0],
+            ctx.env.metrics.min_height,
+            ctx.env.metrics.max_height,
+        );
     }
+    let stretch_target = ctx.cross_limit.or_else(|| {
+        if ctx.direction.row
+            && (ctx.env.metrics.min_height > EPS || ctx.env.metrics.max_height.is_some())
+        {
+            let content_cross = cross_span(&sizes, ctx.cross_gap);
+            Some(clamp_size(
+                content_cross,
+                ctx.env.metrics.min_height,
+                ctx.env.metrics.max_height,
+            ))
+        } else {
+            None
+        }
+    });
     if ctx.wrap.wrap
         && ctx.align_content == ContentAlign::Stretch
-        && let Some(limit) = ctx.cross_limit
+        && let Some(limit) = stretch_target
     {
         stretch_lines(&mut sizes, limit, ctx.cross_gap);
     }
@@ -1421,7 +1504,12 @@ fn item_outer_cross(
     }
     if ctx.direction.row {
         let laid = layout_item(item, ctx, Some(main_content), None)?;
-        return Ok(laid.fragment.rect.height + margin);
+        let content = clamp_size(
+            (laid.fragment.rect.height - item.border_padding_cross).max(0.0),
+            item.cross_min,
+            item.cross_max,
+        );
+        return Ok(content + item.border_padding_cross + margin);
     }
     let (min, max) = match &item.content {
         ItemContent::Element(element) => content_inline_intrinsic(element, ctx)?,
@@ -1433,7 +1521,8 @@ fn item_outer_cross(
         )?,
     };
     // Spec: CSS Flexbox Level 1 §9.4. The hypothetical cross size is
-    // fit-content for an automatic cross size in a column container.
+    // fit-content for an automatic cross size in a column container, clamped
+    // by the item's min/max cross-size properties.
     let content = match ctx.cross_limit {
         Some(limit) => {
             let available = (limit - item.border_padding_cross - margin).max(0.0);
@@ -1441,6 +1530,7 @@ fn item_outer_cross(
         }
         None => max,
     };
+    let content = clamp_size(content, item.cross_min, item.cross_max);
     Ok(content + item.border_padding_cross + margin)
 }
 
@@ -1520,7 +1610,17 @@ fn place_lines(
     out: &mut FlexOut<'_>,
 ) -> Result<(), LayoutError> {
     let content_cross = cross_span(packed.line_cross, ctx.cross_gap);
-    let cross_box = ctx.cross_limit.unwrap_or(content_cross);
+    let cross_box = ctx.cross_limit.unwrap_or_else(|| {
+        if ctx.direction.row {
+            clamp_size(
+                content_cross,
+                ctx.env.metrics.min_height,
+                ctx.env.metrics.max_height,
+            )
+        } else {
+            content_cross
+        }
+    });
     let free = cross_box - content_cross;
     let (offset, spacing) = ctx.align_content.distribute(free, packed.lines.len());
     let origin_x = ctx.env.style.border.left + ctx.env.metrics.padding.left;
@@ -1748,10 +1848,13 @@ fn margin_box_cross(
     if let Some(content) = item.cross_content {
         return Ok(content + item.border_padding_cross + margin);
     }
-    // Spec: CSS Flexbox Level 1 §9.4. Stretch applies to an auto cross size
-    // only when neither cross-axis margin is auto.
+    // Spec: CSS Flexbox Level 1 §9.4 step 11. Stretch applies to an auto cross
+    // size only when neither cross-axis margin is auto, and the stretched size
+    // is still clamped by the item's min/max cross-size properties.
     if item.align == Align::Stretch && !has_cross_auto(item) {
-        return Ok(line_cross);
+        let stretched = (line_cross - item.border_padding_cross - margin).max(0.0);
+        let clamped = clamp_size(stretched, item.cross_min, item.cross_max);
+        return Ok(clamped + item.border_padding_cross + margin);
     }
     item_outer_cross(item, main_content, ctx)
 }

@@ -11,6 +11,8 @@
 //! same interactive browser journey replays deterministically across macOS,
 //! Linux Wayland, and headless targets.
 
+pub mod chrome_icons;
+pub mod clipboard;
 pub mod interactive;
 pub mod window_chrome;
 

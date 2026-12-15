@@ -169,10 +169,339 @@ pub const EVENT_TYPE_LEFT_MOUSE_UP: usize = 2;
 pub const EVENT_TYPE_RIGHT_MOUSE_DOWN: usize = 3;
 /// `NSEventTypeRightMouseUp`.
 pub const EVENT_TYPE_RIGHT_MOUSE_UP: usize = 4;
+/// `NSEventTypeMouseMoved`.
+pub const EVENT_TYPE_MOUSE_MOVED: usize = 5;
+/// `NSEventTypeLeftMouseDragged`.
+pub const EVENT_TYPE_LEFT_MOUSE_DRAGGED: usize = 6;
 /// `NSEventTypeKeyDown`.
 pub const EVENT_TYPE_KEY_DOWN: usize = 10;
 /// `NSEventTypeScrollWheel`.
 pub const EVENT_TYPE_SCROLL_WHEEL: usize = 22;
+
+/// `NSEventModifierFlagShift`.
+pub const MODIFIER_FLAG_SHIFT: usize = 1 << 17;
+/// `NSEventModifierFlagControl`.
+pub const MODIFIER_FLAG_CONTROL: usize = 1 << 18;
+/// `NSEventModifierFlagOption`.
+pub const MODIFIER_FLAG_OPTION: usize = 1 << 19;
+/// `NSEventModifierFlagCommand`.
+pub const MODIFIER_FLAG_COMMAND: usize = 1 << 20;
+
+/// Effective macOS system appearance of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Appearance {
+    /// Light Aqua appearance.
+    Light,
+    /// Dark Aqua appearance.
+    Dark,
+}
+
+impl Appearance {
+    /// Classifies an `NSAppearanceName` string (`NSAppearanceNameDarkAqua`, etc.).
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        if name.contains("Dark") {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+}
+
+/// Keyboard modifier flags extracted from `NSEvent modifierFlags`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Modifiers(u8);
+
+impl Modifiers {
+    const SHIFT_BIT: u8 = 1 << 0;
+    const CONTROL_BIT: u8 = 1 << 1;
+    const OPTION_BIT: u8 = 1 << 2;
+    const COMMAND_BIT: u8 = 1 << 3;
+
+    /// Empty modifiers.
+    pub const NONE: Self = Self(0);
+
+    /// Decodes `NSEventModifierFlags` bitmask.
+    #[must_use]
+    pub const fn from_flags(flags: usize) -> Self {
+        let mut bits = 0_u8;
+        if (flags & MODIFIER_FLAG_SHIFT) != 0 {
+            bits |= Self::SHIFT_BIT;
+        }
+        if (flags & MODIFIER_FLAG_CONTROL) != 0 {
+            bits |= Self::CONTROL_BIT;
+        }
+        if (flags & MODIFIER_FLAG_OPTION) != 0 {
+            bits |= Self::OPTION_BIT;
+        }
+        if (flags & MODIFIER_FLAG_COMMAND) != 0 {
+            bits |= Self::COMMAND_BIT;
+        }
+        Self(bits)
+    }
+
+    /// Whether Shift is held.
+    #[must_use]
+    pub const fn shift(self) -> bool {
+        (self.0 & Self::SHIFT_BIT) != 0
+    }
+
+    /// Whether Control is held.
+    #[must_use]
+    pub const fn control(self) -> bool {
+        (self.0 & Self::CONTROL_BIT) != 0
+    }
+
+    /// Whether Option / Alt is held.
+    #[must_use]
+    pub const fn option(self) -> bool {
+        (self.0 & Self::OPTION_BIT) != 0
+    }
+
+    /// Whether Command is held.
+    #[must_use]
+    pub const fn command(self) -> bool {
+        (self.0 & Self::COMMAND_BIT) != 0
+    }
+}
+
+/// Mouse button identity for rich pointer events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    /// Primary (left) button.
+    Left,
+    /// Secondary (right) button.
+    Right,
+}
+
+/// Normalized key identity decoded from `NSEvent` `charactersIgnoringModifiers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    /// Printable character (lowercased ASCII when command/control modified, or exact char).
+    Character(char),
+    /// Return / Enter.
+    Enter,
+    /// Escape.
+    Escape,
+    /// Backspace / Delete backward.
+    Backspace,
+    /// Forward Delete (`\u{F728}`).
+    ForwardDelete,
+    /// Tab (or Shift+Tab backtab `\u{19}`).
+    Tab,
+    /// Space bar.
+    Space,
+    /// Left arrow (`\u{F702}`).
+    Left,
+    /// Right arrow (`\u{F703}`).
+    Right,
+    /// Up arrow (`\u{F700}`).
+    Up,
+    /// Down arrow (`\u{F701}`).
+    Down,
+    /// Home (`\u{F729}`).
+    Home,
+    /// End (`\u{F72B}`).
+    End,
+    /// Page Up (`\u{F72C}`).
+    PageUp,
+    /// Page Down (`\u{F72D}`).
+    PageDown,
+    /// Key without a mapped character or function code.
+    Unknown,
+}
+
+/// Maps `charactersIgnoringModifiers` (and fallback `characters`) to a [`KeyCode`].
+#[must_use]
+pub fn classify_key_code(unmodified: &str, text: &str) -> KeyCode {
+    let first = unmodified.chars().next().or_else(|| text.chars().next());
+    match first {
+        Some('\r' | '\n') => KeyCode::Enter,
+        Some('\u{1b}') => KeyCode::Escape,
+        Some('\u{7f}' | '\u{8}') => KeyCode::Backspace,
+        Some('\u{F728}') => KeyCode::ForwardDelete,
+        Some('\t' | '\u{19}') => KeyCode::Tab,
+        Some(' ') => KeyCode::Space,
+        Some('\u{F702}') => KeyCode::Left,
+        Some('\u{F703}') => KeyCode::Right,
+        Some('\u{F700}') => KeyCode::Up,
+        Some('\u{F701}') => KeyCode::Down,
+        Some('\u{F729}') => KeyCode::Home,
+        Some('\u{F72B}') => KeyCode::End,
+        Some('\u{F72C}') => KeyCode::PageUp,
+        Some('\u{F72D}') => KeyCode::PageDown,
+        Some(ch) if !ch.is_control() => KeyCode::Character(ch),
+        _ => KeyCode::Unknown,
+    }
+}
+
+/// Rich event delivered to [`Window::run_rich_with_idle`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RichEvent {
+    /// Mouse button went down in content bounds.
+    MouseDown {
+        /// Content point (bottom-left origin, points).
+        point: ContentPoint,
+        /// Button pressed.
+        button: MouseButton,
+        /// Click count (1 single, 2 double, ...).
+        click_count: usize,
+        /// Active modifier keys.
+        modifiers: Modifiers,
+    },
+    /// Mouse button went up in content bounds.
+    MouseUp {
+        /// Content point (bottom-left origin, points).
+        point: ContentPoint,
+        /// Button released.
+        button: MouseButton,
+        /// Active modifier keys.
+        modifiers: Modifiers,
+    },
+    /// Pointer moved inside content bounds.
+    MouseMoved {
+        /// Content point (bottom-left origin, points).
+        point: ContentPoint,
+    },
+    /// Pointer dragged with primary button inside content bounds.
+    MouseDragged {
+        /// Content point (bottom-left origin, points).
+        point: ContentPoint,
+        /// Active modifier keys.
+        modifiers: Modifiers,
+    },
+    /// Key pressed.
+    KeyDown {
+        /// Event `characters` string (may include control or PUA codes).
+        text: String,
+        /// Event `charactersIgnoringModifiers` string.
+        unmodified: String,
+        /// Normalized key code.
+        key_code: KeyCode,
+        /// Active modifier keys.
+        modifiers: Modifiers,
+    },
+    /// Scroll wheel / trackpad gesture over content bounds.
+    ScrollWheel {
+        /// Content point (bottom-left origin, points).
+        point: ContentPoint,
+        /// Horizontal delta in points.
+        dx: f64,
+        /// Vertical delta in points.
+        dy: f64,
+        /// Active modifier keys.
+        modifiers: Modifiers,
+    },
+    /// Content view resized (points).
+    Resized {
+        /// New `(width, height)` in points.
+        content_pts: (f64, f64),
+    },
+    /// System appearance changed (`Light` <-> `Dark`).
+    AppearanceChanged {
+        /// New effective appearance.
+        appearance: Appearance,
+    },
+}
+
+/// How the pump should treat the current rich event after the handler returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventDisposition {
+    /// Consumed by the shell; do not forward to `AppKit`.
+    Handled,
+    /// Forward to `[NSApp sendEvent:]` (e.g. traffic light clicks/hovers, resize cursors).
+    ForwardToAppKit,
+    /// Initiate a native `NSWindow` drag (`performWindowDragWithEvent:`).
+    StartWindowDrag,
+    /// Perform native `NSWindow` zoom (`performZoom:`).
+    PerformZoom,
+}
+
+/// Rich raw event fields extracted on the platform side before classification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RichRawEvent {
+    /// `NSEvent type`.
+    pub event_type: usize,
+    /// `locationInWindow`.
+    pub point: ContentPoint,
+    /// `characters`.
+    pub text: String,
+    /// `charactersIgnoringModifiers`.
+    pub unmodified: String,
+    /// `scrollingDeltaX`.
+    pub delta_x: f64,
+    /// `scrollingDeltaY`.
+    pub delta_y: f64,
+    /// `modifierFlags`.
+    pub modifier_flags: usize,
+    /// `clickCount` (for mouse down/up/drag).
+    pub click_count: usize,
+}
+
+impl RichRawEvent {
+    /// Zeroed rich raw event for `event_type`.
+    #[must_use]
+    pub fn new(event_type: usize) -> Self {
+        Self {
+            event_type,
+            point: ContentPoint { x: 0.0, y: 0.0 },
+            text: String::new(),
+            unmodified: String::new(),
+            delta_x: 0.0,
+            delta_y: 0.0,
+            modifier_flags: 0,
+            click_count: 1,
+        }
+    }
+}
+
+/// Classifies one rich raw event into [`RichEvent`], or `None` to forward untouched.
+#[must_use]
+pub fn classify_rich_raw_event(raw: &RichRawEvent) -> Option<RichEvent> {
+    let modifiers = Modifiers::from_flags(raw.modifier_flags);
+    match raw.event_type {
+        EVENT_TYPE_LEFT_MOUSE_DOWN => Some(RichEvent::MouseDown {
+            point: raw.point,
+            button: MouseButton::Left,
+            click_count: raw.click_count,
+            modifiers,
+        }),
+        EVENT_TYPE_RIGHT_MOUSE_DOWN => Some(RichEvent::MouseDown {
+            point: raw.point,
+            button: MouseButton::Right,
+            click_count: raw.click_count,
+            modifiers,
+        }),
+        EVENT_TYPE_LEFT_MOUSE_UP => Some(RichEvent::MouseUp {
+            point: raw.point,
+            button: MouseButton::Left,
+            modifiers,
+        }),
+        EVENT_TYPE_RIGHT_MOUSE_UP => Some(RichEvent::MouseUp {
+            point: raw.point,
+            button: MouseButton::Right,
+            modifiers,
+        }),
+        EVENT_TYPE_MOUSE_MOVED => Some(RichEvent::MouseMoved { point: raw.point }),
+        EVENT_TYPE_LEFT_MOUSE_DRAGGED => Some(RichEvent::MouseDragged {
+            point: raw.point,
+            modifiers,
+        }),
+        EVENT_TYPE_KEY_DOWN => Some(RichEvent::KeyDown {
+            key_code: classify_key_code(&raw.unmodified, &raw.text),
+            text: raw.text.clone(),
+            unmodified: raw.unmodified.clone(),
+            modifiers,
+        }),
+        EVENT_TYPE_SCROLL_WHEEL => Some(RichEvent::ScrollWheel {
+            point: raw.point,
+            dx: raw.delta_x,
+            dy: raw.delta_y,
+            modifiers,
+        }),
+        _ => None,
+    }
+}
 
 /// The raw, platform-shaped fields of one dequeued event, before
 /// classification. This pure struct is the seam that makes the mapping
@@ -430,15 +759,65 @@ impl Window {
     }
 
     /// The window's backing scale factor (device pixels per point), queried
-    /// live from `NSWindow backingScaleFactor`. Callers that rasterize at
-    /// points size (the layer stretches) can surface this honestly instead
-    /// of pretending to present at device resolution.
+    /// live from `NSWindow backingScaleFactor`.
     ///
     /// # Errors
     /// [`AppKitError::WindowBusy`] if the platform borrow is held, or a
     /// typed framework failure.
     pub fn backing_scale_factor(&self) -> Result<f64, AppKitError> {
         platform::backing_scale_factor(&self.platform)
+    }
+
+    /// Queries the window's effective macOS appearance (`Light` or `Dark`).
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn appearance(&self) -> Result<Appearance, AppKitError> {
+        platform::window_appearance(&self.platform)
+    }
+
+    /// Updates the native window title.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn set_title(&mut self, title: &str) -> Result<(), AppKitError> {
+        let mut platform = self
+            .platform
+            .try_borrow_mut()
+            .map_err(|_| AppKitError::WindowBusy)?;
+        platform::set_window_title(&mut platform, title)
+    }
+
+    /// Opens the standard macOS About panel (`orderFrontStandardAboutPanel:`).
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn open_about_panel(&self) -> Result<(), AppKitError> {
+        platform::open_about_panel(&self.platform)
+    }
+
+    /// Minimizes the window (`performMiniaturize:`).
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn miniaturize(&self) -> Result<(), AppKitError> {
+        platform::miniaturize_window(&self.platform)
+    }
+
+    /// Hides the application (`NSApp hide:`).
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn hide_app(&self) -> Result<(), AppKitError> {
+        platform::hide_app(&self.platform)
+    }
+
+    /// Requests that the window close cleanly (`performClose:` / `close`).
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn request_close(&self) -> Result<(), AppKitError> {
+        platform::close_window(&self.platform)
     }
 
     /// Pumps `AppKit` events until the user closes the window or `timeout`
@@ -503,6 +882,37 @@ impl Window {
     ) -> Result<Receipt, AppKitError> {
         platform::ensure_main_thread()?;
         let (close_reason, counts) = platform::run_platform_with(
+            &self.platform,
+            timeout,
+            &self.frames_presented,
+            handler,
+            idle,
+        )?;
+        Ok(Receipt {
+            frames_presented: self.frames_presented.get(),
+            close_reason,
+            events_handled: counts.events_handled,
+            clicks: counts.clicks,
+            keys: counts.keys,
+            resizes: counts.resizes,
+        })
+    }
+
+    /// Pumps rich events (modifiers, special keys, hover, drag, appearance changes)
+    /// until the window closes or `timeout` elapses, returning [`EventDisposition`]
+    /// per event so the caller can leave traffic lights and window dragging native.
+    ///
+    /// # Errors
+    /// [`AppKitError::NotMainThread`], or a typed framework failure from the
+    /// event pump.
+    pub fn run_rich_with_idle(
+        &mut self,
+        timeout: Option<Duration>,
+        handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
+        idle: &mut dyn FnMut(),
+    ) -> Result<Receipt, AppKitError> {
+        platform::ensure_main_thread()?;
+        let (close_reason, counts) = platform::run_rich_platform_with(
             &self.platform,
             timeout,
             &self.frames_presented,
@@ -754,5 +1164,71 @@ mod tests {
         assert_eq!(counts.clicks, 1);
         assert_eq!(counts.keys, 1);
         assert_eq!(counts.resizes, 1);
+    }
+
+    #[test]
+    fn appearance_and_modifiers_classify_cleanly() {
+        assert_eq!(
+            super::Appearance::from_name("NSAppearanceNameDarkAqua"),
+            super::Appearance::Dark
+        );
+        assert_eq!(
+            super::Appearance::from_name("NSAppearanceNameVibrantDark"),
+            super::Appearance::Dark
+        );
+        assert_eq!(
+            super::Appearance::from_name("NSAppearanceNameAqua"),
+            super::Appearance::Light
+        );
+        let mods =
+            super::Modifiers::from_flags(super::MODIFIER_FLAG_COMMAND | super::MODIFIER_FLAG_SHIFT);
+        assert!(mods.command());
+        assert!(mods.shift());
+        assert!(!mods.control());
+        assert!(!mods.option());
+    }
+
+    #[test]
+    fn classify_key_code_and_rich_events_map_all_inputs() {
+        assert_eq!(super::classify_key_code("\r", "\r"), super::KeyCode::Enter);
+        assert_eq!(
+            super::classify_key_code("\u{1b}", "\u{1b}"),
+            super::KeyCode::Escape
+        );
+        assert_eq!(
+            super::classify_key_code("\u{F700}", "\u{F700}"),
+            super::KeyCode::Up
+        );
+        assert_eq!(
+            super::classify_key_code("\u{F701}", "\u{F701}"),
+            super::KeyCode::Down
+        );
+        assert_eq!(
+            super::classify_key_code("\u{F702}", "\u{F702}"),
+            super::KeyCode::Left
+        );
+        assert_eq!(
+            super::classify_key_code("\u{F703}", "\u{F703}"),
+            super::KeyCode::Right
+        );
+        assert_eq!(
+            super::classify_key_code("l", "l"),
+            super::KeyCode::Character('l')
+        );
+        let mut raw = super::RichRawEvent::new(super::EVENT_TYPE_KEY_DOWN);
+        raw.text = "t".to_owned();
+        raw.unmodified = "t".to_owned();
+        raw.modifier_flags = super::MODIFIER_FLAG_COMMAND | super::MODIFIER_FLAG_SHIFT;
+        let rich = super::classify_rich_raw_event(&raw);
+        let expected_mods =
+            super::Modifiers::from_flags(super::MODIFIER_FLAG_COMMAND | super::MODIFIER_FLAG_SHIFT);
+        assert!(matches!(
+            rich,
+            Some(super::RichEvent::KeyDown {
+                key_code: super::KeyCode::Character('t'),
+                modifiers,
+                ..
+            }) if modifiers == expected_mods
+        ));
     }
 }

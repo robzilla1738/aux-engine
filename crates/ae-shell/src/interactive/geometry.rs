@@ -12,7 +12,7 @@ use ae_paint::{DisplayListBuilder, fragment_slot};
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::dom::layout_tree::LayoutArena;
 use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
-use ae_shell_headless::render::{RenderOptions, render_html};
+use ae_shell_headless::render::{RenderOptions, render_live_document_view};
 use ae_style::PropertyValue;
 use ae_text::FontSet;
 
@@ -304,20 +304,18 @@ pub(super) fn paint_live_document(
     builder.set_selected_fragments(selected);
     let display_list = builder.build();
 
-    let html = serialize_live_html(document)?;
     let mut options = RenderOptions::new(f64::from(viewport_width));
     options.viewport_height = f64::from(viewport_height);
     options.canvas_covers_viewport = true;
-    let rendered =
-        render_html(&html, &options).map_err(|err| InteractionError::Render(err.to_string()))?;
-    let decoded = ae_codec::decode_png(&rendered.png)
+    options.scroll = Some(document.scroll_offset());
+    let rendered = render_live_document_view(document, &options)
         .map_err(|err| InteractionError::Render(err.to_string()))?;
-    let non_background_pixels = count_non_white_pixels(decoded.rgba());
+    let non_background_pixels = count_non_white_pixels(&rendered.image.pixels);
 
     Ok(LivePaintMetrics {
-        width: rendered.width,
-        height: rendered.height,
-        png_bytes: rendered.png.len(),
+        width: rendered.image.width,
+        height: rendered.image.height,
+        png_bytes: rendered.image.pixels.len(),
         non_background_pixels,
         display_items: display_list.items.len(),
         selected_fragments: selected_count,

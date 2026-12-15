@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-size: 11px;
+    line-height: 1.45;
+    text-align: center;
+    color: #52525b;
+    margin: 4px 12px;
+  }
+  p { margin: 4px 0; }
+  strong { color: #18181b; font-weight: 600; }
+</style>
+</head>
+<body>
+  <p><strong>Aux Engine Preview</strong> (@VERSION@ · commit @COMMIT@)</p>
+  <p>Independent, clean-room Rust web engine.<br>Not built on WebKit, WKWebView, Chromium, or Electron.</p>
+  <p>Experimental public research preview — not intended for sensitive browsing.</p>
+</body>
+</html>

@@ -10,13 +10,21 @@
 
 use std::time::Duration;
 
-use crate::{AppKitError, CloseReason, EventCounts, WindowEvent};
+use crate::{
+    AppKitError, Appearance, CloseReason, EventCounts, EventDisposition, RichEvent, WindowEvent,
+};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform_impl {
-    use super::{AppKitError, CloseReason, Duration, EventCounts, WindowEvent};
+    use super::{
+        AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, RichEvent,
+        WindowEvent,
+    };
     use crate::ffi::{self, Id, NsRect, Sel};
-    use crate::{ContentPoint, RawEvent, classify_raw_event, content_point_inside};
+    use crate::{
+        ContentPoint, RawEvent, RichRawEvent, classify_raw_event, classify_rich_raw_event,
+        content_point_inside,
+    };
     use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, c_void};
     use std::ptr;
@@ -27,8 +35,10 @@ mod platform_impl {
     const RGBA_BITMAP_INFO: u32 = 0x4003;
     /// `NSUTF8StringEncoding`.
     const NS_UTF8_STRING_ENCODING: usize = 4;
-    /// `NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable`.
-    const WINDOW_STYLE_MASK: u64 = 1 | 2 | 4;
+    /// `NSWindowStyleMaskTitled | Closable | Miniaturizable | Resizable | FullSizeContentView`.
+    const WINDOW_STYLE_MASK: u64 = 1 | 2 | 4 | 8 | (1 << 15);
+    /// `NSWindowTitleHidden`.
+    const WINDOW_TITLE_HIDDEN: usize = 1;
     /// `NSBackingStoreBuffered`.
     const WINDOW_BACKING_BUFFERED: i64 = 2;
     /// `NSApplicationActivationPolicyRegular`.
@@ -210,36 +220,84 @@ mod platform_impl {
         built
     }
 
+    fn make_nsstring(text: &str) -> Result<Id, AppKitError> {
+        let string_class = required_class(c"NSString")?;
+        let string_alloc = ffi::send_id0(string_class, required_selector(c"alloc", "alloc")?);
+        if string_alloc.is_null() {
+            return Err(AppKitError::NullReturn("NSString alloc"));
+        }
+        let ns_string = ffi::send_id2_ptr_usize_usize(
+            string_alloc,
+            required_selector(
+                c"initWithBytes:length:encoding:",
+                "initWithBytes:length:encoding:",
+            )?,
+            text.as_ptr().cast(),
+            text.len(),
+            NS_UTF8_STRING_ENCODING,
+        );
+        if ns_string.is_null() {
+            ffi::release_object(string_alloc);
+            return Err(AppKitError::NullReturn("NSString initWithBytes"));
+        }
+        Ok(ns_string)
+    }
+
+    fn nsstring_to_rust(ns_string: Id) -> Result<String, AppKitError> {
+        if ns_string.is_null() {
+            return Ok(String::new());
+        }
+        let length = ffi::send_usize0(ns_string, required_selector(c"length", "length")?);
+        let at_index = required_selector(c"characterAtIndex:", "characterAtIndex:")?;
+        let mut units: Vec<u16> = Vec::with_capacity(length.min(1024));
+        for index in 0..length {
+            units.push(ffi::send_u16_1_usize(ns_string, at_index, index));
+        }
+        Ok(String::from_utf16_lossy(&units))
+    }
+
     /// Finishes configuring an owned (+1) window: keeps it alive after close
     /// (`setReleasedWhenClosed:NO`, so `Drop` releases it exactly once),
-    /// sets the title, centers it, layer-backs the content view, and brings
-    /// it to front.
+    /// sets the title, enables transparent integrated titlebar + full-size
+    /// content view + mouse moved events, centers it, layer-backs the content
+    /// view, and brings it to front.
     fn build_window(app: Id, window: Id, title: &str) -> Result<PlatformWindow, AppKitError> {
         ffi::send_void1_bool(
             window,
             required_selector(c"setReleasedWhenClosed:", "setReleasedWhenClosed:")?,
             false,
         );
-
-        let string_class = required_class(c"NSString")?;
-        let string_alloc = ffi::send_id0(string_class, required_selector(c"alloc", "alloc")?);
-        if string_alloc.is_null() {
-            return Err(AppKitError::NullReturn("NSString alloc"));
-        }
-        let ns_title = ffi::send_id2_ptr_usize_usize(
-            string_alloc,
+        ffi::send_void1_bool(
+            window,
             required_selector(
-                c"initWithBytes:length:encoding:",
-                "initWithBytes:length:encoding:",
+                c"setTitlebarAppearsTransparent:",
+                "setTitlebarAppearsTransparent:",
             )?,
-            title.as_ptr().cast(),
-            title.len(),
-            NS_UTF8_STRING_ENCODING,
+            true,
         );
-        if ns_title.is_null() {
-            ffi::release_object(string_alloc);
-            return Err(AppKitError::NullReturn("NSString initWithBytes"));
-        }
+        ffi::send_void1_usize(
+            window,
+            required_selector(c"setTitleVisibility:", "setTitleVisibility:")?,
+            WINDOW_TITLE_HIDDEN,
+        );
+        ffi::send_void1_bool(
+            window,
+            required_selector(
+                c"setMovableByWindowBackground:",
+                "setMovableByWindowBackground:",
+            )?,
+            false,
+        );
+        ffi::send_void1_bool(
+            window,
+            required_selector(
+                c"setAcceptsMouseMovedEvents:",
+                "setAcceptsMouseMovedEvents:",
+            )?,
+            true,
+        );
+
+        let ns_title = make_nsstring(title)?;
         ffi::send_void1_id(
             window,
             required_selector(c"setTitle:", "setTitle:")?,
@@ -351,6 +409,82 @@ mod platform_impl {
         ))
     }
 
+    pub(crate) fn window_appearance(
+        platform: &RefCell<PlatformWindow>,
+    ) -> Result<Appearance, AppKitError> {
+        let ids = window_ids(platform)?;
+        appearance_of(ids.window)
+    }
+
+    fn appearance_of(window: Id) -> Result<Appearance, AppKitError> {
+        let appearance = ffi::send_id0(
+            window,
+            required_selector(c"effectiveAppearance", "effectiveAppearance")?,
+        );
+        if appearance.is_null() {
+            return Ok(Appearance::Light);
+        }
+        let name_id = ffi::send_id0(appearance, required_selector(c"name", "name")?);
+        let name = nsstring_to_rust(name_id)?;
+        Ok(Appearance::from_name(&name))
+    }
+
+    pub(crate) fn set_window_title(
+        platform: &mut PlatformWindow,
+        title: &str,
+    ) -> Result<(), AppKitError> {
+        let _pool = AutoreleasePool::new()?;
+        let ns_title = make_nsstring(title)?;
+        ffi::send_void1_id(
+            platform.window,
+            required_selector(c"setTitle:", "setTitle:")?,
+            ns_title,
+        );
+        ffi::release_object(ns_title);
+        Ok(())
+    }
+
+    pub(crate) fn open_about_panel(platform: &RefCell<PlatformWindow>) -> Result<(), AppKitError> {
+        let ids = window_ids(platform)?;
+        ffi::send_void1_id(
+            ids.app,
+            required_selector(
+                c"orderFrontStandardAboutPanel:",
+                "orderFrontStandardAboutPanel:",
+            )?,
+            ptr::null_mut(),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn miniaturize_window(
+        platform: &RefCell<PlatformWindow>,
+    ) -> Result<(), AppKitError> {
+        let ids = window_ids(platform)?;
+        ffi::send_void1_id(
+            ids.window,
+            required_selector(c"performMiniaturize:", "performMiniaturize:")?,
+            ptr::null_mut(),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn hide_app(platform: &RefCell<PlatformWindow>) -> Result<(), AppKitError> {
+        let ids = window_ids(platform)?;
+        ffi::send_void1_id(
+            ids.app,
+            required_selector(c"hide:", "hide:")?,
+            ptr::null_mut(),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn close_window(platform: &RefCell<PlatformWindow>) -> Result<(), AppKitError> {
+        let ids = window_ids(platform)?;
+        ffi::send_void0(ids.window, required_selector(c"close", "close")?);
+        Ok(())
+    }
+
     /// Extracts the `characters` text of a key-down event as a lossy UTF-16
     /// decode. A null `characters` (keys that carry no characters) yields
     /// an empty string. The extraction loop runs exactly `length` times —
@@ -358,16 +492,66 @@ mod platform_impl {
     /// make it read out of range or loop without bound.
     fn characters_text(event: Id) -> Result<String, AppKitError> {
         let characters = ffi::send_id0(event, required_selector(c"characters", "characters")?);
-        if characters.is_null() {
-            return Ok(String::new());
+        nsstring_to_rust(characters)
+    }
+
+    fn extract_rich_raw_event(event: Id, event_type: usize) -> Result<RichRawEvent, AppKitError> {
+        use crate::{
+            EVENT_TYPE_KEY_DOWN, EVENT_TYPE_LEFT_MOUSE_DOWN, EVENT_TYPE_LEFT_MOUSE_DRAGGED,
+            EVENT_TYPE_LEFT_MOUSE_UP, EVENT_TYPE_MOUSE_MOVED, EVENT_TYPE_RIGHT_MOUSE_DOWN,
+            EVENT_TYPE_RIGHT_MOUSE_UP, EVENT_TYPE_SCROLL_WHEEL,
+        };
+        let mut raw = RichRawEvent::new(event_type);
+        raw.modifier_flags =
+            ffi::send_usize0(event, required_selector(c"modifierFlags", "modifierFlags")?);
+        match event_type {
+            EVENT_TYPE_LEFT_MOUSE_DOWN
+            | EVENT_TYPE_LEFT_MOUSE_UP
+            | EVENT_TYPE_RIGHT_MOUSE_DOWN
+            | EVENT_TYPE_RIGHT_MOUSE_UP
+            | EVENT_TYPE_MOUSE_MOVED
+            | EVENT_TYPE_LEFT_MOUSE_DRAGGED
+            | EVENT_TYPE_SCROLL_WHEEL => {
+                let point = ffi::send_point0(
+                    event,
+                    required_selector(c"locationInWindow", "locationInWindow")?,
+                );
+                raw.point = ContentPoint {
+                    x: point.x,
+                    y: point.y,
+                };
+            }
+            EVENT_TYPE_KEY_DOWN => {
+                raw.text = characters_text(event)?;
+                let unmodified = ffi::send_id0(
+                    event,
+                    required_selector(
+                        c"charactersIgnoringModifiers",
+                        "charactersIgnoringModifiers",
+                    )?,
+                );
+                raw.unmodified = nsstring_to_rust(unmodified)?;
+            }
+            _ => {}
         }
-        let length = ffi::send_usize0(characters, required_selector(c"length", "length")?);
-        let at_index = required_selector(c"characterAtIndex:", "characterAtIndex:")?;
-        let mut units: Vec<u16> = Vec::new();
-        for index in 0..length {
-            units.push(ffi::send_u16_1_usize(characters, at_index, index));
+        if matches!(
+            event_type,
+            EVENT_TYPE_LEFT_MOUSE_DOWN | EVENT_TYPE_RIGHT_MOUSE_DOWN
+        ) {
+            raw.click_count =
+                ffi::send_usize0(event, required_selector(c"clickCount", "clickCount")?).max(1);
         }
-        Ok(String::from_utf16_lossy(&units))
+        if event_type == EVENT_TYPE_SCROLL_WHEEL {
+            raw.delta_x = ffi::send_f64_0(
+                event,
+                required_selector(c"scrollingDeltaX", "scrollingDeltaX")?,
+            );
+            raw.delta_y = ffi::send_f64_0(
+                event,
+                required_selector(c"scrollingDeltaY", "scrollingDeltaY")?,
+            );
+        }
+        Ok(raw)
     }
 
     /// Pulls the classification-relevant fields out of one dequeued event:
@@ -562,11 +746,167 @@ mod platform_impl {
             idle();
         }
     }
+
+    fn dispatch_rich_event(
+        ids: &WindowIds,
+        event: Id,
+        content: (f64, f64),
+        counts: &mut EventCounts,
+        handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
+    ) -> Result<(), AppKitError> {
+        let event_type = ffi::send_usize0(event, required_selector(c"type", "type")?);
+        let raw = extract_rich_raw_event(event, event_type)?;
+        let mut disposition = EventDisposition::ForwardToAppKit;
+        if let Some(classified) = classify_rich_raw_event(&raw) {
+            let inside = match &classified {
+                RichEvent::MouseDown { point, .. }
+                | RichEvent::MouseUp { point, .. }
+                | RichEvent::MouseMoved { point }
+                | RichEvent::MouseDragged { point, .. }
+                | RichEvent::ScrollWheel { point, .. } => content_point_inside(*point, content),
+                RichEvent::KeyDown { .. }
+                | RichEvent::Resized { .. }
+                | RichEvent::AppearanceChanged { .. } => true,
+            };
+            if inside {
+                disposition = handler(classified);
+                if !matches!(disposition, EventDisposition::ForwardToAppKit) {
+                    counts.events_handled = counts.events_handled.saturating_add(1);
+                    match raw.event_type {
+                        crate::EVENT_TYPE_LEFT_MOUSE_DOWN | crate::EVENT_TYPE_RIGHT_MOUSE_DOWN => {
+                            counts.clicks = counts.clicks.saturating_add(1);
+                        }
+                        crate::EVENT_TYPE_KEY_DOWN => {
+                            counts.keys = counts.keys.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        match disposition {
+            EventDisposition::Handled => {}
+            EventDisposition::ForwardToAppKit => {
+                ffi::send_void1_id(
+                    ids.app,
+                    required_selector(c"sendEvent:", "sendEvent:")?,
+                    event,
+                );
+            }
+            EventDisposition::StartWindowDrag => {
+                ffi::send_void1_id(
+                    ids.window,
+                    required_selector(
+                        c"performWindowDragWithEvent:",
+                        "performWindowDragWithEvent:",
+                    )?,
+                    event,
+                );
+            }
+            EventDisposition::PerformZoom => {
+                ffi::send_void1_id(
+                    ids.window,
+                    required_selector(c"performZoom:", "performZoom:")?,
+                    ptr::null_mut(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_rich_platform_with(
+        platform: &RefCell<PlatformWindow>,
+        timeout: Option<Duration>,
+        frames_presented: &Cell<u64>,
+        handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
+        idle: &mut dyn FnMut(),
+    ) -> Result<(CloseReason, EventCounts), AppKitError> {
+        let deadline = timeout.map(|span| Instant::now() + span);
+        let mut counts = EventCounts::default();
+        let mut last_appearance = appearance_of(window_ids(platform)?.window)?;
+        loop {
+            let _pool = AutoreleasePool::new()?;
+
+            let ids = window_ids(platform)?;
+            if !ffi::send_bool0(ids.window, required_selector(c"isVisible", "isVisible")?) {
+                return Ok((CloseReason::UserClosed, counts));
+            }
+            let current_appearance = appearance_of(ids.window)?;
+            if current_appearance != last_appearance {
+                last_appearance = current_appearance;
+                let _ = handler(RichEvent::AppearanceChanged {
+                    appearance: current_appearance,
+                });
+            }
+            let slice = match deadline {
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        return Ok((CloseReason::Timeout, counts));
+                    }
+                    end.saturating_duration_since(now).min(PUMP_SLICE)
+                }
+                None => PUMP_SLICE,
+            };
+
+            let date_class = required_class(c"NSDate")?;
+            let until = ffi::send_id1_f64(
+                date_class,
+                required_selector(
+                    c"dateWithTimeIntervalSinceNow:",
+                    "dateWithTimeIntervalSinceNow:",
+                )?,
+                slice.as_secs_f64(),
+            );
+            if until.is_null() {
+                return Err(AppKitError::NullReturn(
+                    "NSDate dateWithTimeIntervalSinceNow",
+                ));
+            }
+            let event = ffi::send_id_next_event(
+                ids.app,
+                required_selector(
+                    c"nextEventMatchingMask:untilDate:inMode:dequeue:",
+                    "nextEventMatchingMask:untilDate:inMode:dequeue:",
+                )?,
+                u64::MAX,
+                until,
+                ffi::ns_default_run_loop_mode(),
+                true,
+            );
+
+            let content = content_size(ids.window)?;
+            if !event.is_null() {
+                dispatch_rich_event(&ids, event, content, &mut counts, handler)?;
+            }
+            ffi::send_void0(
+                ids.window,
+                required_selector(c"displayIfNeeded", "displayIfNeeded")?,
+            );
+
+            let mut resize_forward = |resized: WindowEvent| {
+                if let WindowEvent::Resized { content_pts } = resized {
+                    let _ = handler(RichEvent::Resized { content_pts });
+                }
+            };
+            poll_resize(
+                platform,
+                &ids,
+                &mut counts,
+                frames_presented,
+                &mut resize_forward,
+            )?;
+            idle();
+        }
+    }
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod platform_impl {
-    use super::{AppKitError, CloseReason, Duration, EventCounts, WindowEvent};
+    use super::{
+        AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, RichEvent,
+        WindowEvent,
+    };
     use std::cell::{Cell, RefCell};
 
     /// Stub state: never constructed, because `open_platform` always fails
@@ -608,6 +948,37 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn window_appearance(
+        _platform: &RefCell<PlatformWindow>,
+    ) -> Result<Appearance, AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn set_window_title(
+        _platform: &mut PlatformWindow,
+        _title: &str,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn open_about_panel(_platform: &RefCell<PlatformWindow>) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn miniaturize_window(
+        _platform: &RefCell<PlatformWindow>,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn hide_app(_platform: &RefCell<PlatformWindow>) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn close_window(_platform: &RefCell<PlatformWindow>) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
     pub(crate) fn run_platform_with(
         _platform: &RefCell<PlatformWindow>,
         _timeout: Option<Duration>,
@@ -617,9 +988,20 @@ mod platform_impl {
     ) -> Result<(CloseReason, EventCounts), AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }
+
+    pub(crate) fn run_rich_platform_with(
+        _platform: &RefCell<PlatformWindow>,
+        _timeout: Option<Duration>,
+        _frames_presented: &Cell<u64>,
+        _handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
+        _idle: &mut dyn FnMut(),
+    ) -> Result<(CloseReason, EventCounts), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
 }
 
 pub(crate) use platform_impl::{
-    PlatformWindow, backing_scale_factor, ensure_main_thread, open_platform, present_platform,
-    run_platform_with,
+    PlatformWindow, backing_scale_factor, close_window, ensure_main_thread, hide_app,
+    miniaturize_window, open_about_panel, open_platform, present_platform, run_platform_with,
+    run_rich_platform_with, set_window_title, window_appearance,
 };

@@ -1078,6 +1078,52 @@ impl InteractiveBrowser {
         Ok(f(&document))
     }
 
+    /// Selects `[start_utf16, end_utf16)` in `slot` inside the root document
+    /// (for find-in-page highlighting), or clears the selection when `None`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the document or range is invalid.
+    pub fn set_root_selection(
+        &mut self,
+        range: Option<(NodeSlot, u32, u32)>,
+    ) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_mut(root)?;
+        frame.view.embed_mut().with_document_mut(|document| {
+            if let Some((slot, start, end)) = range {
+                document.set_selection(slot, start, slot, end)?;
+            } else {
+                document.clear_selection();
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Returns the currently selected text or focused form control value in the
+    /// root document for copying to the OS clipboard.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the document borrow fails.
+    pub fn copy_root_selection_or_control(&mut self) -> Result<String, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_mut(root)?;
+        let text = frame.view.embed_mut().with_document_mut(|document| {
+            if let Ok(sel) = document.extract_selection()
+                && !sel.is_empty()
+            {
+                return Ok(sel);
+            }
+            if let Some(slot) = document.focused_element()
+                && let Ok(val) = document.control_value(slot)
+            {
+                return Ok(val);
+            }
+            Ok(String::new())
+        })?;
+        Ok(text)
+    }
+
     /// Computes the OOPIF-stitched accessibility tree across the root document
     /// and all live child frames, with every node's bounds mapped to root-viewport
     /// CSS pixels.

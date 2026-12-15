@@ -188,9 +188,9 @@ jobs:
           RUSTFLAGS: "-D warnings -Zcrate-attr=feature(strict_provenance_lints) -D implicit_provenance_casts"
         run: |
           cargo +nightly miri test -p ae-base -p ae-ipc-schema --lib
-          # Only the harness needs the runner filesystem for corpus reads and temporary fixtures.
+          # Only the harness and xtask ledger fixture tests need runner filesystem I/O.
           MIRIFLAGS="$MIRIFLAGS -Zmiri-disable-isolation" cargo +nightly miri test -p ae-testing --lib
-          cargo +nightly miri test -p xtask
+          MIRIFLAGS="$MIRIFLAGS -Zmiri-disable-isolation" cargo +nightly miri test -p xtask
 
   corpora-oracles:
     name: Pinned corpora & reference oracles (${{ matrix.os-name }})

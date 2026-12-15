@@ -2970,6 +2970,8 @@ test(function () { assert_true(true); }, "upper case tag");
 
     /// Runs `source` through the same prelude, pump, and finish path as a real
     /// test file, so async-harness behavior is testable without a fixture.
+    // Requires `WindowProxy` / `ae_gc::cage` (`PROT_NONE` `mmap`), which Miri does not support.
+    #[cfg(not(miri))]
     fn run_inline_harness(source: &str) -> Result<Vec<SubtestResult>, String> {
         let mut window =
             WindowProxy::with_config(GcConfig::default()).map_err(|error| error.to_string())?;
@@ -2986,6 +2988,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(rows)
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn async_tests_run_zero_delay_steps_in_registration_order() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3014,6 +3017,7 @@ test(function () { assert_true(true); }, "upper case tag");
     /// frame after the file's scripts and before the async step queue, so a
     /// callback that schedules a zero-delay step is observed first and a
     /// `promise_test` that awaits a frame settles.
+    #[cfg(not(miri))]
     #[test]
     fn animation_frames_pump_before_the_async_step_queue() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3046,6 +3050,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn async_tests_run_positive_delays_on_the_virtual_clock() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3070,6 +3075,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn global_timers_run_with_arguments_and_window_this() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3089,6 +3095,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn clear_timeout_cancels_a_pending_callback() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3109,6 +3116,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn async_tests_that_never_settle_fail() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3125,6 +3133,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn async_step_failures_and_step_func_done_settle_the_row() -> Result<(), String> {
         let failing = run_inline_harness(
@@ -3159,6 +3168,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn steps_queued_after_settlement_are_discarded_visibly() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3183,6 +3193,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn global_step_timeout_runs_steps_and_reports_its_failures() -> Result<(), String> {
         let quiet = run_inline_harness(
@@ -3215,6 +3226,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn a_runaway_step_chain_becomes_one_harness_error() -> Result<(), String> {
         let rows = run_inline_harness(
@@ -3239,6 +3251,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn corpus_fetch_uses_the_test_directory_and_real_responses()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3265,6 +3278,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn external_scripts_load_from_the_corpus() -> Result<(), Box<dyn std::error::Error>> {
         let report = run(&RunOptions {
@@ -3333,6 +3347,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn external_script_guard_refuses_escapes_and_remote_includes()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3397,6 +3412,7 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    #[cfg(not(miri))]
     fn file<'a>(report: &'a RunReport, path: &str) -> Result<&'a FileResult, String> {
         report
             .files
@@ -3500,6 +3516,7 @@ test(function () { assert_true(true); }, "upper case tag");
     /// scripts, finish, results. A script that escapes with an uncaught exception
     /// is reported the way [`evaluate_blocks`] reports it, so a test body cannot
     /// fail silently.
+    #[cfg(not(miri))]
     fn run_scripts(source: &str) -> Result<Vec<SubtestResult>, String> {
         let mut window = WindowProxy::with_config(GcConfig::default())
             .map_err(|error| format!("realm could not be created: {error}"))?;
@@ -3517,11 +3534,13 @@ test(function () { assert_true(true); }, "upper case tag");
         parse_results(&evaluate(&mut window, "JSON.stringify(__wpt.results)")?)
     }
 
+    #[cfg(not(miri))]
     fn single_row(rows: &[SubtestResult]) -> &SubtestResult {
         assert_eq!(rows.len(), 1, "expected one subtest row: {rows:?}");
         &rows[0]
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn test_driver_click_dispatches_one_bubbling_click_event()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3559,6 +3578,7 @@ test(function () {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn test_driver_click_requires_an_element() -> Result<(), Box<dyn std::error::Error>> {
         let rows = run_scripts(
@@ -3584,6 +3604,7 @@ test(function () {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn computed_roles_and_labels_use_document_tree_semantics()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3633,6 +3654,7 @@ promise_test(function () {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn absent_test_driver_hooks_are_unsupported_and_named() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -3668,6 +3690,7 @@ test(function () {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn a_host_installed_test_driver_internal_is_honored() -> Result<(), Box<dyn std::error::Error>>
     {

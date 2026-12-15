@@ -2269,7 +2269,9 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
     }
 }
 
-#[cfg(test)]
+// Every test here executes inside a `Realm` backed by `ae_gc::cage` (`PROT_NONE` `mmap`)
+// and W^X JIT pages (`PROT_EXEC` `mmap`), which Miri does not support.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use std::fs;
     use std::io;

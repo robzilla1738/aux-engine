@@ -1541,6 +1541,8 @@ mod harness_tests {
         );
     }
 
+    // Requires `ae_gc::cage` (`mmap` with `PROT_NONE`), which Miri does not support.
+    #[cfg(not(miri))]
     #[test]
     fn run_workload_executes_scenarios_round_robin() -> Result<(), PerfError> {
         let workload = PerfWorkload {
@@ -1580,6 +1582,8 @@ mod harness_tests {
         Ok(())
     }
 
+    // Requires `ae_gc::cage` (`mmap` with `PROT_NONE`), which Miri does not support.
+    #[cfg(not(miri))]
     #[test]
     fn local_workload_scenarios_execute_in_the_shell() -> Result<(), PerfError> {
         let workload = local_workload();
@@ -1615,6 +1619,8 @@ mod harness_tests {
         Ok(())
     }
 
+    // Requires `ae_gc::cage` (`mmap` with `PROT_NONE`), which Miri does not support.
+    #[cfg(not(miri))]
     #[test]
     fn changed_operation_count_aborts_the_run() {
         let mut workload = local_workload();

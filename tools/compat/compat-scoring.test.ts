@@ -516,3 +516,43 @@ test("native-journey-lab batch slicing and resume merging preserve full 100-site
   assert.equal(merged[0].id, "withaux-com");
   assert.equal(merged[merged.length - 1].id, "docs-rs");
 });
+
+test("Wave 7 evidence reports at 896f836bf pass dual-series and native schema integrity checks", () => {
+  const wave7Sha = "896f836bf6f85a54997a3a399442fe531b8170ec";
+  const w7Raw = readJsonObject(join(evidenceDir, "wave7-100-2026-12-15.json"));
+  assert.equal(asString(w7Raw.engineSha, "w7.engineSha"), wave7Sha);
+  const w7Dual = rescoreCompactEvidence(w7Raw);
+  assert.equal(w7Dual.legacyRecomputedMatchesStored, true);
+  assert.equal(w7Dual.taskBasedMetrics.allSites.denominator, 100);
+  assert.equal(w7Dual.taskBasedMetrics.matchedReachable.denominator, 87);
+  assert.equal(w7Dual.taskBasedMetrics.allSites.recognizableDesktop, 52);
+  assert.equal(w7Dual.taskBasedMetrics.allSites.strongFidelityDesktop, 26);
+
+  const smoke = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-smoke-wave7-2026-12-15.json"),
+  );
+  assert.equal(smoke.engineSha, wave7Sha);
+  const smokeSum = summarizeNativeJourneyReport(smoke);
+  assert.equal(smokeSum.allDenominator, 6);
+  assert.equal(smokeSum.allPassed, 4);
+
+  const native35 = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-wave7-2026-12-15.json"),
+  );
+  assert.equal(native35.engineSha, wave7Sha);
+  const native35Sum = summarizeNativeJourneyReport(native35);
+  assert.equal(native35Sum.allDenominator, 35);
+  assert.equal(native35Sum.allPassed, 23);
+
+  const overlap = computeNativeHeadlessOverlap(native35, w7Raw);
+  assert.equal(overlap.nativeDenominator, 35);
+  assert.equal(overlap.nativePassed, 23);
+  assert.equal(overlap.headlessDenominator, 100);
+  assert.equal(overlap.headlessRecognizableDesktop, 52);
+  assert.equal(overlap.matchedSiteCount, 35);
+  assert.equal(overlap.nativePassedOnRecognizableDesktop, 23);
+  assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 8);
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("withaux-com"));
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("tailwindcss-com"));
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("threejs-org"));
+});

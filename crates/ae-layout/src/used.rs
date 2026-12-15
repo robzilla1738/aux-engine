@@ -1338,6 +1338,8 @@ fn font_features(style: &ComputedStyle) -> Result<BTreeMap<[u8; 4], u32>, Layout
     for tag in font_variant_caps_features(style)? {
         features.insert(*tag, 1);
     }
+    apply_font_variant_numeric(style, &mut features);
+    apply_font_variant_ligatures(style, &mut features);
     match style.get("font-feature-settings") {
         None => {}
         Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => {}
@@ -1362,6 +1364,97 @@ fn font_features(style: &ComputedStyle) -> Result<BTreeMap<[u8; 4], u32>, Layout
             .or_insert(u32::from(kerning == "normal"));
     }
     Ok(features)
+}
+
+fn apply_font_variant_numeric(style: &ComputedStyle, features: &mut BTreeMap<[u8; 4], u32>) {
+    let apply_kw =
+        |kw: &str, features: &mut BTreeMap<[u8; 4], u32>| match kw.to_ascii_lowercase().as_str() {
+            "lining-nums" => {
+                features.insert(*b"lnum", 1);
+            }
+            "oldstyle-nums" => {
+                features.insert(*b"onum", 1);
+            }
+            "proportional-nums" => {
+                features.insert(*b"pnum", 1);
+            }
+            "tabular-nums" => {
+                features.insert(*b"tnum", 1);
+            }
+            "diagonal-fractions" => {
+                features.insert(*b"frac", 1);
+            }
+            "stacked-fractions" => {
+                features.insert(*b"afrc", 1);
+            }
+            "ordinal" => {
+                features.insert(*b"ordn", 1);
+            }
+            "slashed-zero" => {
+                features.insert(*b"zero", 1);
+            }
+            _ => {}
+        };
+    match style.get("font-variant-numeric") {
+        Some(PropertyValue::Keyword(kw)) => apply_kw(kw, features),
+        Some(PropertyValue::Tokens(tokens)) => {
+            for tok in tokens {
+                if let ae_css::ComponentValue::PreservedToken(ae_css::Token::Ident(kw)) = tok {
+                    apply_kw(kw, features);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_font_variant_ligatures(style: &ComputedStyle, features: &mut BTreeMap<[u8; 4], u32>) {
+    let apply_kw =
+        |kw: &str, features: &mut BTreeMap<[u8; 4], u32>| match kw.to_ascii_lowercase().as_str() {
+            "none" => {
+                for tag in [*b"liga", *b"clig", *b"dlig", *b"hlig", *b"calt"] {
+                    features.insert(tag, 0);
+                }
+            }
+            "common-ligatures" => {
+                features.insert(*b"liga", 1);
+                features.insert(*b"clig", 1);
+            }
+            "no-common-ligatures" => {
+                features.insert(*b"liga", 0);
+                features.insert(*b"clig", 0);
+            }
+            "discretionary-ligatures" => {
+                features.insert(*b"dlig", 1);
+            }
+            "no-discretionary-ligatures" => {
+                features.insert(*b"dlig", 0);
+            }
+            "historical-ligatures" => {
+                features.insert(*b"hlig", 1);
+            }
+            "no-historical-ligatures" => {
+                features.insert(*b"hlig", 0);
+            }
+            "contextual" => {
+                features.insert(*b"calt", 1);
+            }
+            "no-contextual" => {
+                features.insert(*b"calt", 0);
+            }
+            _ => {}
+        };
+    match style.get("font-variant-ligatures") {
+        Some(PropertyValue::Keyword(kw)) => apply_kw(kw, features),
+        Some(PropertyValue::Tokens(tokens)) => {
+            for tok in tokens {
+                if let ae_css::ComponentValue::PreservedToken(ae_css::Token::Ident(kw)) = tok {
+                    apply_kw(kw, features);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn font_variant_caps_features(style: &ComputedStyle) -> Result<&'static [[u8; 4]], LayoutError> {
@@ -1395,7 +1488,7 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
             "writing-mode",
             &["horizontal-tb", "vertical-rl", "vertical-lr"],
         ),
-        ("text-orientation", &["mixed"]),
+        ("text-orientation", &["mixed", "upright", "sideways"]),
         ("text-combine-upright", &["none"]),
         ("box-decoration-break", &["slice"]),
         ("font-variation-settings", &["normal"]),
@@ -1418,7 +1511,6 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
                 "titling-caps",
             ],
         ),
-        ("font-variant-ligatures", &["normal"]),
         (
             "font-variant-caps",
             &[
@@ -1431,14 +1523,24 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
                 "titling-caps",
             ],
         ),
-        ("font-variant-numeric", &["normal"]),
-        ("font-variant-east-asian", &["normal"]),
         // Spec: CSS Text 3 §5.4 — `auto` hyphenation points are chosen by the
         // UA. This engine has no hyphenation dictionary and never inserts
         // automatic breaks, which is a permitted `auto` result, not an error.
         ("hyphens", &["auto", "manual", "none"]),
-        ("text-justify", &["auto"]),
-        ("line-break", &["auto"]),
+        (
+            "text-justify",
+            &[
+                "auto",
+                "none",
+                "inter-word",
+                "inter-character",
+                "distribute",
+            ],
+        ),
+        (
+            "line-break",
+            &["auto", "loose", "normal", "strict", "anywhere"],
+        ),
     ];
     for (name, allowed) in keywords {
         if let Some(value) = style.get(name) {

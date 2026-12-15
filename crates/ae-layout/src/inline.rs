@@ -2113,6 +2113,7 @@ pub(crate) fn paint_cluster(
             y: baseline - glyph.y_offset,
             advance: glyph.advance,
             missing: glyph.missing,
+            face_index: Some(cluster.face_index),
         });
         *pen += glyph.advance;
     }
@@ -2639,25 +2640,38 @@ pub(crate) fn measure_text_in_context(
     }
     let shaped = shape_text_with_settings(&prepared, &style.font, fonts, &style.features)?;
     let preserve = preserves_spaces(style.white_space);
+    let letter_spacing = style.letter_spacing;
+    let word_spacing = style.word_spacing;
     let mut max_content = 0.0_f64;
     let mut piece = 0.0_f64;
     let mut min_content = 0.0_f64;
     let mut trailing_space = 0.0_f64;
+    let mut prev_had_glyphs = false;
     for cluster in &shaped.clusters {
         if cluster.is_newline {
             min_content = min_content.max(piece);
             piece = 0.0;
             trailing_space = 0.0;
+            prev_had_glyphs = false;
             continue;
+        }
+        let cluster_gap = if prev_had_glyphs && !cluster.glyphs.is_empty() {
+            letter_spacing
+        } else {
+            0.0
+        };
+        let space_extra = if cluster.is_space { word_spacing } else { 0.0 };
+        if !cluster.glyphs.is_empty() {
+            prev_had_glyphs = true;
         }
         let advance = if cluster.is_space {
             0.0
         } else {
-            cluster.advance
+            cluster.advance + cluster_gap
         };
-        max_content += cluster.advance;
+        max_content += cluster.advance + cluster_gap + space_extra;
         if cluster.is_space && !preserve {
-            trailing_space += cluster.advance;
+            trailing_space += cluster.advance + cluster_gap + space_extra;
         } else {
             trailing_space = 0.0;
         }

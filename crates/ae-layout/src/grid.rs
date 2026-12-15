@@ -29,7 +29,7 @@ use crate::flow::{self, content_width_spec, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer};
 use crate::used::{self, Role, UsedMargin, UsedStyle, resolve, resolve_specified};
-use ae_css::{BlockKind, ComponentValue, LengthPercentage, LengthUnit, Token};
+use ae_css::{BlockKind, CalcExpr, ComponentValue, LengthPercentage, LengthUnit, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 
 pub(crate) fn layout(
@@ -76,6 +76,105 @@ pub(crate) fn layout(
     state.pending = flow::Collapse::zero();
     state.placed_in_flow = !placed.is_empty() || block > flow::EPS;
     Ok(())
+}
+
+/// Intrinsic min-content and max-content inline widths of a CSS Grid container.
+///
+/// Spec: CSS Grid 1 §11.1 & §11.4. Sums resolved track min-content and
+/// max-content contributions plus `column-gap`.
+pub(crate) fn inline_intrinsic(
+    element: &ElementNode<'_>,
+    fonts: &ae_text::FontSet,
+    inherited: &crate::used::Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    if establishes_subgrid(element.style, "grid-template-columns") {
+        return block::flow_content_intrinsic(element, fonts, inherited);
+    }
+    let used = resolve(element.style, inherited)?;
+    let font = used.font_size;
+    let root = used.root_font_size;
+    let col_gap = used::gap_px(element.style, "column-gap", font, root, None)?;
+    let mut columns = template_tracks(
+        element,
+        None,
+        "grid-template-columns",
+        None,
+        col_gap,
+        font,
+        root,
+    )?;
+    let auto_columns = auto_tracks(element.style, "grid-auto-columns", None, font, root)?;
+    let areas = named_areas(element.style)?;
+    grow_explicit(&mut columns, &auto_columns, area_extent(&areas, false));
+    area_line_names(&areas, &mut columns.lines, false);
+    let child_inherited = inherited.child(&used);
+    let initial_cols = columns.tracks.len().max(1);
+    grow_explicit(&mut columns, &auto_columns, initial_cols);
+    let placed = place_children(
+        element,
+        &child_inherited,
+        initial_cols,
+        &columns.lines,
+        false,
+    )?;
+    let col_count = placed
+        .iter()
+        .fold(columns.tracks.len(), |count, item| count.max(item.col_end));
+    grow_explicit(&mut columns, &auto_columns, col_count);
+    let tracks = &columns.tracks;
+    if tracks.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    let mut spans = Vec::with_capacity(placed.len());
+    let mut fr_max = vec![0.0_f64; tracks.len()];
+    for item in &placed {
+        let (min, max) = match &item.source {
+            GridSource::Element(child) => {
+                let child_used = resolve(child.style, &child_inherited)?;
+                let (cmin, cmax) =
+                    if let Some(content) = block::definite_content_width(&child_used, None) {
+                        (content, content)
+                    } else {
+                        crate::flex::inline_intrinsic(child, fonts, &child_inherited)?
+                    };
+                let cmin = clamp_inline(cmin, &child_used);
+                let cmax = clamp_inline(cmax, &child_used).max(cmin);
+                outer_inline(&child_used, cmin, cmax)
+            }
+            GridSource::Text(text) => {
+                let (tmin, tmax) = crate::inline::measure_text(text, &used, fonts)?;
+                (tmin.max(0.0), tmax.max(tmin).max(0.0))
+            }
+        };
+        if item.col_end == item.col + 1 && item.col < fr_max.len() {
+            fr_max[item.col] = fr_max[item.col].max(max);
+        }
+        spans.push(ItemSpan {
+            start: item.col,
+            end: item.col_end,
+            min,
+            max,
+        });
+    }
+    let mut limits = tracks.iter().copied().map(track_limit).collect::<Vec<_>>();
+    apply_spans(&mut limits, &spans, col_gap);
+    clamp_fit_content(&mut limits);
+    let min_sum: f64 = limits.iter().map(|limit| limit.base.max(0.0)).sum();
+    let max_sum: f64 = limits
+        .iter()
+        .enumerate()
+        .map(|(idx, limit)| {
+            let growth = limit.growth.unwrap_or(limit.base).max(limit.base);
+            let with_fr = if limit.share > flow::EPS {
+                growth.max(fr_max[idx])
+            } else {
+                growth
+            };
+            with_fr.max(0.0)
+        })
+        .sum();
+    let gaps = col_gap * unit_px(tracks.len().saturating_sub(1));
+    Ok((min_sum + gaps, (max_sum + gaps).max(min_sum + gaps)))
 }
 
 struct GridCtx<'a> {
@@ -1590,7 +1689,7 @@ fn element_contribution(
     let (min, max) = if let Some(content) = block::definite_content_width(&used, None) {
         (content, content)
     } else {
-        block::content_intrinsic(element, ctx.env.ctx.fonts, inherited)?
+        crate::flex::inline_intrinsic(element, ctx.env.ctx.fonts, inherited)?
     };
     let min = clamp_inline(min, &used);
     let max = clamp_inline(max, &used).max(min);
@@ -3013,7 +3112,7 @@ fn force_width(
     if align == ItemAlign::Stretch && !margins.left.auto && !margins.right.auto {
         return Ok(Some(fill_content(area, used, area, false, margins)));
     }
-    let (min, max) = block::content_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?;
+    let (min, max) = crate::flex::inline_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?;
     let available =
         (area - margins.left.fixed - margins.right.fixed - edge_sum(used, false, area)).max(0.0);
     let fit = min.max(available).min(max.max(min));
@@ -3510,9 +3609,9 @@ fn read_line(
                 next,
             ))
         }
-        ComponentValue::PreservedToken(token) => {
-            let line = number_token(token)
-                .map(|value| finite_i32(value, name))
+        _ => {
+            let line = line_number_value(value)
+                .map(|val| finite_i32(val, name))
                 .transpose()?
                 .ok_or_else(|| bad(name, tokens))?;
             let next = skip_ws(tokens, index + 1);
@@ -3530,7 +3629,16 @@ fn read_line(
             }
             Ok((RawLine::Index(line), index + 1))
         }
-        _ => Err(bad(name, tokens)),
+    }
+}
+
+fn line_number_value(component: &ComponentValue) -> Option<f64> {
+    match component {
+        ComponentValue::PreservedToken(token) => number_token(token),
+        ComponentValue::Function { name, value } => {
+            CalcExpr::parse_function(name, value).ok()?.resolve_number()
+        }
+        ComponentValue::SimpleBlock { .. } => None,
     }
 }
 
@@ -3566,8 +3674,8 @@ fn read_span(
                 next,
             ))
         }
-        ComponentValue::PreservedToken(token) => {
-            let span = number_token(token)
+        _ => {
+            let span = line_number_value(value)
                 .and_then(positive_usize)
                 .ok_or_else(|| bad(name, tokens))?;
             let next = skip_ws(tokens, index + 1);
@@ -3586,7 +3694,6 @@ fn read_span(
             }
             Ok((RawLine::Span(span), index + 1))
         }
-        _ => Err(bad(name, tokens)),
     }
 }
 
@@ -3600,10 +3707,10 @@ fn trailing_nth(
     name: &str,
 ) -> Result<(Option<i32>, usize), LayoutError> {
     let index = skip_ws(tokens, index);
-    let Some(ComponentValue::PreservedToken(token)) = tokens.get(index) else {
+    let Some(component) = tokens.get(index) else {
         return Ok((None, index));
     };
-    let Some(value) = number_token(token) else {
+    let Some(value) = line_number_value(component) else {
         return Ok((None, index));
     };
     Ok((Some(finite_i32(value, name)?), index + 1))

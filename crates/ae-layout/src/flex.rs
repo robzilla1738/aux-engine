@@ -821,8 +821,11 @@ pub(crate) fn inline_intrinsic(
     inherited: &Inherited,
 ) -> Result<(f64, f64), LayoutError> {
     let used = resolve(element.style, inherited)?;
+    if matches!(used.display, Display::Grid | Display::InlineGrid) {
+        return crate::grid::inline_intrinsic(element, fonts, inherited);
+    }
     if !matches!(used.display, Display::Flex | Display::InlineFlex) {
-        return block::content_intrinsic(element, fonts, inherited);
+        return block::flow_content_intrinsic(element, fonts, inherited);
     }
     let next = inherited.child(&used);
     let row = flex_direction(element.style)?.row;

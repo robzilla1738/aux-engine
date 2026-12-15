@@ -112,6 +112,8 @@ pub struct FontFaceId {
     pub stretch: f32,
     /// Used font size in CSS pixels.
     pub size_px: f32,
+    /// Exact [`ae_text::FontSet`] face index resolved during shaping, if any.
+    pub face_index: Option<usize>,
 }
 
 /// One shaped glyph in the fragment tree's paint space.
@@ -288,12 +290,14 @@ pub(super) fn emit_text(
         return;
     };
     let mut glyphs = Vec::with_capacity(fragment.glyphs.len());
+    let mut face_indices = Vec::with_capacity(fragment.glyphs.len());
     for glyph in &fragment.glyphs {
         let Some(shaped) = shaped_glyph(glyph) else {
             diagnostics.invalid_geometry += 1;
             return;
         };
         glyphs.push(shaped);
+        face_indices.push(glyph.face_index);
     }
     let Some(first) = glyphs.first() else {
         // Layout never builds an empty text fragment; a caller-constructed one
@@ -328,22 +332,65 @@ pub(super) fn emit_text(
     if let Some((background, _)) = highlight {
         push_solid(slot, bg_bounds, Some(background), items);
     }
-    items.push(DisplayItem {
-        node: slot,
-        kind: DisplayItemKind::GlyphRun(GlyphRun {
-            bounds,
-            face,
-            color,
-            baseline,
-            glyphs,
-            decorations,
-        }),
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    });
-    diagnostics.glyph_runs += 1;
+    push_face_runs(
+        slot,
+        bounds,
+        &face,
+        color,
+        baseline,
+        &glyphs,
+        &face_indices,
+        &decorations,
+        diagnostics,
+        items,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_face_runs(
+    slot: NodeSlot,
+    bounds: Rect,
+    face: &FontFaceId,
+    color: LinearColor,
+    baseline: f32,
+    glyphs: &[ShapedGlyph],
+    face_indices: &[Option<usize>],
+    decorations: &[TextDecoration],
+    diagnostics: &mut TextDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let mut start = 0_usize;
+    while start < glyphs.len() {
+        let current_face = face_indices[start];
+        let mut end = start + 1;
+        while end < glyphs.len() && face_indices[end] == current_face {
+            end += 1;
+        }
+        let mut run_face = face.clone();
+        run_face.face_index = current_face;
+        let run_decorations = if start == 0 {
+            decorations.to_vec()
+        } else {
+            Vec::new()
+        };
+        items.push(DisplayItem {
+            node: slot,
+            kind: DisplayItemKind::GlyphRun(GlyphRun {
+                bounds,
+                face: run_face,
+                color,
+                baseline,
+                glyphs: glyphs[start..end].to_vec(),
+                decorations: run_decorations,
+            }),
+            transform: TransformNodeId::ROOT,
+            clip: None,
+            effect: EffectNodeId::ROOT,
+            scroll: ScrollNodeId::ROOT,
+        });
+        diagnostics.glyph_runs += 1;
+        start = end;
+    }
 }
 
 /// Resolves the face identity a run's glyph ids belong to.
@@ -364,6 +411,7 @@ fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
         italic,
         stretch,
         size_px,
+        face_index: None,
     })
 }
 
@@ -1520,6 +1568,65 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(*builder.text_diagnostics(), first_diagnostics);
         assert_eq!(first_diagnostics.glyph_runs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_face_indices_split_into_separate_glyph_runs() -> TestResult {
+        use super::{FontFaceId, ShapedGlyph, TextDiagnostics, push_face_runs};
+        let mut alloc = ae_base::SlotAllocator::new();
+        let slot = alloc.allocate().map_err(|err| err.to_string())?;
+        let bounds = Rect::new(0.0, 0.0, 32.0, 16.0).map_err(|err| err.to_string())?;
+        let face = FontFaceId {
+            families: vec!["Aux Sans".to_owned()],
+            weight: 400,
+            italic: false,
+            stretch: 100.0,
+            size_px: 16.0,
+            face_index: None,
+        };
+        let glyphs = vec![
+            ShapedGlyph {
+                glyph_id: 10,
+                cluster: 0,
+                x: 0.0,
+                y: 12.0,
+                advance: 10.0,
+                missing: false,
+            },
+            ShapedGlyph {
+                glyph_id: 20,
+                cluster: 1,
+                x: 10.0,
+                y: 12.0,
+                advance: 12.0,
+                missing: false,
+            },
+        ];
+        let mut diagnostics = TextDiagnostics::default();
+        let mut items = Vec::new();
+        push_face_runs(
+            slot,
+            bounds,
+            &face,
+            LinearColor::BLACK,
+            12.0,
+            &glyphs,
+            &[Some(0), Some(7)],
+            &[],
+            &mut diagnostics,
+            &mut items,
+        );
+        assert_eq!(diagnostics.glyph_runs, 2);
+        assert_eq!(items.len(), 2);
+        let DisplayItemKind::GlyphRun(first) = &items[0].kind else {
+            return Err("expected first GlyphRun".into());
+        };
+        let DisplayItemKind::GlyphRun(second) = &items[1].kind else {
+            return Err("expected second GlyphRun".into());
+        };
+        assert_eq!(first.face.face_index, Some(0));
+        assert_eq!(second.face.face_index, Some(7));
         Ok(())
     }
 }

@@ -51,6 +51,7 @@ fn face() -> FontFaceId {
         italic: false,
         stretch: 100.0,
         size_px: 16.0,
+        face_index: None,
     }
 }
 
@@ -650,6 +651,54 @@ fn device_scale_scales_scene_bounds_and_rasterizes_glyphs_at_device_ppem() -> Te
             .any(|&(id, ppem)| id == 1 && ppem == 32),
         "expected glyph 1 at 32ppem, got {:?}",
         provider.lookups
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_image_lowers_through_begin_end_layer() -> TestResult {
+    let mut trees = PaintPropertyTrees::new();
+    let effect = trees
+        .effects
+        .insert(
+            ae_paint::EffectNodeId::ROOT,
+            1.0,
+            ae_paint::FilterEffect::Grayscale { amount: 1.0 },
+        )
+        .map_err(|err| err.to_string())?;
+    let img =
+        Arc::new(ae_raster::Image::new(1, 1, vec![255, 0, 0, 255]).map_err(|err| err.to_string())?);
+    let mut allocator = SlotAllocator::new();
+    let slot = allocator.allocate().map_err(|err| err.to_string())?;
+    let mut list = DisplayList::default();
+    list.items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::Image(ae_paint::ImageTile {
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0).map_err(|err| err.to_string())?,
+            image: img,
+        }),
+        transform: ae_paint::TransformNodeId::ROOT,
+        clip: None,
+        effect,
+        scroll: ae_paint::ScrollNodeId::ROOT,
+    });
+    let scene = lower_display_list(8, 8, LinearColor::WHITE, &list, &trees)
+        .map_err(|err| err.to_string())?;
+    assert!(matches!(
+        scene.commands.as_slice(),
+        [
+            DisplayCommand::BeginLayer,
+            DisplayCommand::Image { .. },
+            DisplayCommand::EndLayer { .. }
+        ]
+    ));
+    let out = CpuRasterizer::new()
+        .rasterize(&scene)
+        .map_err(|err| err.to_string())?;
+    let px = out.pixel(1, 1).ok_or("missing pixel")?;
+    assert!(
+        px[0] == px[1] && px[1] == px[2],
+        "expected grayscale: {px:?}"
     );
     Ok(())
 }

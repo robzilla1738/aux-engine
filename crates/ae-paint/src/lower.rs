@@ -991,6 +991,21 @@ enum ColorTransfer {
     Opacity(f32),
 }
 
+impl ColorTransfer {
+    fn layer_filter(self) -> LayerFilter {
+        match self {
+            Self::Invert(amount) => LayerFilter::Invert { amount },
+            Self::Grayscale(amount) => LayerFilter::Grayscale { amount },
+            Self::Brightness(amount) => LayerFilter::Brightness { amount },
+            Self::Contrast(amount) => LayerFilter::Contrast { amount },
+            Self::Saturate(amount) => LayerFilter::Saturate { amount },
+            Self::Sepia(amount) => LayerFilter::Sepia { amount },
+            Self::HueRotate(degrees) => LayerFilter::HueRotate { degrees },
+            Self::Opacity(amount) => LayerFilter::Opacity { amount },
+        }
+    }
+}
+
 /// Opacity and single-item color transfers applied to one item's own color.
 #[derive(Clone, Copy)]
 struct DirectPaint<'a> {
@@ -1179,28 +1194,31 @@ fn push_item(
             lower_glyph_run(run, paint, transform, clip, text, commands)?;
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
-            if !transfers.is_empty() {
-                return Err(PaintError::Unsupported(
-                    "color filter on a background image requires a filtered image sample".into(),
-                ));
+            for _ in &transfers {
+                commands.push(DisplayCommand::BeginLayer);
             }
+            let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
             commands.push(DisplayCommand::RepeatedImage {
                 rect: transform.transform_rect_bounds(*rect),
                 tile: transform.transform_rect_bounds(tile.rect),
                 image: Arc::clone(&tile.image),
-                opacity,
+                opacity: item_opacity,
                 clip,
             });
+            for (idx, transfer) in transfers.iter().enumerate() {
+                let layer_opacity = if idx + 1 == transfers.len() {
+                    opacity
+                } else {
+                    1.0
+                };
+                commands.push(DisplayCommand::EndLayer {
+                    opacity: layer_opacity,
+                    filter: transfer.layer_filter(),
+                });
+            }
         }
         DisplayItemKind::Image(tile) => {
-            lower_image_item(
-                tile,
-                !transfers.is_empty(),
-                opacity,
-                transform,
-                clip,
-                commands,
-            )?;
+            lower_image_item(tile, &transfers, opacity, transform, clip, commands);
         }
     }
     Ok(())
@@ -1298,17 +1316,16 @@ fn lower_backdrop_filter(
 
 fn lower_image_item(
     tile: &crate::display::ImageTile,
-    has_transfers: bool,
+    transfers: &[ColorTransfer],
     opacity: f32,
     transform: AffineTransform,
     clip: Option<Rect>,
     commands: &mut Vec<DisplayCommand>,
-) -> Result<(), PaintError> {
-    if has_transfers {
-        return Err(PaintError::Unsupported(
-            "color filter on a replaced image requires a filtered image sample".into(),
-        ));
+) {
+    for _ in transfers {
+        commands.push(DisplayCommand::BeginLayer);
     }
+    let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
     let rect = if is_axis_aligned(transform) {
         transform.transform_rect_bounds(tile.rect)
     } else {
@@ -1322,10 +1339,20 @@ fn lower_image_item(
     commands.push(DisplayCommand::Image {
         rect,
         image: Arc::clone(&tile.image),
-        opacity,
+        opacity: item_opacity,
         clip,
     });
-    Ok(())
+    for (idx, transfer) in transfers.iter().enumerate() {
+        let layer_opacity = if idx + 1 == transfers.len() {
+            opacity
+        } else {
+            1.0
+        };
+        commands.push(DisplayCommand::EndLayer {
+            opacity: layer_opacity,
+            filter: transfer.layer_filter(),
+        });
+    }
 }
 
 fn lower_solid_rect(

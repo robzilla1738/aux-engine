@@ -341,6 +341,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "outline-color"
         | "text-decoration-color"
         | "text-emphasis-color"
+        | "-webkit-text-fill-color"
         | "caret-color"
         | "fill"
         | "stroke"
@@ -735,6 +736,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "background-repeat"
         | "background-attachment"
         | "background-clip"
+        | "-webkit-background-clip"
         | "background-origin"
         | "font"
         | "font-family"
@@ -1224,7 +1226,9 @@ fn validate_structural(name: &str, values: &[ComponentValue]) -> bool {
             .is_empty();
         }
         "background-attachment" => &["scroll", "fixed", "local"],
-        "background-clip" => &["border-box", "padding-box", "content-box", "text"],
+        "background-clip" | "-webkit-background-clip" => {
+            &["border-box", "padding-box", "content-box", "text"]
+        }
         "background-origin" => &["padding-box", "border-box", "content-box"],
         "background-position" => &["center", "top", "bottom", "left", "right"],
         "background-size" => &["auto", "cover", "contain"],
@@ -1556,6 +1560,8 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "filter",
     "backdrop-filter",
     "-webkit-backdrop-filter",
+    "-webkit-background-clip",
+    "-webkit-text-fill-color",
     "mask",
     "-webkit-mask",
     "mask-image",

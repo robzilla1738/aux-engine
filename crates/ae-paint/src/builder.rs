@@ -78,7 +78,7 @@ use ae_raster::Rect;
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
-use crate::display::{DisplayItem, DisplayList, PaintPropertyTrees};
+use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
 use crate::properties::{ClipNodeId, ClipShape, EffectNodeId, TransformNodeId};
 
 mod box_decoration;
@@ -278,6 +278,7 @@ impl<'a> DisplayListBuilder<'a> {
             clips_at: HashMap::new(),
             selection: self.selection.clone(),
             tree_order: &self.tree_order,
+            text_clip_layers: None,
         };
         recorder.walk(
             &self.fragments.root,
@@ -446,6 +447,8 @@ struct Recorder<'a> {
     /// [`DisplayListBuilder::set_selected_fragments`].
     selection: HashSet<NodeSlot>,
     tree_order: &'a HashMap<NodeSlot, u32>,
+    /// Active `background-clip: text` layers inherited from an enclosing box fragment.
+    text_clip_layers: Option<std::sync::Arc<Vec<DisplayItemKind>>>,
 }
 
 impl Recorder<'_> {
@@ -485,6 +488,7 @@ impl Recorder<'_> {
 
         let saved_sc = self.active_sc;
         let saved_target = self.active_target;
+        let saved_text_clip = self.text_clip_layers.clone();
         let mut children_context = context;
         let mut children_suppressed = suppressed;
 
@@ -596,6 +600,18 @@ impl Recorder<'_> {
                 suppressed || installed.suppress_own,
                 is_sc_root,
             );
+            if !(suppressed || installed.suppress_own)
+                && box_decoration::has_background_clip_text(style)
+            {
+                let layers = box_decoration::build_text_clip_background_layers(
+                    fragment,
+                    style,
+                    slot,
+                    self.images,
+                    &mut self.diagnostics,
+                );
+                self.text_clip_layers = (!layers.is_empty()).then(|| std::sync::Arc::new(layers));
+            }
         }
 
         self.paint_text_fragment(fragment, slot, style, context, suppressed, in_math);
@@ -629,6 +645,7 @@ impl Recorder<'_> {
         }
         self.active_sc = saved_sc;
         self.active_target = saved_target;
+        self.text_clip_layers = saved_text_clip;
     }
 
     /// Resolves whether a fragment establishes a new stacking context or a
@@ -849,6 +866,19 @@ impl Recorder<'_> {
             self.text.hidden_text_fragments += 1;
             return;
         }
+        let clip_bg_layers = style
+            .filter(|s| box_decoration::has_background_clip_text(s))
+            .and_then(|s| {
+                let layers = box_decoration::build_text_clip_background_layers(
+                    fragment,
+                    s,
+                    slot,
+                    self.images,
+                    &mut self.diagnostics,
+                );
+                (!layers.is_empty()).then_some(layers)
+            })
+            .or_else(|| self.text_clip_layers.as_deref().cloned());
         let start = self.items.len();
         text::emit_text(
             fragment,
@@ -859,6 +889,27 @@ impl Recorder<'_> {
             &mut self.text,
             &mut self.items,
         );
+        if let Some(layers) = clip_bg_layers
+            && start < self.items.len()
+        {
+            let emitted = self.items.split_off(start);
+            for item in emitted {
+                if let DisplayItemKind::GlyphRun(ref run) = item.kind {
+                    self.items.push(DisplayItem {
+                        node: item.node,
+                        kind: DisplayItemKind::ClippedTextBackground {
+                            layers: layers.clone(),
+                            mask: run.clone(),
+                        },
+                        transform: item.transform,
+                        clip: item.clip,
+                        effect: item.effect,
+                        scroll: item.scroll,
+                    });
+                }
+                self.items.push(item);
+            }
+        }
         for item in &mut self.items[start..] {
             item.transform = context.transform;
             item.clip = context.clip;

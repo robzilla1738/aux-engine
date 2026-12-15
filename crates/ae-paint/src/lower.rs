@@ -1140,15 +1140,26 @@ fn push_item(
         raw_transform
     };
     let transfers = direct_transfers(trees, item.effect, layers)?;
-    let paint = DirectPaint {
-        opacity,
-        transfers: &transfers,
-    };
-    match &item.kind {
+    lower_item_kind(
+        &item.kind, &transfers, opacity, transform, clip, text, commands,
+    )
+}
+
+fn lower_item_kind(
+    kind: &DisplayItemKind,
+    transfers: &[ColorTransfer],
+    opacity: f32,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let paint = DirectPaint { opacity, transfers };
+    match kind {
         DisplayItemKind::SolidRect { rect, color } => {
             lower_solid_rect(
                 *rect,
-                transfer_color(*color, &transfers),
+                transfer_color(*color, transfers),
                 opacity,
                 transform,
                 clip,
@@ -1157,8 +1168,8 @@ fn push_item(
         }
         DisplayItemKind::LinearGradientRect { rect, gradient } => {
             let mut gradient = *gradient;
-            gradient.start_color = transfer_color(gradient.start_color, &transfers);
-            gradient.end_color = transfer_color(gradient.end_color, &transfers);
+            gradient.start_color = transfer_color(gradient.start_color, transfers);
+            gradient.end_color = transfer_color(gradient.end_color, transfers);
             lower_gradient_rect(*rect, gradient, opacity, transform, clip, commands)?;
         }
         DisplayItemKind::FillPath {
@@ -1194,7 +1205,7 @@ fn push_item(
             lower_glyph_run(run, paint, transform, clip, text, commands)?;
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
-            for _ in &transfers {
+            for _ in transfers {
                 commands.push(DisplayCommand::BeginLayer);
             }
             let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
@@ -1218,8 +1229,66 @@ fn push_item(
             }
         }
         DisplayItemKind::Image(tile) => {
-            lower_image_item(tile, &transfers, opacity, transform, clip, commands);
+            lower_image_item(tile, transfers, opacity, transform, clip, commands);
         }
+        DisplayItemKind::ClippedTextBackground { layers, mask } => {
+            lower_clipped_text_background(
+                layers, mask, transfers, opacity, transform, clip, text, commands,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_clipped_text_background(
+    layers: &[DisplayItemKind],
+    mask: &GlyphRun,
+    transfers: &[ColorTransfer],
+    opacity: f32,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    for _ in transfers {
+        commands.push(DisplayCommand::BeginLayer);
+    }
+    commands.push(DisplayCommand::BeginLayer);
+    for layer in layers {
+        lower_item_kind(layer, &[], 1.0, transform, clip, text, commands)?;
+    }
+    commands.push(DisplayCommand::BeginAlphaMask);
+    let mut alpha_mask = mask.clone();
+    alpha_mask.color = LinearColor::WHITE;
+    alpha_mask.decorations.clear();
+    lower_glyph_run(
+        &alpha_mask,
+        DirectPaint {
+            opacity: 1.0,
+            transfers: &[],
+        },
+        transform,
+        clip,
+        text,
+        commands,
+    )?;
+    commands.push(DisplayCommand::EndAlphaMask);
+    let inner_opacity = if transfers.is_empty() { opacity } else { 1.0 };
+    commands.push(DisplayCommand::EndLayer {
+        opacity: inner_opacity,
+        filter: LayerFilter::None,
+    });
+    for (idx, transfer) in transfers.iter().enumerate() {
+        let layer_opacity = if idx + 1 == transfers.len() {
+            opacity
+        } else {
+            1.0
+        };
+        commands.push(DisplayCommand::EndLayer {
+            opacity: layer_opacity,
+            filter: transfer.layer_filter(),
+        });
     }
     Ok(())
 }

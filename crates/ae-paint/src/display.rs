@@ -81,6 +81,15 @@ pub enum DisplayItemKind {
         /// One positioned tile and shared pixels.
         tile: ImageTile,
     },
+    /// Box background items clipped to a text glyph run (`background-clip: text`).
+    ///
+    /// Spec: CSS Backgrounds 4 §2.
+    ClippedTextBackground {
+        /// Resolved background items painted behind the glyph alpha mask.
+        layers: Vec<DisplayItemKind>,
+        /// Glyph run providing the alpha mask.
+        mask: GlyphRun,
+    },
 }
 
 impl DisplayItemKind {
@@ -93,7 +102,7 @@ impl DisplayItemKind {
             | Self::LinearGradientRect { rect, .. }
             | Self::BackdropFilter { rect, .. } => Some(*rect),
             Self::FillPath { path, .. } | Self::FillGradient { path, .. } => path.control_bounds(),
-            Self::GlyphRun(run) => Some(run.bounds),
+            Self::GlyphRun(run) | Self::ClippedTextBackground { mask: run, .. } => Some(run.bounds),
             Self::Image(tile) => Some(tile.rect),
         }
     }
@@ -284,7 +293,9 @@ pub fn hit_test(
             // run contributes no pickable area of its own, so box hit testing
             // still resolves the inline or block box behind the text.
             // BackdropFilter filters the backdrop and is not painted ink of its own.
-            DisplayItemKind::GlyphRun(_) | DisplayItemKind::BackdropFilter { .. } => false,
+            DisplayItemKind::GlyphRun(_)
+            | DisplayItemKind::ClippedTextBackground { .. }
+            | DisplayItemKind::BackdropFilter { .. } => false,
         };
         if hit {
             return Ok(Some(HitTestResult {

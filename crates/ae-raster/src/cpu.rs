@@ -294,56 +294,76 @@ fn command_pixel_bounds(
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
         | DisplayCommand::BeginClipLayer
-        | DisplayCommand::EndClipLayer { .. } => Ok((None, false)),
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => Ok((None, false)),
     }
 }
 
 /// Computes the minimal document-space pixel bounds for each offscreen layer
 /// so offscreen allocation and box blurs scale with each layer's content
 /// rather than the full viewport canvas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingLayerKind {
+    Effect,
+    Clip,
+    AlphaMask,
+}
+
+struct PendingLayer {
+    begin_idx: usize,
+    kind: PendingLayerKind,
+    drawn: Option<PixelBounds>,
+    has_backdrop: bool,
+}
+
+fn push_pending_layer(stack: &mut Vec<PendingLayer>, begin_idx: usize, kind: PendingLayerKind) {
+    stack.push(PendingLayer {
+        begin_idx,
+        kind,
+        drawn: None,
+        has_backdrop: false,
+    });
+}
+
+fn pop_pending_layer(
+    stack: &mut Vec<PendingLayer>,
+    expected: PendingLayerKind,
+    label: &str,
+) -> Result<PendingLayer, RasterError> {
+    let Some(top) = stack.pop() else {
+        return Err(RasterError::Validation(format!(
+            "{label} layer ended before it began"
+        )));
+    };
+    if top.kind != expected {
+        return Err(RasterError::Validation(format!(
+            "{label} layer ended a mismatched layer"
+        )));
+    }
+    Ok(top)
+}
+
 fn compute_layer_bounds(
     commands: &[DisplayCommand],
     width: u32,
     height: u32,
 ) -> Result<Vec<Option<PixelBounds>>, RasterError> {
-    struct PendingLayer {
-        begin_idx: usize,
-        is_clip: bool,
-        drawn: Option<PixelBounds>,
-        has_backdrop: bool,
-    }
-
     let mut result = vec![None; commands.len()];
     let mut stack: Vec<PendingLayer> = Vec::new();
     for (idx, command) in commands.iter().enumerate() {
         match command {
             DisplayCommand::BeginLayer => {
-                stack.push(PendingLayer {
-                    begin_idx: idx,
-                    is_clip: false,
-                    drawn: None,
-                    has_backdrop: false,
-                });
+                push_pending_layer(&mut stack, idx, PendingLayerKind::Effect);
             }
             DisplayCommand::BeginClipLayer => {
-                stack.push(PendingLayer {
-                    begin_idx: idx,
-                    is_clip: true,
-                    drawn: None,
-                    has_backdrop: false,
-                });
+                push_pending_layer(&mut stack, idx, PendingLayerKind::Clip);
+            }
+            DisplayCommand::BeginAlphaMask => {
+                push_pending_layer(&mut stack, idx, PendingLayerKind::AlphaMask);
             }
             DisplayCommand::EndLayer { opacity, filter } => {
-                let Some(top) = stack.pop() else {
-                    return Err(RasterError::Validation(
-                        "opacity layer ended before it began".into(),
-                    ));
-                };
-                if top.is_clip {
-                    return Err(RasterError::Validation(
-                        "opacity layer ended a clip layer".into(),
-                    ));
-                }
+                let top = pop_pending_layer(&mut stack, PendingLayerKind::Effect, "opacity")?;
                 let pad = match *filter {
                     crate::scene::LayerFilter::Blur { radius } => {
                         let box_radius = blur_box_radius(radius)?;
@@ -362,16 +382,7 @@ fn compute_layer_bounds(
                 }
             }
             DisplayCommand::EndClipLayer { path, clip, .. } => {
-                let Some(top) = stack.pop() else {
-                    return Err(RasterError::Validation(
-                        "clip layer ended before it began".into(),
-                    ));
-                };
-                if !top.is_clip {
-                    return Err(RasterError::Validation(
-                        "clip layer ended an opacity layer".into(),
-                    ));
-                }
+                let top = pop_pending_layer(&mut stack, PendingLayerKind::Clip, "clip")?;
                 let clip_bounds = path_pixel_bounds(path, *clip, width, height);
                 let clipped = top
                     .drawn
@@ -380,6 +391,10 @@ fn compute_layer_bounds(
                 if let Some(parent) = stack.last_mut() {
                     union_bounds(&mut parent.drawn, clipped);
                 }
+            }
+            DisplayCommand::EndAlphaMask => {
+                let top = pop_pending_layer(&mut stack, PendingLayerKind::AlphaMask, "alpha mask")?;
+                result[top.begin_idx] = top.drawn;
             }
             drawn_cmd => {
                 if let Some(top) = stack.last_mut() {
@@ -427,7 +442,9 @@ impl CpuRasterizer {
 
         for (idx, command) in scene.commands.iter().enumerate() {
             match command {
-                DisplayCommand::BeginLayer | DisplayCommand::BeginClipLayer => {
+                DisplayCommand::BeginLayer
+                | DisplayCommand::BeginClipLayer
+                | DisplayCommand::BeginAlphaMask => {
                     stack.push(LayerSurface::new(
                         layer_bounds[idx],
                         PremulLinearColor::from_straight(LinearColor::TRANSPARENT),
@@ -449,6 +466,9 @@ impl CpuRasterizer {
                         scene.width,
                         scene.height,
                     )?;
+                }
+                DisplayCommand::EndAlphaMask => {
+                    composite_alpha_mask(&mut stack)?;
                 }
                 drawn => {
                     let frame = current_frame(&mut stack)?;
@@ -524,6 +544,45 @@ fn composite_clip_layer(
             Ok(())
         },
     )
+}
+
+fn composite_alpha_mask(stack: &mut Vec<LayerSurface>) -> Result<(), RasterError> {
+    if stack.len() < 2 {
+        return Err(RasterError::Validation(
+            "alpha mask layer ended before it began".into(),
+        ));
+    }
+    let Some(mask) = stack.pop() else {
+        return Err(RasterError::Validation(
+            "alpha mask layer ended before it began".into(),
+        ));
+    };
+    let Some(target) = stack.last_mut() else {
+        return Err(RasterError::Validation(
+            "alpha mask layer ended before it began".into(),
+        ));
+    };
+    let Some(tb) = target.bounds() else {
+        return Ok(());
+    };
+    for y in tb.y0..tb.y1 {
+        for x in tb.x0..tb.x1 {
+            let ma = mask.pixel(x, y).map_or(0.0, |p| p.a.clamp(0.0, 1.0));
+            if let Some(src) = target.pixel(x, y) {
+                target.set_pixel(
+                    x,
+                    y,
+                    PremulLinearColor {
+                        r: src.r * ma,
+                        g: src.g * ma,
+                        b: src.b * ma,
+                        a: src.a * ma,
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn composite_top_layer(
@@ -1424,7 +1483,9 @@ fn draw_command(
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
         | DisplayCommand::BeginClipLayer
-        | DisplayCommand::EndClipLayer { .. } => {
+        | DisplayCommand::EndClipLayer { .. }
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => {
             return Err(RasterError::Validation(
                 "opacity and clip layers are applied around drawing commands".into(),
             ));

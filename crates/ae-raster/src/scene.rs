@@ -350,6 +350,11 @@ pub enum DisplayCommand {
         /// Optional axis-aligned outer clip.
         clip: Option<Rect>,
     },
+    /// Opens an isolated transparent buffer whose alpha channel masks the
+    /// underlying layer when [`DisplayCommand::EndAlphaMask`] closes it.
+    BeginAlphaMask,
+    /// Applies the top alpha mask buffer (`DestinationIn`) onto the underlying layer.
+    EndAlphaMask,
 }
 
 /// Filter applied to one isolated layer before its opacity composite.
@@ -425,7 +430,11 @@ impl DisplayCommand {
             | Self::Image { clip, .. }
             | Self::RepeatedImage { clip, .. }
             | Self::EndClipLayer { clip, .. } => *clip,
-            Self::BeginLayer | Self::EndLayer { .. } | Self::BeginClipLayer => None,
+            Self::BeginLayer
+            | Self::EndLayer { .. }
+            | Self::BeginClipLayer
+            | Self::BeginAlphaMask
+            | Self::EndAlphaMask => None,
         }
     }
 }
@@ -567,7 +576,9 @@ fn validate_command(command: &DisplayCommand) -> Result<(), RasterError> {
         } => validate_image_command(*rect, Some(*tile), image, *opacity, *clip)?,
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
-        | DisplayCommand::BeginClipLayer => {}
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::BeginAlphaMask
+        | DisplayCommand::EndAlphaMask => {}
         DisplayCommand::EndClipLayer { clip, .. } => {
             if let Some(clip) = clip {
                 validate_rect(*clip, "clip layer clip")?;
@@ -712,6 +723,7 @@ fn validate_layer_filter(filter: LayerFilter) -> Result<(), RasterError> {
 enum OpenLayer {
     Effect,
     Clip,
+    AlphaMask,
 }
 
 fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> {
@@ -742,6 +754,14 @@ fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> 
             DisplayCommand::EndClipLayer { .. } if stack.pop() != Some(OpenLayer::Clip) => {
                 return Err(RasterError::Validation(
                     "clip layer ended before it began".into(),
+                ));
+            }
+            DisplayCommand::BeginAlphaMask => {
+                stack.push(OpenLayer::AlphaMask);
+            }
+            DisplayCommand::EndAlphaMask if stack.pop() != Some(OpenLayer::AlphaMask) => {
+                return Err(RasterError::Validation(
+                    "alpha mask layer ended before it began".into(),
                 ));
             }
             _ => {}

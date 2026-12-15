@@ -432,6 +432,8 @@ impl HybridRasterizer {
                 | DisplayCommand::EndLayer { .. }
                 | DisplayCommand::BeginClipLayer
                 | DisplayCommand::EndClipLayer { .. }
+                | DisplayCommand::BeginAlphaMask
+                | DisplayCommand::EndAlphaMask
                 | DisplayCommand::BackdropFilter { .. }
                 | DisplayCommand::FillGradient { .. } => {
                     return Err(RasterError::Unsupported(

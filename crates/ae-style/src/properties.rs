@@ -790,6 +790,7 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "clip-path"
         | "filter"
         | "backdrop-filter"
+        | "-webkit-backdrop-filter"
         | "mask"
         | "-webkit-mask"
         | "mask-image"
@@ -1519,6 +1520,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "clip-path",
     "filter",
     "backdrop-filter",
+    "-webkit-backdrop-filter",
     "mask",
     "-webkit-mask",
     "mask-image",

@@ -34,7 +34,8 @@ fn contained(style: &ComputedStyle) -> bool {
 
 fn has_image(style: &ComputedStyle) -> bool {
     match style.get("background-image") {
-        None => super::background_image_url(style).is_some(),
+        None => super::background_image_tokens(style)
+            .is_some_and(|(tokens, _)| super::first_url(tokens).is_some()),
         Some(PropertyValue::Keyword(value)) => value != "none",
         Some(_) => true,
     }
@@ -109,6 +110,7 @@ impl<'a> Canvas<'a> {
                 })
             },
         );
+        let mut clips = Vec::new();
         emit_background_image(
             self.bounds,
             root.padding_origin(),
@@ -119,6 +121,7 @@ impl<'a> Canvas<'a> {
             images,
             diagnostics,
             items,
+            &mut clips,
         );
     }
 }

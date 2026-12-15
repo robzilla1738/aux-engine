@@ -132,6 +132,7 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
         | DisplayItemKind::FillGradient { .. }
         | DisplayItemKind::BackdropFilter { .. }
         | DisplayItemKind::GlyphRun(_)
+        | DisplayItemKind::ClippedTextBackground { .. }
         | DisplayItemKind::RepeatedImage { .. }
         | DisplayItemKind::Image(_) => None,
     }
@@ -147,7 +148,11 @@ fn fill_bounds(item: &DisplayItem) -> Option<Rect> {
         | DisplayItemKind::LinearGradientRect { rect, .. }
         | DisplayItemKind::BackdropFilter { rect, .. } => Some(*rect),
         DisplayItemKind::Image(tile) => Some(tile.rect),
-        DisplayItemKind::GlyphRun(_) => None,
+        DisplayItemKind::GlyphRun(run)
+        | DisplayItemKind::ClippedTextBackground { mask: run, .. } => {
+            let _ = run;
+            None
+        }
     }
 }
 
@@ -959,36 +964,44 @@ fn linear_gradient_fills_the_padding_box_inside_borders() -> TestResult {
 }
 
 #[test]
-fn url_background_still_wins_and_keeps_its_diagnostics() -> TestResult {
-    // The URL path is byte-unchanged: a resolvable-nothing store counts the
-    // URL unresolved, and a `url()` anywhere wins over a gradient layer.
+fn mixed_url_and_gradient_layers_paint_gradients_even_when_url_fails() -> TestResult {
+    // Spec: CSS Backgrounds 3 §3.2 — each comma-separated layer is independent:
+    // an unresolvable `url()` increments `unresolved_images`, while sibling
+    // gradient layers in the same `background-image` list still paint.
     use std::sync::Arc;
     let store = ae_paint::ImagePaintStore {
         resolve_url: Some(Arc::new(|_| None)),
         ..ae_paint::ImagePaintStore::default()
     };
+    let single = styles(&[("background-image", "url(pic.png)")]);
+    let root_style = styles(&[("padding", "0px")]);
+    let child_style = styles(&[("display", "block"), ("width", "20px"), ("height", "20px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| single.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert!(only_gradient(&list).is_none());
+    assert_eq!(builder.diagnostics().unresolved_images, 1);
+    assert_eq!(builder.diagnostics().image_items, 0);
+
     for value in [
-        "url(pic.png)",
         "url(pic.png), linear-gradient(red, blue)",
         "linear-gradient(red, blue), url(pic.png)",
     ] {
         let painted = styles(&[("background-image", value)]);
-        let root_style = styles(&[("padding", "0px")]);
-        let child_style = styles(&[("display", "block"), ("width", "20px"), ("height", "20px")]);
-        let tree = layout_document(
-            &root_style,
-            vec![Node::Element(element(&child_style, Vec::new()))],
-        )?;
-        let all = fragments(&tree);
         let map = style_map(&all, |index, _| (index == 1).then(|| painted.clone()))?;
         let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
         let list = builder.build();
         assert!(
-            only_gradient(&list).is_none(),
-            "gradient painted for {value}"
+            only_gradient(&list).is_some(),
+            "gradient should still paint for {value}"
         );
         assert_eq!(builder.diagnostics().unresolved_images, 1, "for {value}");
-        assert_eq!(builder.diagnostics().image_items, 0, "for {value}");
+        assert_eq!(builder.diagnostics().image_items, 1, "for {value}");
     }
     // Without any image store the URL path stays silent, as before.
     let painted = styles(&[("background-image", "url(pic.png)")]);
@@ -1118,5 +1131,115 @@ fn rasterize_svg_draws_renders_path_fill_and_stroke() -> TestResult {
     let hollow = closed_img.pixel(12, 12).ok_or("missing hollow pixel")?;
     assert!(edge[3] > 200, "expected opaque closed stroke, got {edge:?}");
     assert_eq!(hollow[3], 0, "expected hollow interior, got {hollow:?}");
+    Ok(())
+}
+
+#[test]
+fn mixed_gradient_and_url_background_with_cover_and_no_repeat_emits_both_in_order() -> TestResult {
+    // Spec: CSS Backgrounds 3 §3.2 — layers paint bottommost-last to topmost-first;
+    // a `linear-gradient(...)` overlay over a `url(...)` with `no-repeat`, `cover`,
+    // and `center` emits the sized/positioned Image followed by the gradient above it.
+    use std::sync::Arc;
+    let mut by_url = HashMap::new();
+    let img = ae_raster::Image::new(20, 10, vec![0; 20 * 10 * 4]).map_err(|e| e.to_string())?;
+    by_url.insert("banner.jpg".to_owned(), Arc::new(img));
+    let store = ae_paint::ImagePaintStore {
+        by_url,
+        resolve_url: Some(Arc::new(|u| Some(u.to_owned()))),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    let painted = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+        (
+            "background-image",
+            "linear-gradient(rgba(0, 0, 0, 0.5), rgba(0, 0, 0, 0.5)), url(banner.jpg)",
+        ),
+        ("background-repeat", "no-repeat"),
+        ("background-size", "cover"),
+        ("background-position", "center"),
+    ]);
+    let root_style = styles(&[("padding", "0px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&painted, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| painted.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().unresolved_images, 0);
+    assert_eq!(builder.diagnostics().image_items, 2);
+    // `cover` on 20x10 into 100x100 scales to 200x100 centered at (-50, 0)..(150, 100).
+    let DisplayItemKind::Image(tile) = &list.items[0].kind else {
+        return Err(format!(
+            "expected bottom Image layer, got {:?}",
+            list.items[0].kind
+        ));
+    };
+    assert_close(tile.rect.x0, -50.0, "cover x0")?;
+    assert_close(tile.rect.x1, 150.0, "cover x1")?;
+    assert_close(tile.rect.y0, 0.0, "cover y0")?;
+    assert_close(tile.rect.y1, 100.0, "cover y1")?;
+    assert!(
+        list.items[0].clip.is_some(),
+        "overflowing cover tile must clip to box"
+    );
+    assert!(
+        matches!(
+            list.items[1].kind,
+            DisplayItemKind::LinearGradientRect { .. }
+        ),
+        "gradient overlay paints on top of url() layer"
+    );
+    Ok(())
+}
+
+#[test]
+fn background_clip_text_emits_clipped_text_background_for_block_and_inline() -> TestResult {
+    let root_style = styles(&[("padding", "0px")]);
+    let block_style = styles(&[
+        ("display", "block"),
+        ("width", "120px"),
+        ("height", "40px"),
+        ("font-size", "24px"),
+        ("color", "rgba(0, 0, 0, 0)"),
+        ("background-clip", "text"),
+        (
+            "background-image",
+            "linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+        ),
+    ]);
+    let text_style = styles(&[("font-size", "24px"), ("color", "rgba(0, 0, 0, 0)")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&block_style, vec![Node::Text("HI")]))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, frag| match index {
+        1 => Some(block_style.clone()),
+        _ if matches!(frag.kind, FragmentKind::Text) => Some(text_style.clone()),
+        _ => None,
+    })?;
+    let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().unresolved_backgrounds, 0);
+    let clipped = list
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            DisplayItemKind::ClippedTextBackground { layers, mask } => Some((layers, mask)),
+            _ => None,
+        })
+        .ok_or("expected ClippedTextBackground item for background-clip: text")?;
+    assert!(
+        clipped
+            .0
+            .iter()
+            .any(|kind| matches!(kind, DisplayItemKind::LinearGradientRect { .. })),
+        "expected LinearGradientRect layer inside ClippedTextBackground"
+    );
+    assert_ne!(clipped.1.glyphs.len(), 0);
     Ok(())
 }

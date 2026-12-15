@@ -1585,13 +1585,47 @@ fn emit_svg(
     };
     let start = items.len();
     let mut overflows = false;
-    for draw in draws {
-        let fill = match draw {
-            ae_layout::SvgDraw::Fill(fill) => fill,
+    let mut draw_idx = 0;
+    while draw_idx < draws.len() {
+        let fill = match &draws[draw_idx] {
+            ae_layout::SvgDraw::Fill(fill) => {
+                draw_idx += 1;
+                fill
+            }
             ae_layout::SvgDraw::Path(path_draw) => {
+                if let Some(mask) = &path_draw.mask {
+                    let mut group = vec![path_draw.as_ref()];
+                    let mut next_idx = draw_idx + 1;
+                    while next_idx < draws.len() {
+                        if let ae_layout::SvgDraw::Path(next_path) = &draws[next_idx]
+                            && next_path.mask.as_ref().is_some_and(|other| {
+                                std::sync::Arc::ptr_eq(mask, other) || mask == other
+                            })
+                        {
+                            group.push(next_path.as_ref());
+                            next_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if svg::emit_masked_path_group(
+                        viewport,
+                        bounds,
+                        &group,
+                        mask,
+                        slot,
+                        diagnostics,
+                        items,
+                    ) {
+                        overflows = true;
+                    }
+                    draw_idx = next_idx;
+                    continue;
+                }
                 if svg::emit_path_draw(viewport, path_draw, slot, diagnostics, items) {
                     overflows = true;
                 }
+                draw_idx += 1;
                 continue;
             }
             ae_layout::SvgDraw::Text(run) => {
@@ -1607,6 +1641,7 @@ fn emit_svg(
                     text,
                     items,
                 );
+                draw_idx += 1;
                 continue;
             }
         };

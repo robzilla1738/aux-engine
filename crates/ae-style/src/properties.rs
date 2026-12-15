@@ -172,9 +172,11 @@ fn is_resolvable_integer_calc(values: &[ComponentValue]) -> bool {
     matches!(
         trim_whitespace_slice(values),
         [ComponentValue::Function { name, value }]
-            if name.eq_ignore_ascii_case("calc")
-                && CalcExpr::parse_function(name, value)
-                    .is_ok_and(|expr| expr.resolve_number().is_some())
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "calc" | "min" | "max" | "clamp" | "abs" | "sign" | "round"
+            ) && CalcExpr::parse_function(name, value)
+                .is_ok_and(|expr| expr.resolve_number().is_some())
     )
 }
 
@@ -1140,8 +1142,12 @@ fn numeric_grammar(grammar: Grammar, trimmed: &[ComponentValue]) -> Option<bool>
         Grammar::Number => is_number(trimmed),
         Grammar::Opacity => is_opacity_value(trimmed),
         Grammar::NonNegativeNumber => is_non_negative_number(trimmed),
-        Grammar::Integer => is_integer(trimmed),
-        Grammar::IntegerOrAuto => is_single_ident_in(trimmed, &["auto"]) || is_integer(trimmed),
+        Grammar::Integer => is_integer(trimmed) || is_resolvable_integer_calc(trimmed),
+        Grammar::IntegerOrAuto => {
+            is_single_ident_in(trimmed, &["auto"])
+                || is_integer(trimmed)
+                || is_resolvable_integer_calc(trimmed)
+        }
         Grammar::Angle => is_angle(trimmed),
         Grammar::Time => is_time(trimmed),
         Grammar::BorderWidth => {

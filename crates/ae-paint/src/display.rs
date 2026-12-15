@@ -90,6 +90,17 @@ pub enum DisplayItemKind {
         /// Glyph run providing the alpha mask.
         mask: GlyphRun,
     },
+    /// Group of display items modulated by an alpha mask (`mask="url(#id)"`).
+    ///
+    /// Spec: CSS Masking 1 §7 (SVG `<mask>`).
+    AlphaMaskedGroup {
+        /// Content items rendered into an isolated layer.
+        layers: Vec<DisplayItemKind>,
+        /// Mask items whose rasterized alpha channel modulates `layers`.
+        mask_layers: Vec<DisplayItemKind>,
+        /// Conservative local bounding rectangle.
+        bounds: Rect,
+    },
 }
 
 impl DisplayItemKind {
@@ -103,6 +114,7 @@ impl DisplayItemKind {
             | Self::BackdropFilter { rect, .. } => Some(*rect),
             Self::FillPath { path, .. } | Self::FillGradient { path, .. } => path.control_bounds(),
             Self::GlyphRun(run) | Self::ClippedTextBackground { mask: run, .. } => Some(run.bounds),
+            Self::AlphaMaskedGroup { bounds, .. } => Some(*bounds),
             Self::Image(tile) => Some(tile.rect),
         }
     }
@@ -295,6 +307,7 @@ pub fn hit_test(
             // BackdropFilter filters the backdrop and is not painted ink of its own.
             DisplayItemKind::GlyphRun(_)
             | DisplayItemKind::ClippedTextBackground { .. }
+            | DisplayItemKind::AlphaMaskedGroup { .. }
             | DisplayItemKind::BackdropFilter { .. } => false,
         };
         if hit {

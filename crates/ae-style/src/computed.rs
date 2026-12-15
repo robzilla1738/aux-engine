@@ -1404,21 +1404,29 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     {
         return PropertyValue::Keyword(crate::marker_counter::canonical_name(ident));
     }
-    // CSS Display Level 4 §3.2: `reading-order` is an `<integer>`. A calc()
-    // producing a non-integer is rounded at computed-value time.
-    if name.eq_ignore_ascii_case("reading-order") {
+    // Spec: CSS Values 4 §10.7 & CSS Display 4 §3.2 — integer properties
+    // (`z-index`, `order`, `orphans`, `widows`, `reading-order`) accept math
+    // functions resolving to `<number>` and round to the nearest integer
+    // (halfway values toward +∞) at computed-value time.
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "reading-order" | "z-index" | "order" | "orphans" | "widows"
+    ) {
         match trimmed {
             [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
-                return PropertyValue::Number(value.round());
+                return PropertyValue::Number((*value + 0.5).floor());
             }
             [ComponentValue::Function { name: fname, value }]
-                if fname.eq_ignore_ascii_case("calc") =>
+                if matches!(
+                    fname.to_ascii_lowercase().as_str(),
+                    "calc" | "min" | "max" | "clamp" | "abs" | "sign" | "round"
+                ) =>
             {
                 if let Some(number) = ae_css::values::CalcExpr::parse_function(fname, value)
                     .ok()
                     .and_then(|expr| expr.resolve_number())
                 {
-                    return PropertyValue::Number(number.round());
+                    return PropertyValue::Number((number + 0.5).floor());
                 }
             }
             _ => {}
@@ -2133,5 +2141,31 @@ mod tests {
     fn currentcolor_serializes_as_keyword_for_svg_inheritance() {
         let value = PropertyValue::DynamicColor(ae_css::color::CssColor::CurrentColor);
         assert_eq!(value.serialize(), "currentcolor");
+    }
+
+    #[test]
+    fn integer_properties_validate_and_compute_calc_expressions() {
+        // Spec: CSS Values 4 §10.7 — integer properties accept math functions
+        // resolving to `<number>` and round half toward +∞.
+        assert!(crate::properties::validate_declaration_value(
+            "z-index",
+            &parse_component_values_str("calc(-10)")
+        ));
+        assert!(crate::properties::validate_declaration_value(
+            "order",
+            &parse_component_values_str("calc(2 + 3)")
+        ));
+        assert_eq!(
+            compute_value("z-index", &parse_component_values_str("calc(-10)")),
+            PropertyValue::Number(-10.0)
+        );
+        assert_eq!(
+            compute_value("z-index", &parse_component_values_str("calc(-1.5)")),
+            PropertyValue::Number(-1.0)
+        );
+        assert_eq!(
+            compute_value("order", &parse_component_values_str("calc(1.5)")),
+            PropertyValue::Number(2.0)
+        );
     }
 }

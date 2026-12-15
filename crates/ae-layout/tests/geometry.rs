@@ -15724,3 +15724,72 @@ fn rtl_child_in_ltr_block_uses_containing_block_direction_for_overconstrained_ma
     near("rtl child in ltr cb stays at x=0", child.rect.x, 0.0)?;
     Ok(())
 }
+
+#[test]
+fn nested_inline_absolute_with_auto_top_uses_padding_top_and_line_y() -> Result<(), String> {
+    // Spec: CSS 2.2 §10.6.4 — an out-of-flow descendant nested inside a static
+    // inline box (e.g. `<picture><img style="position:absolute"></picture>`) with
+    // `top: auto` uses its static block position (including `padding-top` and
+    // preceding flow), not `y = 0`.
+    let root_style = styles(&[
+        ("position", "relative"),
+        ("display", "block"),
+        ("padding-top", "140px"),
+        ("width", "400px"),
+        ("height", "300px"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let inline_style = styles(&[("display", "inline")]);
+    let block_abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "30px"),
+    ]);
+    let inline_abs_style = styles(&[
+        ("position", "absolute"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root_block_abs = element(
+        &root_style,
+        vec![Node::Element(element(
+            &inline_style,
+            vec![Node::Element(element(&block_abs_style, Vec::new()))],
+        ))],
+    );
+    let laid = layout(
+        &root_block_abs,
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 80.0, 30.0)?;
+    near("nested block abs y respects padding-top", abs.rect.y, 140.0)?;
+
+    let root_inline_abs = element(
+        &root_style,
+        vec![Node::Element(element(
+            &inline_style,
+            vec![
+                Node::Text("AB"),
+                Node::Element(element(&inline_abs_style, Vec::new())),
+            ],
+        ))],
+    );
+    let laid2 = layout(
+        &root_inline_abs,
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let abs2 = find_box(&laid2.fragment_tree.root, 40.0, 20.0)?;
+    near("nested inline abs x after AB", abs2.rect.x, 32.0)?;
+    near(
+        "nested inline abs y respects padding-top",
+        abs2.rect.y,
+        140.0,
+    )?;
+    Ok(())
+}

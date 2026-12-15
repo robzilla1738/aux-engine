@@ -1452,12 +1452,12 @@ fn layout_run(
         state.inline_bounds.insert(path, rect);
     }
     if env.style.direction == ae_text::BaseDirection::Ltr {
-        for (path, x) in lines.static_marks {
+        for (path, x, y) in lines.static_marks {
             state.static_anchors.insert(
                 path,
                 StaticAnchor {
                     x,
-                    y: None,
+                    y: Some(y),
                     ltr: true,
                     inline_align: 0.0,
                     block_align: 0.0,
@@ -3939,24 +3939,37 @@ fn note_ifc_static_absolutes(
         Some(PropertyValue::Keyword(mode)) if mode != "horizontal-tb"
     );
     if horizontal {
-        note_nested_inline_static_absolutes(element, &inherited, &[], env, state)?;
+        note_nested_inline_static_absolutes(
+            element,
+            element,
+            &inherited,
+            &[],
+            items,
+            env,
+            exclusions,
+            state,
+        )?;
     }
     Ok(())
 }
 
-/// Records the inline-start static position of an out-of-flow block nested in
-/// non-atomic inline content.
+/// Records the static position of an out-of-flow block nested in non-atomic
+/// inline content.
 ///
-/// A positioned descendant blockifies, so its hypothetical box breaks out of
-/// those inline ancestors. Its inline-start edge is therefore the containing
-/// block container's content edge even though its block position depends on
-/// the preceding split content. Recording only the inline component keeps the
-/// unknown block component honestly unsupported instead of guessing zero.
+/// Spec: CSS 2.2 §10.3.7 and §10.6.4. A positioned descendant blockifies, so
+/// its hypothetical box breaks out of those inline ancestors: its inline-start
+/// edge is the containing block container's content edge, and its block-start
+/// edge follows any preceding in-flow content in the block container (including
+/// `border-top + padding-top`).
+#[allow(clippy::too_many_arguments)]
 fn note_nested_inline_static_absolutes(
+    root_parent: &ElementNode<'_>,
     element: &ElementNode<'_>,
     inherited: &Inherited,
     prefix: &[usize],
+    items: &[InlineItem<'_>],
     env: &BoxEnv<'_>,
+    exclusions: &ExclusionSpace,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     for (index, child) in element.children.iter().enumerate() {
@@ -3976,6 +3989,18 @@ fn note_nested_inline_static_absolutes(
             if static_block(&used) && !static_position_inline_level(child.style, used.display) {
                 let ltr = env.style.direction == ae_text::BaseDirection::Ltr;
                 let content_left = env.style.border.left + env.metrics.padding.left;
+                let end = items.partition_point(|item| item.origin < path[0]);
+                let y = if end == 0 {
+                    Some(static_top(&used, env.ctx, env.style, env.metrics, state))
+                } else {
+                    let probe =
+                        flow_after_preceding(root_parent, &items[..end], env, exclusions, state)?;
+                    if probe.break_token.is_some() || !probe.floats.is_empty() {
+                        Some(state.cursor)
+                    } else {
+                        Some(static_top(&used, env.ctx, env.style, env.metrics, &probe))
+                    }
+                };
                 state.static_anchors.insert(
                     path,
                     StaticAnchor {
@@ -3984,7 +4009,7 @@ fn note_nested_inline_static_absolutes(
                         } else {
                             content_left + env.metrics.solved.content
                         },
-                        y: None,
+                        y,
                         ltr,
                         inline_align: 0.0,
                         block_align: 0.0,
@@ -3999,7 +4024,16 @@ fn note_nested_inline_static_absolutes(
         {
             continue;
         }
-        note_nested_inline_static_absolutes(child, &inherited.child(&used), &path, env, state)?;
+        note_nested_inline_static_absolutes(
+            root_parent,
+            child,
+            &inherited.child(&used),
+            &path,
+            items,
+            env,
+            exclusions,
+            state,
+        )?;
     }
     Ok(())
 }

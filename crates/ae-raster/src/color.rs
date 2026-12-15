@@ -340,6 +340,128 @@ pub fn grayscale_rgb(r: f32, g: f32, b: f32, amount: f32) -> (f32, f32, f32) {
     if clamped == 0.0 {
         return (r, g, b);
     }
+    saturate_rgb(r, g, b, 1.0 - clamped)
+}
+
+/// `saturate(amount)` on straight linear-light RGB channels in gamma-encoded sRGB.
+///
+/// Spec: CSS Filter Effects Module Level 1 §9.3 (`<feColorMatrix type="saturate">`).
+#[allow(clippy::float_cmp)]
+#[must_use]
+pub fn saturate_rgb(r: f32, g: f32, b: f32, amount: f32) -> (f32, f32, f32) {
+    let s = amount.max(0.0);
+    if s == 1.0 {
+        return (r, g, b);
+    }
+    transform_srgb_channels(r, g, b, |sr, sg, sb| {
+        let lum = (0.2126 * sr) + (0.7152 * sg) + (0.0722 * sb);
+        (
+            (lum + (s * (sr - lum))).clamp(0.0, 1.0),
+            (lum + (s * (sg - lum))).clamp(0.0, 1.0),
+            (lum + (s * (sb - lum))).clamp(0.0, 1.0),
+        )
+    })
+}
+
+/// `sepia(amount)` on straight linear-light RGB channels in gamma-encoded sRGB.
+///
+/// Spec: CSS Filter Effects Module Level 1 §9.4.
+#[allow(clippy::float_cmp)]
+#[must_use]
+pub fn sepia_rgb(r: f32, g: f32, b: f32, amount: f32) -> (f32, f32, f32) {
+    let a = amount.clamp(0.0, 1.0);
+    if a == 0.0 {
+        return (r, g, b);
+    }
+    transform_srgb_channels(r, g, b, |sr, sg, sb| {
+        let nr = (0.393 + 0.607 * (1.0 - a)) * sr
+            + (0.769 - 0.769 * (1.0 - a)) * sg
+            + (0.189 - 0.189 * (1.0 - a)) * sb;
+        let ng = (0.349 - 0.349 * (1.0 - a)) * sr
+            + (0.686 + 0.314 * (1.0 - a)) * sg
+            + (0.168 - 0.168 * (1.0 - a)) * sb;
+        let nb = (0.272 - 0.272 * (1.0 - a)) * sr
+            + (0.534 - 0.534 * (1.0 - a)) * sg
+            + (0.131 + 0.869 * (1.0 - a)) * sb;
+        (nr.clamp(0.0, 1.0), ng.clamp(0.0, 1.0), nb.clamp(0.0, 1.0))
+    })
+}
+
+/// `brightness(amount)` on straight linear-light RGB channels in gamma-encoded sRGB.
+///
+/// Spec: CSS Filter Effects Module Level 1 §9.5.
+#[allow(clippy::float_cmp)]
+#[must_use]
+pub fn brightness_rgb(r: f32, g: f32, b: f32, amount: f32) -> (f32, f32, f32) {
+    let k = amount.max(0.0);
+    if k == 1.0 {
+        return (r, g, b);
+    }
+    transform_srgb_channels(r, g, b, |sr, sg, sb| {
+        (
+            (sr * k).clamp(0.0, 1.0),
+            (sg * k).clamp(0.0, 1.0),
+            (sb * k).clamp(0.0, 1.0),
+        )
+    })
+}
+
+/// `contrast(amount)` on straight linear-light RGB channels in gamma-encoded sRGB.
+///
+/// Spec: CSS Filter Effects Module Level 1 §9.6.
+#[allow(clippy::float_cmp)]
+#[must_use]
+pub fn contrast_rgb(r: f32, g: f32, b: f32, amount: f32) -> (f32, f32, f32) {
+    let k = amount.max(0.0);
+    if k == 1.0 {
+        return (r, g, b);
+    }
+    let offset = 0.5 * (1.0 - k);
+    transform_srgb_channels(r, g, b, |sr, sg, sb| {
+        (
+            (sr * k + offset).clamp(0.0, 1.0),
+            (sg * k + offset).clamp(0.0, 1.0),
+            (sb * k + offset).clamp(0.0, 1.0),
+        )
+    })
+}
+
+/// `hue-rotate(angle)` on straight linear-light RGB channels in gamma-encoded sRGB.
+///
+/// Spec: CSS Filter Effects Module Level 1 §9.2 (`<feColorMatrix type="hueRotate">`).
+#[allow(clippy::float_cmp)]
+#[must_use]
+pub fn hue_rotate_rgb(r: f32, g: f32, b: f32, degrees: f32) -> (f32, f32, f32) {
+    let rad = degrees.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    if sin == 0.0 && cos == 1.0 {
+        return (r, g, b);
+    }
+    transform_srgb_channels(r, g, b, |sr, sg, sb| {
+        let m00 = 0.213 + cos * 0.787 - sin * 0.213;
+        let m01 = 0.715 - cos * 0.715 - sin * 0.715;
+        let m02 = 0.072 - cos * 0.072 + sin * 0.928;
+        let m10 = 0.213 - cos * 0.213 + sin * 0.143;
+        let m11 = 0.715 + cos * 0.285 + sin * 0.140;
+        let m12 = 0.072 - cos * 0.072 - sin * 0.283;
+        let m20 = 0.213 - cos * 0.213 - sin * 0.787;
+        let m21 = 0.715 - cos * 0.715 + sin * 0.715;
+        let m22 = 0.072 + cos * 0.928 + sin * 0.072;
+        (
+            (m00 * sr + m01 * sg + m02 * sb).clamp(0.0, 1.0),
+            (m10 * sr + m11 * sg + m12 * sb).clamp(0.0, 1.0),
+            (m20 * sr + m21 * sg + m22 * sb).clamp(0.0, 1.0),
+        )
+    })
+}
+
+#[allow(clippy::float_cmp)]
+fn transform_srgb_channels(
+    r: f32,
+    g: f32,
+    b: f32,
+    f: impl FnOnce(f32, f32, f32) -> (f32, f32, f32),
+) -> (f32, f32, f32) {
     let encode = |v: f32| {
         if v == 0.0 || v == 1.0 {
             v
@@ -354,14 +476,7 @@ pub fn grayscale_rgb(r: f32, g: f32, b: f32, amount: f32) -> (f32, f32, f32) {
             srgb_decode(v)
         }
     };
-    let sr = encode(r);
-    let sg = encode(g);
-    let sb = encode(b);
-    let s = 1.0 - clamped;
-    let lum = (0.2126 * sr) + (0.7152 * sg) + (0.0722 * sb);
-    let out_r = (lum + (s * (sr - lum))).clamp(0.0, 1.0);
-    let out_g = (lum + (s * (sg - lum))).clamp(0.0, 1.0);
-    let out_b = (lum + (s * (sb - lum))).clamp(0.0, 1.0);
+    let (out_r, out_g, out_b) = f(encode(r), encode(g), encode(b));
     (decode(out_r), decode(out_g), decode(out_b))
 }
 

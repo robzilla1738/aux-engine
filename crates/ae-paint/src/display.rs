@@ -40,6 +40,30 @@ pub enum DisplayItemKind {
         /// Straight-alpha linear-light color.
         color: LinearColor,
     },
+    /// Arbitrary vector path filled with a multi-stop linear, radial, or conic gradient.
+    FillGradient {
+        /// Local path.
+        path: Path,
+        /// Fill rule.
+        fill_rule: FillRule,
+        /// Gradient geometry in local space.
+        kind: ae_raster::GradientKind,
+        /// Sorted color stops.
+        stops: Vec<ae_raster::GradientStop>,
+        /// Whether stops repeat outside `[0, 1]`.
+        repeating: bool,
+        /// Interpolation color space.
+        space: ae_raster::GradientSpace,
+    },
+    /// CSS `backdrop-filter` applied to the active framebuffer behind this box.
+    BackdropFilter {
+        /// Border-box bounds in local space.
+        rect: Rect,
+        /// Optional rounded border-box path when corner radii are non-zero.
+        mask: Option<Path>,
+        /// Ordered backdrop filter operations.
+        filters: Vec<ae_raster::LayerFilter>,
+    },
     /// One style-uniform run of shaped glyphs in local paint space.
     ///
     /// Spec: CSS Text Decoration 4 §5.1 (underlines and overlines paint below the
@@ -66,8 +90,9 @@ impl DisplayItemKind {
         match self {
             Self::SolidRect { rect, .. }
             | Self::RepeatedImage { rect, .. }
-            | Self::LinearGradientRect { rect, .. } => Some(*rect),
-            Self::FillPath { path, .. } => path.control_bounds(),
+            | Self::LinearGradientRect { rect, .. }
+            | Self::BackdropFilter { rect, .. } => Some(*rect),
+            Self::FillPath { path, .. } | Self::FillGradient { path, .. } => path.control_bounds(),
             Self::GlyphRun(run) => Some(run.bounds),
             Self::Image(tile) => Some(tile.rect),
         }
@@ -246,6 +271,9 @@ pub fn hit_test(
             DisplayItemKind::Image(tile) => tile.rect.contains(local),
             DisplayItemKind::FillPath {
                 path, fill_rule, ..
+            }
+            | DisplayItemKind::FillGradient {
+                path, fill_rule, ..
             } => {
                 let segments = path
                     .flatten(0.0625)
@@ -255,7 +283,8 @@ pub fn hit_test(
             // Text-range and glyph-ink hit testing are not part of this phase: a
             // run contributes no pickable area of its own, so box hit testing
             // still resolves the inline or block box behind the text.
-            DisplayItemKind::GlyphRun(_) => false,
+            // BackdropFilter filters the backdrop and is not painted ink of its own.
+            DisplayItemKind::GlyphRun(_) | DisplayItemKind::BackdropFilter { .. } => false,
         };
         if hit {
             return Ok(Some(HitTestResult {
@@ -296,15 +325,60 @@ fn clips_contain_point(
                         "rounded clip radius must be finite and non-negative".into(),
                     ));
                 }
-                // Rounded corner geometry is intentionally not approximated as a
-                // rectangle for hit testing. Exact rounded clip hit testing is a
-                // declared remaining Tier C geometry gap, so reject rather than
-                // silently producing incorrect hit results.
-                return Err(PaintError::Unsupported(format!(
-                    "exact rounded-rectangle clip hit testing is not implemented (rect={rect:?}, radius={radius})"
-                )));
+                let transform = trees.transforms.to_root(clip_node.transform)?;
+                let Some(inverse) = transform.inverse() else {
+                    return Err(PaintError::Unsupported(
+                        "clip transform is not invertible, so exact hit testing is impossible"
+                            .into(),
+                    ));
+                };
+                let local = inverse.transform_point(point);
+                if !rounded_rect_contains(rect, [(radius, radius); 4], local) {
+                    return Ok(false);
+                }
+            }
+            ClipShape::EllipticalRoundedRect { rect, radii } => {
+                let transform = trees.transforms.to_root(clip_node.transform)?;
+                let Some(inverse) = transform.inverse() else {
+                    return Err(PaintError::Unsupported(
+                        "clip transform is not invertible, so exact hit testing is impossible"
+                            .into(),
+                    ));
+                };
+                let local = inverse.transform_point(point);
+                if !rounded_rect_contains(rect, radii, local) {
+                    return Ok(false);
+                }
             }
         }
     }
     Ok(true)
+}
+
+fn rounded_rect_contains(rect: Rect, radii: [(f32, f32); 4], p: Point) -> bool {
+    if !rect.contains(p) {
+        return false;
+    }
+    let check = |cx: f32, cy: f32, rx: f32, ry: f32| -> bool {
+        if rx <= 0.0 || ry <= 0.0 {
+            return true;
+        }
+        let dx = (p.x - cx) / rx;
+        let dy = (p.y - cy) / ry;
+        dx * dx + dy * dy <= 1.0
+    };
+    let [(tlx, tly), (trx, try_), (brx, bry), (blx, bly)] = radii;
+    if p.x < rect.x0 + tlx && p.y < rect.y0 + tly {
+        return check(rect.x0 + tlx, rect.y0 + tly, tlx, tly);
+    }
+    if p.x > rect.x1 - trx && p.y < rect.y0 + try_ {
+        return check(rect.x1 - trx, rect.y0 + try_, trx, try_);
+    }
+    if p.x > rect.x1 - brx && p.y > rect.y1 - bry {
+        return check(rect.x1 - brx, rect.y1 - bry, brx, bry);
+    }
+    if p.x < rect.x0 + blx && p.y > rect.y1 - bly {
+        return check(rect.x0 + blx, rect.y1 - bly, blx, bly);
+    }
+    true
 }

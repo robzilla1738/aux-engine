@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ae_raster::{
     AffineTransform, DisplayCommand, DisplayScene, FillRule, GlyphMask, GlyphPlacement,
-    LayerFilter, LinearColor, LinearGradient, Path, PathCommand, Point, Rect,
+    GradientKind, LayerFilter, LinearColor, LinearGradient, Path, PathCommand, Point, Rect,
 };
 
 use crate::PaintError;
@@ -16,7 +16,7 @@ use crate::builder::text::{
     FontFaceId, GlyphRun, TextDecoration, TextDecorationLine, TextDecorationStyle,
 };
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
-use crate::properties::{ClipShape, EffectNode, EffectNodeId, FilterEffect};
+use crate::properties::{ClipNodeId, ClipShape, EffectNode, EffectNodeId, FilterEffect};
 
 /// Decoration stroke geometry resolved from one face at one size.
 ///
@@ -184,19 +184,51 @@ fn lower_with(
         if trees.effects.opacity_to_root(item.effect)? == 0.0 {
             continue;
         }
-        sync_layers(&mut cursor, item.effect, trees, &layers, &mut commands)?;
+        let resolved_clip = resolve_clip(item, trees)?;
+        sync_scopes(
+            &mut cursor,
+            item.effect,
+            &resolved_clip.complex,
+            resolved_clip.rect,
+            trees,
+            &layers,
+            &mut commands,
+        )?;
         let opacity = baked_opacity(trees, item.effect, &layers)?;
-        push_item(item, opacity, trees, &layers, text, &mut commands)?;
+        let item_clip = if resolved_clip.complex.is_empty() {
+            resolved_clip.rect
+        } else {
+            None
+        };
+        push_item(
+            item,
+            opacity,
+            item_clip,
+            trees,
+            &layers,
+            text,
+            &mut commands,
+        )?;
     }
-    close_layers(&mut cursor, 0, trees, &mut commands)?;
+    close_scopes(&mut cursor, 0, trees, &mut commands)?;
     DisplayScene::new(width, height, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))
 }
 
+#[derive(Clone, PartialEq)]
+enum OpenScope {
+    Effect(EffectNodeId),
+    Clip {
+        id: ClipNodeId,
+        path: Path,
+        outer_rect: Option<Rect>,
+    },
+}
+
 #[derive(Default)]
 struct LayerCursor {
-    stack: Vec<EffectNodeId>,
-    closed: HashSet<EffectNodeId>,
+    stack: Vec<OpenScope>,
+    closed_effects: HashSet<EffectNodeId>,
 }
 
 /// Lowers one glyph run: placed masks for upright runs, filled outlines for
@@ -723,9 +755,16 @@ fn isolates(node: EffectNode, count: usize) -> bool {
     match node.filter {
         // A blur must see its children already composited, so it isolates.
         FilterEffect::Blur { .. } => count > 0,
-        // One paint item can take `invert()` or `grayscale()` on its own color.
+        // One paint item can take a color transfer on its own color.
         // Several items must be composited before the transfer, so they need a layer.
-        FilterEffect::Invert { .. } | FilterEffect::Grayscale { .. } => count > 1,
+        FilterEffect::Invert { .. }
+        | FilterEffect::Grayscale { .. }
+        | FilterEffect::Brightness { .. }
+        | FilterEffect::Contrast { .. }
+        | FilterEffect::Saturate { .. }
+        | FilterEffect::Sepia { .. }
+        | FilterEffect::HueRotate { .. }
+        | FilterEffect::Opacity { .. } => count > 1,
         FilterEffect::None => node.opacity < 1.0 && count > 1,
     }
 }
@@ -745,9 +784,11 @@ fn baked_opacity(
     Ok(opacity)
 }
 
-fn sync_layers(
+fn sync_scopes(
     cursor: &mut LayerCursor,
     effect: EffectNodeId,
+    complex_clips: &[(ClipNodeId, Path)],
+    outer_rect: Option<Rect>,
     trees: &PaintPropertyTrees,
     layers: &HashSet<EffectNodeId>,
     commands: &mut Vec<DisplayCommand>,
@@ -755,8 +796,15 @@ fn sync_layers(
     let mut wanted = Vec::new();
     for id in trees.effects.chain_ids_to_root(effect)? {
         if layers.contains(&id) {
-            wanted.push(id);
+            wanted.push(OpenScope::Effect(id));
         }
+    }
+    for (idx, (clip_id, path)) in complex_clips.iter().enumerate() {
+        wanted.push(OpenScope::Clip {
+            id: *clip_id,
+            path: path.clone(),
+            outer_rect: if idx == 0 { outer_rect } else { None },
+        });
     }
     let keep = cursor
         .stack
@@ -764,36 +812,56 @@ fn sync_layers(
         .zip(wanted.iter())
         .take_while(|(open, next)| open == next)
         .count();
-    close_layers(cursor, keep, trees, commands)?;
-    for id in wanted.into_iter().skip(cursor.stack.len()) {
-        if cursor.closed.contains(&id) {
-            return Err(PaintError::Validation(format!(
-                "opacity or filter group {} is not a contiguous paint range",
-                id.0
-            )));
+    close_scopes(cursor, keep, trees, commands)?;
+    for scope in wanted.into_iter().skip(cursor.stack.len()) {
+        match &scope {
+            OpenScope::Effect(id) => {
+                if cursor.closed_effects.contains(id) {
+                    return Err(PaintError::Validation(format!(
+                        "opacity or filter group {} is not a contiguous paint range",
+                        id.0
+                    )));
+                }
+                commands.push(DisplayCommand::BeginLayer);
+            }
+            OpenScope::Clip { .. } => {
+                commands.push(DisplayCommand::BeginClipLayer);
+            }
         }
-        commands.push(DisplayCommand::BeginLayer);
-        cursor.stack.push(id);
+        cursor.stack.push(scope);
     }
     Ok(())
 }
 
-fn close_layers(
+fn close_scopes(
     cursor: &mut LayerCursor,
     keep: usize,
     trees: &PaintPropertyTrees,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     while cursor.stack.len() > keep {
-        let Some(id) = cursor.stack.pop() else {
+        let Some(scope) = cursor.stack.pop() else {
             break;
         };
-        cursor.closed.insert(id);
-        let node = trees.effects.node(id)?;
-        commands.push(DisplayCommand::EndLayer {
-            opacity: node.opacity,
-            filter: raster_filter(node.filter),
-        });
+        match scope {
+            OpenScope::Effect(id) => {
+                cursor.closed_effects.insert(id);
+                let node = trees.effects.node(id)?;
+                commands.push(DisplayCommand::EndLayer {
+                    opacity: node.opacity,
+                    filter: raster_filter(node.filter),
+                });
+            }
+            OpenScope::Clip {
+                path, outer_rect, ..
+            } => {
+                commands.push(DisplayCommand::EndClipLayer {
+                    path,
+                    fill_rule: FillRule::NonZero,
+                    clip: outer_rect,
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -804,6 +872,12 @@ fn raster_filter(filter: FilterEffect) -> LayerFilter {
         FilterEffect::Invert { amount } => LayerFilter::Invert { amount },
         FilterEffect::Grayscale { amount } => LayerFilter::Grayscale { amount },
         FilterEffect::Blur { radius } => LayerFilter::Blur { radius },
+        FilterEffect::Brightness { amount } => LayerFilter::Brightness { amount },
+        FilterEffect::Contrast { amount } => LayerFilter::Contrast { amount },
+        FilterEffect::Saturate { amount } => LayerFilter::Saturate { amount },
+        FilterEffect::Sepia { amount } => LayerFilter::Sepia { amount },
+        FilterEffect::HueRotate { degrees } => LayerFilter::HueRotate { degrees },
+        FilterEffect::Opacity { amount } => LayerFilter::Opacity { amount },
     }
 }
 
@@ -811,6 +885,12 @@ fn raster_filter(filter: FilterEffect) -> LayerFilter {
 enum ColorTransfer {
     Invert(f32),
     Grayscale(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Saturate(f32),
+    Sepia(f32),
+    HueRotate(f32),
+    Opacity(f32),
 }
 
 /// Opacity and single-item color transfers applied to one item's own color.
@@ -840,6 +920,24 @@ fn direct_transfers(
             FilterEffect::Grayscale { amount } if amount != 0.0 => {
                 transfers.push(ColorTransfer::Grayscale(amount));
             }
+            FilterEffect::Brightness { amount } if amount != 1.0 => {
+                transfers.push(ColorTransfer::Brightness(amount));
+            }
+            FilterEffect::Contrast { amount } if amount != 1.0 => {
+                transfers.push(ColorTransfer::Contrast(amount));
+            }
+            FilterEffect::Saturate { amount } if amount != 1.0 => {
+                transfers.push(ColorTransfer::Saturate(amount));
+            }
+            FilterEffect::Sepia { amount } if amount != 0.0 => {
+                transfers.push(ColorTransfer::Sepia(amount));
+            }
+            FilterEffect::HueRotate { degrees } if degrees != 0.0 => {
+                transfers.push(ColorTransfer::HueRotate(degrees));
+            }
+            FilterEffect::Opacity { amount } if amount != 1.0 => {
+                transfers.push(ColorTransfer::Opacity(amount));
+            }
             _ => {}
         }
     }
@@ -860,6 +958,40 @@ fn transfer_color(mut color: LinearColor, transfers: &[ColorTransfer]) -> Linear
                 color.g = g;
                 color.b = b;
             }
+            ColorTransfer::Brightness(amount) => {
+                let (r, g, b) = ae_raster::color::brightness_rgb(color.r, color.g, color.b, amount);
+                color.r = r;
+                color.g = g;
+                color.b = b;
+            }
+            ColorTransfer::Contrast(amount) => {
+                let (r, g, b) = ae_raster::color::contrast_rgb(color.r, color.g, color.b, amount);
+                color.r = r;
+                color.g = g;
+                color.b = b;
+            }
+            ColorTransfer::Saturate(amount) => {
+                let (r, g, b) = ae_raster::color::saturate_rgb(color.r, color.g, color.b, amount);
+                color.r = r;
+                color.g = g;
+                color.b = b;
+            }
+            ColorTransfer::Sepia(amount) => {
+                let (r, g, b) = ae_raster::color::sepia_rgb(color.r, color.g, color.b, amount);
+                color.r = r;
+                color.g = g;
+                color.b = b;
+            }
+            ColorTransfer::HueRotate(degrees) => {
+                let (r, g, b) =
+                    ae_raster::color::hue_rotate_rgb(color.r, color.g, color.b, degrees);
+                color.r = r;
+                color.g = g;
+                color.b = b;
+            }
+            ColorTransfer::Opacity(amount) => {
+                color.a *= amount.clamp(0.0, 1.0);
+            }
         }
     }
     color
@@ -872,13 +1004,13 @@ fn tone(color: LinearColor, paint: DirectPaint<'_>) -> LinearColor {
 fn push_item(
     item: &DisplayItem,
     opacity: f32,
+    clip: Option<Rect>,
     trees: &PaintPropertyTrees,
     layers: &HashSet<EffectNodeId>,
     text: &mut dyn TextProvider,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
     let transform = trees.item_transform(item)?;
-    let clip = resolve_clip(item, trees)?;
     let transfers = direct_transfers(trees, item.effect, layers)?;
     let paint = DirectPaint {
         opacity,
@@ -913,6 +1045,23 @@ fn push_item(
                 clip,
             });
         }
+        DisplayItemKind::FillGradient {
+            path,
+            fill_rule,
+            kind,
+            stops,
+            repeating,
+            space,
+        } => lower_fill_gradient(
+            path, *fill_rule, *kind, stops, *repeating, *space, paint, transform, clip, commands,
+        ),
+        DisplayItemKind::BackdropFilter {
+            rect,
+            mask,
+            filters,
+        } => {
+            lower_backdrop_filter(*rect, mask.as_ref(), filters, transform, clip, commands)?;
+        }
         DisplayItemKind::GlyphRun(run) => {
             lower_glyph_run(run, paint, transform, clip, text, commands)?;
         }
@@ -931,32 +1080,138 @@ fn push_item(
             });
         }
         DisplayItemKind::Image(tile) => {
-            if !transfers.is_empty() {
-                return Err(PaintError::Unsupported(
-                    "color filter on a replaced image requires a filtered image sample".into(),
-                ));
-            }
-            let rect = if is_axis_aligned(transform) {
-                transform.transform_rect_bounds(tile.rect)
-            } else {
-                // Rotated/skewed images lower through their conservative
-                // bounding box; exact rotated sampling needs a textured
-                // Tier A quad that does not exist yet.
-                let mut bounds = transform.transform_rect_bounds(tile.rect);
-                bounds.x0 = bounds.x0.floor();
-                bounds.y0 = bounds.y0.floor();
-                bounds.x1 = bounds.x1.ceil();
-                bounds.y1 = bounds.y1.ceil();
-                bounds
-            };
-            commands.push(DisplayCommand::Image {
-                rect,
-                image: Arc::clone(&tile.image),
+            lower_image_item(
+                tile,
+                !transfers.is_empty(),
                 opacity,
+                transform,
                 clip,
-            });
+                commands,
+            )?;
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_fill_gradient(
+    path: &Path,
+    fill_rule: FillRule,
+    kind: GradientKind,
+    stops: &[ae_raster::GradientStop],
+    repeating: bool,
+    space: ae_raster::GradientSpace,
+    paint: DirectPaint<'_>,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    let transformed_kind = match kind {
+        GradientKind::Linear { x0, y0, x1, y1 } => {
+            let p0 = transform.transform_point(Point { x: x0, y: y0 });
+            let p1 = transform.transform_point(Point { x: x1, y: y1 });
+            GradientKind::Linear {
+                x0: p0.x,
+                y0: p0.y,
+                x1: p1.x,
+                y1: p1.y,
+            }
+        }
+        GradientKind::Radial { cx, cy, rx, ry } => {
+            let c = transform.transform_point(Point { x: cx, y: cy });
+            let sx = (transform.a * transform.a + transform.b * transform.b).sqrt();
+            let sy = (transform.c * transform.c + transform.d * transform.d).sqrt();
+            GradientKind::Radial {
+                cx: c.x,
+                cy: c.y,
+                rx: rx * sx,
+                ry: ry * sy,
+            }
+        }
+        GradientKind::Conic { cx, cy, angle_rad } => {
+            let c = transform.transform_point(Point { x: cx, y: cy });
+            GradientKind::Conic {
+                cx: c.x,
+                cy: c.y,
+                angle_rad,
+            }
+        }
+    };
+    let transformed_stops = stops
+        .iter()
+        .map(|stop| ae_raster::GradientStop {
+            offset: stop.offset,
+            color: tone(stop.color, paint),
+        })
+        .collect();
+    commands.push(DisplayCommand::FillGradient {
+        path: path.transformed(transform),
+        fill_rule,
+        kind: transformed_kind,
+        stops: transformed_stops,
+        repeating,
+        space,
+        clip,
+    });
+}
+
+fn lower_backdrop_filter(
+    rect: Rect,
+    mask: Option<&Path>,
+    filters: &[LayerFilter],
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let (bounds, transformed_mask) = if let Some(path) = mask {
+        let p = path.transformed(transform);
+        let bounds = p.control_bounds().unwrap_or(rect);
+        (bounds, Some(p))
+    } else if is_axis_aligned(transform) {
+        (transform.transform_rect_bounds(rect), None)
+    } else {
+        let quad = rect_quad_path(rect, transform)?;
+        let bounds = quad.control_bounds().unwrap_or(rect);
+        (bounds, Some(quad))
+    };
+    commands.push(DisplayCommand::BackdropFilter {
+        rect: bounds,
+        mask: transformed_mask,
+        filters: filters.to_vec(),
+        clip,
+    });
+    Ok(())
+}
+
+fn lower_image_item(
+    tile: &crate::display::ImageTile,
+    has_transfers: bool,
+    opacity: f32,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    if has_transfers {
+        return Err(PaintError::Unsupported(
+            "color filter on a replaced image requires a filtered image sample".into(),
+        ));
+    }
+    let rect = if is_axis_aligned(transform) {
+        transform.transform_rect_bounds(tile.rect)
+    } else {
+        let mut bounds = transform.transform_rect_bounds(tile.rect);
+        bounds.x0 = bounds.x0.floor();
+        bounds.y0 = bounds.y0.floor();
+        bounds.x1 = bounds.x1.ceil();
+        bounds.y1 = bounds.y1.ceil();
+        bounds
+    };
+    commands.push(DisplayCommand::Image {
+        rect,
+        image: Arc::clone(&tile.image),
+        opacity,
+        clip,
+    });
     Ok(())
 }
 
@@ -1056,40 +1311,171 @@ fn lower_gradient_rect(
     Ok(())
 }
 
+struct ResolvedClip {
+    rect: Option<Rect>,
+    complex: Vec<(ClipNodeId, Path)>,
+}
+
+fn rect_quad_path(rect: Rect, transform: AffineTransform) -> Result<Path, PaintError> {
+    let mut builder = Path::builder();
+    let points = [
+        transform.transform_point(Point {
+            x: rect.x0,
+            y: rect.y0,
+        }),
+        transform.transform_point(Point {
+            x: rect.x1,
+            y: rect.y0,
+        }),
+        transform.transform_point(Point {
+            x: rect.x1,
+            y: rect.y1,
+        }),
+        transform.transform_point(Point {
+            x: rect.x0,
+            y: rect.y1,
+        }),
+    ];
+    for (idx, pt) in points.iter().enumerate() {
+        let res = if idx == 0 {
+            builder.move_to(pt.x, pt.y)
+        } else {
+            builder.line_to(pt.x, pt.y)
+        };
+        res.map_err(|err| PaintError::Raster(err.to_string()))?;
+    }
+    builder.close();
+    Ok(builder.finish())
+}
+
+fn rounded_rect_clip_path(
+    rect: Rect,
+    radii: [(f32, f32); 4],
+    transform: AffineTransform,
+) -> Result<Path, PaintError> {
+    const KAPPA: f32 = 0.552_284_8;
+    let [(tlx, tly), (trx, try_), (brx, bry), (blx, bly)] = radii;
+    let mut builder = Path::builder();
+    let x0 = rect.x0;
+    let y0 = rect.y0;
+    let x1 = rect.x1;
+    let y1 = rect.y1;
+    let pt = |x: f32, y: f32| transform.transform_point(Point { x, y });
+    let start = pt(x0 + tlx, y0);
+    builder
+        .move_to(start.x, start.y)
+        .map_err(|e| PaintError::Raster(e.to_string()))?;
+    let p1 = pt(x1 - trx, y0);
+    builder
+        .line_to(p1.x, p1.y)
+        .map_err(|e| PaintError::Raster(e.to_string()))?;
+    if trx > 0.0 || try_ > 0.0 {
+        let c1 = pt(x1 - trx * (1.0 - KAPPA), y0);
+        let c2 = pt(x1, y0 + try_ * (1.0 - KAPPA));
+        let end = pt(x1, y0 + try_);
+        builder
+            .cubic_to(c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+            .map_err(|e| PaintError::Raster(e.to_string()))?;
+    }
+    let p2 = pt(x1, y1 - bry);
+    builder
+        .line_to(p2.x, p2.y)
+        .map_err(|e| PaintError::Raster(e.to_string()))?;
+    if brx > 0.0 || bry > 0.0 {
+        let c1 = pt(x1, y1 - bry * (1.0 - KAPPA));
+        let c2 = pt(x1 - brx * (1.0 - KAPPA), y1);
+        let end = pt(x1 - brx, y1);
+        builder
+            .cubic_to(c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+            .map_err(|e| PaintError::Raster(e.to_string()))?;
+    }
+    let p3 = pt(x0 + blx, y1);
+    builder
+        .line_to(p3.x, p3.y)
+        .map_err(|e| PaintError::Raster(e.to_string()))?;
+    if blx > 0.0 || bly > 0.0 {
+        let c1 = pt(x0 + blx * (1.0 - KAPPA), y1);
+        let c2 = pt(x0, y1 - bly * (1.0 - KAPPA));
+        let end = pt(x0, y1 - bly);
+        builder
+            .cubic_to(c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+            .map_err(|e| PaintError::Raster(e.to_string()))?;
+    }
+    let p4 = pt(x0, y0 + tly);
+    builder
+        .line_to(p4.x, p4.y)
+        .map_err(|e| PaintError::Raster(e.to_string()))?;
+    if tlx > 0.0 || tly > 0.0 {
+        let c1 = pt(x0, y0 + tly * (1.0 - KAPPA));
+        let c2 = pt(x0 + tlx * (1.0 - KAPPA), y0);
+        builder
+            .cubic_to(c1.x, c1.y, c2.x, c2.y, start.x, start.y)
+            .map_err(|e| PaintError::Raster(e.to_string()))?;
+    }
+    builder.close();
+    Ok(builder.finish())
+}
+
 fn resolve_clip(
     item: &DisplayItem,
     trees: &PaintPropertyTrees,
-) -> Result<Option<Rect>, PaintError> {
-    let Some(clip_id) = item.clip else {
-        return Ok(None);
+) -> Result<ResolvedClip, PaintError> {
+    let Some(mut clip_id) = item.clip else {
+        return Ok(ResolvedClip {
+            rect: None,
+            complex: Vec::new(),
+        });
     };
-    let mut intersection: Option<Rect> = None;
-    for node in trees.clips.chain(clip_id)? {
-        let transform = trees.transforms.to_root(node.transform)?;
-        if !is_axis_aligned(transform) {
-            return Err(PaintError::Unsupported(
-                "rotated/skewed clips require analytic clip path rasterization".into(),
+    let mut nodes = Vec::new();
+    loop {
+        let node = trees.clips.node(clip_id)?;
+        nodes.push((clip_id, node));
+        let Some(parent) = node.parent else {
+            break;
+        };
+        if parent == clip_id {
+            return Err(PaintError::Validation(
+                "clip tree contains a self-cycle".into(),
             ));
         }
-        let rect = match node.shape {
-            ClipShape::Rect(rect) => transform.transform_rect_bounds(rect),
-            ClipShape::RoundedRect { radius, .. } => {
-                return Err(PaintError::Unsupported(format!(
-                    "rounded clip radius {radius} requires analytic rounded-rectangle rasterization"
-                )));
-            }
-        };
-        intersection = Some(match intersection {
-            None => rect,
-            Some(previous) => previous.intersection(rect).unwrap_or(Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 0.0,
-                y1: 0.0,
-            }),
-        });
+        clip_id = parent;
     }
-    Ok(intersection)
+    nodes.reverse();
+    let mut intersection: Option<Rect> = None;
+    let mut complex = Vec::new();
+    for (id, node) in nodes {
+        let transform = trees.transforms.to_root(node.transform)?;
+        match node.shape {
+            ClipShape::Rect(rect) if is_axis_aligned(transform) => {
+                let r = transform.transform_rect_bounds(rect);
+                intersection = Some(match intersection {
+                    None => r,
+                    Some(previous) => previous.intersection(r).unwrap_or(Rect {
+                        x0: 0.0,
+                        y0: 0.0,
+                        x1: 0.0,
+                        y1: 0.0,
+                    }),
+                });
+            }
+            ClipShape::Rect(rect) => {
+                complex.push((id, rect_quad_path(rect, transform)?));
+            }
+            ClipShape::RoundedRect { rect, radius } => {
+                complex.push((
+                    id,
+                    rounded_rect_clip_path(rect, [(radius, radius); 4], transform)?,
+                ));
+            }
+            ClipShape::EllipticalRoundedRect { rect, radii } => {
+                complex.push((id, rounded_rect_clip_path(rect, radii, transform)?));
+            }
+        }
+    }
+    Ok(ResolvedClip {
+        rect: intersection,
+        complex,
+    })
 }
 
 fn scale_opacity(mut color: LinearColor, opacity: f32) -> LinearColor {

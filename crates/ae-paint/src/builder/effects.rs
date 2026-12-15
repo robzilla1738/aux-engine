@@ -64,9 +64,9 @@
 
 use ae_css::parser::ComponentValue;
 use ae_css::tokenizer::Token;
-use ae_css::values::{LengthPercentage, LengthUnit, parse_angle};
+use ae_css::values::{LengthPercentage, ValueContext, parse_angle};
 use ae_layout::PhysicalRect;
-use ae_raster::{AffineTransform, Rect};
+use ae_raster::{AffineTransform, LayerFilter, Rect};
 use ae_style::{ComputedStyle, PropertyValue};
 
 use crate::display::PaintPropertyTrees;
@@ -80,14 +80,6 @@ const RADIUS_CORNERS: [&str; 4] = [
     "border-top-right-radius",
     "border-bottom-right-radius",
     "border-bottom-left-radius",
-];
-
-/// Border longhands paired as `(style, width)` for the four sides.
-const BORDER_SIDES: [(&str, &str); 4] = [
-    ("border-top-style", "border-top-width"),
-    ("border-right-style", "border-right-width"),
-    ("border-bottom-style", "border-bottom-width"),
-    ("border-left-style", "border-left-width"),
 ];
 
 /// Property-tree ids one fragment inherits from its ancestors.
@@ -171,16 +163,16 @@ enum TransformPlan {
 }
 
 /// Resolved group-effect input for one box.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum EffectPlan {
     /// Opaque and unfiltered: no effect node.
     Identity,
-    /// A group with the given opacity and filter.
+    /// A group with the given opacity and ordered filters.
     Group {
         /// Group opacity in `[0, 1]`.
         opacity: f32,
-        /// Filter applied when the group is composited.
-        filter: FilterEffect,
+        /// Filters applied when the group is composited (innermost to outermost).
+        filters: Vec<FilterEffect>,
     },
     /// A value this phase cannot represent; paint under it is suppressed.
     Unsupported,
@@ -200,6 +192,13 @@ enum ClipPlan {
         /// Uniform corner radius in CSS pixels.
         radius: f32,
     },
+    /// Padding box with per-corner elliptical radii.
+    Elliptical {
+        /// Padding box.
+        rect: Rect,
+        /// Per-corner `(rx, ry)` radii in CSS pixels.
+        radii: [(f32, f32); 4],
+    },
     /// A value this phase cannot represent; descendant paint is suppressed.
     Unsupported,
 }
@@ -212,18 +211,21 @@ enum RadiusPlan {
     /// All four corners share one non-zero circular radius.
     Uniform(f32),
     /// Per-side, elliptical, or otherwise non-uniform radii.
-    Complex,
+    Elliptical([(f32, f32); 4]),
+    /// Unresolvable radii.
+    Unresolved,
 }
 
 /// Everything one box contributes to the property trees.
 ///
 /// Resolved once per styled box so a value is never parsed twice and never counted twice.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FragmentProperties {
     transform: TransformPlan,
     effect: EffectPlan,
     clip: ClipPlan,
     radius: RadiusPlan,
+    pub(crate) has_backdrop_filter: bool,
     backdrop_unsupported: bool,
     blend_unsupported: bool,
 }
@@ -233,8 +235,6 @@ impl FragmentProperties {
     fn suppresses_own(&self) -> bool {
         matches!(self.transform, TransformPlan::Unsupported)
             || matches!(self.effect, EffectPlan::Unsupported)
-            || self.backdrop_unsupported
-            || self.blend_unsupported
     }
 
     /// Whether every painted descendant must be dropped.
@@ -263,12 +263,18 @@ pub(crate) struct Installed {
 pub(crate) fn resolve(
     style: &ComputedStyle,
     fragment_rect: PhysicalRect,
+    border: [f64; 4],
     diagnostics: &mut PropertyDiagnostics,
 ) -> FragmentProperties {
-    let transform = transform_plan(style, fragment_rect, diagnostics);
-    let effect = effect_plan(style, diagnostics);
+    let ctx = style_value_context(style, None);
+    let transform = transform_plan(style, fragment_rect, &ctx, diagnostics);
+    let effect = effect_plan(style, &ctx, diagnostics);
 
-    let backdrop_unsupported = backdrop_filter_unsupported(style);
+    let (has_backdrop_filter, backdrop_unsupported) = match parse_backdrop_filters(style) {
+        Ok(Some(_)) => (true, false),
+        Ok(None) => (false, false),
+        Err(()) => (false, true),
+    };
     if backdrop_unsupported {
         diagnostics.unsupported_backdrop_filters += 1;
     }
@@ -277,16 +283,30 @@ pub(crate) fn resolve(
         diagnostics.unsupported_blend_modes += 1;
     }
 
-    let radius = radius_plan(style, fragment_rect);
-    let clip = clip_plan(style, fragment_rect, radius, diagnostics);
+    let radius = radius_plan(style, fragment_rect, &ctx);
+    let clip = clip_plan(style, fragment_rect, border, radius, diagnostics);
 
     FragmentProperties {
         transform,
         effect,
         clip,
         radius,
+        has_backdrop_filter,
         backdrop_unsupported,
         blend_unsupported,
+    }
+}
+
+fn style_value_context(style: &ComputedStyle, percentage_basis: Option<f64>) -> ValueContext {
+    let font_size = style.font_size_px().unwrap_or(16.0);
+    let root_font_size = style.root_font_size_px.unwrap_or(16.0);
+    ValueContext {
+        font_size,
+        root_font_size,
+        line_height: font_size * 1.2,
+        root_line_height: root_font_size * 1.2,
+        percentage_basis,
+        ..ValueContext::default()
     }
 }
 
@@ -330,17 +350,35 @@ pub(crate) fn install(
         diagnostics.transform_nodes += 1;
     }
 
-    if let EffectPlan::Group { opacity, filter } = plan.effect {
-        let Ok(id) = trees.effects.insert(parent.effect, opacity, filter) else {
-            diagnostics.property_node_failures += 1;
-            installed.suppress_own = true;
-            installed.suppress_children = true;
-            installed.own = parent;
-            installed.children = parent;
-            return installed;
-        };
-        installed.own.effect = id;
-        diagnostics.effect_nodes += 1;
+    if let EffectPlan::Group { opacity, filters } = &plan.effect {
+        let mut current = parent.effect;
+        if filters.is_empty() {
+            let Ok(id) = trees.effects.insert(current, *opacity, FilterEffect::None) else {
+                diagnostics.property_node_failures += 1;
+                installed.suppress_own = true;
+                installed.suppress_children = true;
+                installed.own = parent;
+                installed.children = parent;
+                return installed;
+            };
+            current = id;
+            diagnostics.effect_nodes += 1;
+        } else {
+            for (idx, filter) in filters.iter().enumerate() {
+                let node_opacity = if idx == 0 { *opacity } else { 1.0 };
+                let Ok(id) = trees.effects.insert(current, node_opacity, *filter) else {
+                    diagnostics.property_node_failures += 1;
+                    installed.suppress_own = true;
+                    installed.suppress_children = true;
+                    installed.own = parent;
+                    installed.children = parent;
+                    return installed;
+                };
+                current = id;
+                diagnostics.effect_nodes += 1;
+            }
+        }
+        installed.own.effect = current;
     }
 
     installed.children = installed.own;
@@ -348,6 +386,7 @@ pub(crate) fn install(
         ClipPlan::None | ClipPlan::Unsupported => return installed,
         ClipPlan::Rect(rect) => ClipShape::Rect(rect),
         ClipPlan::Rounded { rect, radius } => ClipShape::RoundedRect { rect, radius },
+        ClipPlan::Elliptical { rect, radii } => ClipShape::EllipticalRoundedRect { rect, radii },
     };
     // The clip lives in the box's own paint space, so it is transformed by the box's own
     // transform node exactly like the box's descendants. Spec: CSS Transforms 1 §5 (a
@@ -375,6 +414,7 @@ pub(crate) fn install(
 fn transform_plan(
     style: &ComputedStyle,
     fragment_rect: PhysicalRect,
+    ctx: &ValueContext,
     diagnostics: &mut PropertyDiagnostics,
 ) -> TransformPlan {
     let Some(declared) = style.get("transform") else {
@@ -385,7 +425,7 @@ fn transform_plan(
             return TransformPlan::Identity;
         }
         PropertyValue::Tokens(values) => {
-            let Some(matrix) = transform_matrix(values, fragment_rect) else {
+            let Some(matrix) = transform_matrix(values, fragment_rect, ctx) else {
                 diagnostics.unsupported_transforms += 1;
                 return TransformPlan::Unsupported;
             };
@@ -399,7 +439,7 @@ fn transform_plan(
     if is_identity(matrix) {
         return TransformPlan::Identity;
     }
-    let Some((origin_x, origin_y)) = transform_origin(style, fragment_rect) else {
+    let Some((origin_x, origin_y)) = transform_origin(style, fragment_rect, ctx) else {
         diagnostics.unsupported_transform_origins += 1;
         return TransformPlan::Unsupported;
     };
@@ -416,6 +456,7 @@ fn transform_plan(
 fn transform_matrix(
     values: &[ComponentValue],
     fragment_rect: PhysicalRect,
+    ctx: &ValueContext,
 ) -> Option<AffineTransform> {
     let width = finite(fragment_rect.width)?;
     let height = finite(fragment_rect.height)?;
@@ -424,7 +465,7 @@ fn transform_matrix(
         match value {
             ComponentValue::PreservedToken(Token::Whitespace) => {}
             ComponentValue::Function { name, value } => {
-                matrix = matrix.multiply(transform_function(name, value, width, height)?);
+                matrix = matrix.multiply(transform_function(name, value, width, height, ctx)?);
             }
             _ => return None,
         }
@@ -434,79 +475,153 @@ fn transform_matrix(
 
 /// Builds the matrix of one `<transform-function>`.
 ///
-/// Spec: CSS Transforms 1 §6 (`matrix()`, `translate()`, `scale()`, `rotate()`). CSS Transforms 2
-/// §6 allows space-separated arguments and percentage `translate()`/`scale()` values, which
-/// [`argument_values`] and [`length`] accept.
+/// Spec: CSS Transforms 1 §6 (`matrix()`, `translate()`, `scale()`, `rotate()`, `skew()`).
+/// CSS Transforms 2 §6 allows space-separated arguments, percentage `translate()`/`scale()`,
+/// and 2D-planar 3D equivalents (`translate3d`, `translateZ`, `scale3d`, `scaleZ`, `rotateZ`,
+/// `perspective`, and affine `matrix3d`).
 #[allow(clippy::many_single_char_names)]
 fn transform_function(
     name: &str,
     values: &[ComponentValue],
     width: f32,
     height: f32,
+    ctx: &ValueContext,
 ) -> Option<AffineTransform> {
     let arguments = argument_values(values)?;
     match name.to_ascii_lowercase().as_str() {
-        "matrix" => {
-            let [a, b, c, d, e, f] = arguments[..] else {
-                return None;
-            };
-            AffineTransform::new(
-                number(a)?,
-                number(b)?,
-                number(c)?,
-                number(d)?,
-                number(e)?,
-                number(f)?,
-            )
-            .ok()
+        "matrix" | "matrix3d" => parse_matrix_transform(name, &arguments),
+        "translate" | "translate3d" | "translatex" | "translatey" => {
+            parse_translate_transform(name, &arguments, width, height, ctx)
         }
-        "translate" => match arguments[..] {
-            [x] => Some(AffineTransform::translation(length(x, width)?, 0.0)),
-            [x, y] => Some(AffineTransform::translation(
-                length(x, width)?,
-                length(y, height)?,
-            )),
-            _ => None,
-        },
-        "translatex" => {
-            let [x] = arguments[..] else {
+        "translatez" | "perspective" => {
+            let [z] = arguments[..] else {
                 return None;
             };
-            Some(AffineTransform::translation(length(x, width)?, 0.0))
+            let _ = length(z, width, ctx)?;
+            Some(AffineTransform::IDENTITY)
         }
-        "translatey" => {
-            let [y] = arguments[..] else {
-                return None;
-            };
-            Some(AffineTransform::translation(0.0, length(y, height)?))
+        "scale" | "scale3d" | "scalex" | "scaley" | "scalez" => {
+            parse_scale_transform(name, &arguments)
         }
-        "scale" => match arguments[..] {
-            [x] => {
-                let factor = scale_factor(x)?;
-                Some(AffineTransform::scale(factor, factor))
-            }
-            [x, y] => Some(AffineTransform::scale(scale_factor(x)?, scale_factor(y)?)),
-            _ => None,
-        },
-        "scalex" => {
-            let [x] = arguments[..] else {
-                return None;
-            };
-            Some(AffineTransform::scale(scale_factor(x)?, 1.0))
+        "rotate" | "rotatez" | "rotate3d" => parse_rotate_transform(name, &arguments),
+        "skew" | "skewx" | "skewy" => parse_skew_transform(name, &arguments),
+        _ => None,
+    }
+}
+
+fn parse_matrix_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+    if name.eq_ignore_ascii_case("matrix") {
+        let [m0, m1, m2, m3, m4, m5] = arguments[..] else {
+            return None;
+        };
+        return AffineTransform::new(
+            number(m0)?,
+            number(m1)?,
+            number(m2)?,
+            number(m3)?,
+            number(m4)?,
+            number(m5)?,
+        )
+        .ok();
+    }
+    if arguments.len() != 16 {
+        return None;
+    }
+    let mut m = [0.0_f32; 16];
+    for (slot, arg) in m.iter_mut().zip(arguments) {
+        *slot = number(arg)?;
+    }
+    // Only orthographic 2D-planar matrix3d (no perspective/Z shear) maps exactly to 2D affine.
+    if m[2] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 && (m[15] - 1.0).abs() <= 1e-6 {
+        AffineTransform::new(m[0], m[1], m[4], m[5], m[12], m[13]).ok()
+    } else {
+        None
+    }
+}
+
+fn parse_translate_transform(
+    name: &str,
+    arguments: &[&ComponentValue],
+    width: f32,
+    height: f32,
+    ctx: &ValueContext,
+) -> Option<AffineTransform> {
+    match (name.to_ascii_lowercase().as_str(), arguments) {
+        ("translate" | "translatex", [x]) => {
+            Some(AffineTransform::translation(length(x, width, ctx)?, 0.0))
         }
-        "scaley" => {
-            let [y] = arguments[..] else {
-                return None;
-            };
-            Some(AffineTransform::scale(1.0, scale_factor(y)?))
+        ("translate", [x, y]) => Some(AffineTransform::translation(
+            length(x, width, ctx)?,
+            length(y, height, ctx)?,
+        )),
+        ("translate3d", [x, y, z]) => {
+            let _ = length(z, width, ctx)?;
+            Some(AffineTransform::translation(
+                length(x, width, ctx)?,
+                length(y, height, ctx)?,
+            ))
         }
-        "rotate" => {
-            let [angle] = arguments[..] else {
-                return None;
-            };
-            let radians = angle_radians(angle)?;
-            let (sin, cos) = radians.sin_cos();
-            AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok()
+        ("translatey", [y]) => Some(AffineTransform::translation(0.0, length(y, height, ctx)?)),
+        _ => None,
+    }
+}
+
+fn parse_scale_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+    match (name.to_ascii_lowercase().as_str(), arguments) {
+        ("scale", [x]) => {
+            let factor = scale_factor(x)?;
+            Some(AffineTransform::scale(factor, factor))
+        }
+        ("scale", [x, y]) => Some(AffineTransform::scale(scale_factor(x)?, scale_factor(y)?)),
+        ("scale3d", [x, y, z]) => {
+            let _ = scale_factor(z)?;
+            Some(AffineTransform::scale(scale_factor(x)?, scale_factor(y)?))
+        }
+        ("scalex", [x]) => Some(AffineTransform::scale(scale_factor(x)?, 1.0)),
+        ("scaley", [y]) => Some(AffineTransform::scale(1.0, scale_factor(y)?)),
+        ("scalez", [z]) => {
+            let _ = scale_factor(z)?;
+            Some(AffineTransform::IDENTITY)
+        }
+        _ => None,
+    }
+}
+
+fn parse_rotate_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+    if name.eq_ignore_ascii_case("rotate3d") {
+        let [x, y, z, angle] = arguments[..] else {
+            return None;
+        };
+        let (nx, ny, nz) = (number(x)?, number(y)?, number(z)?);
+        let radians = angle_radians(angle)?;
+        if nx == 0.0 && ny == 0.0 && nz != 0.0 {
+            let signed = if nz < 0.0 { -radians } else { radians };
+            let (sin, cos) = signed.sin_cos();
+            return AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok();
+        }
+        return None;
+    }
+    let [angle] = arguments[..] else {
+        return None;
+    };
+    let (sin, cos) = angle_radians(angle)?.sin_cos();
+    AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok()
+}
+
+fn parse_skew_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
+    match (name.to_ascii_lowercase().as_str(), arguments) {
+        ("skew" | "skewx", [ax]) => {
+            let tx = angle_radians(ax)?.tan();
+            AffineTransform::new(1.0, 0.0, tx, 1.0, 0.0, 0.0).ok()
+        }
+        ("skew", [ax, ay]) => {
+            let tx = angle_radians(ax)?.tan();
+            let ty = angle_radians(ay)?.tan();
+            AffineTransform::new(1.0, ty, tx, 1.0, 0.0, 0.0).ok()
+        }
+        ("skewy", [ay]) => {
+            let ty = angle_radians(ay)?.tan();
+            AffineTransform::new(1.0, ty, 0.0, 1.0, 0.0, 0.0).ok()
         }
         _ => None,
     }
@@ -555,7 +670,11 @@ struct OriginBox {
 /// The initial value is `50% 50%` (CSS Transforms 1 §5.1). Percentages resolve against the border
 /// box, keywords fill their own axis, and a third (z) value must be zero because the property
 /// tree is 2D.
-fn transform_origin(style: &ComputedStyle, fragment_rect: PhysicalRect) -> Option<(f32, f32)> {
+fn transform_origin(
+    style: &ComputedStyle,
+    fragment_rect: PhysicalRect,
+    ctx: &ValueContext,
+) -> Option<(f32, f32)> {
     let origin_box = OriginBox {
         width: finite(fragment_rect.width)?,
         height: finite(fragment_rect.height)?,
@@ -572,9 +691,9 @@ fn transform_origin(style: &ComputedStyle, fragment_rect: PhysicalRect) -> Optio
             }
             OriginToken::Value(value) => {
                 if x.is_none() {
-                    set_once(&mut x, origin_length(value, origin_box.width)?)?;
+                    set_once(&mut x, origin_length(value, origin_box.width, ctx)?)?;
                 } else if y.is_none() {
-                    set_once(&mut y, origin_length(value, origin_box.height)?)?;
+                    set_once(&mut y, origin_length(value, origin_box.height, ctx)?)?;
                 } else if !origin_is_zero(value) {
                     return None;
                 }
@@ -639,9 +758,9 @@ fn origin_tokens(value: Option<&PropertyValue>) -> Option<Vec<OriginToken<'_>>> 
 }
 
 /// Resolves one `transform-origin` value against `reference`.
-fn origin_length(value: &OriginValue<'_>, reference: f32) -> Option<f32> {
+fn origin_length(value: &OriginValue<'_>, reference: f32, ctx: &ValueContext) -> Option<f32> {
     match value {
-        OriginValue::Component(component) => length(component, reference),
+        OriginValue::Component(component) => length(component, reference, ctx),
         OriginValue::Percentage(percent) => {
             let resolved = reference * percent / 100.0;
             resolved.is_finite().then_some(resolved)
@@ -709,19 +828,62 @@ fn set_once(slot: &mut Option<f32>, value: f32) -> Option<()> {
 /// (element opacity applies to the group), CSS Filter Effects 1 §6 (`invert()`) and §8
 /// (`blur()`).
 #[allow(clippy::float_cmp)]
-fn effect_plan(style: &ComputedStyle, diagnostics: &mut PropertyDiagnostics) -> EffectPlan {
+fn effect_plan(
+    style: &ComputedStyle,
+    ctx: &ValueContext,
+    diagnostics: &mut PropertyDiagnostics,
+) -> EffectPlan {
     let Some(opacity) = opacity_value(style) else {
         diagnostics.unsupported_opacities += 1;
         return EffectPlan::Unsupported;
     };
-    let Some(filter) = filter_value(style) else {
+    let Some(filters) = filter_list(style.get("filter"), ctx) else {
         diagnostics.unsupported_filters += 1;
         return EffectPlan::Unsupported;
     };
-    if opacity == 1.0 && filter == FilterEffect::None {
+    if opacity == 1.0 && filters.is_empty() {
         EffectPlan::Identity
     } else {
-        EffectPlan::Group { opacity, filter }
+        EffectPlan::Group { opacity, filters }
+    }
+}
+
+/// Parses `backdrop-filter` into ordered `ae-raster` `LayerFilter` operations.
+///
+/// Spec: CSS Filter Effects 2 §2.1.
+pub(crate) fn parse_backdrop_filters(
+    style: &ComputedStyle,
+) -> Result<Option<Vec<LayerFilter>>, ()> {
+    let Some(prop) = style.get("backdrop-filter") else {
+        return Ok(None);
+    };
+    if let PropertyValue::Keyword(kw) = prop
+        && kw.eq_ignore_ascii_case("none")
+    {
+        return Ok(None);
+    }
+    let ctx = style_value_context(style, None);
+    let Some(filters) = filter_list(Some(prop), &ctx) else {
+        return Err(());
+    };
+    if filters.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(filters.into_iter().map(to_layer_filter).collect()))
+}
+
+fn to_layer_filter(filter: FilterEffect) -> LayerFilter {
+    match filter {
+        FilterEffect::None => LayerFilter::None,
+        FilterEffect::Invert { amount } => LayerFilter::Invert { amount },
+        FilterEffect::Grayscale { amount } => LayerFilter::Grayscale { amount },
+        FilterEffect::Blur { radius } => LayerFilter::Blur { radius },
+        FilterEffect::Brightness { amount } => LayerFilter::Brightness { amount },
+        FilterEffect::Contrast { amount } => LayerFilter::Contrast { amount },
+        FilterEffect::Saturate { amount } => LayerFilter::Saturate { amount },
+        FilterEffect::Sepia { amount } => LayerFilter::Sepia { amount },
+        FilterEffect::HueRotate { degrees } => LayerFilter::HueRotate { degrees },
+        FilterEffect::Opacity { amount } => LayerFilter::Opacity { amount },
     }
 }
 
@@ -741,92 +903,131 @@ fn opacity_value(style: &ComputedStyle) -> Option<f32> {
     }
 }
 
-/// Resolves the computed `filter` into the effect tree's single filter slot.
-///
-/// `Some(FilterEffect::None)` means "no filter"; `None` means the value is not representable.
-fn filter_value(style: &ComputedStyle) -> Option<FilterEffect> {
-    match style.get("filter") {
-        None => Some(FilterEffect::None),
+/// Resolves a computed `filter` / `backdrop-filter` property into ordered functions.
+fn filter_list(prop: Option<&PropertyValue>, ctx: &ValueContext) -> Option<Vec<FilterEffect>> {
+    match prop {
+        None => Some(Vec::new()),
         Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("none") => {
-            Some(FilterEffect::None)
+            Some(Vec::new())
         }
         Some(PropertyValue::Tokens(values)) => {
-            let functions: Vec<&ComponentValue> = values
-                .iter()
-                .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
-                .collect();
-            let [ComponentValue::Function { name, value }] = functions[..] else {
-                return None;
-            };
-            if name.eq_ignore_ascii_case("blur") {
-                return parse_blur(value);
+            let mut out = Vec::new();
+            for value in values {
+                match value {
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    ComponentValue::Function { name, value } => {
+                        out.push(parse_filter_fn(name, value, ctx)?);
+                    }
+                    _ => return None,
+                }
             }
-            if name.eq_ignore_ascii_case("invert") {
-                return parse_invert(value);
-            }
-            if name.eq_ignore_ascii_case("grayscale") {
-                return parse_grayscale(value);
-            }
-            None
+            if out.is_empty() { None } else { Some(out) }
         }
         Some(_) => None,
     }
 }
 
-fn parse_blur(values: &[ComponentValue]) -> Option<FilterEffect> {
+#[cfg(test)]
+fn filter_value(style: &ComputedStyle) -> Option<FilterEffect> {
+    let ctx = style_value_context(style, None);
+    let list = filter_list(style.get("filter"), &ctx)?;
+    match list.as_slice() {
+        [] => Some(FilterEffect::None),
+        [single] => Some(*single),
+        _ => None,
+    }
+}
+
+fn parse_filter_fn(
+    name: &str,
+    values: &[ComponentValue],
+    ctx: &ValueContext,
+) -> Option<FilterEffect> {
+    match name.to_ascii_lowercase().as_str() {
+        "blur" => parse_blur(values, ctx),
+        "invert" => parse_invert(values),
+        "grayscale" => parse_grayscale(values),
+        "brightness" => {
+            parse_multiplier_filter(values, 1.0).map(|amount| FilterEffect::Brightness { amount })
+        }
+        "contrast" => {
+            parse_multiplier_filter(values, 1.0).map(|amount| FilterEffect::Contrast { amount })
+        }
+        "saturate" => {
+            parse_multiplier_filter(values, 1.0).map(|amount| FilterEffect::Saturate { amount })
+        }
+        "sepia" => {
+            parse_clamped_unit_filter(values, 1.0).map(|amount| FilterEffect::Sepia { amount })
+        }
+        "opacity" => {
+            parse_clamped_unit_filter(values, 1.0).map(|amount| FilterEffect::Opacity { amount })
+        }
+        "hue-rotate" => parse_hue_rotate(values),
+        _ => None,
+    }
+}
+
+fn parse_blur(values: &[ComponentValue], ctx: &ValueContext) -> Option<FilterEffect> {
+    if values
+        .iter()
+        .all(|value| matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+    {
+        return Some(FilterEffect::Blur { radius: 0.0 });
+    }
     let arguments = argument_values(values)?;
     let [radius] = arguments[..] else {
         return None;
     };
-    let radius = absolute_length(radius)?;
+    let radius = absolute_length(radius, ctx)?;
     (radius >= 0.0).then_some(FilterEffect::Blur { radius })
 }
 
-/// `invert()` defaults to `1`. A list of filters is not one function and stays unsupported.
 fn parse_invert(values: &[ComponentValue]) -> Option<FilterEffect> {
-    if values
-        .iter()
-        .all(|value| matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
-    {
-        return Some(FilterEffect::Invert { amount: 1.0 });
-    }
-    let arguments = argument_values(values)?;
-    let [amount] = arguments[..] else {
-        return None;
-    };
-    Some(FilterEffect::Invert {
-        amount: scale_factor(amount)?,
-    })
+    parse_clamped_unit_filter(values, 1.0).map(|amount| FilterEffect::Invert { amount })
 }
 
-/// Spec: CSS Filter Effects Module Level 1 §6 — `grayscale()` defaults to `1`,
-/// rejects negative values, and clamps values above `1` (`100%`) to `1`.
 fn parse_grayscale(values: &[ComponentValue]) -> Option<FilterEffect> {
+    parse_clamped_unit_filter(values, 1.0).map(|amount| FilterEffect::Grayscale { amount })
+}
+
+fn parse_multiplier_filter(values: &[ComponentValue], default: f32) -> Option<f32> {
     if values
         .iter()
         .all(|value| matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
     {
-        return Some(FilterEffect::Grayscale { amount: 1.0 });
+        return Some(default);
     }
     let arguments = argument_values(values)?;
     let [amount] = arguments[..] else {
         return None;
     };
     let raw = scale_factor(amount)?;
-    (raw >= 0.0).then_some(FilterEffect::Grayscale {
-        amount: raw.min(1.0),
-    })
+    (raw >= 0.0).then_some(raw)
 }
 
-/// Whether a non-`none` `backdrop-filter` is present.
-///
-/// The effect tree has no backdrop slot, so such a box cannot be painted correctly.
-fn backdrop_filter_unsupported(style: &ComputedStyle) -> bool {
-    match style.get("backdrop-filter") {
-        None => false,
-        Some(PropertyValue::Keyword(keyword)) => !keyword.eq_ignore_ascii_case("none"),
-        Some(_) => true,
+fn parse_clamped_unit_filter(values: &[ComponentValue], default: f32) -> Option<f32> {
+    parse_multiplier_filter(values, default).map(|v| v.min(1.0))
+}
+
+fn parse_hue_rotate(values: &[ComponentValue]) -> Option<FilterEffect> {
+    if values
+        .iter()
+        .all(|value| matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+    {
+        return Some(FilterEffect::HueRotate { degrees: 0.0 });
     }
+    let arguments = argument_values(values)?;
+    let [angle] = arguments[..] else {
+        return None;
+    };
+    if let ComponentValue::PreservedToken(Token::Number { value, .. }) = angle
+        && *value == 0.0
+    {
+        return Some(FilterEffect::HueRotate { degrees: 0.0 });
+    }
+    let parsed = parse_angle(std::slice::from_ref(angle)).ok()?;
+    let degrees = finite(parsed.to_degrees())?;
+    Some(FilterEffect::HueRotate { degrees })
 }
 
 /// Whether a non-`normal` `mix-blend-mode` is present.
@@ -856,6 +1057,7 @@ fn blend_mode_unsupported(style: &ComputedStyle) -> bool {
 fn clip_plan(
     style: &ComputedStyle,
     fragment_rect: PhysicalRect,
+    border: [f64; 4],
     radius: RadiusPlan,
     diagnostics: &mut PropertyDiagnostics,
 ) -> ClipPlan {
@@ -867,18 +1069,54 @@ fn clip_plan(
             return ClipPlan::Unsupported;
         }
     }
-    if !borders_are_zero(style) {
-        diagnostics.unsupported_overflow_clips += 1;
-        return ClipPlan::Unsupported;
-    }
-    let Some(rect) = super::paint_rect(fragment_rect) else {
+    let [top_edge, right_edge, bottom_edge, left_edge] = border;
+    let padding_rect = PhysicalRect {
+        x: fragment_rect.x + left_edge,
+        y: fragment_rect.y + top_edge,
+        width: (fragment_rect.width - left_edge - right_edge).max(0.0),
+        height: (fragment_rect.height - top_edge - bottom_edge).max(0.0),
+    };
+    let Some(rect) = super::paint_rect(padding_rect) else {
         diagnostics.unsupported_overflow_clips += 1;
         return ClipPlan::Unsupported;
     };
+    let bt = finite(top_edge).unwrap_or(0.0);
+    let br = finite(right_edge).unwrap_or(0.0);
+    let bb = finite(bottom_edge).unwrap_or(0.0);
+    let bl = finite(left_edge).unwrap_or(0.0);
     match radius {
         RadiusPlan::Zero => ClipPlan::Rect(rect),
-        RadiusPlan::Uniform(radius) => ClipPlan::Rounded { rect, radius },
-        RadiusPlan::Complex => {
+        RadiusPlan::Uniform(r) => {
+            if bt == 0.0 && br == 0.0 && bb == 0.0 && bl == 0.0 {
+                ClipPlan::Rounded { rect, radius: r }
+            } else {
+                let radii = [
+                    ((r - bl).max(0.0), (r - bt).max(0.0)),
+                    ((r - br).max(0.0), (r - bt).max(0.0)),
+                    ((r - br).max(0.0), (r - bb).max(0.0)),
+                    ((r - bl).max(0.0), (r - bb).max(0.0)),
+                ];
+                if radii.iter().all(|&(rx, ry)| rx <= 0.0 && ry <= 0.0) {
+                    ClipPlan::Rect(rect)
+                } else {
+                    ClipPlan::Elliptical { rect, radii }
+                }
+            }
+        }
+        RadiusPlan::Elliptical(outer) => {
+            let radii = [
+                ((outer[0].0 - bl).max(0.0), (outer[0].1 - bt).max(0.0)),
+                ((outer[1].0 - br).max(0.0), (outer[1].1 - bt).max(0.0)),
+                ((outer[2].0 - br).max(0.0), (outer[2].1 - bb).max(0.0)),
+                ((outer[3].0 - bl).max(0.0), (outer[3].1 - bb).max(0.0)),
+            ];
+            if radii.iter().all(|&(rx, ry)| rx <= 0.0 && ry <= 0.0) {
+                ClipPlan::Rect(rect)
+            } else {
+                ClipPlan::Elliptical { rect, radii }
+            }
+        }
+        RadiusPlan::Unresolved => {
             diagnostics.unsupported_border_radii += 1;
             ClipPlan::Unsupported
         }
@@ -922,70 +1160,57 @@ fn overflow_clipping(style: &ComputedStyle) -> OverflowClipping {
     clipping
 }
 
-/// Whether every used border width is provably zero.
-///
-/// A border whose style is `none` or `hidden` has a used width of zero regardless of the
-/// declared width (CSS Backgrounds 3 §4.3). Any other style must carry an explicit zero width,
-/// because the initial `medium` used width is 3 CSS pixels and no layout border geometry is
-/// exposed to paint.
-fn borders_are_zero(style: &ComputedStyle) -> bool {
-    BORDER_SIDES.iter().all(|(style_property, width_property)| {
-        let border_style = match style.get(style_property) {
-            None => "none",
-            Some(PropertyValue::Keyword(keyword)) => keyword.as_str(),
-            Some(_) => return false,
-        };
-        if border_style.eq_ignore_ascii_case("none") || border_style.eq_ignore_ascii_case("hidden")
-        {
-            return true;
-        }
-        matches!(
-            style.get(width_property),
-            Some(PropertyValue::LengthPercentage(LengthPercentage::Length(amount, _)))
-                if *amount == 0.0
-        )
-    })
-}
-
 /// Resolves the four `border-radius` longhands into one uniform circular radius.
 ///
 /// Spec: CSS Backgrounds 3 §5.1 — overlapping corner curves are reduced proportionally, which
 /// keeps a uniform radius uniform.
 #[allow(clippy::float_cmp)]
-fn radius_plan(style: &ComputedStyle, fragment_rect: PhysicalRect) -> RadiusPlan {
+fn radius_plan(
+    style: &ComputedStyle,
+    fragment_rect: PhysicalRect,
+    ctx: &ValueContext,
+) -> RadiusPlan {
     let (Some(width), Some(height)) = (finite(fragment_rect.width), finite(fragment_rect.height))
     else {
-        return RadiusPlan::Complex;
+        return RadiusPlan::Unresolved;
     };
-    let mut uniform: Option<f32> = None;
-    for corner in RADIUS_CORNERS {
-        let Some((horizontal, vertical)) = corner_radius(style, corner, width, height) else {
-            return RadiusPlan::Complex;
+    let mut raw = [(0.0_f32, 0.0_f32); 4];
+    for (idx, corner) in RADIUS_CORNERS.iter().enumerate() {
+        let Some((horizontal, vertical)) = corner_radius(style, corner, width, height, ctx) else {
+            return RadiusPlan::Unresolved;
         };
-        if horizontal == 0.0 && vertical == 0.0 {
-            continue;
-        }
-        // One circle needs both radii equal and every corner to agree. Radii are compared
-        // exactly because they come from the same resolution path: a one-ULP difference still
-        // means the corners are not one circle, and the clip model cannot express that.
-        if horizontal != vertical {
-            return RadiusPlan::Complex;
-        }
-        match uniform {
-            None => uniform = Some(horizontal),
-            Some(existing) if existing == horizontal => {}
-            Some(_) => return RadiusPlan::Complex,
+        raw[idx] = (horizontal.max(0.0), vertical.max(0.0));
+    }
+    if raw.iter().all(|&(x, y)| x == 0.0 && y == 0.0) {
+        return RadiusPlan::Zero;
+    }
+    let mut factor = 1.0_f32;
+    let constraints = [
+        (raw[0].0 + raw[1].0, width),
+        (raw[3].0 + raw[2].0, width),
+        (raw[0].1 + raw[3].1, height),
+        (raw[1].1 + raw[2].1, height),
+    ];
+    for (sum, side) in constraints {
+        if sum > 1e-6 && side >= 0.0 {
+            factor = factor.min(side / sum);
         }
     }
-    let Some(radius) = uniform else {
-        return RadiusPlan::Zero;
-    };
-    let limit = (width / 2.0).min(height / 2.0);
-    let reduced = if radius > limit { limit } else { radius };
-    if reduced > 0.0 {
-        RadiusPlan::Uniform(reduced)
+    if factor < 1.0 {
+        for (x, y) in &mut raw {
+            *x *= factor;
+            *y *= factor;
+        }
+    }
+    let first = raw[0].0;
+    if raw.iter().all(|&(x, y)| x == first && y == first) {
+        if first > 0.0 {
+            RadiusPlan::Uniform(first)
+        } else {
+            RadiusPlan::Zero
+        }
     } else {
-        RadiusPlan::Zero
+        RadiusPlan::Elliptical(raw)
     }
 }
 
@@ -999,6 +1224,7 @@ fn corner_radius(
     corner: &str,
     width: f32,
     height: f32,
+    ctx: &ValueContext,
 ) -> Option<(f32, f32)> {
     let Some(declared) = style.get(corner) else {
         return Some((0.0, 0.0));
@@ -1013,8 +1239,8 @@ fn corner_radius(
         }
         PropertyValue::LengthPercentage(length_percentage) => {
             return Some((
-                length_percentage_px(length_percentage, width)?,
-                length_percentage_px(length_percentage, height)?,
+                length_percentage_px(length_percentage, width, ctx)?,
+                length_percentage_px(length_percentage, height, ctx)?,
             ));
         }
         PropertyValue::Tokens(values) => values
@@ -1024,8 +1250,11 @@ fn corner_radius(
         _ => return None,
     };
     match values[..] {
-        [single] => Some((length(single, width)?, length(single, height)?)),
-        [horizontal, vertical] => Some((length(horizontal, width)?, length(vertical, height)?)),
+        [single] => Some((length(single, width, ctx)?, length(single, height, ctx)?)),
+        [horizontal, vertical] => Some((
+            length(horizontal, width, ctx)?,
+            length(vertical, height, ctx)?,
+        )),
         _ => None,
     }
 }
@@ -1042,35 +1271,32 @@ fn finite(value: f64) -> Option<f32> {
 }
 
 /// Resolves a length, percentage, or unitless zero against `reference`.
-fn length(value: &ComponentValue, reference: f32) -> Option<f32> {
+fn length(value: &ComponentValue, reference: f32, ctx: &ValueContext) -> Option<f32> {
     let parsed = LengthPercentage::parse(std::slice::from_ref(value)).ok()?;
-    length_percentage_px(&parsed, reference)
+    length_percentage_px(&parsed, reference, ctx)
 }
 
 /// Resolves an absolute `<length>` (no percentages), for properties where they are invalid.
-fn absolute_length(value: &ComponentValue) -> Option<f32> {
+fn absolute_length(value: &ComponentValue, ctx: &ValueContext) -> Option<f32> {
     match LengthPercentage::parse(std::slice::from_ref(value)).ok()? {
-        LengthPercentage::Length(amount, unit) => length_unit_px(unit, amount),
-        LengthPercentage::Percentage(_) | LengthPercentage::Calc(_) => None,
+        LengthPercentage::Percentage(_) => None,
+        other @ (LengthPercentage::Length(_, _) | LengthPercentage::Calc(_)) => {
+            let mut abs_ctx = *ctx;
+            abs_ctx.percentage_basis = None;
+            finite(other.resolve(&abs_ctx)?)
+        }
     }
 }
 
 /// Resolves a parsed `<length-percentage>` against `reference`.
-fn length_percentage_px(value: &LengthPercentage, reference: f32) -> Option<f32> {
-    match value {
-        LengthPercentage::Length(amount, unit) => length_unit_px(*unit, *amount),
-        LengthPercentage::Percentage(percent) => {
-            let resolved = reference * finite(*percent)? / 100.0;
-            resolved.is_finite().then_some(resolved)
-        }
-        // A `calc()` length needs a font/viewport context that paint does not own.
-        LengthPercentage::Calc(_) => None,
-    }
-}
-
-/// Converts an absolute length unit to CSS pixels.
-fn length_unit_px(unit: LengthUnit, amount: f64) -> Option<f32> {
-    finite(unit.to_px_absolute(amount)?)
+fn length_percentage_px(
+    value: &LengthPercentage,
+    reference: f32,
+    ctx: &ValueContext,
+) -> Option<f32> {
+    let mut local_ctx = *ctx;
+    local_ctx.percentage_basis = Some(f64::from(reference));
+    finite(value.resolve(&local_ctx)?)
 }
 
 /// Whether a component value is an exactly-zero `<length>`.
@@ -1595,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_clip_with_a_border_is_counted_and_suppresses_descendants() -> TestResult {
+    fn overflow_clip_with_a_border_clips_to_padding_box() -> TestResult {
         let root_style = styles(&[
             ("padding", "0px"),
             ("overflow-x", "hidden"),
@@ -1621,23 +1847,29 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        // The root keeps its own background and 1px top border; its overflow is
-        // unsupported, so the descendant paint is suppressed.
-        assert_eq!(list.items.len(), 2, "root background and border survive");
-        assert_eq!(list.items[0].node, fragment_slot(0));
-        assert!(list.items[0].clip.is_none());
-        assert_eq!(list.items[1].node, fragment_slot(0));
+        // Root background, root 1px top border, and clipped descendant all survive.
+        assert_eq!(list.items.len(), 3);
         let diagnostics = builder.property_diagnostics();
-        assert_eq!(diagnostics.unsupported_overflow_clips, 1);
-        assert_eq!(diagnostics.clip_nodes, 0);
-        assert_eq!(diagnostics.suppressed_backgrounds, 1);
-        assert_eq!(builder.diagnostics().background_items, 1);
-        assert_eq!(builder.diagnostics().border_items, 1);
+        assert_eq!(diagnostics.unsupported_overflow_clips, 0);
+        assert_eq!(diagnostics.clip_nodes, 1);
+        assert_eq!(diagnostics.suppressed_backgrounds, 0);
+        let clip_id = list.items[2].clip.ok_or("child must be clipped")?;
+        let node = paint(builder.properties().clips.node(clip_id))?;
+        let root_rect = fragment_rect(&tree.root)?;
+        assert_eq!(
+            node.shape,
+            ClipShape::Rect(Rect {
+                x0: root_rect.x0,
+                y0: root_rect.y0 + 1.0,
+                x1: root_rect.x1,
+                y1: root_rect.y1,
+            })
+        );
         Ok(())
     }
 
     #[test]
-    fn uniform_border_radius_rounds_the_clip_and_lowering_reports_it() -> TestResult {
+    fn uniform_border_radius_rounds_the_clip_and_lowers_to_clip_layer() -> TestResult {
         let radius = [
             ("border-top-left-radius", "4px"),
             ("border-top-right-radius", "4px"),
@@ -1665,8 +1897,6 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        // Both the root's rounded background and the clipped child's are painted;
-        // A6 resolves the radius, so effects must not count it unresolved.
         assert_eq!(builder.property_diagnostics().rounded_backgrounds, 0);
         assert_eq!(builder.diagnostics().background_items, 2);
         let clip = list.items[1].clip.ok_or("child must be clipped")?;
@@ -1678,10 +1908,19 @@ mod tests {
                 radius: 4.0,
             }
         );
-        let error = lower_display_list(200, 100, LinearColor::BLACK, &list, builder.properties());
+        let scene = paint(lower_display_list(
+            200,
+            100,
+            LinearColor::BLACK,
+            &list,
+            builder.properties(),
+        ))?;
         assert!(
-            matches!(error, Err(PaintError::Unsupported(_))),
-            "a rounded clip is a typed lowering gap"
+            scene
+                .commands
+                .iter()
+                .any(|c| matches!(c, ae_raster::DisplayCommand::EndClipLayer { .. })),
+            "rounded clip lowers to an analytic clip layer"
         );
         Ok(())
     }
@@ -1722,12 +1961,12 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_transform_units_are_counted_and_suppress_paint() -> TestResult {
-        let root_style = styles(&[("padding", "0px"), ("transform", "translateX(1em)")]);
+    fn font_relative_and_calc_3d_transforms_resolve() -> TestResult {
+        let root_style = styles(&[("padding", "0px"), ("transform", "translate3d(1em, 0, 0)")]);
         let child_style = styles(&[
             ("display", "block"),
             ("height", "10px"),
-            ("transform", "translateY(2px)"),
+            ("transform", "translateY(calc(2px + 4px))"),
         ]);
         let tree = layout_document(
             &root_style,
@@ -1738,12 +1977,12 @@ mod tests {
             Some(if index == 0 {
                 styles(&[
                     ("background-color", "rgb(1, 2, 3)"),
-                    ("transform", "translateX(1em)"),
+                    ("transform", "translate3d(1em, 0, 0)"),
                 ])
             } else {
                 styles(&[
                     ("background-color", "rgb(1, 2, 3)"),
-                    ("transform", "translateY(2px)"),
+                    ("transform", "translateY(calc(2px + 4px))"),
                 ])
             })
         })?;
@@ -1751,14 +1990,19 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        assert_eq!(list.items.len(), 0);
+        assert_eq!(list.items.len(), 2);
         let diagnostics = builder.property_diagnostics();
-        assert_eq!(diagnostics.unsupported_transforms, 1);
-        assert_eq!(diagnostics.suppressed_backgrounds, 2);
-        assert_eq!(
-            diagnostics.transform_nodes, 0,
-            "a suppressed subtree must not create property nodes"
-        );
+        assert_eq!(diagnostics.unsupported_transforms, 0);
+        assert_eq!(diagnostics.suppressed_backgrounds, 0);
+        assert_eq!(diagnostics.transform_nodes, 2);
+        let world = paint(
+            builder
+                .properties()
+                .transforms
+                .to_root(list.items[1].transform),
+        )?;
+        assert_close(world.e, 16.0, "1em x translation")?;
+        assert_close(world.f, 6.0, "calc(2px + 4px) y translation")?;
         Ok(())
     }
 
@@ -2078,30 +2322,50 @@ mod tests {
     }
 
     #[test]
-    fn unrepresented_blend_and_backdrop_effects_are_counted() -> TestResult {
+    fn backdrop_filter_renders_and_unsupported_blend_does_not_suppress() -> TestResult {
         let root_style = styles(&[
             ("height", "20px"),
             ("mix-blend-mode", "multiply"),
-            ("backdrop-filter", "blur(2px)"),
+            ("backdrop-filter", "blur(2px) saturate(1.5)"),
         ]);
         let tree = layout_document(&root_style, Vec::new())?;
         let all = fragments(&tree);
         let map = style_map(&all, |_, _| {
             Some(styles(&[
-                ("background-color", "rgb(1, 2, 3)"),
+                ("background-color", "rgba(255, 255, 255, 0.5)"),
                 ("mix-blend-mode", "multiply"),
-                ("backdrop-filter", "blur(2px)"),
+                ("backdrop-filter", "blur(2px) saturate(1.5)"),
             ]))
         })?;
 
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        assert_eq!(list.items.len(), 0);
+        assert_eq!(
+            list.items.len(),
+            2,
+            "backdrop-filter + background both emit"
+        );
+        assert!(matches!(
+            list.items[0].kind,
+            crate::DisplayItemKind::BackdropFilter { .. }
+        ));
         let diagnostics = builder.property_diagnostics();
         assert_eq!(diagnostics.unsupported_blend_modes, 1);
-        assert_eq!(diagnostics.unsupported_backdrop_filters, 1);
-        assert_eq!(diagnostics.suppressed_backgrounds, 1);
+        assert_eq!(diagnostics.unsupported_backdrop_filters, 0);
+        assert_eq!(diagnostics.suppressed_backgrounds, 0);
+        let scene = paint(lower_display_list(
+            20,
+            20,
+            LinearColor::new(1.0, 0.0, 0.0, 1.0).map_err(|e| e.to_string())?,
+            &list,
+            builder.properties(),
+        ))?;
+        let image = ae_raster::CpuRasterizer::new()
+            .rasterize(&scene)
+            .map_err(|err| err.to_string())?;
+        let px = image.pixel(5, 5).ok_or("missing pixel")?;
+        assert!(px[0] > 180, "translucent glass over red keeps red glow");
         Ok(())
     }
 
@@ -2159,23 +2423,35 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_filter_functions_are_counted() -> TestResult {
-        let root_style = styles(&[("height", "20px"), ("filter", "sepia(50%)")]);
+    fn sepia_and_filter_lists_render() -> TestResult {
+        let root_style = styles(&[("height", "20px"), ("filter", "sepia(50%) brightness(1.2)")]);
         let tree = layout_document(&root_style, Vec::new())?;
         let all = fragments(&tree);
         let map = style_map(&all, |_, _| {
             Some(styles(&[
-                ("background-color", "rgb(1, 2, 3)"),
-                ("filter", "sepia(50%)"),
+                ("background-color", "rgb(100, 120, 140)"),
+                ("filter", "sepia(50%) brightness(1.2)"),
             ]))
         })?;
 
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        assert_eq!(list.items.len(), 0);
-        assert_eq!(builder.property_diagnostics().unsupported_filters, 1);
-        assert_eq!(builder.property_diagnostics().suppressed_backgrounds, 1);
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(builder.property_diagnostics().unsupported_filters, 0);
+        assert_eq!(builder.property_diagnostics().effect_nodes, 2);
+        let scene = paint(lower_display_list(
+            20,
+            20,
+            LinearColor::BLACK,
+            &list,
+            builder.properties(),
+        ))?;
+        let image = ae_raster::CpuRasterizer::new()
+            .rasterize(&scene)
+            .map_err(|err| err.to_string())?;
+        let px = image.pixel(5, 5).ok_or("missing pixel")?;
+        assert!(px[0] > px[2], "sepia warms blue-gray toward red/yellow");
         Ok(())
     }
 }

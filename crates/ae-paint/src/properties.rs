@@ -126,13 +126,20 @@ impl TransformTree {
 pub enum ClipShape {
     /// Axis-aligned rectangle in local paint space.
     Rect(Rect),
-    /// Rounded rectangle. Present in the data model but not lowered until the
-    /// rasterizer supports analytic rounded clip paths.
+    /// Uniformly rounded rectangle.
     RoundedRect {
         /// Rectangle bounds.
         rect: Rect,
         /// Uniform corner radius in CSS pixels.
         radius: f32,
+    },
+    /// Rounded rectangle with per-corner elliptical radii
+    /// (`[top-left, top-right, bottom-right, bottom-left]`).
+    EllipticalRoundedRect {
+        /// Rectangle bounds.
+        rect: Rect,
+        /// Per-corner `(rx, ry)` radii in CSS pixels.
+        radii: [(f32, f32); 4],
     },
 }
 
@@ -248,6 +255,36 @@ pub enum FilterEffect {
     Blur {
         /// Gaussian standard deviation.
         radius: f32,
+    },
+    /// `brightness(amount)`.
+    Brightness {
+        /// Multiplier (`1` is identity).
+        amount: f32,
+    },
+    /// `contrast(amount)`.
+    Contrast {
+        /// Multiplier (`1` is identity).
+        amount: f32,
+    },
+    /// `saturate(amount)`.
+    Saturate {
+        /// Multiplier (`1` is identity).
+        amount: f32,
+    },
+    /// `sepia(amount)` in `[0, 1]`.
+    Sepia {
+        /// Amount (`0` is identity).
+        amount: f32,
+    },
+    /// `hue-rotate(angle)` in degrees.
+    HueRotate {
+        /// Angle in degrees.
+        degrees: f32,
+    },
+    /// `opacity(amount)` in `[0, 1]`.
+    Opacity {
+        /// Multiplier (`1` is identity).
+        amount: f32,
     },
 }
 

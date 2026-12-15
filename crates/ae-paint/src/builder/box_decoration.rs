@@ -230,6 +230,33 @@ pub(super) fn emit_box(
     for shadow in shadows.iter().rev().filter(|shadow| !shadow.inset) {
         emit_outer_box_shadow(rect, corners, shadow, slot, diagnostics, items);
     }
+    if let Ok(Some(filters)) = super::effects::parse_backdrop_filters(computed)
+        && !rect.is_empty()
+        && let Some(bounds) = rect.raster()
+    {
+        let mask = if corners.is_zero() {
+            None
+        } else {
+            let mut builder = Path::builder();
+            if rounded_rect_path(&mut builder, rect, corners, true).is_ok() {
+                Some(builder.finish())
+            } else {
+                None
+            }
+        };
+        items.push(DisplayItem {
+            node: slot,
+            kind: DisplayItemKind::BackdropFilter {
+                rect: bounds,
+                mask,
+                filters,
+            },
+            transform: TransformNodeId::ROOT,
+            clip: None,
+            effect: EffectNodeId::ROOT,
+            scroll: ScrollNodeId::ROOT,
+        });
+    }
     let padding_box = rect.inset(Edges {
         top: fragment.border.top,
         right: fragment.border.right,
@@ -3117,10 +3144,32 @@ fn shadow_blur_radius(blur: f64) -> usize {
 }
 
 /// Separable 2D Gaussian blur (`sigma = blur * 0.5`, CSS Backgrounds 3 §7.2).
+///
+/// Small blurs use exact Gaussian weights; larger blurs use a three-pass
+/// sliding-window box blur (`O(W * H)` independent of radius, matching
+/// `ae-raster`'s layer blur).
 fn gaussian_blur_alpha(alpha: &mut [f32], width: usize, height: usize, blur: f64) {
     let sigma = blur * 0.5;
     if sigma <= 0.1 || width == 0 || height == 0 {
         return;
+    }
+    if blur > 4.0 {
+        let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
+        let mut box_width = (ideal.round() as i64) | 1;
+        if box_width < 1 {
+            box_width = 1;
+        }
+        let box_radius = usize::try_from((box_width - 1) / 2)
+            .unwrap_or(0)
+            .min(shadow_blur_radius(blur));
+        if box_radius > 0 {
+            let mut scratch = vec![0.0_f32; alpha.len()];
+            for _ in 0..3 {
+                box_blur_horizontal_alpha(alpha, &mut scratch, width, height, box_radius);
+                box_blur_vertical_alpha(&scratch, alpha, width, height, box_radius);
+            }
+            return;
+        }
     }
     let radius = shadow_blur_radius(blur);
     let inv_two_sigma_sq = 1.0 / (2.0 * sigma * sigma);
@@ -3166,6 +3215,61 @@ fn gaussian_blur_alpha(alpha: &mut [f32], width: usize, height: usize, blur: f64
                 }
             }
             alpha[row_offset + x] = acc;
+        }
+    }
+}
+
+fn box_blur_horizontal_alpha(
+    src: &[f32],
+    dst: &mut [f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let inv_window = 1.0 / (radius * 2 + 1) as f32;
+    for y in 0..height {
+        let row = y * width;
+        let mut sum = 0.0_f32;
+        for sample in 0..=radius.min(width - 1) {
+            sum += src[row + sample];
+        }
+        for x in 0..width {
+            dst[row + x] = sum * inv_window;
+            if let Some(added) = x.checked_add(radius + 1)
+                && added < width
+            {
+                sum += src[row + added];
+            }
+            if let Some(removed) = x.checked_sub(radius) {
+                sum -= src[row + removed];
+            }
+        }
+    }
+}
+
+fn box_blur_vertical_alpha(
+    src: &[f32],
+    dst: &mut [f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let inv_window = 1.0 / (radius * 2 + 1) as f32;
+    for x in 0..width {
+        let mut sum = 0.0_f32;
+        for sample in 0..=radius.min(height - 1) {
+            sum += src[sample * width + x];
+        }
+        for y in 0..height {
+            dst[y * width + x] = sum * inv_window;
+            if let Some(added) = y.checked_add(radius + 1)
+                && added < height
+            {
+                sum += src[added * width + x];
+            }
+            if let Some(removed) = y.checked_sub(radius) {
+                sum -= src[removed * width + x];
+            }
         }
     }
 }

@@ -9,7 +9,7 @@
 use crate::RasterError;
 use crate::color::{ColorSpace, LinearColor, PremulLinearColor, srgb_decode, srgb_encode};
 use crate::geometry::{Rect, exact_u32_to_f32};
-use crate::path::{FillRule, LineSegment};
+use crate::path::{FillRule, LineSegment, Path};
 use crate::scene::{DisplayCommand, DisplayScene, GlyphPlacement, Image};
 
 /// Anti-aliasing sample count per axis used by the canonical rasterizer.
@@ -48,7 +48,7 @@ impl CpuRasterizer {
 
         for command in &scene.commands {
             match command {
-                DisplayCommand::BeginLayer => {
+                DisplayCommand::BeginLayer | DisplayCommand::BeginClipLayer => {
                     stack.push(vec![
                         PremulLinearColor::from_straight(
                             LinearColor::TRANSPARENT
@@ -58,6 +58,20 @@ impl CpuRasterizer {
                 }
                 DisplayCommand::EndLayer { opacity, filter } => {
                     composite_top_layer(&mut stack, *opacity, *filter, scene.width, scene.height)?;
+                }
+                DisplayCommand::EndClipLayer {
+                    path,
+                    fill_rule,
+                    clip,
+                } => {
+                    composite_clip_layer(
+                        &mut stack,
+                        path,
+                        *fill_rule,
+                        *clip,
+                        scene.width,
+                        scene.height,
+                    )?;
                 }
                 drawn => {
                     let frame = current_frame(&mut stack)?;
@@ -89,6 +103,54 @@ fn current_frame(
         .last_mut()
         .map(Vec::as_mut_slice)
         .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))
+}
+
+fn composite_clip_layer(
+    stack: &mut Vec<Vec<PremulLinearColor>>,
+    path: &crate::path::Path,
+    fill_rule: FillRule,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Result<(), RasterError> {
+    if stack.len() < 2 {
+        return Err(RasterError::Validation(
+            "clip layer ended before it began".into(),
+        ));
+    }
+    let Some(layer) = stack.pop() else {
+        return Err(RasterError::Validation(
+            "clip layer ended before it began".into(),
+        ));
+    };
+    let Some(parent) = stack.last_mut() else {
+        return Err(RasterError::Validation(
+            "clip layer ended before it began".into(),
+        ));
+    };
+    if parent.len() != layer.len() {
+        return Err(RasterError::Validation(
+            "clip layer size does not match its parent".into(),
+        ));
+    }
+    let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
+    let width_usize = usize::try_from(width)
+        .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;
+    visit_path_coverage(
+        &segments,
+        fill_rule,
+        clip,
+        width,
+        height,
+        |x, y, coverage| {
+            let idx = (y as usize) * width_usize + (x as usize);
+            let src = layer[idx];
+            if src.a > 0.0 {
+                parent[idx] = composite_srgb(src.scaled_coverage(coverage), parent[idx]);
+            }
+            Ok(())
+        },
+    )
 }
 
 fn composite_top_layer(
@@ -170,6 +232,16 @@ fn blur_layer(
     height: u32,
     radius: f32,
 ) -> Result<(), RasterError> {
+    blur_layer_with_edge(layer, width, height, radius, false)
+}
+
+fn blur_layer_with_edge(
+    layer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    radius: f32,
+    edge_clamp: bool,
+) -> Result<(), RasterError> {
     if !radius.is_finite() || radius < 0.0 {
         return Err(RasterError::Validation(format!(
             "blur radius must be finite and non-negative, got {radius}"
@@ -199,31 +271,41 @@ fn blur_layer(
     }
     let mut scratch = vec![transparent(); layer.len()];
     for _ in 0..3 {
-        box_pass_horizontal(layer, &mut scratch, w, h, box_radius);
-        box_pass_vertical(&scratch, layer, w, h, box_radius);
+        box_pass_horizontal(layer, &mut scratch, w, h, box_radius, edge_clamp);
+        box_pass_vertical(&scratch, layer, w, h, box_radius, edge_clamp);
     }
     Ok(())
 }
 
-/// One horizontal box pass with a transparent border, using a sliding window.
+/// One horizontal box pass using a sliding window.
 fn box_pass_horizontal(
     source: &[PremulLinearColor],
     destination: &mut [PremulLinearColor],
     width: usize,
     height: usize,
     radius: usize,
+    edge_clamp: bool,
 ) {
     if width == 0 {
         return;
     }
     let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
+    let last = width.saturating_sub(1);
     for y in 0..height {
         let row = y.saturating_mul(width);
         let mut sum = transparent();
-        // Prime the window with the pixels left of the first center, which is
-        // [0, radius] because negative columns are transparent.
-        for sample in 0..=radius.min(width.saturating_sub(1)) {
-            accumulate(&mut sum, source[row.saturating_add(sample)]);
+        if edge_clamp {
+            let left = source[row];
+            for _ in 0..radius {
+                accumulate(&mut sum, left);
+            }
+            for sample in 0..=radius {
+                accumulate(&mut sum, source[row + sample.min(last)]);
+            }
+        } else {
+            for sample in 0..=radius.min(last) {
+                accumulate(&mut sum, source[row.saturating_add(sample)]);
+            }
         }
         for x in 0..width {
             destination[row.saturating_add(x)] = PremulLinearColor {
@@ -232,38 +314,52 @@ fn box_pass_horizontal(
                 b: sum.b / window,
                 a: sum.a / window,
             };
-            // Advance: add x + radius + 1, drop x - radius.
-            if let Some(added) = x.checked_add(radius).and_then(|v| v.checked_add(1))
-                && added < width
-            {
-                accumulate(&mut sum, source[row.saturating_add(added)]);
+            let add_idx = x.saturating_add(radius).saturating_add(1);
+            if add_idx < width {
+                accumulate(&mut sum, source[row.saturating_add(add_idx)]);
+            } else if edge_clamp {
+                accumulate(&mut sum, source[row + last]);
             }
             if let Some(removed) = x.checked_sub(radius) {
                 subtract(&mut sum, source[row.saturating_add(removed)]);
+            } else if edge_clamp {
+                subtract(&mut sum, source[row]);
             }
         }
     }
 }
 
-/// One vertical box pass with a transparent border, using a sliding window.
+/// One vertical box pass using a sliding window.
 fn box_pass_vertical(
     source: &[PremulLinearColor],
     destination: &mut [PremulLinearColor],
     width: usize,
     height: usize,
     radius: usize,
+    edge_clamp: bool,
 ) {
     if height == 0 || width == 0 {
         return;
     }
     let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
+    let last = height.saturating_sub(1);
     for x in 0..width {
         let mut sum = transparent();
-        for sample in 0..=radius.min(height.saturating_sub(1)) {
-            accumulate(
-                &mut sum,
-                source[sample.saturating_mul(width).saturating_add(x)],
-            );
+        if edge_clamp {
+            let top = source[x];
+            for _ in 0..radius {
+                accumulate(&mut sum, top);
+            }
+            for sample in 0..=radius {
+                accumulate(&mut sum, source[sample.min(last) * width + x]);
+            }
+        } else {
+            for sample in 0..=radius.min(last) {
+                accumulate(
+                    &mut sum,
+                    source[sample.saturating_mul(width).saturating_add(x)],
+                );
+            }
         }
         for y in 0..height {
             destination[y.saturating_mul(width).saturating_add(x)] = PremulLinearColor {
@@ -272,19 +368,22 @@ fn box_pass_vertical(
                 b: sum.b / window,
                 a: sum.a / window,
             };
-            if let Some(added) = y.checked_add(radius).and_then(|v| v.checked_add(1))
-                && added < height
-            {
+            let add_idx = y.saturating_add(radius).saturating_add(1);
+            if add_idx < height {
                 accumulate(
                     &mut sum,
-                    source[added.saturating_mul(width).saturating_add(x)],
+                    source[add_idx.saturating_mul(width).saturating_add(x)],
                 );
+            } else if edge_clamp {
+                accumulate(&mut sum, source[last * width + x]);
             }
             if let Some(removed) = y.checked_sub(radius) {
                 subtract(
                     &mut sum,
                     source[removed.saturating_mul(width).saturating_add(x)],
                 );
+            } else if edge_clamp {
+                subtract(&mut sum, source[x]);
             }
         }
     }
@@ -316,27 +415,49 @@ fn apply_layer_filter(
     if src.a <= 0.0 {
         return src;
     }
+    let map_rgb = |f: &dyn Fn(f32, f32, f32) -> (f32, f32, f32)| {
+        let (sr, sg, sb) = f(src.r / src.a, src.g / src.a, src.b / src.a);
+        PremulLinearColor {
+            r: sr * src.a,
+            g: sg * src.a,
+            b: sb * src.a,
+            a: src.a,
+        }
+    };
     match filter {
         crate::scene::LayerFilter::None | crate::scene::LayerFilter::Blur { .. } => src,
-        crate::scene::LayerFilter::Invert { amount } => {
-            let straight_r = crate::color::invert_channel(src.r / src.a, amount);
-            let straight_g = crate::color::invert_channel(src.g / src.a, amount);
-            let straight_b = crate::color::invert_channel(src.b / src.a, amount);
-            PremulLinearColor {
-                r: straight_r * src.a,
-                g: straight_g * src.a,
-                b: straight_b * src.a,
-                a: src.a,
-            }
-        }
+        crate::scene::LayerFilter::Invert { amount } => map_rgb(&|r, g, b| {
+            (
+                crate::color::invert_channel(r, amount),
+                crate::color::invert_channel(g, amount),
+                crate::color::invert_channel(b, amount),
+            )
+        }),
         crate::scene::LayerFilter::Grayscale { amount } => {
-            let (straight_r, straight_g, straight_b) =
-                crate::color::grayscale_rgb(src.r / src.a, src.g / src.a, src.b / src.a, amount);
+            map_rgb(&|r, g, b| crate::color::grayscale_rgb(r, g, b, amount))
+        }
+        crate::scene::LayerFilter::Brightness { amount } => {
+            map_rgb(&|r, g, b| crate::color::brightness_rgb(r, g, b, amount))
+        }
+        crate::scene::LayerFilter::Contrast { amount } => {
+            map_rgb(&|r, g, b| crate::color::contrast_rgb(r, g, b, amount))
+        }
+        crate::scene::LayerFilter::Saturate { amount } => {
+            map_rgb(&|r, g, b| crate::color::saturate_rgb(r, g, b, amount))
+        }
+        crate::scene::LayerFilter::Sepia { amount } => {
+            map_rgb(&|r, g, b| crate::color::sepia_rgb(r, g, b, amount))
+        }
+        crate::scene::LayerFilter::HueRotate { degrees } => {
+            map_rgb(&|r, g, b| crate::color::hue_rotate_rgb(r, g, b, degrees))
+        }
+        crate::scene::LayerFilter::Opacity { amount } => {
+            let k = amount.clamp(0.0, 1.0);
             PremulLinearColor {
-                r: straight_r * src.a,
-                g: straight_g * src.a,
-                b: straight_b * src.a,
-                a: src.a,
+                r: src.r * k,
+                g: src.g * k,
+                b: src.b * k,
+                a: src.a * k,
             }
         }
     }
@@ -388,6 +509,25 @@ fn rasterize_path(
     fill_rule: FillRule,
     color: LinearColor,
     clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    let premul = PremulLinearColor::from_straight(color);
+    visit_path_coverage(
+        segments,
+        fill_rule,
+        clip,
+        width,
+        height,
+        |x, y, coverage| blend_pixel(framebuffer, width, x, y, premul.scaled_coverage(coverage)),
+    )
+}
+
+fn visit_path_coverage(
+    segments: &[LineSegment],
+    fill_rule: FillRule,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+    mut on_pixel: impl FnMut(u32, u32, f32) -> Result<(), RasterError>,
 ) -> Result<(), RasterError> {
     if segments.is_empty() {
         return Ok(());
@@ -474,13 +614,7 @@ fn rasterize_path(
             if coverage == 0.0 {
                 continue;
             }
-            blend_pixel(
-                framebuffer,
-                width,
-                x,
-                y,
-                PremulLinearColor::from_straight(color).scaled_coverage(coverage),
-            )?;
+            on_pixel(x, y, coverage)?;
         }
     }
     Ok(())
@@ -822,22 +956,7 @@ fn draw_command(
             gradient,
             clip,
         } => {
-            gradient.validate()?;
-            rasterize_rect(framebuffer, width, height, *rect, *clip, |x, y| {
-                gradient_color(
-                    gradient.x0,
-                    gradient.y0,
-                    gradient.x1,
-                    gradient.y1,
-                    gradient.start_color,
-                    gradient.end_color,
-                    gradient.start_pos,
-                    gradient.end_pos,
-                    gradient.interpolation,
-                    x,
-                    y,
-                )
-            })?;
+            draw_linear_gradient_rect(framebuffer, width, height, *rect, gradient, *clip)?;
         }
         DisplayCommand::FillPath {
             path,
@@ -856,6 +975,42 @@ fn draw_command(
                 *clip,
             )?;
         }
+        DisplayCommand::FillGradient {
+            path,
+            fill_rule,
+            kind,
+            stops,
+            repeating,
+            space,
+            clip,
+        } => {
+            draw_fill_gradient(
+                framebuffer,
+                width,
+                height,
+                path,
+                *fill_rule,
+                *kind,
+                stops,
+                *repeating,
+                *space,
+                *clip,
+            )?;
+        }
+        DisplayCommand::BackdropFilter {
+            rect,
+            mask,
+            filters,
+            clip,
+        } => rasterize_backdrop_filter(
+            framebuffer,
+            width,
+            height,
+            *rect,
+            mask.as_ref(),
+            filters,
+            *clip,
+        )?,
         DisplayCommand::GlyphRun {
             glyphs,
             color,
@@ -863,48 +1018,396 @@ fn draw_command(
         } => {
             rasterize_glyph_run(framebuffer, width, height, glyphs, *color, *clip)?;
         }
+        DisplayCommand::Image { .. } | DisplayCommand::RepeatedImage { .. } => {
+            draw_image_command(framebuffer, width, height, command)?;
+        }
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. } => {
+            return Err(RasterError::Validation(
+                "opacity and clip layers are applied around drawing commands".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn draw_image_command(
+    framebuffer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    command: &DisplayCommand,
+) -> Result<(), RasterError> {
+    match command {
         DisplayCommand::Image {
             rect,
             image,
             opacity,
             clip,
-        } => {
-            rasterize_image(
-                framebuffer,
-                width,
-                height,
-                *rect,
-                None,
-                image,
-                *opacity,
-                *clip,
-            )?;
-        }
+        } => rasterize_image(
+            framebuffer,
+            width,
+            height,
+            *rect,
+            None,
+            image,
+            *opacity,
+            *clip,
+        ),
         DisplayCommand::RepeatedImage {
             rect,
             tile,
             image,
             opacity,
             clip,
-        } => {
-            rasterize_image(
-                framebuffer,
-                width,
-                height,
-                *rect,
-                Some(*tile),
-                image,
-                *opacity,
-                *clip,
-            )?;
+        } => rasterize_image(
+            framebuffer,
+            width,
+            height,
+            *rect,
+            Some(*tile),
+            image,
+            *opacity,
+            *clip,
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn draw_linear_gradient_rect(
+    framebuffer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    gradient: &crate::scene::LinearGradient,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    gradient.validate()?;
+    rasterize_rect(framebuffer, width, height, rect, clip, |x, y| {
+        gradient_color(
+            gradient.x0,
+            gradient.y0,
+            gradient.x1,
+            gradient.y1,
+            gradient.start_color,
+            gradient.end_color,
+            gradient.start_pos,
+            gradient.end_pos,
+            gradient.interpolation,
+            x,
+            y,
+        )
+    })
+}
+
+fn rasterize_backdrop_filter(
+    framebuffer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    mask: Option<&crate::path::Path>,
+    filters: &[crate::scene::LayerFilter],
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    if rect.is_empty() || filters.is_empty() {
+        return Ok(());
+    }
+    let effective = if let Some(clip) = clip {
+        let Some(intersection) = rect.intersection(clip) else {
+            return Ok(());
+        };
+        intersection
+    } else {
+        rect
+    };
+    let Some((dx0, dy0, dx1, dy1)) = effective.pixel_bounds(width, height) else {
+        return Ok(());
+    };
+    let max_blur = filters
+        .iter()
+        .filter_map(|f| match f {
+            crate::scene::LayerFilter::Blur { radius } => Some(*radius),
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pad = if max_blur >= 0.5 {
+        (max_blur * 1.5).ceil().min(96.0) as u32
+    } else {
+        0
+    };
+    let sx0 = dx0.saturating_sub(pad);
+    let sy0 = dy0.saturating_sub(pad);
+    let sx1 = dx1.saturating_add(pad).min(width);
+    let sy1 = dy1.saturating_add(pad).min(height);
+    let sw = sx1.saturating_sub(sx0);
+    let sh = sy1.saturating_sub(sy0);
+    if sw == 0 || sh == 0 {
+        return Ok(());
+    }
+    let fb_w = usize::try_from(width)
+        .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;
+    let buf_width = usize::try_from(sw)
+        .map_err(|_| RasterError::Validation("backdrop width does not fit usize".into()))?;
+    let buf_height = usize::try_from(sh)
+        .map_err(|_| RasterError::Validation("backdrop height does not fit usize".into()))?;
+    let mut buf = Vec::with_capacity(buf_width.saturating_mul(buf_height));
+    for py in sy0..sy1 {
+        let row_start = (py as usize) * fb_w + (sx0 as usize);
+        let row_end = row_start + buf_width;
+        buf.extend_from_slice(&framebuffer[row_start..row_end]);
+    }
+    for &filter in filters {
+        match filter {
+            crate::scene::LayerFilter::Blur { radius } => {
+                blur_layer_with_edge(&mut buf, sw, sh, radius, true)?;
+            }
+            other => {
+                for px in &mut buf {
+                    *px = apply_layer_filter(*px, other);
+                }
+            }
         }
-        DisplayCommand::BeginLayer | DisplayCommand::EndLayer { .. } => {
-            return Err(RasterError::Validation(
-                "opacity layers are applied around drawing commands".into(),
-            ));
+    }
+    let write_back = |fb: &mut [PremulLinearColor], x: u32, y: u32, cov: f32| {
+        if cov <= 0.0 {
+            return;
+        }
+        let fb_idx = (y as usize) * fb_w + (x as usize);
+        let buf_idx = ((y - sy0) as usize) * buf_width + ((x - sx0) as usize);
+        let filtered = buf[buf_idx];
+        let orig = fb[fb_idx];
+        let inv = 1.0 - cov;
+        fb[fb_idx] = PremulLinearColor {
+            r: orig.r * inv + filtered.r * cov,
+            g: orig.g * inv + filtered.g * cov,
+            b: orig.b * inv + filtered.b * cov,
+            a: orig.a * inv + filtered.a * cov,
+        };
+    };
+    if let Some(path) = mask {
+        let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
+        visit_path_coverage(
+            &segments,
+            FillRule::NonZero,
+            Some(effective),
+            width,
+            height,
+            |x, y, cov| {
+                write_back(framebuffer, x, y, cov);
+                Ok(())
+            },
+        )?;
+    } else {
+        for y in dy0..dy1 {
+            for x in dx0..dx1 {
+                let cx = exact_u32_to_f32(x) + 0.5;
+                let cy = exact_u32_to_f32(y) + 0.5;
+                let cov = rect_coverage(effective, cx, cy);
+                write_back(framebuffer, x, y, cov);
+            }
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_fill_gradient(
+    framebuffer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    path: &Path,
+    fill_rule: FillRule,
+    kind: crate::scene::GradientKind,
+    stops: &[crate::scene::GradientStop],
+    repeating: bool,
+    space: crate::scene::GradientSpace,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
+    visit_path_coverage(
+        &segments,
+        fill_rule,
+        clip,
+        width,
+        height,
+        |x, y, coverage| {
+            let cx = exact_u32_to_f32(x) + 0.5;
+            let cy = exact_u32_to_f32(y) + 0.5;
+            let color = sample_multi_gradient(kind, stops, repeating, space, cx, cy);
+            blend_pixel(
+                framebuffer,
+                width,
+                x,
+                y,
+                PremulLinearColor::from_straight(color).scaled_coverage(coverage),
+            )
+        },
+    )
+}
+
+fn sample_multi_gradient(
+    kind: crate::scene::GradientKind,
+    stops: &[crate::scene::GradientStop],
+    repeating: bool,
+    space: crate::scene::GradientSpace,
+    x: f32,
+    y: f32,
+) -> LinearColor {
+    if stops.is_empty() {
+        return LinearColor::TRANSPARENT;
+    }
+    let mut t = match kind {
+        crate::scene::GradientKind::Linear { x0, y0, x1, y1 } => {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len_sq = dx * dx + dy * dy;
+            if len_sq == 0.0 {
+                1.0
+            } else {
+                ((x - x0) * dx + (y - y0) * dy) / len_sq
+            }
+        }
+        crate::scene::GradientKind::Radial { cx, cy, rx, ry } => {
+            if rx <= 0.0 || ry <= 0.0 {
+                if (x - cx).abs() < 1e-6 && (y - cy).abs() < 1e-6 {
+                    0.0
+                } else {
+                    1.0
+                }
+            } else {
+                let nx = (x - cx) / rx;
+                let ny = (y - cy) / ry;
+                (nx * nx + ny * ny).sqrt()
+            }
+        }
+        crate::scene::GradientKind::Conic { cx, cy, angle_rad } => {
+            let raw = (x - cx).atan2(-(y - cy)) - angle_rad;
+            raw.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
+        }
+    };
+    let first = stops[0].offset;
+    let last = stops[stops.len() - 1].offset;
+    if repeating {
+        let span = last - first;
+        if span > 1e-6 {
+            t = first + (t - first).rem_euclid(span);
+        } else {
+            return stops[stops.len() - 1].color;
+        }
+    }
+    if t <= first {
+        return stops[0].color;
+    }
+    if t >= last {
+        return stops[stops.len() - 1].color;
+    }
+    let end_idx = stops.partition_point(|s| s.offset <= t);
+    if end_idx == 0 {
+        return stops[0].color;
+    }
+    if end_idx >= stops.len() {
+        return stops[stops.len() - 1].color;
+    }
+    let s0 = stops[end_idx - 1];
+    let s1 = stops[end_idx];
+    let local_t = if s1.offset > s0.offset {
+        ((t - s0.offset) / (s1.offset - s0.offset)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    interpolate_gradient_colors(s0.color, s1.color, local_t, space)
+}
+
+fn interpolate_gradient_colors(
+    start: LinearColor,
+    end: LinearColor,
+    factor: f32,
+    space: crate::scene::GradientSpace,
+) -> LinearColor {
+    let alpha = start.a + (end.a - start.a) * factor;
+    if alpha <= 0.0 {
+        return LinearColor::TRANSPARENT;
+    }
+    match space {
+        crate::scene::GradientSpace::Srgb | crate::scene::GradientSpace::LinearSrgb => {
+            let encoded = space == crate::scene::GradientSpace::Srgb;
+            let encode_premul = |c: LinearColor| {
+                let (red, green, blue) = if encoded {
+                    (srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b))
+                } else {
+                    (c.r, c.g, c.b)
+                };
+                [red * c.a, green * c.a, blue * c.a]
+            };
+            let first = encode_premul(start);
+            let second = encode_premul(end);
+            let channel = |idx: usize| {
+                let straight = (first[idx] + (second[idx] - first[idx]) * factor) / alpha;
+                if encoded {
+                    srgb_decode(straight)
+                } else {
+                    straight
+                }
+            };
+            LinearColor {
+                r: channel(0),
+                g: channel(1),
+                b: channel(2),
+                a: alpha,
+            }
+        }
+        crate::scene::GradientSpace::Oklab => {
+            let [l0, a0, b0] = linear_srgb_to_oklab(start.r, start.g, start.b);
+            let [l1, a1, b1] = linear_srgb_to_oklab(end.r, end.g, end.b);
+            let pl0 = l0 * start.a;
+            let pa0 = a0 * start.a;
+            let pb0 = b0 * start.a;
+            let pl1 = l1 * end.a;
+            let pa1 = a1 * end.a;
+            let pb1 = b1 * end.a;
+            let lightness = (pl0 + (pl1 - pl0) * factor) / alpha;
+            let ca = (pa0 + (pa1 - pa0) * factor) / alpha;
+            let cb = (pb0 + (pb1 - pb0) * factor) / alpha;
+            let (red, green, blue) = oklab_to_linear_srgb(lightness, ca, cb);
+            LinearColor {
+                r: red.clamp(0.0, 1.0),
+                g: green.clamp(0.0, 1.0),
+                b: blue.clamp(0.0, 1.0),
+                a: alpha,
+            }
+        }
+    }
+}
+
+#[allow(clippy::many_single_char_names)]
+fn linear_srgb_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let l = 0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b;
+    let m = 0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b;
+    let s = 0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b;
+    let l_ = l.cbrt();
+    let m_ = m.cbrt();
+    let s_ = s.cbrt();
+    [
+        0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_,
+        1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_,
+        0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_,
+    ]
+}
+
+fn oklab_to_linear_srgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let lv = l_ * l_ * l_;
+    let mv = m_ * m_ * m_;
+    let sv = s_ * s_ * s_;
+    (
+        4.076_741_7 * lv - 3.307_711_6 * mv + 0.230_969_94 * sv,
+        -1.268_438 * lv + 2.609_757_4 * mv - 0.341_319_38 * sv,
+        -0.004_196_086 * lv - 0.703_418_6 * mv + 1.707_614_7 * sv,
+    )
 }
 
 fn blend_pixel(
@@ -1634,6 +2137,156 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == [255, 255, 255, 255])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fill_gradient_supports_multi_stop_radial_conic_repeating_and_oklab()
+    -> Result<(), RasterError> {
+        let mut rect_builder = Path::builder();
+        rect_builder.move_to(0.0, 0.0)?;
+        rect_builder.line_to(40.0, 0.0)?;
+        rect_builder.line_to(40.0, 10.0)?;
+        rect_builder.line_to(0.0, 10.0)?;
+        rect_builder.close();
+        let rect_path = rect_builder.finish();
+
+        let mut square_builder = Path::builder();
+        square_builder.move_to(0.0, 0.0)?;
+        square_builder.line_to(20.0, 0.0)?;
+        square_builder.line_to(20.0, 20.0)?;
+        square_builder.line_to(0.0, 20.0)?;
+        square_builder.close();
+        let square_path = square_builder.finish();
+
+        let stops = vec![
+            crate::scene::GradientStop {
+                offset: 0.0,
+                color: LinearColor::new(1.0, 0.0, 0.0, 1.0)?,
+            },
+            crate::scene::GradientStop {
+                offset: 0.5,
+                color: LinearColor::new(0.0, 1.0, 0.0, 1.0)?,
+            },
+            crate::scene::GradientStop {
+                offset: 1.0,
+                color: LinearColor::new(0.0, 0.0, 1.0, 1.0)?,
+            },
+        ];
+        let scene = DisplayScene::new(
+            40,
+            10,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::FillGradient {
+                path: rect_path,
+                fill_rule: FillRule::NonZero,
+                kind: crate::scene::GradientKind::Linear {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 40.0,
+                    y1: 0.0,
+                },
+                stops: stops.clone(),
+                repeating: false,
+                space: crate::scene::GradientSpace::Srgb,
+                clip: None,
+            }],
+        )?;
+        let linear_img = CpuRasterizer::new().rasterize(&scene)?;
+        let px_at = |img: &Image, x: u32, y: u32| -> [u8; 4] { img.pixel(x, y).unwrap_or([0; 4]) };
+        assert!(px_at(&linear_img, 1, 5)[0] > 230);
+        assert!(px_at(&linear_img, 20, 5)[1] > 230);
+        assert!(px_at(&linear_img, 38, 5)[2] > 230);
+
+        let radial_scene = DisplayScene::new(
+            20,
+            20,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::FillGradient {
+                path: square_path.clone(),
+                fill_rule: FillRule::NonZero,
+                kind: crate::scene::GradientKind::Radial {
+                    cx: 10.0,
+                    cy: 10.0,
+                    rx: 10.0,
+                    ry: 10.0,
+                },
+                stops: stops.clone(),
+                repeating: true,
+                space: crate::scene::GradientSpace::Oklab,
+                clip: None,
+            }],
+        )?;
+        let radial_img = CpuRasterizer::new().rasterize(&radial_scene)?;
+        assert!(px_at(&radial_img, 10, 10)[0] > 220);
+
+        let conic_scene = DisplayScene::new(
+            20,
+            20,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::FillGradient {
+                path: square_path,
+                fill_rule: FillRule::NonZero,
+                kind: crate::scene::GradientKind::Conic {
+                    cx: 10.0,
+                    cy: 10.0,
+                    angle_rad: 0.0,
+                },
+                stops,
+                repeating: false,
+                space: crate::scene::GradientSpace::LinearSrgb,
+                clip: None,
+            }],
+        )?;
+        let conic_img = CpuRasterizer::new().rasterize(&conic_scene)?;
+        assert_eq!(conic_img.pixels.len(), 20 * 20 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn backdrop_filter_and_clip_layer_mask_rasterize_cleanly() -> Result<(), RasterError> {
+        let mut clip_builder = Path::builder();
+        clip_builder.move_to(10.0, 0.0)?;
+        clip_builder.line_to(20.0, 10.0)?;
+        clip_builder.line_to(10.0, 20.0)?;
+        clip_builder.line_to(0.0, 10.0)?;
+        clip_builder.close();
+        let clip_path = clip_builder.finish();
+
+        let red = LinearColor::new(1.0, 0.0, 0.0, 1.0)?;
+        let blue = LinearColor::new(0.0, 0.0, 1.0, 1.0)?;
+        let scene = DisplayScene::new(
+            20,
+            20,
+            LinearColor::WHITE,
+            vec![
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(8.0, 0.0, 12.0, 20.0)?,
+                    color: red,
+                    clip: None,
+                },
+                DisplayCommand::BackdropFilter {
+                    rect: Rect::new(4.0, 4.0, 16.0, 16.0)?,
+                    mask: None,
+                    filters: vec![crate::scene::LayerFilter::Blur { radius: 2.0 }],
+                    clip: None,
+                },
+                DisplayCommand::BeginClipLayer,
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(0.0, 0.0, 20.0, 20.0)?,
+                    color: blue,
+                    clip: None,
+                },
+                DisplayCommand::EndClipLayer {
+                    path: clip_path,
+                    fill_rule: FillRule::NonZero,
+                    clip: None,
+                },
+            ],
+        )?;
+        let img = CpuRasterizer::new().rasterize(&scene)?;
+        assert_eq!(img.pixel(0, 0), Some([255, 255, 255, 255]));
+        assert_eq!(img.pixel(10, 10), Some([0, 0, 255, 255]));
         Ok(())
     }
 }

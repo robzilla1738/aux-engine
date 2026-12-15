@@ -236,13 +236,23 @@ impl TestTree {
         self.quirks_mode.set(quirks);
     }
 
-    /// Adds an element; returns its node index.
+    /// Adds an HTML element; returns its node index.
     pub fn add(self: &Rc<Self>, tag: &str, parent: Option<usize>) -> usize {
+        self.add_with_namespace(tag, "http://www.w3.org/1999/xhtml", parent)
+    }
+
+    /// Adds an element in `namespace`; returns its node index.
+    pub fn add_with_namespace(
+        self: &Rc<Self>,
+        tag: &str,
+        namespace: &str,
+        parent: Option<usize>,
+    ) -> usize {
         let mut nodes = self.nodes.borrow_mut();
         let idx = nodes.len();
         nodes.push(TestNode {
             tag: tag.to_ascii_lowercase(),
-            namespace: "http://www.w3.org/1999/xhtml".to_owned(),
+            namespace: namespace.to_owned(),
             id: None,
             classes: Vec::new(),
             attrs: HashMap::new(),

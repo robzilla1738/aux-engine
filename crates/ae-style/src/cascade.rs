@@ -467,6 +467,7 @@ fn is_animation_longhand(name: &str) -> bool {
         "animation-play-state",
         "animation-delay",
         "animation-fill-mode",
+        "animation-timeline",
     ]
     .iter()
     .any(|longhand| name.eq_ignore_ascii_case(longhand))

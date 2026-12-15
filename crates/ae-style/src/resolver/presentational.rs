@@ -10,14 +10,48 @@ use ae_css::parser::{RawDeclaration, parse_component_values_str};
 use crate::element::Element;
 
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
-/// Collects presentational CSS declarations from an HTML element's attributes.
+/// SVG presentation attributes that participate in the CSS cascade and may
+/// contain `var()` references (SVG 2 §6, CSS Cascade 5 §6.4.4).
+const SVG_PRESENTATION_ATTRIBUTES: &[&str] = &[
+    "color",
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "opacity",
+    "stop-color",
+    "stop-opacity",
+    "clip-rule",
+];
+
+/// Collects presentational CSS declarations from an HTML or SVG element's
+/// attributes.
 ///
 /// The caller inserts these at the pre-layer author precedence (specificity `0`,
 /// source order `0`) so any author rule overrides them while they still win over
 /// UA defaults.
 pub(super) fn collect_hints<E: Element>(element: &E) -> Vec<RawDeclaration> {
-    if element.namespace() != HTML_NS {
+    let ns = element.namespace();
+    if ns == SVG_NS {
+        let mut out = Vec::new();
+        for &attr in SVG_PRESENTATION_ATTRIBUTES {
+            if let Some(raw) = element.attribute(attr) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    push(&mut out, attr, trimmed);
+                }
+            }
+        }
+        return out;
+    }
+    if ns != HTML_NS {
         return Vec::new();
     }
     let tag = element.tag_name();
@@ -256,6 +290,7 @@ mod tests {
     use ae_css::media::MediaEnvironment;
     use ae_css::values::{LengthPercentage, LengthUnit};
 
+    use super::SVG_NS;
     use crate::computed::PropertyValue;
     use crate::element::TestTree;
     use crate::resolver::StyleResolver;
@@ -343,6 +378,49 @@ mod tests {
         assert_eq!(
             td_style.get("text-align"),
             Some(&PropertyValue::Keyword("start".to_owned()))
+        );
+    }
+
+    #[test]
+    fn svg_presentation_attributes_resolve_var_and_author_css_overrides() {
+        let tree = Rc::new(TestTree::new());
+        let html = tree.add("html", None);
+        let body = tree.add("body", Some(html));
+        let svg = tree.add_with_namespace("svg", SVG_NS, Some(body));
+        let path_var = tree.add_with_namespace("path", SVG_NS, Some(svg));
+        let path_css = tree.add_with_namespace("path", SVG_NS, Some(svg));
+
+        tree.element(html)
+            .set_attr("style", "--brand: #123456; --line: #654321;");
+        tree.element(svg).set_attr("color", "currentColor");
+        tree.element(path_var).set_attr("fill", "var(--brand)");
+        tree.element(path_var)
+            .set_attr("stroke", "var(--line, #111111)");
+        tree.element(path_css).set_attr("fill", "var(--brand)");
+
+        let sheet = ae_css::stylesheet::Stylesheet::parse(
+            "body { color: rgb(255, 255, 255); } path:last-child { fill: rgb(0, 0, 255); }",
+        );
+        let mut resolver = StyleResolver::new(&[sheet], MediaEnvironment::default());
+        let svg_style = resolver.resolve(&tree.element(svg));
+        let var_style = resolver.resolve(&tree.element(path_var));
+        let css_style = resolver.resolve(&tree.element(path_css));
+
+        assert_eq!(
+            svg_style.get("color"),
+            Some(&PropertyValue::Color(Rgba::from_u8(255, 255, 255, 255)))
+        );
+        assert_eq!(
+            var_style.get("fill"),
+            Some(&PropertyValue::Color(Rgba::from_u8(0x12, 0x34, 0x56, 255)))
+        );
+        assert_eq!(
+            var_style.get("stroke"),
+            Some(&PropertyValue::Color(Rgba::from_u8(0x65, 0x43, 0x21, 255)))
+        );
+        assert_eq!(
+            css_style.get("fill"),
+            Some(&PropertyValue::Color(Rgba::from_u8(0, 0, 255, 255)))
         );
     }
 }

@@ -11,10 +11,13 @@ use ae_css::animation::{
     parse_animation_iteration_count, parse_animation_name, parse_animation_play_state,
     parse_animation_shorthand, parse_animation_timing_function,
 };
-use ae_css::parser::{serialize_component_values, trim_whitespace_slice};
+use ae_css::parser::{
+    parse_component_values_str, serialize_component_values, trim_whitespace_slice,
+};
 use ae_css::stylesheet::KeyframesRule;
 use ae_css::{ComponentValue, Token};
 
+use crate::scroll_timeline::AnimationTimeline;
 use crate::{ComputedStyle, PropertyValue};
 
 #[derive(Debug)]
@@ -163,9 +166,10 @@ impl MarkerAnimation {
         &self,
         style: &ComputedStyle,
         timing: &AnimationTiming,
+        timeline: &AnimationTimeline,
         time_ms: f64,
     ) -> Vec<ae_css::parser::RawDeclaration> {
-        let Some((progress, before)) = directed_progress(timing, time_ms) else {
+        let Some((progress, before)) = progress_for_timeline(timing, timeline, time_ms) else {
             return Vec::new();
         };
         let split = self
@@ -844,17 +848,62 @@ pub(crate) fn evaluate_active<'a>(
     }
     let mut names = Vec::new();
     let mut decls = Vec::new();
-    for timing in timings(style) {
+    let timelines = animation_timelines(style);
+    for (idx, timing) in timings(style).into_iter().enumerate() {
         let AnimationName::Named(name) = &timing.name else {
             continue;
         };
+        let timeline = timelines
+            .get(idx % timelines.len().max(1))
+            .unwrap_or(&AnimationTimeline::Auto);
+        if matches!(timeline, AnimationTimeline::None) {
+            continue;
+        }
         let Some(anim) = find(name.as_str()) else {
             continue;
         };
         names.push(name.as_str().to_owned());
-        decls.extend(anim.declarations_at_time(style, &timing, time_ms));
+        decls.extend(anim.declarations_at_time(style, &timing, timeline, time_ms));
     }
     (names, decls)
+}
+
+fn animation_timelines(style: &ComputedStyle) -> Vec<AnimationTimeline> {
+    match style.get("animation-timeline") {
+        Some(PropertyValue::Keyword(kw)) => {
+            let tokens = parse_component_values_str(kw);
+            AnimationTimeline::parse_list(&tokens).unwrap_or_default()
+        }
+        Some(PropertyValue::Tokens(tokens)) => {
+            AnimationTimeline::parse_list(tokens).unwrap_or_default()
+        }
+        None | Some(_) => Vec::new(),
+    }
+}
+
+/// Spec: Web Animations 1 §§4.8–4.10 & CSS Scroll-Driven Animations 1 §2.2.
+/// Scroll-progress timelines (`scroll()`) start at progress `0.0` at initial
+/// scroll offset `0`.
+fn progress_for_timeline(
+    timing: &AnimationTiming,
+    timeline: &AnimationTimeline,
+    time_ms: f64,
+) -> Option<(f64, bool)> {
+    match timeline {
+        AnimationTimeline::Auto => directed_progress(timing, time_ms),
+        AnimationTimeline::None => None,
+        AnimationTimeline::Scroll(_) => Some((0.0, true)),
+        AnimationTimeline::View(_) | AnimationTimeline::Named(_) => {
+            if matches!(
+                timing.fill_mode,
+                AnimationFillMode::Backwards | AnimationFillMode::Both
+            ) {
+                Some((0.0, true))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Spec: Web Animations 1 §§4.8–4.10. `time_ms` is the document timeline time;
@@ -1224,6 +1273,52 @@ mod tests {
                 .to_u8_rgba(),
             [100, 0, 100, 255]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_timeline_samples_initial_frame_and_none_timeline_stays_inactive() -> Result<(), String>
+    {
+        let sheet =
+            Stylesheet::parse("@keyframes settle { 0% { opacity: 0.25; } 100% { opacity: 1; } }");
+        let rule = sheet
+            .keyframes
+            .values()
+            .next()
+            .ok_or_else(|| "missing keyframes rule".to_owned())?;
+        let (_, anim) =
+            MarkerAnimation::parse(rule).ok_or_else(|| "failed to parse animation".to_owned())?;
+
+        let mut scroll_style = ComputedStyle::default();
+        scroll_style.properties.insert(
+            "animation".to_owned(),
+            PropertyValue::Tokens(ae_css::parser::parse_component_values_str(
+                "linear backwards settle",
+            )),
+        );
+        scroll_style.properties.insert(
+            "animation-timeline".to_owned(),
+            PropertyValue::Tokens(ae_css::parser::parse_component_values_str("scroll(root)")),
+        );
+        let (_, decls) = evaluate_active(&scroll_style, 0.0, |name| {
+            (name == "settle").then_some(&anim)
+        });
+        let opacity = decls
+            .iter()
+            .rev()
+            .find(|d| d.name.eq_ignore_ascii_case("opacity"))
+            .and_then(|d| single_number(&d.value))
+            .ok_or_else(|| "missing scroll timeline opacity".to_owned())?;
+        assert!((opacity - 0.25).abs() < 1e-6, "opacity={opacity}");
+
+        let mut none_style = scroll_style;
+        none_style.properties.insert(
+            "animation-timeline".to_owned(),
+            PropertyValue::Keyword("none".to_owned()),
+        );
+        let (_, none_decls) =
+            evaluate_active(&none_style, 0.0, |name| (name == "settle").then_some(&anim));
+        assert_eq!(none_decls, Vec::new());
         Ok(())
     }
 }

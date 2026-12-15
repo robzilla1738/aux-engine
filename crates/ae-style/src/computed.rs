@@ -64,6 +64,9 @@ impl PropertyValue {
                 }
             }
             Self::DynamicColor(color) => {
+                if matches!(color, ae_css::color::CssColor::CurrentColor) {
+                    return "currentcolor".to_owned();
+                }
                 // Debugging serialization resolves against opaque black; layout
                 // and paint always see the Pass-4-resolved `Color` instead.
                 let resolved = color.resolve(Rgba::from_u8(0, 0, 0, 255), false);
@@ -2029,5 +2032,11 @@ mod tests {
         // Semantic equality holds across overlay vs flat representation.
         let flat: CustomProperties = cur.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
         assert_eq!(cur, flat);
+    }
+
+    #[test]
+    fn currentcolor_serializes_as_keyword_for_svg_inheritance() {
+        let value = PropertyValue::DynamicColor(ae_css::color::CssColor::CurrentColor);
+        assert_eq!(value.serialize(), "currentcolor");
     }
 }

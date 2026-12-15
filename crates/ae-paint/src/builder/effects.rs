@@ -224,6 +224,7 @@ pub(crate) struct FragmentProperties {
     transform: TransformPlan,
     effect: EffectPlan,
     clip: ClipPlan,
+    clip_path: ClipPlan,
     radius: RadiusPlan,
     pub(crate) has_backdrop_filter: bool,
     backdrop_unsupported: bool,
@@ -235,6 +236,7 @@ impl FragmentProperties {
     fn suppresses_own(&self) -> bool {
         matches!(self.transform, TransformPlan::Unsupported)
             || matches!(self.effect, EffectPlan::Unsupported)
+            || matches!(self.clip_path, ClipPlan::Unsupported)
     }
 
     /// Whether every painted descendant must be dropped.
@@ -285,11 +287,13 @@ pub(crate) fn resolve(
 
     let radius = radius_plan(style, fragment_rect, &ctx);
     let clip = clip_plan(style, fragment_rect, border, radius, diagnostics);
+    let clip_path = clip_path_plan(style, fragment_rect, &ctx);
 
     FragmentProperties {
         transform,
         effect,
         clip,
+        clip_path,
         radius,
         has_backdrop_filter,
         backdrop_unsupported,
@@ -382,18 +386,30 @@ pub(crate) fn install(
     }
 
     installed.children = installed.own;
-    let shape = match plan.clip {
-        ClipPlan::None | ClipPlan::Unsupported => return installed,
-        ClipPlan::Rect(rect) => ClipShape::Rect(rect),
-        ClipPlan::Rounded { rect, radius } => ClipShape::RoundedRect { rect, radius },
-        ClipPlan::Elliptical { rect, radii } => ClipShape::EllipticalRoundedRect { rect, radii },
+    if let Some(shape) = clip_shape_of(plan.clip_path) {
+        if let Ok(id) = trees
+            .clips
+            .insert(installed.own.clip, installed.own.transform, shape)
+        {
+            installed.own.clip = Some(id);
+            installed.children.clip = Some(id);
+            diagnostics.clip_nodes += 1;
+        } else {
+            diagnostics.property_node_failures += 1;
+            installed.suppress_own = true;
+            installed.suppress_children = true;
+            return installed;
+        }
+    }
+    let Some(shape) = clip_shape_of(plan.clip) else {
+        return installed;
     };
     // The clip lives in the box's own paint space, so it is transformed by the box's own
     // transform node exactly like the box's descendants. Spec: CSS Transforms 1 §5 (a
     // transformed element establishes a containing block and transforms its own clip).
     if let Ok(id) = trees
         .clips
-        .insert(parent.clip, installed.children.transform, shape)
+        .insert(installed.children.clip, installed.children.transform, shape)
     {
         installed.children.clip = Some(id);
         diagnostics.clip_nodes += 1;
@@ -402,6 +418,17 @@ pub(crate) fn install(
         installed.suppress_children = true;
     }
     installed
+}
+
+fn clip_shape_of(plan: ClipPlan) -> Option<ClipShape> {
+    match plan {
+        ClipPlan::None | ClipPlan::Unsupported => None,
+        ClipPlan::Rect(rect) => Some(ClipShape::Rect(rect)),
+        ClipPlan::Rounded { rect, radius } => Some(ClipShape::RoundedRect { rect, radius }),
+        ClipPlan::Elliptical { rect, radii } => {
+            Some(ClipShape::EllipticalRoundedRect { rect, radii })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,27 +1187,160 @@ fn overflow_clipping(style: &ComputedStyle) -> OverflowClipping {
     clipping
 }
 
-/// Resolves the four `border-radius` longhands into one uniform circular radius.
-///
-/// Spec: CSS Backgrounds 3 §5.1 — overlapping corner curves are reduced proportionally, which
-/// keeps a uniform radius uniform.
-#[allow(clippy::float_cmp)]
-fn radius_plan(
+/// Spec: CSS Masking 1 §8.2 (`clip-path: inset(...)`).
+fn clip_path_plan(
     style: &ComputedStyle,
     fragment_rect: PhysicalRect,
     ctx: &ValueContext,
-) -> RadiusPlan {
+) -> ClipPlan {
+    let Some(PropertyValue::Tokens(tokens)) = style.get("clip-path") else {
+        return ClipPlan::None;
+    };
+    let trimmed: Vec<&ComponentValue> = tokens
+        .iter()
+        .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    let [ComponentValue::Function { name, value }] = trimmed.as_slice() else {
+        return ClipPlan::None;
+    };
+    if !name.eq_ignore_ascii_case("inset") {
+        return ClipPlan::None;
+    }
+    let items: Vec<&ComponentValue> = value
+        .iter()
+        .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    let round_pos = items.iter().position(
+        |v| matches!(v, ComponentValue::PreservedToken(Token::Ident(id)) if id.eq_ignore_ascii_case("round")),
+    );
+    let (edge_tokens, round_tokens) = match round_pos {
+        Some(idx) => (&items[..idx], Some(&items[idx + 1..])),
+        None => (items.as_slice(), None),
+    };
     let (Some(width), Some(height)) = (finite(fragment_rect.width), finite(fragment_rect.height))
     else {
-        return RadiusPlan::Unresolved;
+        return ClipPlan::None;
     };
-    let mut raw = [(0.0_f32, 0.0_f32); 4];
-    for (idx, corner) in RADIUS_CORNERS.iter().enumerate() {
-        let Some((horizontal, vertical)) = corner_radius(style, corner, width, height, ctx) else {
-            return RadiusPlan::Unresolved;
-        };
-        raw[idx] = (horizontal.max(0.0), vertical.max(0.0));
+    let Some([top_edge, right_edge, bottom_edge, left_edge]) =
+        expand_four_edges(edge_tokens, width, height, ctx)
+    else {
+        return ClipPlan::None;
+    };
+    let clipped = PhysicalRect {
+        x: fragment_rect.x + f64::from(left_edge),
+        y: fragment_rect.y + f64::from(top_edge),
+        width: (fragment_rect.width - f64::from(left_edge) - f64::from(right_edge)).max(0.0),
+        height: (fragment_rect.height - f64::from(top_edge) - f64::from(bottom_edge)).max(0.0),
+    };
+    let Some(rect) = super::paint_rect(clipped) else {
+        return ClipPlan::None;
+    };
+    let Some(round_tokens) = round_tokens else {
+        return ClipPlan::Rect(rect);
+    };
+    let Some(plan) = parse_inset_round(round_tokens, rect.width(), rect.height(), ctx) else {
+        return ClipPlan::None;
+    };
+    match plan {
+        RadiusPlan::Uniform(radius) => ClipPlan::Rounded { rect, radius },
+        RadiusPlan::Elliptical(radii) => ClipPlan::Elliptical { rect, radii },
+        RadiusPlan::Zero | RadiusPlan::Unresolved => ClipPlan::Rect(rect),
     }
+}
+
+fn expand_four_edges(
+    tokens: &[&ComponentValue],
+    width: f32,
+    height: f32,
+    ctx: &ValueContext,
+) -> Option<[f32; 4]> {
+    match tokens {
+        [t] => {
+            let tb = length(t, height, ctx)?;
+            let lr = length(t, width, ctx)?;
+            Some([tb, lr, tb, lr])
+        }
+        [t, r] => {
+            let tb = length(t, height, ctx)?;
+            let lr = length(r, width, ctx)?;
+            Some([tb, lr, tb, lr])
+        }
+        [t, r, b] => Some([
+            length(t, height, ctx)?,
+            length(r, width, ctx)?,
+            length(b, height, ctx)?,
+            length(r, width, ctx)?,
+        ]),
+        [t, r, b, l] => Some([
+            length(t, height, ctx)?,
+            length(r, width, ctx)?,
+            length(b, height, ctx)?,
+            length(l, width, ctx)?,
+        ]),
+        _ => None,
+    }
+}
+
+fn parse_inset_round(
+    tokens: &[&ComponentValue],
+    width: f32,
+    height: f32,
+    ctx: &ValueContext,
+) -> Option<RadiusPlan> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let slash = tokens
+        .iter()
+        .position(|v| matches!(v, ComponentValue::PreservedToken(Token::Delim('/'))));
+    let (h_tokens, v_tokens) = match slash {
+        Some(idx) => (&tokens[..idx], &tokens[idx + 1..]),
+        None => (tokens, tokens),
+    };
+    let h = expand_corner_axis(h_tokens, width, ctx)?;
+    let v = expand_corner_axis(v_tokens, height, ctx)?;
+    let raw = [
+        (h[0].max(0.0), v[0].max(0.0)),
+        (h[1].max(0.0), v[1].max(0.0)),
+        (h[2].max(0.0), v[2].max(0.0)),
+        (h[3].max(0.0), v[3].max(0.0)),
+    ];
+    Some(scale_radii_plan(raw, width, height))
+}
+
+fn expand_corner_axis(
+    tokens: &[&ComponentValue],
+    basis: f32,
+    ctx: &ValueContext,
+) -> Option<[f32; 4]> {
+    match tokens {
+        [all] => {
+            let val = length(all, basis, ctx)?;
+            Some([val, val, val, val])
+        }
+        [tl_br, tr_bl] => {
+            let first = length(tl_br, basis, ctx)?;
+            let second = length(tr_bl, basis, ctx)?;
+            Some([first, second, first, second])
+        }
+        [tl, tr_bl, br] => {
+            let top_left = length(tl, basis, ctx)?;
+            let cross = length(tr_bl, basis, ctx)?;
+            let bottom_right = length(br, basis, ctx)?;
+            Some([top_left, cross, bottom_right, cross])
+        }
+        [tl, tr, br, bl] => Some([
+            length(tl, basis, ctx)?,
+            length(tr, basis, ctx)?,
+            length(br, basis, ctx)?,
+            length(bl, basis, ctx)?,
+        ]),
+        _ => None,
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn scale_radii_plan(mut raw: [(f32, f32); 4], width: f32, height: f32) -> RadiusPlan {
     if raw.iter().all(|&(x, y)| x == 0.0 && y == 0.0) {
         return RadiusPlan::Zero;
     }
@@ -1212,6 +1372,29 @@ fn radius_plan(
     } else {
         RadiusPlan::Elliptical(raw)
     }
+}
+
+/// Resolves the four `border-radius` longhands into one uniform circular radius.
+///
+/// Spec: CSS Backgrounds 3 §5.1 — overlapping corner curves are reduced proportionally, which
+/// keeps a uniform radius uniform.
+fn radius_plan(
+    style: &ComputedStyle,
+    fragment_rect: PhysicalRect,
+    ctx: &ValueContext,
+) -> RadiusPlan {
+    let (Some(width), Some(height)) = (finite(fragment_rect.width), finite(fragment_rect.height))
+    else {
+        return RadiusPlan::Unresolved;
+    };
+    let mut raw = [(0.0_f32, 0.0_f32); 4];
+    for (idx, corner) in RADIUS_CORNERS.iter().enumerate() {
+        let Some((horizontal, vertical)) = corner_radius(style, corner, width, height, ctx) else {
+            return RadiusPlan::Unresolved;
+        };
+        raw[idx] = (horizontal.max(0.0), vertical.max(0.0));
+    }
+    scale_radii_plan(raw, width, height)
 }
 
 /// Resolves one corner longhand to `(horizontal, vertical)` CSS-pixel radii.
@@ -2451,6 +2634,51 @@ mod tests {
             .map_err(|err| err.to_string())?;
         let px = image.pixel(5, 5).ok_or("missing pixel")?;
         assert!(px[0] > px[2], "sepia warms blue-gray toward red/yellow");
+        Ok(())
+    }
+
+    #[test]
+    fn clip_path_inset_clips_own_background_and_descendants() -> TestResult {
+        let root_style = styles(&[("height", "40px"), ("width", "40px")]);
+        let child_style = styles(&[("display", "block"), ("height", "40px"), ("width", "40px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |idx, _| {
+            if idx == 0 {
+                Some(styles(&[
+                    ("background-color", "rgb(255, 0, 0)"),
+                    ("clip-path", "inset(20px 0 0 round 6px)"),
+                ]))
+            } else {
+                Some(styles(&[("background-color", "rgb(0, 0, 255)")]))
+            }
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let scene = paint(lower_display_list(
+            40,
+            40,
+            LinearColor::WHITE,
+            &list,
+            builder.properties(),
+        ))?;
+        let image = ae_raster::CpuRasterizer::new()
+            .rasterize(&scene)
+            .map_err(|err| err.to_string())?;
+        // Top half (y < 20) is clipped away by `inset(20px 0 0 ...)` -> white canvas shows.
+        assert_eq!(
+            image.pixel(20, 10).ok_or("missing top pixel")?,
+            [255, 255, 255, 255]
+        );
+        // Bottom half (y = 30) paints the child blue inside the clip.
+        assert_eq!(
+            image.pixel(20, 30).ok_or("missing bottom pixel")?,
+            [0, 0, 255, 255]
+        );
         Ok(())
     }
 }

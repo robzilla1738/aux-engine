@@ -62,6 +62,9 @@ interactive usability while keeping all 100 sites in the denominator.
 - `tools/compat/native-report.ts` defines the `aux-engine/native-journey-report@1`
   schema for real native window (`ae-shell`) journey results, ingested and displayed
   separately from headless scores in `tools/compat/dashboard.ts`.
+- `tools/compat/native-journey-lab.ts` translates pinned tasks from `journeys-100.json`
+  into `ae-shell window --script` journeys and writes `aux-engine/native-journey-report@1`
+  evidence with real native screenshots and separate all-site/matched-reachable denominators.
 - Run scoring and manifest verification tests with:
   `node --test tools/compat/compat-scoring.test.ts`
 

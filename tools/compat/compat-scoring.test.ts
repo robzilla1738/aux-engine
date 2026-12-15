@@ -12,6 +12,12 @@ import { generateDashboardHtml } from "./dashboard.ts";
 import { loadJourneyManifest, summarizeJourneyValidation } from "./journey-lab.ts";
 import { asArray, asObject, asString, parseJsonValue } from "./json-schema.ts";
 import {
+  classifyNativeJourneyOutcome,
+  extractValidatedLinkHints,
+  parseNativeReceipt,
+  translatePinnedJourneyToNativeScript,
+} from "./native-journey-lab.ts";
+import {
   NATIVE_JOURNEY_REPORT_SCHEMA,
   parseNativeJourneyReport,
   summarizeNativeJourneyReport,
@@ -347,4 +353,83 @@ test("dashboard renders dual-series v2 table, Wave 3->4->5 transitions, and sepa
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
+});
+
+test("native-journey-lab translates pinned journeys into valid window_journey.rs scripts and extracts link hints", () => {
+  const manifest = loadJourneyManifest(join(evidenceDir, "journeys-100.json"));
+  const hints = extractValidatedLinkHints(
+    join(evidenceDir, "journeys-100-chrome-validation-2026-12-15.json"),
+  );
+  assert.equal(hints.get("withaux-com"), "/features");
+  assert.equal(hints.get("stripe-com"), "/pricing");
+
+  const withaux = manifest.journeys.find((j) => j.id === "withaux-com");
+  assert.ok(withaux);
+  const navScript = translatePinnedJourneyToNativeScript(
+    withaux,
+    "/tmp/before.png",
+    "/tmp/after.png",
+    hints.get("withaux-com") ?? "",
+  );
+  assert.equal(navScript.expectsNavigation, true);
+  assert.ok(navScript.scriptText.includes("click_omnibox\ntype https://withaux.com\nkey Enter\n"));
+  assert.ok(navScript.scriptText.includes("assert_no_error_page\n"));
+  assert.ok(navScript.scriptText.includes("click_link /features\n"));
+  assert.ok(navScript.scriptText.includes("click_back\n"));
+  assert.ok(navScript.scriptText.endsWith("close\n"));
+
+  const google = manifest.journeys.find((j) => j.id === "google-com");
+  assert.ok(google);
+  const textScript = translatePinnedJourneyToNativeScript(google, "/tmp/b.png", "/tmp/a.png");
+  assert.equal(textScript.expectsNavigation, false);
+  assert.ok(textScript.scriptText.includes("key Cmd+F\ntype aux engine\n"));
+
+  const archive = manifest.journeys.find((j) => j.id === "archive-org");
+  assert.ok(archive);
+  const scrollScript = translatePinnedJourneyToNativeScript(archive, "/tmp/b.png", "/tmp/a.png");
+  assert.ok(scrollScript.scriptText.includes("scroll_down 360\n"));
+  assert.ok(scrollScript.scriptText.includes("assert_scroll_gt 80\n"));
+});
+
+test("native-journey-lab parses ae-shell receipts and classifies pass, missing screenshot, and external gates", () => {
+  const receipt = parseNativeReceipt(
+    [
+      "events_handled=42",
+      "clicks=4",
+      "keys=28",
+      "navigations=3",
+      "navigations_stopped=0",
+      "navigation_failure=",
+      "scripts_executed=13",
+      "script_errors=0",
+      "backing_scale=2",
+      "journey_steps=16",
+      "journey_log=assert_no_error_page:ok | assert_url:ok",
+    ].join("\n"),
+  );
+  assert.equal(receipt.scriptsExecuted, 13);
+  assert.equal(receipt.scriptErrors, 0);
+  assert.equal(receipt.backingScale, 2);
+  assert.equal(receipt.journeySteps, 16);
+
+  const ok = classifyNativeJourneyOutcome(0, null, false, receipt, "", true, true);
+  assert.equal(ok.status, "passed");
+  assert.equal(ok.renderOk, true);
+  assert.equal(ok.navigationOk, true);
+  assert.equal(ok.inputOk, true);
+
+  const missingShot = classifyNativeJourneyOutcome(0, null, false, receipt, "", false, true);
+  assert.equal(missingShot.status, "failed");
+  assert.equal(missingShot.detail, "missing-or-empty-native-screenshot");
+
+  const blocked = classifyNativeJourneyOutcome(
+    1,
+    null,
+    false,
+    { ...receipt, navigationFailure: "HTTP 403 cloudflare challenge", journeyLog: "" },
+    "",
+    false,
+    true,
+  );
+  assert.equal(blocked.status, "blocked-external");
 });

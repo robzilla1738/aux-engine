@@ -1309,6 +1309,167 @@ fn css_weight(value: f32) -> u16 {
     whole.clamp(1, 1000)
 }
 
+struct DecodedWoffTable {
+    tag: [u8; 4],
+    checksum: u32,
+    orig_len: u32,
+    data: Vec<u8>,
+}
+
+fn write_sfnt_from_woff_tables(
+    flavor: u32,
+    num_tables: u16,
+    needed_len: usize,
+    sfnt_dir_end: usize,
+    mut tables: Vec<DecodedWoffTable>,
+) -> Result<Vec<u8>, TextError> {
+    const SFNT_HEADER_LEN: usize = 12;
+    const SFNT_RECORD_LEN: usize = 16;
+
+    // OpenType table records must be ordered by ascending 4-byte tag.
+    tables.sort_by_key(|table| table.tag);
+
+    let mut out = vec![0u8; needed_len];
+    let max_pow2 = num_tables.leading_zeros();
+    let pow2 = 1u16.checked_shl(15 - max_pow2).unwrap_or(1);
+    let search_range = pow2.saturating_mul(16);
+    let entry_selector = u16::try_from(15 - max_pow2).unwrap_or(0);
+    let range_shift = num_tables.saturating_mul(16).saturating_sub(search_range);
+
+    out[0..4].copy_from_slice(&flavor.to_be_bytes());
+    out[4..6].copy_from_slice(&num_tables.to_be_bytes());
+    out[6..8].copy_from_slice(&search_range.to_be_bytes());
+    out[8..10].copy_from_slice(&entry_selector.to_be_bytes());
+    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
+
+    let mut data_offset = sfnt_dir_end;
+    for (index, table) in tables.into_iter().enumerate() {
+        let rec = SFNT_HEADER_LEN + index * SFNT_RECORD_LEN;
+        let offset_u32 = u32::try_from(data_offset).map_err(|_| TextError::FontData)?;
+        out[rec..rec + 4].copy_from_slice(&table.tag);
+        out[rec + 4..rec + 8].copy_from_slice(&table.checksum.to_be_bytes());
+        out[rec + 8..rec + 12].copy_from_slice(&offset_u32.to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&table.orig_len.to_be_bytes());
+
+        let data_len = table.data.len();
+        out[data_offset..data_offset + data_len].copy_from_slice(&table.data);
+        data_offset += (data_len + 3) & !3;
+    }
+
+    Ok(out)
+}
+
+/// Decodes a WOFF 1.0 font container into an OpenType/SFNT byte buffer using the
+/// caller-supplied RFC 1950 zlib decompressor (`inflate`).
+///
+/// Spec: W3C WOFF File Format 1.0 §§4–5 (header, table directory, zlib-compressed
+/// tables reconstructed into 4-byte-aligned OpenType SFNT records).
+///
+/// # Errors
+/// Returns [`TextError::InvalidFont`] when the WOFF signature/reserved header is invalid, or
+/// [`TextError::FontData`] when directory offsets, lengths, or decompressed sizes are corrupt.
+pub fn decode_woff1_with<F, E>(bytes: &[u8], mut inflate: F) -> Result<Vec<u8>, TextError>
+where
+    F: FnMut(&[u8]) -> Result<Vec<u8>, E>,
+{
+    const WOFF_SIGNATURE: u32 = 0x774F_4646; // 'wOFF'
+    const WOFF_HEADER_LEN: usize = 44;
+    const WOFF_ENTRY_LEN: usize = 20;
+    const SFNT_HEADER_LEN: usize = 12;
+    const SFNT_RECORD_LEN: usize = 16;
+    const MAX_DECOMPRESSED_SFNT_BYTES: usize = 64 * 1024 * 1024;
+
+    if bytes.len() < WOFF_HEADER_LEN {
+        return Err(TextError::InvalidFont);
+    }
+    let read_u16 = |offset: usize| -> Result<u16, TextError> {
+        let slice = bytes.get(offset..offset + 2).ok_or(TextError::FontData)?;
+        Ok(u16::from_be_bytes([slice[0], slice[1]]))
+    };
+    let read_u32 = |offset: usize| -> Result<u32, TextError> {
+        let slice = bytes.get(offset..offset + 4).ok_or(TextError::FontData)?;
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+
+    if read_u32(0)? != WOFF_SIGNATURE {
+        return Err(TextError::InvalidFont);
+    }
+    let flavor = read_u32(4)?;
+    let total_len = usize::try_from(read_u32(8)?).map_err(|_| TextError::FontData)?;
+    if total_len != bytes.len() {
+        return Err(TextError::FontData);
+    }
+    let num_tables = read_u16(12)?;
+    if num_tables == 0 || read_u16(14)? != 0 {
+        return Err(TextError::InvalidFont);
+    }
+    let total_sfnt_size = usize::try_from(read_u32(16)?).map_err(|_| TextError::FontData)?;
+    if total_sfnt_size > MAX_DECOMPRESSED_SFNT_BYTES {
+        return Err(TextError::FontData);
+    }
+
+    let table_count = usize::from(num_tables);
+    let dir_end = WOFF_HEADER_LEN
+        .checked_add(
+            table_count
+                .checked_mul(WOFF_ENTRY_LEN)
+                .ok_or(TextError::FontData)?,
+        )
+        .ok_or(TextError::FontData)?;
+    if dir_end > bytes.len() {
+        return Err(TextError::FontData);
+    }
+
+    let sfnt_dir_end = SFNT_HEADER_LEN
+        .checked_add(
+            table_count
+                .checked_mul(SFNT_RECORD_LEN)
+                .ok_or(TextError::FontData)?,
+        )
+        .ok_or(TextError::FontData)?;
+
+    let mut tables = Vec::with_capacity(table_count);
+    let mut needed_len = sfnt_dir_end;
+    for index in 0..table_count {
+        let base = WOFF_HEADER_LEN + index * WOFF_ENTRY_LEN;
+        let tag_slice = bytes.get(base..base + 4).ok_or(TextError::FontData)?;
+        let tag = [tag_slice[0], tag_slice[1], tag_slice[2], tag_slice[3]];
+        let offset = usize::try_from(read_u32(base + 4)?).map_err(|_| TextError::FontData)?;
+        let comp_len = usize::try_from(read_u32(base + 8)?).map_err(|_| TextError::FontData)?;
+        let orig_len_u32 = read_u32(base + 12)?;
+        let orig_len = usize::try_from(orig_len_u32).map_err(|_| TextError::FontData)?;
+        let checksum = read_u32(base + 16)?;
+
+        if comp_len > orig_len || orig_len > MAX_DECOMPRESSED_SFNT_BYTES {
+            return Err(TextError::FontData);
+        }
+        let src_end = offset.checked_add(comp_len).ok_or(TextError::FontData)?;
+        let src = bytes.get(offset..src_end).ok_or(TextError::FontData)?;
+        let data = if comp_len < orig_len {
+            let inflated = inflate(src).map_err(|_| TextError::FontData)?;
+            if inflated.len() != orig_len {
+                return Err(TextError::FontData);
+            }
+            inflated
+        } else {
+            src.to_vec()
+        };
+        let padded = (orig_len + 3) & !3;
+        needed_len = needed_len.checked_add(padded).ok_or(TextError::FontData)?;
+        if needed_len > MAX_DECOMPRESSED_SFNT_BYTES {
+            return Err(TextError::FontData);
+        }
+        tables.push(DecodedWoffTable {
+            tag,
+            checksum,
+            orig_len: orig_len_u32,
+            data,
+        });
+    }
+
+    write_sfnt_from_woff_tables(flavor, num_tables, needed_len, sfnt_dir_end, tables)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1827,6 +1988,67 @@ mod tests {
         // A static face has no axes, so instantiation keeps it as it is.
         assert!(!mono.is_variable());
         assert_eq!(mono.instance_line_box(&[]), mono.line_box());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_woff1_container_to_valid_sfnt() -> Result<(), String> {
+        let sfnt = crate::builtin::builtin_mono_font().map_err(|err| err.to_string())?;
+        let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]);
+        let table_count = usize::from(num_tables);
+        let woff_header = 44usize;
+        let woff_dir = table_count * 20;
+        let mut data_offset = woff_header + woff_dir;
+        let mut dir_bytes = Vec::with_capacity(woff_dir);
+        let mut body_bytes = Vec::new();
+
+        for i in 0..table_count {
+            let rec = 12 + i * 16;
+            let tag = &sfnt[rec..rec + 4];
+            let checksum = &sfnt[rec + 4..rec + 8];
+            let offset =
+                u32::from_be_bytes([sfnt[rec + 8], sfnt[rec + 9], sfnt[rec + 10], sfnt[rec + 11]])
+                    as usize;
+            let length = u32::from_be_bytes([
+                sfnt[rec + 12],
+                sfnt[rec + 13],
+                sfnt[rec + 14],
+                sfnt[rec + 15],
+            ]) as usize;
+            let padded = (length + 3) & !3;
+
+            dir_bytes.extend_from_slice(tag);
+            let off_u32 = u32::try_from(data_offset).map_err(|_| "offset overflow".to_owned())?;
+            let len_u32 = u32::try_from(length).map_err(|_| "length overflow".to_owned())?;
+            dir_bytes.extend_from_slice(&off_u32.to_be_bytes());
+            dir_bytes.extend_from_slice(&len_u32.to_be_bytes());
+            dir_bytes.extend_from_slice(&len_u32.to_be_bytes());
+            dir_bytes.extend_from_slice(checksum);
+
+            body_bytes.extend_from_slice(&sfnt[offset..offset + length]);
+            body_bytes.resize(body_bytes.len() + (padded - length), 0);
+            data_offset += padded;
+        }
+
+        let mut woff = Vec::with_capacity(data_offset);
+        let total_woff_u32 =
+            u32::try_from(data_offset).map_err(|_| "woff size overflow".to_owned())?;
+        let total_sfnt_u32 =
+            u32::try_from(sfnt.len()).map_err(|_| "sfnt size overflow".to_owned())?;
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&sfnt[0..4]); // flavor
+        woff.extend_from_slice(&total_woff_u32.to_be_bytes());
+        woff.extend_from_slice(&num_tables.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        woff.extend_from_slice(&total_sfnt_u32.to_be_bytes());
+        woff.resize(woff_header, 0);
+        woff.extend_from_slice(&dir_bytes);
+        woff.extend_from_slice(&body_bytes);
+
+        let decoded = super::decode_woff1_with(&woff, |c| Ok::<Vec<u8>, ()>(c.to_vec()))
+            .map_err(|err| err.to_string())?;
+        let face = Face::from_bytes(&decoded, 0).map_err(|err| err.to_string())?;
+        assert!(face.line_box().0 > 0.0);
         Ok(())
     }
 }

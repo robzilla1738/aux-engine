@@ -23,6 +23,7 @@ pub use builder::text::{
 };
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
+    rasterize_svg_draws,
 };
 pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{

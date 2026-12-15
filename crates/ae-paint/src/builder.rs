@@ -84,6 +84,7 @@ use crate::properties::{ClipNodeId, ClipShape, EffectNodeId, TransformNodeId};
 mod box_decoration;
 pub mod effects;
 
+pub use box_decoration::rasterize_svg_draws;
 pub mod text;
 
 /// Computed styles keyed by fragment identity.

@@ -997,3 +997,94 @@ fn url_background_still_wins_and_keeps_its_diagnostics() -> TestResult {
     assert_eq!(unresolved, 0);
     Ok(())
 }
+
+#[test]
+fn mask_image_tints_background_color_with_mask_alpha() -> TestResult {
+    let mut by_url = HashMap::new();
+    let mask = ae_raster::Image::new(2, 1, vec![0, 0, 0, 255, 0, 0, 0, 0])
+        .map_err(|err| err.to_string())?;
+    by_url.insert("icon.svg".to_owned(), Arc::new(mask));
+    let store = ae_paint::ImagePaintStore {
+        by_url,
+        resolve_url: Some(Arc::new(|u| Some(u.to_owned()))),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    let masked = styles(&[
+        ("display", "block"),
+        ("width", "16px"),
+        ("height", "16px"),
+        ("background-color", "rgb(255, 0, 0)"),
+        ("mask-image", "url(icon.svg)"),
+    ]);
+    let root_style = styles(&[("padding", "0px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&masked, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| masked.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().image_items, 1);
+    let tile = list
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            DisplayItemKind::Image(tile) => Some(tile),
+            _ => None,
+        })
+        .ok_or("expected masked ImageTile")?;
+    assert_eq!(tile.image.pixel(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(tile.image.pixel(1, 0), Some([255, 0, 0, 0]));
+    Ok(())
+}
+
+#[test]
+fn rasterize_svg_draws_renders_path_fill_and_stroke() -> TestResult {
+    let nodes = [ae_layout::SvgNode::new(
+        "path",
+        &[
+            ("d", "M4 12 L20 12"),
+            ("fill", "none"),
+            ("stroke", "rgb(0, 128, 255)"),
+            ("stroke-width", "4"),
+            ("stroke-linecap", "round"),
+        ],
+        &[],
+    )];
+    let svg = ae_layout::SvgNode::new("svg", &[("viewBox", "0 0 24 24")], &nodes);
+    let draws = ae_layout::collect_svg_node_draws(&svg, 24.0, 24.0, Rgba::BLACK);
+    let img = ae_paint::rasterize_svg_draws(24, 24, &draws).ok_or("rasterize failed")?;
+    let center = img.pixel(12, 12).ok_or("missing center pixel")?;
+    assert!(
+        center[3] > 200,
+        "expected opaque stroke pixel, got {center:?}"
+    );
+    assert!(
+        center[2] > center[0],
+        "expected blue stroke pixel, got {center:?}"
+    );
+    // Also verify closed subpaths render an opaque ring with a hollow interior.
+    let closed_nodes = [ae_layout::SvgNode::new(
+        "rect",
+        &[
+            ("x", "4"),
+            ("y", "4"),
+            ("width", "16"),
+            ("height", "16"),
+            ("fill", "none"),
+            ("stroke", "rgb(255, 0, 0)"),
+            ("stroke-width", "4"),
+        ],
+        &[],
+    )];
+    let closed_svg = ae_layout::SvgNode::new("svg", &[("viewBox", "0 0 24 24")], &closed_nodes);
+    let closed_draws = ae_layout::collect_svg_node_draws(&closed_svg, 24.0, 24.0, Rgba::BLACK);
+    let closed_img =
+        ae_paint::rasterize_svg_draws(24, 24, &closed_draws).ok_or("closed rasterize failed")?;
+    let edge = closed_img.pixel(4, 12).ok_or("missing edge pixel")?;
+    let hollow = closed_img.pixel(12, 12).ok_or("missing hollow pixel")?;
+    assert!(edge[3] > 200, "expected opaque closed stroke, got {edge:?}");
+    assert_eq!(hollow[3], 0, "expected hollow interior, got {hollow:?}");
+    Ok(())
+}

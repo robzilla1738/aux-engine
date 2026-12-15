@@ -788,7 +788,18 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "filter"
         | "backdrop-filter"
         | "mask"
+        | "-webkit-mask"
         | "mask-image"
+        | "-webkit-mask-image"
+        | "mask-size"
+        | "-webkit-mask-size"
+        | "mask-position"
+        | "-webkit-mask-position"
+        | "mask-repeat"
+        | "-webkit-mask-repeat"
+        | "mask-clip"
+        | "mask-origin"
+        | "mask-mode"
         | "counter-reset"
         | "counter-increment"
         | "counter-set"
@@ -1490,7 +1501,18 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "filter",
     "backdrop-filter",
     "mask",
+    "-webkit-mask",
     "mask-image",
+    "-webkit-mask-image",
+    "mask-size",
+    "-webkit-mask-size",
+    "mask-position",
+    "-webkit-mask-position",
+    "mask-repeat",
+    "-webkit-mask-repeat",
+    "mask-clip",
+    "mask-origin",
+    "mask-mode",
     "counter-reset",
     "counter-increment",
     "counter-set",

@@ -81,6 +81,8 @@ mod gradient;
 mod marker;
 mod svg;
 
+pub use svg::rasterize_svg_draws;
+
 use std::collections::HashSet;
 
 use ae_base::NodeSlot;
@@ -268,7 +270,7 @@ pub(super) fn emit_box(
         || fragment.node != paint.canvas_source
     {
         if clips_to_border_box(computed) {
-            emit_background(rect, corners, computed, slot, diagnostics, items);
+            emit_background(rect, corners, computed, slot, images, diagnostics, items);
         } else {
             diagnostics.unresolved_backgrounds += 1;
         }
@@ -1242,10 +1244,11 @@ fn emit_background(
     corners: Corners,
     computed: &ComputedStyle,
     slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
-    let color = match background_color(computed) {
+    let rgba = match background_color(computed) {
         BackgroundColor::Resolved(color) => color,
         BackgroundColor::Transparent => return,
         BackgroundColor::Unresolved => {
@@ -1257,7 +1260,23 @@ fn emit_background(
         diagnostics.empty_backgrounds += 1;
         return;
     }
-    let Some(color) = linear_color(color) else {
+    if let Some(mask_url) = mask_image_url(computed) {
+        if emit_masked_background(
+            rect,
+            computed,
+            rgba,
+            &mask_url,
+            slot,
+            images,
+            diagnostics,
+            items,
+        ) {
+            return;
+        }
+        diagnostics.unresolved_images += 1;
+        return;
+    }
+    let Some(color) = linear_color(rgba) else {
         diagnostics.unresolved_backgrounds += 1;
         return;
     };
@@ -1363,6 +1382,12 @@ fn emit_svg(
     for draw in draws {
         let fill = match draw {
             ae_layout::SvgDraw::Fill(fill) => fill,
+            ae_layout::SvgDraw::Path(path_draw) => {
+                if svg::emit_path_draw(viewport, path_draw, slot, diagnostics, items) {
+                    overflows = true;
+                }
+                continue;
+            }
             ae_layout::SvgDraw::Text(run) => {
                 // Glyph ink can extend outside its typographic bounds.
                 overflows = true;
@@ -1811,6 +1836,97 @@ fn background_image_url(computed: &ComputedStyle) -> Option<String> {
         }
     }
     None
+}
+
+/// First `url()` reference in CSS `mask-image` / `-webkit-mask-image` / `mask` / `-webkit-mask`.
+///
+/// Spec: CSS Masking Module Level 1 §5.1.
+fn mask_image_url(computed: &ComputedStyle) -> Option<String> {
+    for property in ["mask-image", "-webkit-mask-image", "mask", "-webkit-mask"] {
+        let Some(value) = computed.get(property) else {
+            continue;
+        };
+        if let PropertyValue::Tokens(tokens) = value
+            && let Some(url) = first_url(tokens)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Paints a masked `background-color` by modulating the resolved mask image's
+/// alpha (or luminance when `mask-mode: luminance`) with the background color.
+///
+/// Spec: CSS Masking Module Level 1 §§5, 7.4.
+#[allow(clippy::too_many_arguments)]
+fn emit_masked_background(
+    rect: BoxRect,
+    computed: &ComputedStyle,
+    rgba: Rgba,
+    mask_url: &str,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) -> bool {
+    let Some(store) = images else {
+        return false;
+    };
+    let Some(resolve) = store.resolve_url.as_ref() else {
+        return false;
+    };
+    let Some(key) = resolve(mask_url) else {
+        return false;
+    };
+    let Some(mask) = store.by_url.get(&key) else {
+        return false;
+    };
+    if mask.width == 0 || mask.height == 0 {
+        return false;
+    }
+    let Some(area) = rect.raster() else {
+        diagnostics.invalid_rects += 1;
+        return true;
+    };
+    let luminance_mode = matches!(
+        computed.get("mask-mode"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("luminance")
+    );
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let base_alpha = f64::from(rgba.a.clamp(0.0, 1.0));
+    let mut pixels = Vec::with_capacity(mask.pixels.len());
+    for px in mask.pixels.as_chunks::<4>().0 {
+        let mask_factor = if luminance_mode {
+            let a = f64::from(px[3]) / 255.0;
+            let luma =
+                (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+                    / 255.0;
+            luma * a
+        } else {
+            f64::from(px[3]) / 255.0
+        };
+        let out_a = ((base_alpha * mask_factor).clamp(0.0, 1.0) * 255.0).round() as u8;
+        pixels.extend_from_slice(&[r, g, b, out_a]);
+    }
+    let Ok(tinted) = ae_raster::Image::new(mask.width, mask.height, pixels) else {
+        return false;
+    };
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::Image(crate::display::ImageTile {
+            rect: area,
+            image: std::sync::Arc::new(tinted),
+        }),
+        transform: crate::properties::TransformNodeId::ROOT,
+        clip: None,
+        effect: crate::properties::EffectNodeId::ROOT,
+        scroll: crate::properties::ScrollNodeId::ROOT,
+    });
+    true
 }
 
 /// First URL in a token stream (`url(...)` or `url("...")`).

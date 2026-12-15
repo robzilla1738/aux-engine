@@ -87,8 +87,9 @@
     },
     "real_world_compatibility": {
       "priority_20_baseline": {
-        "status": "measured_unmerged",
+        "status": "measured",
         "source_branch": "preview/compat-lab",
+        "merged_commit": "f1aefa146",
         "report": "evidence/compat-lab/baseline-priority-20-2026-12-15.json",
         "chrome_version": "160.0.8195.7",
         "total_sites": 20,
@@ -109,7 +110,7 @@
         "timeouts": 2
       },
       "pinned_corpus_100": {
-        "status": "measured_unmerged",
+        "status": "measured",
         "source_branch": "preview/compat-lab",
         "source_commit": "f1aefa146",
         "report": "evidence/compat-lab/baseline-100-2026-12-15.json",
@@ -133,7 +134,7 @@
         "strong_priority_website_results": 0,
         "browser_crashes": 0,
         "timeouts": 29,
-        "note": "Pending preview/compat-lab @verifier review and merge; 30s timeout at concurrency=4 caused 25 engine-timeout clusters (29 site-viewports)"
+        "note": "Merged into main via @verifier approval (#30); 30s timeout at concurrency=4 caused 25 engine-timeout clusters (29 site-viewports)"
       },
       "framework_integration_bundles": {
         "status": "pending",

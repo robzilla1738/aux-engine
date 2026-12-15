@@ -158,6 +158,8 @@ struct FlexCtx<'a> {
     cross_limit: Option<f64>,
     /// Container slot copied onto anonymous text fragments.
     node: Option<NodeSlot>,
+    /// Owning pseudo-element tag copied onto anonymous text fragments.
+    box_pseudo: Option<ae_style::computed::BoxPseudo>,
 }
 
 impl<'a> FlexCtx<'a> {
@@ -229,6 +231,7 @@ impl<'a> FlexCtx<'a> {
             main_limit: main_basis,
             cross_limit: cross_basis,
             node: element.node,
+            box_pseudo: element.style.box_pseudo,
             env,
         })
     }
@@ -595,6 +598,7 @@ fn layout_text_item(
         width,
         height,
         node: ctx.node,
+        box_pseudo: ctx.box_pseudo,
         cache: Some(Rc::clone(&ctx.env.ctx.cache)),
     })?;
     Ok(block::fragment_box(fragment))

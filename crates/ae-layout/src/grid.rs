@@ -266,6 +266,8 @@ struct GridCtx<'a> {
     env: &'a BoxEnv<'a>,
     /// Container slot copied onto anonymous text fragments.
     node: Option<NodeSlot>,
+    /// Owning pseudo-element tag copied onto anonymous text fragments.
+    box_pseudo: Option<ae_style::computed::BoxPseudo>,
     inherited: crate::used::Inherited,
     content_width: f64,
     content_height: Option<f64>,
@@ -407,6 +409,7 @@ impl<'a> GridCtx<'a> {
         let rtl = style.direction == ae_text::BaseDirection::Rtl;
         Ok(Self {
             node: element.node,
+            box_pseudo: element.style.box_pseudo,
             inherited: env.ctx.inherited.child(style),
             columns: columns.tracks,
             auto_columns,
@@ -3233,6 +3236,7 @@ fn layout_grid_text(
         width,
         height,
         node: ctx.node,
+        box_pseudo: ctx.box_pseudo,
         cache: Some(Rc::clone(&ctx.env.ctx.cache)),
     })?;
     Ok(block::fragment_box(fragment))

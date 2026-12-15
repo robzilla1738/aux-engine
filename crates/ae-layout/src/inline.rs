@@ -125,6 +125,7 @@ pub(crate) enum InlineBody<'a> {
         text: &'a str,
         used: &'a UsedStyle,
         node: Option<NodeSlot>,
+        box_pseudo: Option<ae_style::computed::BoxPseudo>,
     },
 }
 
@@ -660,7 +661,12 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                     &mut collapse_state,
                 )?;
             }
-            InlineBody::Prepared { text, used, node } => {
+            InlineBody::Prepared {
+                text,
+                used,
+                node,
+                box_pseudo,
+            } => {
                 push_shaped_text(
                     &mut runs,
                     ctx.fonts,
@@ -669,7 +675,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                         text,
                         used,
                         first_line: None,
-                        box_pseudo: None,
+                        box_pseudo: *box_pseudo,
                         text_box: ae_style::computed::TextBoxOrigin::Principal,
                         node: *node,
                         align: VerticalAlign::Baseline,

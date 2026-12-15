@@ -1502,3 +1502,81 @@ fn partial_single_color_rounded_border_paints_rounded_ring() -> TestResult {
     assert_eq!(image.pixel(20, 31), Some([0, 0, 0, 0]));
     Ok(())
 }
+
+#[test]
+fn mask_image_modulates_gradient_background_and_hides_when_unloaded() -> TestResult {
+    // Spec: CSS Masking 1 §§5, 7.4–7.9 — `mask-image: url(...)` modulates gradient
+    // backgrounds (honoring `mask-size`/`mask-repeat`), and an unloaded mask URL
+    // must not leak an unmasked gradient fill.
+    let root_style = styles(&[("padding", "0px")]);
+    // 2x1 mask tile: left pixel opaque, right pixel transparent.
+    let mask = ae_raster::Image::new(2, 1, vec![255, 255, 255, 255, 0, 0, 0, 0])
+        .map_err(|err| err.to_string())?;
+    let mut store = ae_paint::ImagePaintStore {
+        resolve_url: Some(std::sync::Arc::new(|raw| {
+            (raw == "stripe.svg").then(|| "stripe.svg".to_owned())
+        })),
+        ..Default::default()
+    };
+    store
+        .by_url
+        .insert("stripe.svg".to_owned(), std::sync::Arc::new(mask));
+
+    let masked_grad = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        (
+            "background-image",
+            "linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+        ),
+        ("mask-image", "url(stripe.svg)"),
+        ("mask-size", "20px 20px"),
+        ("mask-repeat", "repeat"),
+    ]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&masked_grad, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| masked_grad.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().unresolved_images, 0);
+    let image = rasterize(&list)?;
+    // Tile 0: x=0..10 opaque red-ish, x=10..20 masked transparent; Tile 1: x=20..30 opaque blue-ish, x=30..40 transparent.
+    let p_opaque_left = image.pixel(2, 10).ok_or("pixel out of bounds")?;
+    let p_masked_mid = image.pixel(15, 10).ok_or("pixel out of bounds")?;
+    let p_opaque_right = image.pixel(25, 10).ok_or("pixel out of bounds")?;
+    let p_masked_right = image.pixel(35, 10).ok_or("pixel out of bounds")?;
+    assert!(p_opaque_left[3] > 200 && p_opaque_left[0] > 150);
+    assert_eq!(p_masked_mid[3], 0);
+    assert!(p_opaque_right[3] > 200 && p_opaque_right[2] > 100);
+    assert_eq!(p_masked_right[3], 0);
+
+    // Unloaded mask URL must not leak unmasked gradient pixels.
+    let unloaded_grad = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        (
+            "background-image",
+            "conic-gradient(from 0deg, rgb(255, 0, 255), rgb(0, 255, 255))",
+        ),
+        ("mask-image", "url(missing.svg)"),
+    ]);
+    let tree2 = layout_document(
+        &root_style,
+        vec![Node::Element(element(&unloaded_grad, Vec::new()))],
+    )?;
+    let all2 = fragments(&tree2);
+    let map2 = style_map(&all2, |index, _| {
+        (index == 1).then(|| unloaded_grad.clone())
+    })?;
+    let mut builder2 = ae_paint::DisplayListBuilder::with_images(&tree2, &map2, &store);
+    let list2 = builder2.build();
+    assert_eq!(builder2.diagnostics().unresolved_images, 1);
+    let image2 = rasterize(&list2)?;
+    assert_eq!(image2.pixel(20, 10), Some([0, 0, 0, 0]));
+    Ok(())
+}

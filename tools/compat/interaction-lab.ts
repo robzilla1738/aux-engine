@@ -31,6 +31,7 @@ interface FixtureResult {
   auxGlyphRuns: number;
   auxFidelityScore: number;
   auxSsim: number;
+  auxProbePassed: boolean;
   auxInteractionReplayStatus: string;
 }
 
@@ -161,7 +162,7 @@ async function main(): Promise<void> {
       if (spec.id === "forms") {
         auxProbePassed = probe.formControlsUpdated > 0 && probe.clickedCount > 0 && probe.postInteractionErrors === 0;
       } else if (spec.id === "links") {
-        auxProbePassed = probe.validLinkHrefs > 0 && probe.clickedCount > 0 && probe.postInteractionErrors === 0;
+        auxProbePassed = probe.validLinkHrefs > 0 && probe.focusedCount > 0 && probe.postInteractionErrors === 0;
       } else if (spec.id === "focus") {
         auxProbePassed = probe.focusedCount > 0 && probe.postInteractionErrors === 0;
       } else if (spec.id === "scroll") {
@@ -187,6 +188,7 @@ async function main(): Promise<void> {
       auxGlyphRuns: auxRun.telemetry?.glyphRuns ?? 0,
       auxFidelityScore: fidelity,
       auxSsim: ssim,
+      auxProbePassed: auxProbePassed,
       auxInteractionReplayStatus:
         probe !== null
           ? `${auxProbePassed ? "probe-passed" : "probe-failed"} (${auxProbeDetail})`
@@ -206,10 +208,16 @@ async function main(): Promise<void> {
     await oracle.stop();
   }
 
-  const evidencePath = join(
+  let evidencePath = join(
     repoRoot,
     "evidence/compat-lab/interaction-fixtures-baseline-2026-12-15.json",
   );
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--out" && i + 1 < args.length) {
+      evidencePath = resolve(args[++i]);
+    }
+  }
   const report = {
     schema: "aux-engine/interaction-fixtures-report@1",
     generatedAt: new Date().toISOString(),
@@ -219,6 +227,7 @@ async function main(): Promise<void> {
       chromeJourneysPassed: results.filter((r) => r.chromeJourneyPassed).length,
       auxInitialRenderOk: results.filter((r) => r.auxRenderOk).length,
       auxZeroScriptErrors: results.filter((r) => r.auxRenderOk && r.auxScriptErrors === 0).length,
+      auxProbesPassed: results.filter((r) => r.auxProbePassed).length,
     },
     fixtures: results,
   };

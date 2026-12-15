@@ -15,6 +15,7 @@
 use ae_gc::Gc;
 
 use super::exec_run::fail_gc;
+use super::web_platform::KEY_SCREEN_ORIENTATION;
 use super::window_event::WINDOW_TARGET_KEY;
 use super::{Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET, KIND_DOM_NODE};
@@ -34,9 +35,11 @@ const EVENT_TARGET_NEXT_ID: &str = "eventTarget.nextId";
 /// Listener-registry key of the realm's single `Performance` object.
 pub(crate) const PERF_TARGET_KEY: &str = "perf";
 
-/// Whether a listener-registry key names an author-created `EventTarget` or `Performance`.
+/// Whether a listener-registry key names an author-created `EventTarget`,
+/// `Performance`, or `ScreenOrientation`.
 pub(crate) fn dom_key_is_event_target(key: &str) -> bool {
     key == PERF_TARGET_KEY
+        || key == KEY_SCREEN_ORIENTATION
         || key
             .strip_prefix('t')
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))

@@ -318,6 +318,25 @@ impl Document {
         self.extract_range(range, false, Some(RangeTarget::Live(id)))
     }
 
+    /// Parses `html` in the context of the range's start node and returns a new
+    /// `DocumentFragment`.
+    ///
+    /// Spec: DOM Parsing & Serialization §6 / WHATWG HTML §13.5,
+    /// `Range.prototype.createContextualFragment`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotFound`] for a released handle or [`DomError::Capacity`]
+    /// if the arena cannot allocate the parsed fragment.
+    pub fn range_create_contextual_fragment(
+        &mut self,
+        id: LiveRangeId,
+        is_html_document: bool,
+        html: &str,
+    ) -> Result<NodeSlot, DomError> {
+        let start_node = self.range(id)?.start().node;
+        self.create_contextual_fragment(Some(start_node), is_html_document, html)
+    }
+
     /// Inserts `node` at the range's start, splitting a start character-data node
     /// first.
     ///

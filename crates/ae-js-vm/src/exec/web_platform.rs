@@ -16,7 +16,9 @@ use super::dom_event::{FLAG_INITIALIZED, FLAG_TRUSTED};
 use super::exec_run::fail_gc;
 use super::window_event::WINDOW_TARGET_KEY;
 use super::{CallMode, Fail, Interp, PKey, Val, host};
-use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_FUNCTION, KIND_ORDINARY, KIND_STRING, Key};
+use crate::cell::{
+    JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET, KIND_FUNCTION, KIND_ORDINARY, KIND_STRING, Key,
+};
 use crate::native::{
     DOM_MESSAGE_EVENT_PROTO_ROOT, SYM_TO_STRING_TAG, apply_new_target, def_accessor_pair, def_gc,
     def_gc_key, make_fn,
@@ -107,7 +109,7 @@ const N_DM_COMP_SET_BASE: u32 = 31_216; // 31_216..=31_231
 const N_WP_END: u32 = 31_232;
 
 const KEY_SCREEN_SINGLETON: &str = "wp.screen";
-const KEY_SCREEN_ORIENTATION: &str = "wp.screenOrientation";
+pub(crate) const KEY_SCREEN_ORIENTATION: &str = "wp.screenOrientation";
 const KEY_POST_MSG_DELIVER: &str = "wp.postMessageDeliver";
 const KEY_FONT_FACE_PROTO: &str = "wp.fontFace.proto";
 const KEY_PERF_OBS_PROTO: &str = "wp.perfObs.proto";
@@ -498,9 +500,11 @@ fn install_screen<'gc>(
         false,
         true,
     )?;
+    // Spec: W3C Screen Orientation API §4 (`ScreenOrientation : EventTarget`).
     let orient_inst = scope.alloc_with(|token| {
-        let mut c = JsCell::blank(KIND_ORDINARY);
+        let mut c = JsCell::blank(KIND_DOM_EVENT_TARGET);
         c.proto = token.field(orient_proto);
+        KEY_SCREEN_ORIENTATION.clone_into(&mut c.text);
         c
     })?;
     def_gc(

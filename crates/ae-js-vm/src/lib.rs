@@ -1671,6 +1671,19 @@ pub trait DomHost {
     /// `Range.extractContents()`, §5.6: a new `DocumentFragment` handle.
     fn range_extract_contents(&mut self, range: u64) -> Result<u64, DomHostError>;
 
+    /// `Range.createContextualFragment(string)` (DOM Parsing §6 / WHATWG HTML §13.5):
+    /// parses `html` relative to the range's start node (or HTML `body` for an
+    /// `Attr`-rooted range when `range == 0`) into a new `DocumentFragment`.
+    fn range_create_contextual_fragment(
+        &mut self,
+        _range: u64,
+        _html: &str,
+    ) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(String::from(
+            "Range.createContextualFragment is not supported by this host",
+        )))
+    }
+
     /// `Range.insertNode(node)`, §5.6.
     fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
 

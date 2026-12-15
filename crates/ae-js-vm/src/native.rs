@@ -837,6 +837,8 @@ pub(crate) const N_DOM_RANGE_CLONE_CONTENTS: u32 = 1053;
 pub(crate) const N_DOM_RANGE_DELETE_CONTENTS: u32 = 1054;
 /// `Range.extractContents()`.
 pub(crate) const N_DOM_RANGE_EXTRACT_CONTENTS: u32 = 1055;
+/// `Range.createContextualFragment(string)` (DOM Parsing §6 / WHATWG HTML §13.5).
+pub(crate) const N_DOM_RANGE_CREATE_CONTEXTUAL_FRAGMENT: u32 = 24_044;
 /// `Range.insertNode(node)`.
 pub(crate) const N_DOM_RANGE_INSERT_NODE: u32 = 1056;
 /// `Range.surroundContents(newParent)`.
@@ -6510,6 +6512,9 @@ pub(crate) fn call<'gc>(
         N_DOM_RANGE_CLONE_CONTENTS => vm.dom_range_clone_contents(this),
         N_DOM_RANGE_DELETE_CONTENTS => vm.dom_range_delete_contents(this),
         N_DOM_RANGE_EXTRACT_CONTENTS => vm.dom_range_extract_contents(this),
+        N_DOM_RANGE_CREATE_CONTEXTUAL_FRAGMENT => {
+            vm.dom_range_create_contextual_fragment(this, args.first().copied())
+        }
         N_DOM_RANGE_INSERT_NODE => vm.dom_range_insert_node(this, arg(0)),
         N_DOM_RANGE_SURROUND_CONTENTS => vm.dom_range_surround_contents(this, arg(0)),
         N_DOM_RANGE_TO_STRING => vm.dom_range_to_string(this),
@@ -16692,6 +16697,11 @@ pub(crate) fn install_dom(
                 name: "extractContents",
                 id: N_DOM_RANGE_EXTRACT_CONTENTS,
                 length: 0,
+            },
+            Method {
+                name: "createContextualFragment",
+                id: N_DOM_RANGE_CREATE_CONTEXTUAL_FRAGMENT,
+                length: 1,
             },
             Method {
                 name: "insertNode",

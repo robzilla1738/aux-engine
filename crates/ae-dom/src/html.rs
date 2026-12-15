@@ -449,6 +449,91 @@ impl Document {
         Ok(())
     }
 
+    /// Parses `html` relative to `context_node` and returns a new
+    /// `DocumentFragment` containing the parsed nodes.
+    ///
+    /// Spec: DOM Parsing & Serialization §6 / WHATWG HTML §13.5
+    /// (`Range.prototype.createContextualFragment(string)`).
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] if `context_node` is stale, or
+    /// [`DomError::Capacity`] if the arena cannot hold the parsed nodes.
+    pub fn create_contextual_fragment(
+        &mut self,
+        context_node: Option<NodeSlot>,
+        is_html_document: bool,
+        html: &str,
+    ) -> Result<NodeSlot, DomError> {
+        let mut element: Option<NodeSlot> = None;
+        if let Some(node) = context_node {
+            let index = self.must(node)?;
+            element = match self.columns.kind[index] {
+                NodeKind::Element => Some(node),
+                NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction => {
+                    self.parent(node)?.filter(|&parent| {
+                        self.must(parent)
+                            .is_ok_and(|pi| self.columns.kind[pi] == NodeKind::Element)
+                    })
+                }
+                NodeKind::Document
+                | NodeKind::DocumentFragment
+                | NodeKind::ShadowRoot
+                | NodeKind::DocumentType
+                | NodeKind::Vacant => None,
+            };
+        }
+        // DOM Parsing §6 step 3: if element is null, or an HTML `html` element
+        // in an HTML document, parse with an HTML `body` context element.
+        let use_body_context = match element {
+            None => true,
+            Some(el) => {
+                let idx = self.require_element(el)?;
+                is_html_document
+                    && self.columns.namespace[idx] == Some(Namespace::Html)
+                    && self.columns.local_name[idx].as_deref() == Some("html")
+            }
+        };
+        let parsed = if use_body_context {
+            let context = FragmentContext {
+                namespace: FragmentNamespace::Html,
+                tag: "body",
+                attributes: &[],
+            };
+            parse_fragment_context_with_options(context, html, FRAGMENT_OPTIONS)
+                .map_err(|_| DomError::Capacity)?
+        } else {
+            let el = element.ok_or(DomError::InvalidNode)?;
+            let idx = self.require_element(el)?;
+            let namespace = match self.columns.namespace[idx] {
+                Some(Namespace::Html) => FragmentNamespace::Html,
+                Some(Namespace::Svg) => FragmentNamespace::Svg,
+                Some(Namespace::MathMl) => FragmentNamespace::MathMl,
+                None => FragmentNamespace::Other(self.columns.namespace_uri[idx].as_deref()),
+            };
+            let context_tag = self.columns.local_name[idx]
+                .clone()
+                .ok_or(DomError::InvalidNode)?;
+            let context_attributes = self.attribute_pairs(el)?;
+            let attribute_refs: Vec<(&str, &str)> = context_attributes
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let context = FragmentContext {
+                namespace,
+                tag: &context_tag,
+                attributes: &attribute_refs,
+            };
+            parse_fragment_context_with_options(context, html, FRAGMENT_OPTIONS)
+                .map_err(|_| DomError::Capacity)?
+        };
+        let fragment = self.create_document_fragment()?;
+        let imported = import_children(&parsed.document, parsed.document.root(), self, false)?;
+        for node in imported {
+            self.append_child(fragment, node)?;
+        }
+        Ok(fragment)
+    }
+
     /// Serializes `element`'s children as HTML.
     ///
     /// Text escapes `&`, U+00A0 (as `&nbsp;`), `<`, and `>`. Attribute values escape

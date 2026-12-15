@@ -2615,6 +2615,26 @@ impl DomHost for RuntimeDomHost {
         Ok(pack_in(doc_index, extracted))
     }
 
+    fn range_create_contextual_fragment(
+        &mut self,
+        range: u64,
+        html: &str,
+    ) -> Result<u64, DomHostError> {
+        if range == 0 {
+            let is_html = self.meta_at(0).map_or(true, |meta| meta.is_html);
+            let fragment = self.with_at(0, |tree| {
+                tree.create_contextual_fragment(None, is_html, html)
+            })?;
+            return Ok(pack_in(0, fragment));
+        }
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let is_html = self.meta_at(doc_index).map_or(true, |meta| meta.is_html);
+        let fragment = self.with_at(doc_index, |tree| {
+            tree.range_create_contextual_fragment(live_id, is_html, html)
+        })?;
+        Ok(pack_in(doc_index, fragment))
+    }
+
     fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;
         let (node_doc, slot) = unpack(node);

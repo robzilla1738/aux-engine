@@ -317,3 +317,61 @@ fn range_predicates_clone_and_compare_match_the_real_tree() -> TestResult {
     assert_eq!(text_of(document, children[1])?, "f");
     Ok(())
 }
+
+/// Spec: DOM Parsing & Serialization §6 / WHATWG HTML §13.5
+/// (`Range.prototype.createContextualFragment`).
+#[test]
+fn create_contextual_fragment_respects_start_context_and_secondary_documents() -> TestResult {
+    let mut window = seeded_window()?;
+    assert_eq!(
+        window
+            .eval(
+                "(function () {
+                   // Default Document-rooted range uses HTML <body> context.
+                   var r1 = document.createRange();
+                   var f1 = r1.createContextualFragment('<span id=\"a\">hi</span><b>!</b>');
+                   var bodyOk = f1.nodeType === 11
+                     && f1.childNodes.length === 2
+                     && f1.firstChild.tagName === 'SPAN'
+                     && f1.firstChild.getAttribute('id') === 'a'
+                     && f1.textContent === 'hi!';
+
+                   // Table context parses <tr> inside <tbody> per HTML fragment parsing.
+                   var table = document.createElement('table');
+                   var r2 = document.createRange();
+                   r2.selectNodeContents(table);
+                   var f2 = r2.createContextualFragment('<tr><td>cell</td></tr>');
+                   var tableOk = f2.firstChild && f2.firstChild.tagName === 'TBODY'
+                     && f2.firstChild.firstChild.tagName === 'TR';
+
+                   // Text-node start container uses its parent element as context.
+                   var tr = document.createElement('tr');
+                   var txt = document.createTextNode('');
+                   tr.appendChild(txt);
+                   var r3 = document.createRange();
+                   r3.setStart(txt, 0);
+                   var f3 = r3.createContextualFragment('<td>ok</td>');
+                   var textParentOk = f3.firstChild && f3.firstChild.tagName === 'TD'
+                     && f3.firstChild.textContent === 'ok';
+
+                   // Secondary document range (createHTMLDocument) produces fragment owned by it.
+                   var doc2 = document.implementation.createHTMLDocument('sub');
+                   var r4 = doc2.createRange();
+                   r4.selectNode(doc2.body);
+                   var f4 = r4.createContextualFragment('<p>secondary</p>');
+                   var secOk = f4.ownerDocument === doc2
+                     && f4.firstChild.tagName === 'P'
+                     && f4.firstChild.textContent === 'secondary';
+
+                   // Missing argument throws TypeError.
+                   var argErr = '';
+                   try { r1.createContextualFragment(); } catch (e) { argErr = e.name; }
+
+                   return [bodyOk, tableOk, textParentOk, secOk, argErr].join(',');
+                 })()"
+            )?
+            .value,
+        "true,true,true,true,TypeError"
+    );
+    Ok(())
+}

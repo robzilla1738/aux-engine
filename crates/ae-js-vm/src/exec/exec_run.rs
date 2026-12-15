@@ -581,6 +581,7 @@ impl<'gc> Interp<'gc> {
             debugger_hits: 0,
             microtasks: std::collections::VecDeque::new(),
             performance: super::perf_api::PerformanceClock::process(),
+            canvas2d: std::collections::BTreeMap::new(),
             web_storage_host: None,
             fetch_host: None,
             console_host: None,
@@ -1202,7 +1203,7 @@ impl<'gc> Interp<'gc> {
                 // not reach user code when the base already forces a
                 // TypeError (ECMA-262 §6.2.5.4).
                 if self.is_nullish(obj) {
-                    return Err(self.type_error("Cannot read properties of null or undefined"));
+                    return Err(self.nullish_access_error("read", "reading", key));
                 }
                 let key = self.val_key(self.read_reg(key)?)?;
                 let private =
@@ -1235,7 +1236,7 @@ impl<'gc> Interp<'gc> {
             Op::GetPropMemo { dst, obj, key, ck } => {
                 let obj = self.read_reg(obj)?;
                 if self.is_nullish(obj) {
-                    return Err(self.type_error("Cannot read properties of null or undefined"));
+                    return Err(self.nullish_access_error("read", "reading", key));
                 }
                 let converted = self.prop_key_val(self.read_reg(key)?)?;
                 self.write_reg(ck, converted)?;
@@ -1270,7 +1271,7 @@ impl<'gc> Interp<'gc> {
             Op::SetProp { obj, key, src } => {
                 let obj = self.read_reg(obj)?;
                 if self.is_nullish(obj) {
-                    return Err(self.type_error("Cannot set properties of null or undefined"));
+                    return Err(self.nullish_access_error("set", "setting", key));
                 }
                 let key = self.val_key(self.read_reg(key)?)?;
                 let value = self.read_reg(src)?;
@@ -1802,6 +1803,27 @@ impl<'gc> Interp<'gc> {
                 let this_val = self.read_reg(this_reg)?;
                 self.run_initializer_list(arr_val, this_val)
             }
+        }
+    }
+
+    fn nullish_access_error(&mut self, verb: &str, action: &str, key_reg: u32) -> Fail<'gc> {
+        let label = self.read_reg(key_reg).ok().and_then(|val| {
+            if let Ok(Some(text)) = self.primitive_string(val) {
+                return Some(text);
+            }
+            if let Some(num) = self.as_number(val) {
+                return Some(value::display_number(num));
+            }
+            if let Some(b) = self.as_bool(val) {
+                return Some(b.to_string());
+            }
+            None
+        });
+        match label {
+            Some(name) => self.type_error(&format!(
+                "Cannot {verb} properties of null or undefined ({action} '{name}')"
+            )),
+            None => self.type_error(&format!("Cannot {verb} properties of null or undefined")),
         }
     }
 }

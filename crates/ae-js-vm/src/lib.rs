@@ -521,6 +521,141 @@ pub struct CanvasPut<'a> {
     pub rgba: &'a [u8],
 }
 
+/// Compositing operator used by Canvas 2D (`globalCompositeOperation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasBlend {
+    /// Default Porter-Duff `source-over`.
+    #[default]
+    SourceOver,
+    /// Additive `lighter`.
+    Lighter,
+    /// `copy`.
+    Copy,
+    /// `destination-over`.
+    DestinationOver,
+    /// `source-atop`.
+    SourceAtop,
+    /// `destination-out`.
+    DestinationOut,
+}
+
+/// Line cap style (`CanvasRenderingContext2D.lineCap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasLineCap {
+    /// `"butt"`.
+    #[default]
+    Butt,
+    /// `"round"`.
+    Round,
+    /// `"square"`.
+    Square,
+}
+
+/// Line join style (`CanvasRenderingContext2D.lineJoin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasLineJoin {
+    /// `"miter"`.
+    #[default]
+    Miter,
+    /// `"round"`.
+    Round,
+    /// `"bevel"`.
+    Bevel,
+}
+
+/// Device-space path command emitted by `CanvasRenderingContext2D`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CanvasPathOp {
+    /// Move current point.
+    MoveTo { x: f64, y: f64 },
+    /// Line segment.
+    LineTo { x: f64, y: f64 },
+    /// Quadratic Bezier curve.
+    QuadTo { cx: f64, cy: f64, x: f64, y: f64 },
+    /// Cubic Bezier curve.
+    CubicTo {
+        c1x: f64,
+        c1y: f64,
+        c2x: f64,
+        c2y: f64,
+        x: f64,
+        y: f64,
+    },
+    /// Close current subpath.
+    Close,
+}
+
+/// Stroke style parameters for [`DomHost::canvas_stroke_path`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasStroke {
+    /// Effective stroke width in bitmap pixels.
+    pub width: f64,
+    /// Line cap.
+    pub cap: CanvasLineCap,
+    /// Line join.
+    pub join: CanvasLineJoin,
+    /// Miter limit ratio.
+    pub miter_limit: f64,
+}
+
+/// Parameters for [`DomHost::canvas_fill_path`] and [`DomHost::canvas_stroke_path`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasPathPaint<'a> {
+    /// Bitmap width in pixels.
+    pub bitmap_width: u32,
+    /// Bitmap height in pixels.
+    pub bitmap_height: u32,
+    /// Whether the backing buffer uses `"display-p3"` instead of `"srgb"`.
+    pub display_p3: bool,
+    /// Device-space path operations.
+    pub commands: &'a [CanvasPathOp],
+    /// Straight RGBA8 color.
+    pub color: [u8; 4],
+    /// Context `globalAlpha` in `0.0..=1.0`.
+    pub alpha: f64,
+    /// Context `globalCompositeOperation`.
+    pub blend: CanvasBlend,
+    /// `true` for even-odd fill rule.
+    pub even_odd: bool,
+}
+
+/// Parameters for [`DomHost::canvas_draw_image`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasDrawImage {
+    /// Destination bitmap width in pixels.
+    pub dst_width: u32,
+    /// Destination bitmap height in pixels.
+    pub dst_height: u32,
+    /// Destination color space (`true` for `"display-p3"`).
+    pub display_p3: bool,
+    /// Source bitmap width in pixels.
+    pub src_width: u32,
+    /// Source bitmap height in pixels.
+    pub src_height: u32,
+    /// Source crop rectangle x.
+    pub sx: f64,
+    /// Source crop rectangle y.
+    pub sy: f64,
+    /// Source crop rectangle width.
+    pub sw: f64,
+    /// Source crop rectangle height.
+    pub sh: f64,
+    /// Destination rectangle x in pre-CTM user space.
+    pub dx: f64,
+    /// Destination rectangle y in pre-CTM user space.
+    pub dy: f64,
+    /// Destination rectangle width in pre-CTM user space.
+    pub dw: f64,
+    /// Destination rectangle height in pre-CTM user space.
+    pub dh: f64,
+    /// Current 2D affine transform `[a, b, c, d, e, f]`.
+    pub transform: [f64; 6],
+    /// Context `globalAlpha` in `0.0..=1.0`.
+    pub alpha: f64,
+    /// Context `globalCompositeOperation`.
+    pub blend: CanvasBlend,
+}
+
 /// Host owning the document behind the JavaScript `document` platform object.
 ///
 /// Spec: WHATWG DOM §4 (nodes), §4.4 (`Node`), §4.5 (`Document`), §4.6
@@ -844,6 +979,21 @@ pub trait DomHost {
         scope: u64,
         names: &str,
     ) -> Result<Vec<u64>, DomHostError>;
+
+    /// `Document.getElementsByName`, WHATWG HTML §3.1.1: HTML-namespace descendants
+    /// whose `name` attribute equals `name`.
+    fn get_elements_by_name(&mut self, scope: u64, name: &str) -> Result<Vec<u64>, DomHostError> {
+        const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+        let mut found = Vec::new();
+        for handle in self.get_elements_by_tag_name(scope, "*")? {
+            if self.namespace_uri(handle)?.as_deref() == Some(HTML_NS)
+                && self.get_attribute(handle, "name")?.as_deref() == Some(name)
+            {
+                found.push(handle);
+            }
+        }
+        Ok(found)
+    }
 
     /// Allocates one host mutation observer and returns its opaque handle.
     ///
@@ -1766,6 +1916,53 @@ pub trait DomHost {
     /// Reports [`DomHostError::NotSupported`] when the host has no canvas bitmap.
     fn canvas_put_pixels(&mut self, element: u64, put: CanvasPut<'_>) -> Result<(), DomHostError> {
         let _ = (element, put);
+        Err(DomHostError::NotSupported(
+            "this host has no canvas bitmap".to_owned(),
+        ))
+    }
+
+    /// Fills a device-space path on `element`'s canvas bitmap.
+    ///
+    /// # Errors
+    /// Reports [`DomHostError::NotSupported`] when the host has no canvas bitmap.
+    fn canvas_fill_path(
+        &mut self,
+        element: u64,
+        paint: &CanvasPathPaint<'_>,
+    ) -> Result<(), DomHostError> {
+        let _ = (element, paint);
+        Err(DomHostError::NotSupported(
+            "this host has no canvas bitmap".to_owned(),
+        ))
+    }
+
+    /// Strokes a device-space path on `element`'s canvas bitmap.
+    ///
+    /// # Errors
+    /// Reports [`DomHostError::NotSupported`] when the host has no canvas bitmap.
+    fn canvas_stroke_path(
+        &mut self,
+        element: u64,
+        paint: &CanvasPathPaint<'_>,
+        stroke: CanvasStroke,
+    ) -> Result<(), DomHostError> {
+        let _ = (element, paint, stroke);
+        Err(DomHostError::NotSupported(
+            "this host has no canvas bitmap".to_owned(),
+        ))
+    }
+
+    /// Draws `src_element`'s canvas bitmap into `dst_element`'s canvas bitmap.
+    ///
+    /// # Errors
+    /// Reports [`DomHostError::NotSupported`] when the host has no canvas bitmap.
+    fn canvas_draw_image(
+        &mut self,
+        dst_element: u64,
+        src_element: u64,
+        draw: CanvasDrawImage,
+    ) -> Result<(), DomHostError> {
+        let _ = (dst_element, src_element, draw);
         Err(DomHostError::NotSupported(
             "this host has no canvas bitmap".to_owned(),
         ))

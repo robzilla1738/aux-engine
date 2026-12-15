@@ -125,6 +125,8 @@ const COLLECTION_CLASS_NAME: u32 = 4;
 const COLLECTION_TAG_NAME_NS: u32 = 5;
 /// A live `StyleSheetList` over a document or shadow root.
 const COLLECTION_STYLE_SHEETS: u32 = 6;
+/// A live `NodeList` over `Document.getElementsByName` matches (WHATWG HTML §3.1.1).
+const COLLECTION_NAME: u32 = 7;
 
 mod sheets;
 
@@ -729,6 +731,9 @@ impl<'gc> Interp<'gc> {
             COLLECTION_CLASS_NAME => {
                 self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
             }
+            COLLECTION_NAME => {
+                self.dom_host_call(|host| host.get_elements_by_name(scope, &argument))
+            }
             COLLECTION_TAG_NAME_NS => {
                 let namespace = if argument.is_empty() {
                     None
@@ -1007,6 +1012,17 @@ impl<'gc> Interp<'gc> {
             DOM_HTML_COLLECTION_PROTO_ROOT,
             1,
         )
+    }
+
+    /// `Document.getElementsByName(elementName)` (WHATWG HTML §3.1.1).
+    pub(crate) fn dom_get_elements_by_name(
+        &mut self,
+        this: Val<'gc>,
+        name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_document_handle(this)?;
+        let name = self.to_string(name)?;
+        self.dom_live_collection(scope, COLLECTION_NAME, &name, DOM_NODE_LIST_PROTO_ROOT, 0)
     }
 
     /// `getElementById` restricted to descendants of `scope`.
@@ -2636,6 +2652,62 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Illegal invocation"));
         }
         let href = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute_ns(element, None, "href", &href))?;
+        Ok(Val::undef())
+    }
+
+    fn dom_hyperlink_utils_url(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<(u64, Option<ae_url::Url>), Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let local = self.dom_host_call(|host| host.local_name(element))?;
+        let ns = self.dom_host_call(|host| host.namespace_uri(element))?;
+        if ns.as_deref() != Some(HTML_NAMESPACE_URI) || !matches!(local.as_str(), "a" | "area") {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let Some(raw) = self.dom_host_call(|host| host.get_attribute_ns(element, None, "href"))?
+        else {
+            return Ok((element, None));
+        };
+        let document = self.dom_document_of(element)?;
+        let base_url = self.dom_document_base_url(document, false)?;
+        let parsed = ae_url::Url::parse_with_base(&raw, Some(&base_url)).ok();
+        Ok((element, parsed))
+    }
+
+    /// `HTMLHyperlinkElementUtils` component getters (WHATWG HTML §4.6.4).
+    pub(crate) fn dom_hyperlink_part(
+        &mut self,
+        this: Val<'gc>,
+        part: super::web_url::UrlPart,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (_, parsed) = self.dom_hyperlink_utils_url(this)?;
+        let Some(url) = parsed else {
+            return self.new_string(if part == super::web_url::UrlPart::Protocol {
+                ":"
+            } else {
+                ""
+            });
+        };
+        let text = Self::url_part_string(&url, part)?;
+        self.new_string(&text)
+    }
+
+    /// `HTMLHyperlinkElementUtils` component setters (WHATWG HTML §4.6.4).
+    pub(crate) fn dom_set_hyperlink_part(
+        &mut self,
+        this: Val<'gc>,
+        part: super::web_url::UrlPart,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (element, parsed) = self.dom_hyperlink_utils_url(this)?;
+        let text = self.to_string(value)?;
+        let Some(mut url) = parsed else {
+            return Ok(Val::undef());
+        };
+        Self::apply_url_part_mutation(&mut url, part, &text)?;
+        let href = url.href();
         self.dom_host_call(|host| host.set_attribute_ns(element, None, "href", &href))?;
         Ok(Val::undef())
     }

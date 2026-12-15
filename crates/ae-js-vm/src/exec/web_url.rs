@@ -123,7 +123,12 @@ impl<'gc> Interp<'gc> {
             return self.url_search_params(cell);
         }
         let url = self.url_parsed(cell)?;
-        let text = match part {
+        let text = Self::url_part_string(&url, part)?;
+        self.new_string(&text)
+    }
+
+    pub(crate) fn url_part_string(url: &ParsedUrl, part: UrlPart) -> Result<String, Fail<'gc>> {
+        Ok(match part {
             UrlPart::Href => url.href(),
             UrlPart::Origin => url.origin().serialize(),
             UrlPart::Protocol => url.protocol(),
@@ -138,8 +143,29 @@ impl<'gc> Interp<'gc> {
             UrlPart::SearchParams => {
                 return Err(host("URL searchParams is not a string attribute"));
             }
-        };
-        self.new_string(&text)
+        })
+    }
+
+    pub(crate) fn apply_url_part_mutation(
+        url: &mut ParsedUrl,
+        part: UrlPart,
+        text: &str,
+    ) -> Result<(), Fail<'gc>> {
+        match part {
+            UrlPart::Protocol => url.set_protocol(text),
+            UrlPart::Username => url.set_username(text),
+            UrlPart::Password => url.set_password(text),
+            UrlPart::Host => url.set_host(text),
+            UrlPart::Hostname => url.set_hostname(text),
+            UrlPart::Port => url.set_port(text),
+            UrlPart::Pathname => url.set_pathname(text),
+            UrlPart::Search => url.set_search(text),
+            UrlPart::Hash => url.set_hash(text),
+            UrlPart::Href | UrlPart::Origin | UrlPart::SearchParams => {
+                return Err(host("URL attribute cannot be mutated as a component"));
+            }
+        }
+        Ok(())
     }
 
     /// One `URL` attribute setter (§6.1.3).
@@ -161,18 +187,10 @@ impl<'gc> Interp<'gc> {
                 url = ParsedUrl::parse(&text)
                     .map_err(|_| self.type_error(&format!("Invalid URL: {text}")))?;
             }
-            UrlPart::Protocol => url.set_protocol(&text),
-            UrlPart::Username => url.set_username(&text),
-            UrlPart::Password => url.set_password(&text),
-            UrlPart::Host => url.set_host(&text),
-            UrlPart::Hostname => url.set_hostname(&text),
-            UrlPart::Port => url.set_port(&text),
-            UrlPart::Pathname => url.set_pathname(&text),
-            UrlPart::Search => url.set_search(&text),
-            UrlPart::Hash => url.set_hash(&text),
             UrlPart::Origin | UrlPart::SearchParams => {
                 return Err(host("URL getter-only attribute has no setter"));
             }
+            _ => Self::apply_url_part_mutation(&mut url, part, &text)?,
         }
         self.url_write_and_sync(cell, &url)
     }

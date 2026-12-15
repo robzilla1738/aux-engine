@@ -1076,6 +1076,12 @@ pub(crate) const N_DOM_SCROLL_WIDTH: u32 = 4052;
 pub(crate) const N_DOM_SCROLL_HEIGHT: u32 = 4053;
 pub(crate) const N_DOM_SCROLL_TOP_SET: u32 = 4054;
 pub(crate) const N_DOM_SCROLL_LEFT_SET: u32 = 4055;
+/// `Window` scroll offsets and scroll methods, CSSOM View §4.
+pub(crate) const N_WINDOW_SCROLL_X: u32 = 4076;
+pub(crate) const N_WINDOW_SCROLL_Y: u32 = 4077;
+pub(crate) const N_WINDOW_SCROLL: u32 = 4078;
+pub(crate) const N_WINDOW_SCROLL_BY: u32 = 4079;
+const _: () = assert!(N_WINDOW_SCROLL_BY < crate::temporal::N_DATE_TO_TEMPORAL_INSTANT);
 /// `Selection.anchorNode`.
 pub(crate) const N_DOM_SELECTION_ANCHOR_NODE: u32 = 2501;
 /// `Selection.anchorOffset`.
@@ -1204,6 +1210,8 @@ pub(crate) const N_STYLE_CSS_FLOAT: u32 = 2574;
 pub(crate) const N_DOM_PARSER_CTOR: u32 = 2590;
 /// `DOMParser.parseFromString(str, type)`.
 pub(crate) const N_DOM_PARSER_PARSE: u32 = 2591;
+/// `Document.getElementsByName(elementName)`.
+pub(crate) const N_DOM_GET_BY_NAME: u32 = 2592;
 /// `Window.requestAnimationFrame(callback)`.
 pub(crate) const N_RAF_REQUEST: u32 = 2710;
 /// `Window.cancelAnimationFrame(handle)`.
@@ -1416,6 +1424,30 @@ pub(crate) const N_DOM_SET_HTML_UNSAFE: u32 = 3952;
 pub(crate) const N_DOM_PARSE_HTML_UNSAFE: u32 = 3953;
 pub(crate) const N_DOM_HYPERLINK_HREF: u32 = 3954;
 pub(crate) const N_DOM_HYPERLINK_HREF_SET: u32 = 3955;
+pub(crate) const N_DOM_ANCHOR_ORIGIN: u32 = 4056;
+pub(crate) const N_DOM_ANCHOR_PROTOCOL: u32 = 4057;
+pub(crate) const N_DOM_ANCHOR_PROTOCOL_SET: u32 = 4058;
+pub(crate) const N_DOM_ANCHOR_USERNAME: u32 = 4059;
+pub(crate) const N_DOM_ANCHOR_USERNAME_SET: u32 = 4060;
+pub(crate) const N_DOM_ANCHOR_PASSWORD: u32 = 4061;
+pub(crate) const N_DOM_ANCHOR_PASSWORD_SET: u32 = 4062;
+pub(crate) const N_DOM_ANCHOR_HOST: u32 = 4063;
+pub(crate) const N_DOM_ANCHOR_HOST_SET: u32 = 4064;
+pub(crate) const N_DOM_ANCHOR_HOSTNAME: u32 = 4065;
+pub(crate) const N_DOM_ANCHOR_HOSTNAME_SET: u32 = 4066;
+pub(crate) const N_DOM_ANCHOR_PORT: u32 = 4067;
+pub(crate) const N_DOM_ANCHOR_PORT_SET: u32 = 4068;
+pub(crate) const N_DOM_ANCHOR_PATHNAME: u32 = 4069;
+pub(crate) const N_DOM_ANCHOR_PATHNAME_SET: u32 = 4070;
+pub(crate) const N_DOM_ANCHOR_SEARCH: u32 = 4071;
+pub(crate) const N_DOM_ANCHOR_SEARCH_SET: u32 = 4072;
+pub(crate) const N_DOM_ANCHOR_HASH: u32 = 4073;
+pub(crate) const N_DOM_ANCHOR_HASH_SET: u32 = 4074;
+pub(crate) const N_DOM_ANCHOR_TO_STRING: u32 = 4075;
+const _: () = assert!(
+    N_DOM_ANCHOR_ORIGIN > N_DOM_SCROLL_LEFT_SET
+        && N_DOM_ANCHOR_TO_STRING < crate::temporal::N_DATE_TO_TEMPORAL_INSTANT
+);
 pub(crate) const N_ANIMATION_EVENT: u32 = 3956;
 pub(crate) const N_ANIM_EVENT_NAME: u32 = 3957;
 pub(crate) const N_ANIM_EVENT_ELAPSED: u32 = 3958;
@@ -5986,6 +6018,7 @@ pub(crate) fn call<'gc>(
         N_DOM_GET_BY_TAG_NAME => vm.dom_get_elements_by_tag_name(this, arg(0)),
         N_DOM_GET_BY_TAG_NAME_NS => vm.dom_get_elements_by_tag_name_ns(this, arg(0), arg(1)),
         N_DOM_GET_BY_CLASS_NAME => vm.dom_get_elements_by_class_name(this, arg(0)),
+        N_DOM_GET_BY_NAME => vm.dom_get_elements_by_name(this, arg(0)),
         N_DOM_APPEND_CHILD => {
             let value = vm.dom_append_child(this, arg(0))?;
             vm.ce_after_mutation(value)
@@ -6472,8 +6505,55 @@ pub(crate) fn call<'gc>(
         N_DOM_PI_TARGET => vm.dom_pi_target(this),
         N_DOM_SET_HTML_UNSAFE => vm.dom_set_html_unsafe(this, arg(0), args.len()),
         N_DOM_PARSE_HTML_UNSAFE => vm.dom_parse_html_unsafe(arg(0), args.len()),
-        N_DOM_HYPERLINK_HREF => vm.dom_hyperlink_href(this),
+        N_DOM_HYPERLINK_HREF | N_DOM_ANCHOR_TO_STRING => vm.dom_hyperlink_href(this),
         N_DOM_HYPERLINK_HREF_SET => vm.dom_set_hyperlink_href(this, arg(0)),
+        N_DOM_ANCHOR_ORIGIN => vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Origin),
+        N_DOM_ANCHOR_PROTOCOL => {
+            vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Protocol)
+        }
+        N_DOM_ANCHOR_PROTOCOL_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Protocol, arg(0))
+        }
+        N_DOM_ANCHOR_USERNAME => {
+            vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Username)
+        }
+        N_DOM_ANCHOR_USERNAME_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Username, arg(0))
+        }
+        N_DOM_ANCHOR_PASSWORD => {
+            vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Password)
+        }
+        N_DOM_ANCHOR_PASSWORD_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Password, arg(0))
+        }
+        N_DOM_ANCHOR_HOST => vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Host),
+        N_DOM_ANCHOR_HOST_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Host, arg(0))
+        }
+        N_DOM_ANCHOR_HOSTNAME => {
+            vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Hostname)
+        }
+        N_DOM_ANCHOR_HOSTNAME_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Hostname, arg(0))
+        }
+        N_DOM_ANCHOR_PORT => vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Port),
+        N_DOM_ANCHOR_PORT_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Port, arg(0))
+        }
+        N_DOM_ANCHOR_PATHNAME => {
+            vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Pathname)
+        }
+        N_DOM_ANCHOR_PATHNAME_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Pathname, arg(0))
+        }
+        N_DOM_ANCHOR_SEARCH => vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Search),
+        N_DOM_ANCHOR_SEARCH_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Search, arg(0))
+        }
+        N_DOM_ANCHOR_HASH => vm.dom_hyperlink_part(this, crate::exec::web_url::UrlPart::Hash),
+        N_DOM_ANCHOR_HASH_SET => {
+            vm.dom_set_hyperlink_part(this, crate::exec::web_url::UrlPart::Hash, arg(0))
+        }
         N_WINDOW_EVENT_GET => vm.window_event_get(this),
         N_WINDOW_EVENT_SET => vm.window_event_set(this, arg(0)),
         N_FILE_READER_CTOR => vm.dom_file_reader_constructor(new_target, construct),
@@ -13415,7 +13495,7 @@ fn install_performance<'gc>(
     array_proto: Gc<'gc, JsCell>,
 ) -> Result<InstalledPerformance, GcError> {
     use crate::exec::perf_api::{
-        N_PERF_CONSTRUCT, N_PERF_NOW, N_PERF_TIME_ORIGIN, N_QUEUE_MICROTASK,
+        N_PERF_CONSTRUCT, N_PERF_NOW, N_PERF_TIME_ORIGIN, N_QUEUE_MICROTASK, N_REPORT_ERROR,
     };
 
     let proto = ordinary(scope)?;
@@ -13465,6 +13545,16 @@ fn install_performance<'gc>(
         false,
     )?;
     def_gc(scope, global, "queueMicrotask", queue, true, true, true)?;
+
+    let report = make_fn(
+        scope,
+        "reportError",
+        1,
+        N_REPORT_ERROR,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, global, "reportError", report, true, true, true)?;
 
     let last_error = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_ARRAY);
@@ -13903,16 +13993,63 @@ fn install_canvas_context<'gc>(
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
+    use crate::exec::canvas2d::*;
     let proto = ordinary(scope)?;
     set_proto(scope, proto, object_proto)?;
     def_dom_accessor(
         scope,
         proto,
-        "fillStyle",
-        N_CANVAS_FILL_STYLE,
-        Some(N_CANVAS_FILL_STYLE_SET),
+        "canvas",
+        N_CANVAS_CANVAS,
+        None,
         function_proto,
     )?;
+    for (name, getter, setter) in [
+        ("fillStyle", N_CANVAS_FILL_STYLE, N_CANVAS_FILL_STYLE_SET),
+        (
+            "strokeStyle",
+            N_CANVAS_STROKE_STYLE,
+            N_CANVAS_STROKE_STYLE_SET,
+        ),
+        ("lineWidth", N_CANVAS_LINE_WIDTH, N_CANVAS_LINE_WIDTH_SET),
+        ("lineCap", N_CANVAS_LINE_CAP, N_CANVAS_LINE_CAP_SET),
+        ("lineJoin", N_CANVAS_LINE_JOIN, N_CANVAS_LINE_JOIN_SET),
+        ("miterLimit", N_CANVAS_MITER_LIMIT, N_CANVAS_MITER_LIMIT_SET),
+        (
+            "globalAlpha",
+            N_CANVAS_GLOBAL_ALPHA,
+            N_CANVAS_GLOBAL_ALPHA_SET,
+        ),
+        (
+            "globalCompositeOperation",
+            N_CANVAS_COMPOSITE_OP,
+            N_CANVAS_COMPOSITE_OP_SET,
+        ),
+        ("shadowBlur", N_CANVAS_SHADOW_BLUR, N_CANVAS_SHADOW_BLUR_SET),
+        (
+            "shadowColor",
+            N_CANVAS_SHADOW_COLOR,
+            N_CANVAS_SHADOW_COLOR_SET,
+        ),
+        (
+            "shadowOffsetX",
+            N_CANVAS_SHADOW_OFFSET_X,
+            N_CANVAS_SHADOW_OFFSET_X_SET,
+        ),
+        (
+            "shadowOffsetY",
+            N_CANVAS_SHADOW_OFFSET_Y,
+            N_CANVAS_SHADOW_OFFSET_Y_SET,
+        ),
+        (
+            "lineDashOffset",
+            N_CANVAS_LINE_DASH_OFFSET,
+            N_CANVAS_LINE_DASH_OFFSET_SET,
+        ),
+        ("font", N_CANVAS_FONT, N_CANVAS_FONT_SET),
+    ] {
+        def_dom_accessor(scope, proto, name, getter, Some(setter), function_proto)?;
+    }
     install(
         scope,
         proto,
@@ -13920,6 +14057,131 @@ fn install_canvas_context<'gc>(
         string_proto,
         function_proto,
         &[
+            Method {
+                name: "save",
+                id: N_CANVAS_SAVE,
+                length: 0,
+            },
+            Method {
+                name: "restore",
+                id: N_CANVAS_RESTORE,
+                length: 0,
+            },
+            Method {
+                name: "reset",
+                id: N_CANVAS_RESET,
+                length: 0,
+            },
+            Method {
+                name: "scale",
+                id: N_CANVAS_SCALE,
+                length: 2,
+            },
+            Method {
+                name: "rotate",
+                id: N_CANVAS_ROTATE,
+                length: 1,
+            },
+            Method {
+                name: "translate",
+                id: N_CANVAS_TRANSLATE,
+                length: 2,
+            },
+            Method {
+                name: "transform",
+                id: N_CANVAS_TRANSFORM,
+                length: 6,
+            },
+            Method {
+                name: "setTransform",
+                id: N_CANVAS_SET_TRANSFORM,
+                length: 0,
+            },
+            Method {
+                name: "resetTransform",
+                id: N_CANVAS_RESET_TRANSFORM,
+                length: 0,
+            },
+            Method {
+                name: "getTransform",
+                id: N_CANVAS_GET_TRANSFORM,
+                length: 0,
+            },
+            Method {
+                name: "beginPath",
+                id: N_CANVAS_BEGIN_PATH,
+                length: 0,
+            },
+            Method {
+                name: "closePath",
+                id: N_CANVAS_CLOSE_PATH,
+                length: 0,
+            },
+            Method {
+                name: "moveTo",
+                id: N_CANVAS_MOVE_TO,
+                length: 2,
+            },
+            Method {
+                name: "lineTo",
+                id: N_CANVAS_LINE_TO,
+                length: 2,
+            },
+            Method {
+                name: "quadraticCurveTo",
+                id: N_CANVAS_QUAD_TO,
+                length: 4,
+            },
+            Method {
+                name: "bezierCurveTo",
+                id: N_CANVAS_BEZIER_TO,
+                length: 6,
+            },
+            Method {
+                name: "arc",
+                id: N_CANVAS_ARC,
+                length: 5,
+            },
+            Method {
+                name: "arcTo",
+                id: N_CANVAS_ARC_TO,
+                length: 5,
+            },
+            Method {
+                name: "ellipse",
+                id: N_CANVAS_ELLIPSE,
+                length: 7,
+            },
+            Method {
+                name: "rect",
+                id: N_CANVAS_RECT,
+                length: 4,
+            },
+            Method {
+                name: "roundRect",
+                id: N_CANVAS_ROUND_RECT,
+                length: 4,
+            },
+            Method {
+                name: "fill",
+                id: N_CANVAS_FILL,
+                length: 0,
+            },
+            Method {
+                name: "stroke",
+                id: N_CANVAS_STROKE,
+                length: 0,
+            },
+            Method {
+                name: "strokeRect",
+                id: N_CANVAS_STROKE_RECT,
+                length: 4,
+            },
+            Method {
+                name: "clip",
+                id: N_CANVAS_CLIP,
+                length: 0,
+            },
             Method {
                 name: "fillRect",
                 id: N_CANVAS_FILL_RECT,
@@ -13929,6 +14191,36 @@ fn install_canvas_context<'gc>(
                 name: "clearRect",
                 id: N_CANVAS_CLEAR_RECT,
                 length: 4,
+            },
+            Method {
+                name: "drawImage",
+                id: N_CANVAS_DRAW_IMAGE,
+                length: 3,
+            },
+            Method {
+                name: "setLineDash",
+                id: N_CANVAS_SET_LINE_DASH,
+                length: 1,
+            },
+            Method {
+                name: "getLineDash",
+                id: N_CANVAS_GET_LINE_DASH,
+                length: 0,
+            },
+            Method {
+                name: "fillText",
+                id: N_CANVAS_FILL_TEXT,
+                length: 3,
+            },
+            Method {
+                name: "strokeText",
+                id: N_CANVAS_STROKE_TEXT,
+                length: 3,
+            },
+            Method {
+                name: "measureText",
+                id: N_CANVAS_MEASURE_TEXT,
+                length: 1,
             },
             Method {
                 name: "getContextAttributes",
@@ -14881,6 +15173,63 @@ pub(crate) fn install_dom(
             )?;
             def_accessor_pair(scope, proto, "href", Some(getter), Some(setter))?;
         }
+        if matches!(interface.name, "HTMLAnchorElement" | "HTMLAreaElement") {
+            let to_str = make_fn(
+                scope,
+                "toString",
+                0,
+                N_DOM_ANCHOR_TO_STRING,
+                function_proto,
+                false,
+            )?;
+            def_gc(scope, proto, "toString", to_str, true, true, true)?;
+            for (key, get, set) in [
+                ("origin", N_DOM_ANCHOR_ORIGIN, None),
+                (
+                    "protocol",
+                    N_DOM_ANCHOR_PROTOCOL,
+                    Some(N_DOM_ANCHOR_PROTOCOL_SET),
+                ),
+                (
+                    "username",
+                    N_DOM_ANCHOR_USERNAME,
+                    Some(N_DOM_ANCHOR_USERNAME_SET),
+                ),
+                (
+                    "password",
+                    N_DOM_ANCHOR_PASSWORD,
+                    Some(N_DOM_ANCHOR_PASSWORD_SET),
+                ),
+                ("host", N_DOM_ANCHOR_HOST, Some(N_DOM_ANCHOR_HOST_SET)),
+                (
+                    "hostname",
+                    N_DOM_ANCHOR_HOSTNAME,
+                    Some(N_DOM_ANCHOR_HOSTNAME_SET),
+                ),
+                ("port", N_DOM_ANCHOR_PORT, Some(N_DOM_ANCHOR_PORT_SET)),
+                (
+                    "pathname",
+                    N_DOM_ANCHOR_PATHNAME,
+                    Some(N_DOM_ANCHOR_PATHNAME_SET),
+                ),
+                ("search", N_DOM_ANCHOR_SEARCH, Some(N_DOM_ANCHOR_SEARCH_SET)),
+                ("hash", N_DOM_ANCHOR_HASH, Some(N_DOM_ANCHOR_HASH_SET)),
+            ] {
+                let getter = make_fn(scope, &format!("get {key}"), 0, get, function_proto, false)?;
+                let setter = match set {
+                    Some(id) => Some(make_fn(
+                        scope,
+                        &format!("set {key}"),
+                        1,
+                        id,
+                        function_proto,
+                        false,
+                    )?),
+                    None => None,
+                };
+                def_accessor_pair(scope, proto, key, Some(getter), setter)?;
+            }
+        }
         if interface.name == "HTMLImageElement" {
             // WHATWG HTML §4.8.4: `src` is URL reflection, `alt`/`srcset` are
             // string reflection, and `width`/`height` are unsigned-long
@@ -15139,6 +15488,11 @@ pub(crate) fn install_dom(
             Method {
                 name: "getElementsByClassName",
                 id: N_DOM_GET_BY_CLASS_NAME,
+                length: 1,
+            },
+            Method {
+                name: "getElementsByName",
+                id: N_DOM_GET_BY_NAME,
                 length: 1,
             },
             // WHATWG DOM §4.5, `createTreeWalker`.
@@ -18052,6 +18406,30 @@ pub(crate) fn install_dom(
         N_WINDOW_INNER_HEIGHT,
         function_proto,
     )?;
+    def_accessor(scope, global, "scrollX", N_WINDOW_SCROLL_X, function_proto)?;
+    def_accessor(
+        scope,
+        global,
+        "pageXOffset",
+        N_WINDOW_SCROLL_X,
+        function_proto,
+    )?;
+    def_accessor(scope, global, "scrollY", N_WINDOW_SCROLL_Y, function_proto)?;
+    def_accessor(
+        scope,
+        global,
+        "pageYOffset",
+        N_WINDOW_SCROLL_Y,
+        function_proto,
+    )?;
+    for (name, id) in [
+        ("scroll", N_WINDOW_SCROLL),
+        ("scrollTo", N_WINDOW_SCROLL),
+        ("scrollBy", N_WINDOW_SCROLL_BY),
+    ] {
+        let f = make_fn(scope, name, 2, id, function_proto, false)?;
+        def_gc(scope, global, name, f, true, false, true)?;
+    }
     let get_computed_style = make_fn(
         scope,
         "getComputedStyle",

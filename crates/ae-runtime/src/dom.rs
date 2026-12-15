@@ -49,6 +49,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_dom::{
@@ -123,6 +124,8 @@ impl DocumentMeta {
 /// Cloning shares the same documents: an embedder can install one handle in a
 /// realm and keep another for devtools bridges. Document 0 is the realm's
 /// primary document; `DOMParser` and `createHTMLDocument` append more.
+type LayoutCacheKey = (u64, u64, u64, u64, u64);
+
 #[derive(Debug)]
 pub(crate) struct SharedDocuments {
     documents: Vec<Rc<RefCell<Document>>>,
@@ -144,6 +147,14 @@ pub(crate) struct SharedDocuments {
     /// mutation callback, so it records the element here and the window
     /// prepares the batch at its next safe point.
     pending_scripts: Vec<NodeSlot>,
+    /// Monotonic revision bumped whenever primary-document tree/CSSOM state changes.
+    doc_epoch: u64,
+    cached_layout: Option<(
+        LayoutCacheKey,
+        Arc<(ae_render_tree::StyleMap, ae_layout::Fragment)>,
+    )>,
+    cached_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
+    cached_cssom_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
 }
 
 pub(crate) type SharedDocumentsRef = Rc<RefCell<SharedDocuments>>;
@@ -220,12 +231,19 @@ pub struct StyleInvalidation {
     dirty: Rc<Cell<bool>>,
     /// Full style passes this host's rendering-update seam has performed.
     builds: Rc<Cell<u64>>,
+    /// Monotonic epoch bumped whenever `mark_dirty` is called.
+    epoch: Rc<Cell<u64>>,
 }
 
 impl StyleInvalidation {
     /// Marks the document's computed style stale.
     pub fn mark_dirty(&self) {
         self.dirty.set(true);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.get()
     }
 
     /// Whether a mutation or embedder signal arrived since the last build.
@@ -311,6 +329,10 @@ impl RuntimeDomHost {
             cssom_sheet_overrides: std::collections::HashMap::new(),
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
+            doc_epoch: 0,
+            cached_layout: None,
+            cached_styles: None,
+            cached_cssom_styles: None,
         }));
         Ok((
             Self {
@@ -348,6 +370,10 @@ impl RuntimeDomHost {
             cssom_sheet_overrides: std::collections::HashMap::new(),
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
+            doc_epoch: 0,
+            cached_layout: None,
+            cached_styles: None,
+            cached_cssom_styles: None,
         }));
         Ok((
             Self {
@@ -448,6 +474,13 @@ pub(crate) fn pack_primary(slot: NodeSlot) -> u64 {
 }
 
 impl SharedDocuments {
+    pub(crate) fn bump_layout_epoch(&mut self) {
+        self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        self.cached_layout = None;
+        self.cached_styles = None;
+        self.cached_cssom_styles = None;
+    }
+
     pub(crate) fn clear_primary_nested(&mut self) {
         self.nested.retain(|&(parent_doc, _), _| parent_doc != 0);
         self.cssom_sheet_overrides
@@ -456,6 +489,7 @@ impl SharedDocuments {
         // The queued elements belong to the replaced tree; their slots are
         // stale once the new document body is installed.
         self.pending_scripts.clear();
+        self.bump_layout_epoch();
     }
 
     /// Records `slot` for classic-script preparation unless it is already queued.
@@ -496,6 +530,7 @@ impl SharedDocuments {
         self.meta.push(DocumentMeta::html());
         self.nested
             .insert((0, host_slot), (source.to_owned(), child_idx));
+        self.bump_layout_epoch();
         Ok((child_ref, true))
     }
 }
@@ -522,6 +557,9 @@ impl RuntimeDomHost {
     fn clear_sheet_override(&self, index: usize, slot: NodeSlot) {
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
             shared.cssom_sheet_overrides.remove(&(index, slot));
+            if index == 0 {
+                shared.bump_layout_epoch();
+            }
         }
     }
 
@@ -619,6 +657,82 @@ impl RuntimeDomHost {
         })
     }
 
+    fn layout_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
+        let shared = self.shared.try_borrow().ok()?;
+        let (vw, vh) = self.view.viewport();
+        Some((
+            shared.doc_epoch,
+            self.style.epoch(),
+            document.transition_time_ms().to_bits(),
+            vw.to_bits(),
+            vh.to_bits(),
+        ))
+    }
+
+    fn cached_layout(
+        &self,
+        document: &Document,
+        overrides: &std::collections::HashMap<NodeSlot, String>,
+        adopted: &hit_test::AdoptedSheetMap,
+    ) -> Result<Arc<(ae_render_tree::StyleMap, ae_layout::Fragment)>, DomHostError> {
+        let key = self.layout_cache_key(document);
+        if let Some(key) = key
+            && let Ok(shared) = self.shared.try_borrow()
+            && let Some((cached_key, cached)) = &shared.cached_layout
+            && *cached_key == key
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let built = Arc::new(self.view.layout_with_cssom(document, overrides, adopted)?);
+        self.style.clear_dirty();
+        if let Some(key) = key
+            && let Ok(mut shared) = self.shared.try_borrow_mut()
+        {
+            shared.cached_layout = Some((key, Arc::clone(&built)));
+        }
+        Ok(built)
+    }
+
+    fn cached_styles(
+        &self,
+        document: &Document,
+        cssom: bool,
+        overrides: &std::collections::HashMap<NodeSlot, String>,
+        adopted: &hit_test::AdoptedSheetMap,
+    ) -> Result<Arc<ae_render_tree::StyleMap>, DomHostError> {
+        let key = self.layout_cache_key(document);
+        if let Some(key) = key
+            && let Ok(shared) = self.shared.try_borrow()
+        {
+            let slot = if cssom {
+                &shared.cached_cssom_styles
+            } else {
+                &shared.cached_styles
+            };
+            if let Some((cached_key, cached)) = slot
+                && *cached_key == key
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let built = Arc::new(if cssom {
+            self.view.styles_for_cssom(document, overrides, adopted)?
+        } else {
+            self.view.styles_with_cssom(document, overrides, adopted)?
+        });
+        self.style.clear_dirty();
+        if let Some(key) = key
+            && let Ok(mut shared) = self.shared.try_borrow_mut()
+        {
+            if cssom {
+                shared.cached_cssom_styles = Some((key, Arc::clone(&built)));
+            } else {
+                shared.cached_styles = Some((key, Arc::clone(&built)));
+            }
+        }
+        Ok(built)
+    }
+
     fn with_at<T>(
         &self,
         index: usize,
@@ -627,6 +741,25 @@ impl RuntimeDomHost {
         let document = self.document_at(index)?;
         // Reentrancy is an embedder bug, not a script error: report it instead
         // of panicking the way `borrow_mut` would.
+        let mut document = document
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let out = call(&mut document).map_err(dom_host_error);
+        if index == 0
+            && let Ok(mut shared) = self.shared.try_borrow_mut()
+        {
+            shared.bump_layout_epoch();
+        }
+        out
+    }
+
+    /// Mutates a canvas bitmap in `index` without invalidating DOM style/layout caches.
+    fn with_canvas_at<T>(
+        &self,
+        index: usize,
+        call: impl FnOnce(&mut Document) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        let document = self.document_at(index)?;
         let mut document = document
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
@@ -771,6 +904,66 @@ pub fn node_handle(slot: NodeSlot) -> u64 {
 #[must_use]
 pub fn node_slot(handle: u64) -> NodeSlot {
     slot_of(handle)
+}
+
+fn convert_canvas_blend(blend: ae_js_vm::CanvasBlend) -> ae_dom::CanvasBlendMode {
+    match blend {
+        ae_js_vm::CanvasBlend::SourceOver => ae_dom::CanvasBlendMode::SourceOver,
+        ae_js_vm::CanvasBlend::Lighter => ae_dom::CanvasBlendMode::Lighter,
+        ae_js_vm::CanvasBlend::Copy => ae_dom::CanvasBlendMode::Copy,
+        ae_js_vm::CanvasBlend::DestinationOver => ae_dom::CanvasBlendMode::DestinationOver,
+        ae_js_vm::CanvasBlend::SourceAtop => ae_dom::CanvasBlendMode::SourceAtop,
+        ae_js_vm::CanvasBlend::DestinationOut => ae_dom::CanvasBlendMode::DestinationOut,
+    }
+}
+
+fn convert_canvas_commands(commands: &[ae_js_vm::CanvasPathOp]) -> Vec<ae_dom::CanvasPathCommand> {
+    commands
+        .iter()
+        .map(|cmd| match *cmd {
+            ae_js_vm::CanvasPathOp::MoveTo { x, y } => ae_dom::CanvasPathCommand::MoveTo { x, y },
+            ae_js_vm::CanvasPathOp::LineTo { x, y } => ae_dom::CanvasPathCommand::LineTo { x, y },
+            ae_js_vm::CanvasPathOp::QuadTo { cx, cy, x, y } => {
+                ae_dom::CanvasPathCommand::QuadTo { cx, cy, x, y }
+            }
+            ae_js_vm::CanvasPathOp::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => ae_dom::CanvasPathCommand::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            },
+            ae_js_vm::CanvasPathOp::Close => ae_dom::CanvasPathCommand::Close,
+        })
+        .collect()
+}
+
+fn convert_canvas_paint<'a>(
+    paint: &ae_js_vm::CanvasPathPaint<'_>,
+    commands: &'a [ae_dom::CanvasPathCommand],
+) -> ae_dom::CanvasPathPaint<'a> {
+    ae_dom::CanvasPathPaint {
+        bitmap_width: paint.bitmap_width,
+        bitmap_height: paint.bitmap_height,
+        color_space: if paint.display_p3 {
+            ae_dom::CanvasColorSpace::DisplayP3
+        } else {
+            ae_dom::CanvasColorSpace::Srgb
+        },
+        commands,
+        color: paint.color,
+        alpha: paint.alpha,
+        blend: convert_canvas_blend(paint.blend),
+        even_odd: paint.even_odd,
+    }
 }
 
 /// Selector failures carry their own DOM exception name: the selector string is script
@@ -1539,6 +1732,14 @@ impl DomHost for RuntimeDomHost {
         self.read_host_at(index, |document| {
             selectors::get_elements_by_class_name(document, scope, names)
                 .map_err(selector_host_error)
+        })
+        .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
+    }
+
+    fn get_elements_by_name(&mut self, scope: u64, name: &str) -> Result<Vec<u64>, DomHostError> {
+        let (index, scope) = unpack(scope);
+        self.read_host_at(index, |document| {
+            selectors::get_elements_by_name(document, scope, name).map_err(selector_host_error)
         })
         .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
@@ -2561,7 +2762,7 @@ impl DomHost for RuntimeDomHost {
         } else {
             ae_dom::CanvasColorSpace::Srgb
         };
-        self.with_at(index, |document| {
+        self.with_canvas_at(index, |document| {
             document.fill_canvas_rect(
                 slot,
                 ae_dom::CanvasFill {
@@ -2580,7 +2781,7 @@ impl DomHost for RuntimeDomHost {
 
     fn canvas_clear(&mut self, element: u64) -> Result<(), DomHostError> {
         let (index, slot) = unpack(element);
-        self.with_at(index, |document| document.clear_canvas(slot))
+        self.with_canvas_at(index, |document| document.clear_canvas(slot))
     }
 
     fn canvas_read_pixels(
@@ -2613,7 +2814,7 @@ impl DomHost for RuntimeDomHost {
         } else {
             ae_dom::CanvasColorSpace::Srgb
         };
-        self.with_at(index, |document| {
+        self.with_canvas_at(index, |document| {
             document.put_canvas_pixels(
                 slot,
                 ae_dom::CanvasPutPixels {
@@ -2625,6 +2826,122 @@ impl DomHost for RuntimeDomHost {
                     width: put.width,
                     height: put.height,
                     rgba: put.rgba,
+                },
+            )
+        })
+    }
+
+    fn canvas_fill_path(
+        &mut self,
+        element: u64,
+        paint: &ae_js_vm::CanvasPathPaint<'_>,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        let commands = convert_canvas_commands(paint.commands);
+        let dom_paint = convert_canvas_paint(paint, &commands);
+        self.with_canvas_at(index, |document| {
+            document.fill_canvas_path(slot, &dom_paint)
+        })
+    }
+
+    fn canvas_stroke_path(
+        &mut self,
+        element: u64,
+        paint: &ae_js_vm::CanvasPathPaint<'_>,
+        stroke: ae_js_vm::CanvasStroke,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        let commands = convert_canvas_commands(paint.commands);
+        let dom_paint = convert_canvas_paint(paint, &commands);
+        let dom_stroke = ae_dom::CanvasStrokeStyle {
+            width: stroke.width,
+            cap: match stroke.cap {
+                ae_js_vm::CanvasLineCap::Butt => ae_dom::CanvasLineCap::Butt,
+                ae_js_vm::CanvasLineCap::Round => ae_dom::CanvasLineCap::Round,
+                ae_js_vm::CanvasLineCap::Square => ae_dom::CanvasLineCap::Square,
+            },
+            join: match stroke.join {
+                ae_js_vm::CanvasLineJoin::Miter => ae_dom::CanvasLineJoin::Miter,
+                ae_js_vm::CanvasLineJoin::Round => ae_dom::CanvasLineJoin::Round,
+                ae_js_vm::CanvasLineJoin::Bevel => ae_dom::CanvasLineJoin::Bevel,
+            },
+            miter_limit: stroke.miter_limit,
+        };
+        self.with_canvas_at(index, |document| {
+            document.stroke_canvas_path(slot, &dom_paint, dom_stroke)
+        })
+    }
+
+    fn canvas_draw_image(
+        &mut self,
+        dst_element: u64,
+        src_element: u64,
+        draw: ae_js_vm::CanvasDrawImage,
+    ) -> Result<(), DomHostError> {
+        let (dst_index, dst_slot) = unpack(dst_element);
+        let (src_index, src_slot) = unpack(src_element);
+        let color_space = if draw.display_p3 {
+            ae_dom::CanvasColorSpace::DisplayP3
+        } else {
+            ae_dom::CanvasColorSpace::Srgb
+        };
+        let blend = convert_canvas_blend(draw.blend);
+        if dst_index == src_index {
+            return self.with_canvas_at(dst_index, |document| {
+                document.draw_canvas_from_canvas(
+                    dst_slot,
+                    src_slot,
+                    ae_dom::CanvasDrawImage {
+                        dst_width: draw.dst_width,
+                        dst_height: draw.dst_height,
+                        color_space,
+                        src_width: draw.src_width,
+                        src_height: draw.src_height,
+                        sx: draw.sx,
+                        sy: draw.sy,
+                        sw: draw.sw,
+                        sh: draw.sh,
+                        dx: draw.dx,
+                        dy: draw.dy,
+                        dw: draw.dw,
+                        dh: draw.dh,
+                        transform: draw.transform,
+                        alpha: draw.alpha,
+                        blend,
+                    },
+                )
+            });
+        }
+        // Cross-document canvas drawImage: read source pixels then composite into destination.
+        let read_w = draw.src_width.min(4096);
+        let read_h = draw.src_height.min(4096);
+        let (_, rgba) = self.read_at(src_index, |document| {
+            document.read_canvas_pixels(
+                src_slot,
+                draw.src_width,
+                draw.src_height,
+                0,
+                0,
+                read_w,
+                read_h,
+            )
+        })?;
+        #[allow(clippy::cast_possible_truncation)]
+        let dest_x = draw.dx.round().clamp(-1e9, 1e9) as i64;
+        #[allow(clippy::cast_possible_truncation)]
+        let dest_y = draw.dy.round().clamp(-1e9, 1e9) as i64;
+        self.with_canvas_at(dst_index, |document| {
+            document.put_canvas_pixels(
+                dst_slot,
+                ae_dom::CanvasPutPixels {
+                    bitmap_width: draw.dst_width,
+                    bitmap_height: draw.dst_height,
+                    color_space,
+                    dx: dest_x,
+                    dy: dest_y,
+                    width: read_w,
+                    height: read_h,
+                    rgba: &rgba,
                 },
             )
         })
@@ -2734,16 +3051,11 @@ impl DomHost for RuntimeDomHost {
             return Ok(None);
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        let viewport = self.view.viewport();
         self.read_host_at(index, |document| {
-            let slot = hit_test::element_from_point(
-                self.view.as_ref(),
-                document,
-                &overrides,
-                &adopted,
-                x,
-                y,
-            )?;
-            self.style.clear_dirty();
+            let cached = self.cached_layout(document, &overrides, &adopted)?;
+            let slot =
+                hit_test::element_from_point_in(&cached.0, &cached.1, viewport, document, x, y)?;
             Ok(slot.map(|slot| pack_in(index, slot)))
         })
     }
@@ -2759,16 +3071,11 @@ impl DomHost for RuntimeDomHost {
             return Ok(Vec::new());
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        let viewport = self.view.viewport();
         self.read_host_at(index, |document| {
-            let slots = hit_test::elements_from_point(
-                self.view.as_ref(),
-                document,
-                &overrides,
-                &adopted,
-                x,
-                y,
-            )?;
-            self.style.clear_dirty();
+            let cached = self.cached_layout(document, &overrides, &adopted)?;
+            let slots =
+                hit_test::elements_from_point_in(&cached.0, &cached.1, viewport, document, x, y)?;
             Ok(slots.into_iter().map(|slot| pack_in(index, slot)).collect())
         })
     }
@@ -2787,8 +3094,7 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(String::new());
             }
-            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
-            self.style.clear_dirty();
+            let styles = self.cached_styles(doc, false, &overrides, &adopted)?;
             Ok(styles
                 .style(slot)
                 .map_or_else(String::new, |style| style.list_image_css_text()))
@@ -2828,9 +3134,8 @@ impl DomHost for RuntimeDomHost {
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            let display = hit_test::display(self.view.as_ref(), doc, &overrides, &adopted, slot)?;
-            self.style.clear_dirty();
-            Ok(display)
+            let styles = self.cached_styles(doc, false, &overrides, &adopted)?;
+            hit_test::display_in(&styles, doc, slot)
         })
     }
 
@@ -2841,9 +3146,8 @@ impl DomHost for RuntimeDomHost {
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
         self.read_host_at(index, |doc| {
-            let offsets = hit_test::offsets(self.view.as_ref(), doc, &overrides, &adopted, slot)?;
-            self.style.clear_dirty();
-            Ok(offsets)
+            let cached = self.cached_layout(doc, &overrides, &adopted)?;
+            hit_test::offsets_in(&cached.0, &cached.1, doc, slot)
         })
     }
 
@@ -2853,9 +3157,10 @@ impl DomHost for RuntimeDomHost {
             return Ok(Vec::new());
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        let viewport = self.view.viewport();
         self.read_host_at(index, |doc| {
-            let boxes = hit_test::boxes(self.view.as_ref(), doc, &overrides, &adopted, slot)?;
-            self.style.clear_dirty();
+            let cached = self.cached_layout(doc, &overrides, &adopted)?;
+            let boxes = hit_test::boxes_in(&cached.0, &cached.1, viewport, doc, slot)?;
             Ok(boxes.into_iter().map(hit_test::client_rect).collect())
         })
     }
@@ -2866,9 +3171,10 @@ impl DomHost for RuntimeDomHost {
             return Ok(ClientRect::EMPTY);
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        let viewport = self.view.viewport();
         self.read_host_at(index, |document| {
-            let boxes = hit_test::boxes(self.view.as_ref(), document, &overrides, &adopted, slot)?;
-            self.style.clear_dirty();
+            let cached = self.cached_layout(document, &overrides, &adopted)?;
+            let boxes = hit_test::boxes_in(&cached.0, &cached.1, viewport, document, slot)?;
             Ok(hit_test::union_border_boxes(&boxes))
         })
     }
@@ -2882,11 +3188,10 @@ impl DomHost for RuntimeDomHost {
             return Ok(ae_js_vm::LayoutBoxMetrics::EMPTY);
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
+        let viewport = self.view.viewport();
         self.read_host_at(index, |document| {
-            let metrics =
-                hit_test::box_metrics(self.view.as_ref(), document, &overrides, &adopted, slot)?;
-            self.style.clear_dirty();
-            Ok(metrics)
+            let cached = self.cached_layout(document, &overrides, &adopted)?;
+            hit_test::box_metrics_in(&cached.0, &cached.1, viewport, document, slot)
         })
     }
 
@@ -2910,17 +3215,12 @@ impl DomHost for RuntimeDomHost {
             }
         };
         let (overrides, adopted) = self.cssom_state_for_doc(t_index)?;
+        let viewport = self.view.viewport();
         self.read_host_at(t_index, |document| {
-            let clip = hit_test::intersection_clip_rect(
-                self.view.as_ref(),
-                document,
-                &overrides,
-                &adopted,
-                root_slot,
-                t_slot,
-            )?;
-            self.style.clear_dirty();
-            Ok(clip)
+            let cached = self.cached_layout(document, &overrides, &adopted)?;
+            hit_test::intersection_clip_rect_in(
+                &cached.0, &cached.1, viewport, document, root_slot, t_slot,
+            )
         })
     }
 
@@ -2939,8 +3239,7 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(String::new());
             }
-            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
-            self.style.clear_dirty();
+            let styles = self.cached_styles(doc, true, &overrides, &adopted)?;
             let Some(style) = styles.cssom_style(slot, pseudo) else {
                 return Ok(String::new());
             };
@@ -2968,8 +3267,7 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(Vec::new());
             }
-            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
-            self.style.clear_dirty();
+            let styles = self.cached_styles(doc, true, &overrides, &adopted)?;
             let Some(style) = styles.cssom_style(slot, pseudo) else {
                 return Ok(Vec::new());
             };
@@ -2991,8 +3289,7 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(None);
             }
-            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
-            self.style.clear_dirty();
+            let styles = self.cached_styles(doc, true, &overrides, &adopted)?;
             let Some(style) = styles.cssom_style(slot, None) else {
                 return Ok(None);
             };
@@ -3052,8 +3349,7 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(Vec::new());
             }
-            let styles = self.view.styles_for_cssom(doc, &overrides, &adopted)?;
-            self.style.clear_dirty();
+            let styles = self.cached_styles(doc, true, &overrides, &adopted)?;
             Ok(styles
                 .style(slot)
                 .map(|s| s.active_animations.clone())
@@ -3071,8 +3367,7 @@ impl DomHost for RuntimeDomHost {
             if !doc.is_connected(slot).map_err(dom_host_error)? {
                 return Ok(0);
             }
-            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
-            self.style.clear_dirty();
+            let styles = self.cached_styles(doc, false, &overrides, &adopted)?;
             let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
             let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
                 .map_err(|e| DomHostError::Host(e.to_string()))?;
@@ -3098,8 +3393,7 @@ impl DomHost for RuntimeDomHost {
                     "charnum is out of bounds".to_owned(),
                 ));
             }
-            let styles = self.view.styles_with_cssom(doc, &overrides, &adopted)?;
-            self.style.clear_dirty();
+            let styles = self.cached_styles(doc, false, &overrides, &adopted)?;
             let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
             let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
                 .map_err(|e| DomHostError::Host(e.to_string()))?;
@@ -3117,15 +3411,12 @@ impl DomHost for RuntimeDomHost {
         y: f64,
     ) -> Result<(Option<u64>, Option<u64>), DomHostError> {
         let (overrides, adopted) = self.cssom_state_for_doc(0)?;
+        let viewport = self.view.viewport();
         let hit = self.read_host_at(0, |doc| {
-            hit_test::unretargeted_element_from_point(
-                self.view.as_ref(),
-                doc,
-                &overrides,
-                &adopted,
-                x,
-                y,
-            )
+            let cached = self.cached_layout(doc, &overrides, &adopted)?;
+            Ok(hit_test::unretargeted_element_from_point_in(
+                &cached.0, &cached.1, viewport, x, y,
+            ))
         })?;
         let moved = self.with_at(0, |doc| {
             let previous = doc.hovered_element().map(|slot| pack_in(0, slot));
@@ -3189,6 +3480,10 @@ impl DomHost for RuntimeDomHost {
         shared
             .cssom_sheet_overrides
             .insert((index, slot), css_text.to_owned());
+        if index == 0 {
+            shared.bump_layout_epoch();
+        }
+        drop(shared);
         // A CSSOM rule edit changes the cascade inputs.
         self.style.mark_dirty();
         Ok(())
@@ -3221,6 +3516,9 @@ impl DomHost for RuntimeDomHost {
             shared.adopted_sheets.remove(&(index, scope));
         } else {
             shared.adopted_sheets.insert((index, scope), parsed);
+        }
+        if index == 0 {
+            shared.bump_layout_epoch();
         }
         drop(shared);
         // `adoptedStyleSheets` participates in the cascade for that tree scope.

@@ -30,14 +30,16 @@ pub(crate) const N_PERF_CONSTRUCT: u32 = N_PERF_BASE + 1;
 pub(crate) const N_PERF_NOW: u32 = N_PERF_BASE + 2;
 /// `get Performance.prototype.timeOrigin` (HTML §8.6).
 pub(crate) const N_PERF_TIME_ORIGIN: u32 = N_PERF_BASE + 3;
-const N_PERF_END: u32 = N_PERF_BASE + 4;
+/// `reportError(e)` (HTML §8.1.7.3).
+pub(crate) const N_REPORT_ERROR: u32 = N_PERF_BASE + 4;
+const N_PERF_END: u32 = N_PERF_BASE + 5;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
     (N_PERF_BASE..N_PERF_END).contains(&id)
 }
 
-/// Dispatches a `queueMicrotask`/`performance` native.
+/// Dispatches a `queueMicrotask`/`performance`/`reportError` native.
 pub(crate) fn call<'gc>(
     vm: &mut Interp<'gc>,
     id: u32,
@@ -48,6 +50,7 @@ pub(crate) fn call<'gc>(
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
         N_QUEUE_MICROTASK => queue_microtask(vm, arg(0)),
+        N_REPORT_ERROR => report_error(vm, args),
         // HTML §8.6: `Performance` exposes no constructor, so both the call
         // and the construct form are the Web IDL "Illegal constructor" throw.
         N_PERF_CONSTRUCT => Err(vm.type_error("Illegal constructor")),
@@ -61,6 +64,19 @@ pub(crate) fn call<'gc>(
         }
         _ => Err(super::host("unknown queueMicrotask/performance native id")),
     }
+}
+
+/// `reportError(e)` (HTML §8.1.7.3).
+fn report_error<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+    let Some(&error) = args.first() else {
+        return Err(vm.type_error("1 argument required, but only 0 present"));
+    };
+    let uncanceled = vm.dom_report_error(error)?;
+    if uncanceled {
+        let text = vm.console_format(&[error])?;
+        vm.console_emit(super::ConsoleLevel::Error, text);
+    }
+    Ok(Val::undef())
 }
 
 /// `queueMicrotask(callback)` (HTML §8.1.5.3).
@@ -358,6 +374,35 @@ mod tests {
         // The host clock survives the per-eval interpreter rebuild.
         assert_eq!(eval(&mut realm, "performance.timeOrigin")?, "1700000000000");
         assert_eq!(eval(&mut realm, "performance.now()")?, "15");
+        Ok(())
+    }
+
+    #[test]
+    fn report_error_logs_value_when_not_canceled() -> Result<(), VmError> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct ErrorSink(Rc<RefCell<Vec<String>>>);
+        impl crate::ConsoleHost for ErrorSink {
+            fn write(&mut self, record: crate::ConsoleRecord) {
+                self.0.borrow_mut().push(record.text);
+            }
+            fn now_ms(&mut self) -> f64 {
+                0.0
+            }
+        }
+
+        let mut realm = realm()?;
+        let captured = Rc::new(RefCell::new(Vec::new()));
+        realm.install_console(Box::new(ErrorSink(Rc::clone(&captured))));
+        let res = eval(
+            &mut realm,
+            "reportError(new TypeError('boom')); typeof reportError",
+        )?;
+        assert_eq!(res, "function");
+        let errors = captured.borrow();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("boom"), "{errors:?}");
         Ok(())
     }
 }

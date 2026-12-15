@@ -88,6 +88,143 @@ pub struct CanvasFill {
     pub color: [u8; 4],
 }
 
+/// Compositing operator used by Canvas 2D (`globalCompositeOperation`).
+///
+/// Spec: WHATWG HTML, Canvas 2D Context (`GlobalCompositeOperation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasBlendMode {
+    /// Default Porter-Duff `source-over`.
+    #[default]
+    SourceOver,
+    /// Additive `lighter` (`plus-lighter`).
+    Lighter,
+    /// `copy` (replaces destination).
+    Copy,
+    /// `destination-over`.
+    DestinationOver,
+    /// `source-atop`.
+    SourceAtop,
+    /// `destination-out`.
+    DestinationOut,
+}
+
+/// Line cap style for stroked paths (`lineCap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasLineCap {
+    /// Flat end at exact endpoint (`"butt"`).
+    #[default]
+    Butt,
+    /// Semicircular end (`"round"`).
+    Round,
+    /// Half-width square extension (`"square"`).
+    Square,
+}
+
+/// Line join style for stroked paths (`lineJoin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasLineJoin {
+    /// Mitered corner (`"miter"`).
+    #[default]
+    Miter,
+    /// Circular corner (`"round"`).
+    Round,
+    /// Beveled corner (`"bevel"`).
+    Bevel,
+}
+
+/// One device-space path segment sent by `CanvasRenderingContext2D`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CanvasPathCommand {
+    /// Start a new subpath.
+    MoveTo { x: f64, y: f64 },
+    /// Straight line segment.
+    LineTo { x: f64, y: f64 },
+    /// Quadratic Bezier segment.
+    QuadTo { cx: f64, cy: f64, x: f64, y: f64 },
+    /// Cubic Bezier segment.
+    CubicTo {
+        c1x: f64,
+        c1y: f64,
+        c2x: f64,
+        c2y: f64,
+        x: f64,
+        y: f64,
+    },
+    /// Close the current subpath back to its start point.
+    Close,
+}
+
+/// Stroke style parameters in transformed or user units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasStrokeStyle {
+    /// Effective stroke width in bitmap pixels.
+    pub width: f64,
+    /// Cap style.
+    pub cap: CanvasLineCap,
+    /// Join style.
+    pub join: CanvasLineJoin,
+    /// Miter limit ratio.
+    pub miter_limit: f64,
+}
+
+/// Parameters for filling or stroking a path on a canvas bitmap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasPathPaint<'a> {
+    /// Bitmap width in pixels.
+    pub bitmap_width: u32,
+    /// Bitmap height in pixels.
+    pub bitmap_height: u32,
+    /// Backing color space.
+    pub color_space: CanvasColorSpace,
+    /// Device-space path commands.
+    pub commands: &'a [CanvasPathCommand],
+    /// Straight RGBA8 color in `color_space`.
+    pub color: [u8; 4],
+    /// Context `globalAlpha` in `0.0..=1.0`.
+    pub alpha: f64,
+    /// Context `globalCompositeOperation`.
+    pub blend: CanvasBlendMode,
+    /// `true` for even-odd fill rule, `false` for non-zero winding.
+    pub even_odd: bool,
+}
+
+/// Parameters for `CanvasRenderingContext2D.drawImage` from another `<canvas>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasDrawImage {
+    /// Destination bitmap width in pixels.
+    pub dst_width: u32,
+    /// Destination bitmap height in pixels.
+    pub dst_height: u32,
+    /// Destination backing color space.
+    pub color_space: CanvasColorSpace,
+    /// Expected source bitmap width in pixels.
+    pub src_width: u32,
+    /// Expected source bitmap height in pixels.
+    pub src_height: u32,
+    /// Source crop rectangle.
+    pub sx: f64,
+    /// Source crop rectangle y.
+    pub sy: f64,
+    /// Source crop rectangle width.
+    pub sw: f64,
+    /// Source crop rectangle height.
+    pub sh: f64,
+    /// Destination rectangle x in pre-CTM user space.
+    pub dx: f64,
+    /// Destination rectangle y in pre-CTM user space.
+    pub dy: f64,
+    /// Destination rectangle width in pre-CTM user space.
+    pub dw: f64,
+    /// Destination rectangle height in pre-CTM user space.
+    pub dh: f64,
+    /// Current 2D affine transform `[a, b, c, d, e, f]`.
+    pub transform: [f64; 6],
+    /// Context `globalAlpha` in `0.0..=1.0`.
+    pub alpha: f64,
+    /// Context `globalCompositeOperation`.
+    pub blend: CanvasBlendMode,
+}
+
 /// Parameters for `CanvasRenderingContext2D.putImageData`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanvasPutPixels<'a> {
@@ -133,6 +270,129 @@ impl Document {
     pub fn clear_canvas(&mut self, slot: NodeSlot) -> Result<(), DomError> {
         self.require_canvas(slot)?;
         self.canvas_bitmaps.remove(&slot);
+        Ok(())
+    }
+
+    /// Fills a path described by `paint.commands` into `slot`'s bitmap.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `slot` is not an HTML `canvas`,
+    /// or [`DomError::IndexSize`] when the bitmap exceeds [`MAX_BYTES`].
+    pub fn fill_canvas_path(
+        &mut self,
+        slot: NodeSlot,
+        paint: &CanvasPathPaint<'_>,
+    ) -> Result<(), DomError> {
+        self.require_canvas(slot)?;
+        if paint.bitmap_width == 0 || paint.bitmap_height == 0 {
+            self.canvas_bitmaps.remove(&slot);
+            return Ok(());
+        }
+        ensure_bitmap(
+            &mut self.canvas_bitmaps,
+            slot,
+            paint.bitmap_width,
+            paint.bitmap_height,
+            paint.color_space,
+        )?;
+        let Some(bitmap) = self.canvas_bitmaps.get_mut(&slot) else {
+            return Ok(());
+        };
+        rasterize_fill_path(bitmap, paint);
+        Ok(())
+    }
+
+    /// Strokes a path described by `paint.commands` into `slot`'s bitmap.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `slot` is not an HTML `canvas`,
+    /// or [`DomError::IndexSize`] when the bitmap exceeds [`MAX_BYTES`].
+    pub fn stroke_canvas_path(
+        &mut self,
+        slot: NodeSlot,
+        paint: &CanvasPathPaint<'_>,
+        stroke: CanvasStrokeStyle,
+    ) -> Result<(), DomError> {
+        self.require_canvas(slot)?;
+        if paint.bitmap_width == 0 || paint.bitmap_height == 0 {
+            self.canvas_bitmaps.remove(&slot);
+            return Ok(());
+        }
+        ensure_bitmap(
+            &mut self.canvas_bitmaps,
+            slot,
+            paint.bitmap_width,
+            paint.bitmap_height,
+            paint.color_space,
+        )?;
+        let Some(bitmap) = self.canvas_bitmaps.get_mut(&slot) else {
+            return Ok(());
+        };
+        rasterize_stroke_path(bitmap, paint, stroke);
+        Ok(())
+    }
+
+    /// Draws `src_slot`'s canvas bitmap into `dst_slot`'s canvas bitmap.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when either slot is not an HTML `canvas`,
+    /// or [`DomError::IndexSize`] when the destination bitmap exceeds [`MAX_BYTES`].
+    pub fn draw_canvas_from_canvas(
+        &mut self,
+        dst_slot: NodeSlot,
+        src_slot: NodeSlot,
+        draw: CanvasDrawImage,
+    ) -> Result<(), DomError> {
+        self.require_canvas(dst_slot)?;
+        self.require_canvas(src_slot)?;
+        if draw.dst_width == 0 || draw.dst_height == 0 {
+            self.canvas_bitmaps.remove(&dst_slot);
+            return Ok(());
+        }
+        if draw.src_width == 0 || draw.src_height == 0 || draw.sw == 0.0 || draw.sh == 0.0 {
+            return Ok(());
+        }
+        ensure_bitmap(
+            &mut self.canvas_bitmaps,
+            dst_slot,
+            draw.dst_width,
+            draw.dst_height,
+            draw.color_space,
+        )?;
+        if dst_slot == src_slot {
+            let Some(cloned) = self.canvas_bitmaps.get(&src_slot).cloned() else {
+                return Ok(());
+            };
+            if let Some(dst) = self.canvas_bitmaps.get_mut(&dst_slot) {
+                blit_canvas(dst, &cloned, draw);
+            }
+            return Ok(());
+        }
+        let has_matching_src = self
+            .canvas_bitmaps
+            .get(&src_slot)
+            .is_some_and(|b| b.width == draw.src_width && b.height == draw.src_height);
+        if has_matching_src {
+            let Some(src) = self.canvas_bitmaps.remove(&src_slot) else {
+                return Ok(());
+            };
+            if let Some(dst) = self.canvas_bitmaps.get_mut(&dst_slot) {
+                blit_canvas(dst, &src, draw);
+            }
+            self.canvas_bitmaps.insert(src_slot, src);
+        } else if draw.blend == CanvasBlendMode::Copy
+            && let Some(dst) = self.canvas_bitmaps.get_mut(&dst_slot)
+        {
+            // Untouched source canvas is transparent black, which under `copy`
+            // would still clear the destination region; avoid allocation otherwise.
+            let empty = CanvasBitmap {
+                width: draw.src_width,
+                height: draw.src_height,
+                color_space: draw.color_space,
+                rgba: Vec::new(),
+            };
+            blit_canvas(dst, &empty, draw);
+        }
         Ok(())
     }
 
@@ -404,6 +664,7 @@ fn normalize_span(origin: f64, size: f64) -> Option<(f64, f64)> {
 }
 
 /// Floor of `value` clamped to `0..=limit`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn floor_to_u32(value: f64, limit: u32) -> u32 {
     if !value.is_finite() || value <= 0.0 || limit == 0 {
         return 0;
@@ -411,16 +672,11 @@ fn floor_to_u32(value: f64, limit: u32) -> u32 {
     if value >= f64::from(limit) {
         return limit;
     }
-    let mut edge = 0u32;
-    let mut next = 1.0_f64;
-    while next <= value && edge < limit {
-        edge += 1;
-        next += 1.0;
-    }
-    edge
+    (value.floor() as u32).min(limit)
 }
 
 /// Ceil of `value` clamped to `0..=limit`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn ceil_to_u32(value: f64, limit: u32) -> u32 {
     if !value.is_finite() || value <= 0.0 || limit == 0 {
         return 0;
@@ -428,13 +684,7 @@ fn ceil_to_u32(value: f64, limit: u32) -> u32 {
     if value >= f64::from(limit) {
         return limit;
     }
-    let mut edge = 0u32;
-    let mut step = 0.0_f64;
-    while step < value && edge < limit {
-        edge += 1;
-        step += 1.0;
-    }
-    edge
+    (value.ceil() as u32).min(limit)
 }
 
 fn write_pixel(bitmap: &mut CanvasBitmap, x: u32, y: u32, color: [u8; 4]) {
@@ -458,6 +708,569 @@ fn write_pixel(bitmap: &mut CanvasBitmap, x: u32, y: u32, color: [u8; 4]) {
         return;
     };
     slot.copy_from_slice(&color);
+}
+
+fn read_pixel_at(bitmap: &CanvasBitmap, x: u32, y: u32) -> [u8; 4] {
+    let Ok(width) = usize::try_from(bitmap.width) else {
+        return [0; 4];
+    };
+    let Ok(x) = usize::try_from(x) else {
+        return [0; 4];
+    };
+    let Ok(y) = usize::try_from(y) else {
+        return [0; 4];
+    };
+    let Some(index) = y
+        .checked_mul(width)
+        .and_then(|row| row.checked_add(x))
+        .and_then(|pixel| pixel.checked_mul(4))
+    else {
+        return [0; 4];
+    };
+    let Some(slot) = bitmap.rgba.get(index..index + 4) else {
+        return [0; 4];
+    };
+    [slot[0], slot[1], slot[2], slot[3]]
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn to_u8_unit(value: f64) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn composite_pixel(
+    dst: [u8; 4],
+    src: [u8; 4],
+    alpha_scale: f64,
+    blend: CanvasBlendMode,
+) -> [u8; 4] {
+    let sa = (f64::from(src[3]) / 255.0) * alpha_scale.clamp(0.0, 1.0);
+    let sr = (f64::from(src[0]) / 255.0) * sa;
+    let sg = (f64::from(src[1]) / 255.0) * sa;
+    let sb = (f64::from(src[2]) / 255.0) * sa;
+
+    let da = f64::from(dst[3]) / 255.0;
+    let dr = (f64::from(dst[0]) / 255.0) * da;
+    let dg = (f64::from(dst[1]) / 255.0) * da;
+    let db = (f64::from(dst[2]) / 255.0) * da;
+
+    let (or, og, ob, oa) = match blend {
+        CanvasBlendMode::Copy => (sr, sg, sb, sa),
+        CanvasBlendMode::SourceOver => (
+            sr + dr * (1.0 - sa),
+            sg + dg * (1.0 - sa),
+            sb + db * (1.0 - sa),
+            sa + da * (1.0 - sa),
+        ),
+        CanvasBlendMode::Lighter => (
+            (sr + dr).min(1.0),
+            (sg + dg).min(1.0),
+            (sb + db).min(1.0),
+            (sa + da).min(1.0),
+        ),
+        CanvasBlendMode::DestinationOver => (
+            dr + sr * (1.0 - da),
+            dg + sg * (1.0 - da),
+            db + sb * (1.0 - da),
+            da + sa * (1.0 - da),
+        ),
+        CanvasBlendMode::SourceAtop => (
+            sr * da + dr * (1.0 - sa),
+            sg * da + dg * (1.0 - sa),
+            sb * da + db * (1.0 - sa),
+            da,
+        ),
+        CanvasBlendMode::DestinationOut => (
+            dr * (1.0 - sa),
+            dg * (1.0 - sa),
+            db * (1.0 - sa),
+            da * (1.0 - sa),
+        ),
+    };
+
+    if oa <= 1e-6 {
+        return [0, 0, 0, 0];
+    }
+    [
+        to_u8_unit(or / oa),
+        to_u8_unit(og / oa),
+        to_u8_unit(ob / oa),
+        to_u8_unit(oa),
+    ]
+}
+
+fn push_quad_curve(
+    current: &mut Vec<[f64; 2]>,
+    total_points: &mut usize,
+    max_points: usize,
+    p0: [f64; 2],
+    ctrl: [f64; 2],
+    end: [f64; 2],
+) {
+    const STEPS: u32 = 8;
+    for step in 1..=STEPS {
+        if *total_points >= max_points {
+            break;
+        }
+        let t = f64::from(step) / f64::from(STEPS);
+        let u = 1.0 - t;
+        let px = u * u * p0[0] + 2.0 * u * t * ctrl[0] + t * t * end[0];
+        let py = u * u * p0[1] + 2.0 * u * t * ctrl[1] + t * t * end[1];
+        current.push([px, py]);
+        *total_points += 1;
+    }
+}
+
+fn push_cubic_curve(
+    current: &mut Vec<[f64; 2]>,
+    total_points: &mut usize,
+    max_points: usize,
+    p0: [f64; 2],
+    c1: [f64; 2],
+    c2: [f64; 2],
+    end: [f64; 2],
+) {
+    const STEPS: u32 = 12;
+    for step in 1..=STEPS {
+        if *total_points >= max_points {
+            break;
+        }
+        let t = f64::from(step) / f64::from(STEPS);
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let px = u2 * u * p0[0] + 3.0 * u2 * t * c1[0] + 3.0 * u * t2 * c2[0] + t2 * t * end[0];
+        let py = u2 * u * p0[1] + 3.0 * u2 * t * c1[1] + 3.0 * u * t2 * c2[1] + t2 * t * end[1];
+        current.push([px, py]);
+        *total_points += 1;
+    }
+}
+
+fn flatten_subpaths(commands: &[CanvasPathCommand], close_all: bool) -> Vec<Vec<[f64; 2]>> {
+    const MAX_POINTS: usize = 65_536;
+    let mut subpaths: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut current: Vec<[f64; 2]> = Vec::new();
+    let mut total_points = 0usize;
+    let mut pos = [0.0_f64, 0.0_f64];
+    let mut start = [0.0_f64, 0.0_f64];
+
+    for cmd in commands {
+        if total_points >= MAX_POINTS {
+            break;
+        }
+        match *cmd {
+            CanvasPathCommand::MoveTo { x, y } => {
+                if !current.is_empty() {
+                    if close_all
+                        && let Some(&first) = current.first()
+                        && current.last() != Some(&first)
+                    {
+                        current.push(first);
+                    }
+                    subpaths.push(std::mem::take(&mut current));
+                }
+                if x.is_finite() && y.is_finite() {
+                    pos = [x, y];
+                    start = pos;
+                    current.push(pos);
+                    total_points += 1;
+                }
+            }
+            CanvasPathCommand::LineTo { x, y } => {
+                if x.is_finite() && y.is_finite() {
+                    pos = [x, y];
+                    current.push(pos);
+                    total_points += 1;
+                }
+            }
+            CanvasPathCommand::QuadTo { cx, cy, x, y } => {
+                if [cx, cy, x, y].iter().all(|v| v.is_finite()) {
+                    push_quad_curve(
+                        &mut current,
+                        &mut total_points,
+                        MAX_POINTS,
+                        pos,
+                        [cx, cy],
+                        [x, y],
+                    );
+                    pos = [x, y];
+                }
+            }
+            CanvasPathCommand::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                if [c1x, c1y, c2x, c2y, x, y].iter().all(|v| v.is_finite()) {
+                    push_cubic_curve(
+                        &mut current,
+                        &mut total_points,
+                        MAX_POINTS,
+                        pos,
+                        [c1x, c1y],
+                        [c2x, c2y],
+                        [x, y],
+                    );
+                    pos = [x, y];
+                }
+            }
+            CanvasPathCommand::Close => {
+                if !current.is_empty() {
+                    if current.last() != Some(&start) {
+                        current.push(start);
+                        total_points += 1;
+                    }
+                    pos = start;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        if close_all
+            && let Some(&first) = current.first()
+            && current.last() != Some(&first)
+        {
+            current.push(first);
+        }
+        subpaths.push(current);
+    }
+    subpaths
+}
+
+fn rasterize_fill_path(bitmap: &mut CanvasBitmap, paint: &CanvasPathPaint<'_>) {
+    let subpaths = flatten_subpaths(paint.commands, true);
+    if subpaths.is_empty() {
+        return;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for path in &subpaths {
+        for &[x, y] in path {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    let x0 = floor_to_u32(min_x, bitmap.width);
+    let y0 = floor_to_u32(min_y, bitmap.height);
+    let x1 = ceil_to_u32(max_x, bitmap.width);
+    let y1 = ceil_to_u32(max_y, bitmap.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let mut crossings: Vec<(f64, i32)> = Vec::new();
+    for py in y0..y1 {
+        let sy = f64::from(py) + 0.5;
+        crossings.clear();
+        for path in &subpaths {
+            for edge in path.windows(2) {
+                let [ax, ay] = edge[0];
+                let [bx, by] = edge[1];
+                if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                    let t = (sy - ay) / (by - ay);
+                    let x = ax + t * (bx - ax);
+                    let dir = if by > ay { 1 } else { -1 };
+                    crossings.push((x, dir));
+                }
+            }
+        }
+        if crossings.is_empty() {
+            continue;
+        }
+        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if paint.even_odd {
+            for pair in crossings.as_chunks::<2>().0 {
+                let sx0 = floor_to_u32(pair[0].0 + 0.5, bitmap.width).max(x0);
+                let sx1 = ceil_to_u32(pair[1].0 - 0.5, bitmap.width).min(x1);
+                for px in sx0..sx1 {
+                    let dst = read_pixel_at(bitmap, px, py);
+                    let out = composite_pixel(dst, paint.color, paint.alpha, paint.blend);
+                    write_pixel(bitmap, px, py, out);
+                }
+            }
+        } else {
+            let mut winding = 0i32;
+            let mut start_x = 0.0_f64;
+            for &(cx, dir) in &crossings {
+                let prev = winding;
+                winding += dir;
+                if prev == 0 && winding != 0 {
+                    start_x = cx;
+                } else if prev != 0 && winding == 0 {
+                    let sx0 = floor_to_u32(start_x + 0.5, bitmap.width).max(x0);
+                    let sx1 = ceil_to_u32(cx - 0.5, bitmap.width).min(x1);
+                    for px in sx0..sx1 {
+                        let dst = read_pixel_at(bitmap, px, py);
+                        let out = composite_pixel(dst, paint.color, paint.alpha, paint.blend);
+                        write_pixel(bitmap, px, py, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn point_to_segment_distance(
+    px: f64,
+    py: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    round_caps: bool,
+) -> Option<f64> {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-12 {
+        return round_caps.then(|| ((px - ax).powi(2) + (py - ay).powi(2)).sqrt());
+    }
+    let t = ((px - ax) * dx + (py - ay) * dy) / len2;
+    if !round_caps && !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let clamped = t.clamp(0.0, 1.0);
+    let proj_x = ax + clamped * dx;
+    let proj_y = ay + clamped * dy;
+    Some(((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_stroke_mask(
+    mask: &mut [f64],
+    mask_w: usize,
+    bounds: [u32; 4],
+    bitmap_w: u32,
+    bitmap_h: u32,
+    subpaths: &[Vec<[f64; 2]>],
+    stroke: CanvasStrokeStyle,
+) {
+    let [x0, y0, x1, y1] = bounds;
+    let half = (stroke.width * 0.5).max(0.5);
+    let pad = half + 1.0;
+    let round = stroke.cap == CanvasLineCap::Round || stroke.join == CanvasLineJoin::Round;
+
+    for path in subpaths {
+        let closed = path.len() >= 2 && path.first() == path.last();
+        let last_seg = path.len().saturating_sub(2);
+        for (idx, seg) in path.windows(2).enumerate() {
+            let [mut ax, mut ay] = seg[0];
+            let [mut bx, mut by] = seg[1];
+            if stroke.cap == CanvasLineCap::Square && !closed {
+                let dx = bx - ax;
+                let dy = by - ay;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1e-9 {
+                    let ux = (dx / len) * half;
+                    let uy = (dy / len) * half;
+                    if idx == 0 {
+                        ax -= ux;
+                        ay -= uy;
+                    }
+                    if idx == last_seg {
+                        bx += ux;
+                        by += uy;
+                    }
+                }
+            }
+            let sx0 = floor_to_u32(ax.min(bx) - pad, bitmap_w).max(x0);
+            let sy0 = floor_to_u32(ay.min(by) - pad, bitmap_h).max(y0);
+            let sx1 = ceil_to_u32(ax.max(bx) + pad, bitmap_w).min(x1);
+            let sy1 = ceil_to_u32(ay.max(by) + pad, bitmap_h).min(y1);
+            let seg_round = round || (idx > 0 && idx < last_seg);
+            for py in sy0..sy1 {
+                let cy = f64::from(py) + 0.5;
+                let row = usize::try_from(py - y0).unwrap_or(0) * mask_w;
+                for px in sx0..sx1 {
+                    let cx = f64::from(px) + 0.5;
+                    if let Some(dist) = point_to_segment_distance(cx, cy, ax, ay, bx, by, seg_round)
+                    {
+                        let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.0
+                            && let Some(cell) =
+                                mask.get_mut(row + usize::try_from(px - x0).unwrap_or(0))
+                        {
+                            *cell = cell.max(cov);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rasterize_stroke_path(
+    bitmap: &mut CanvasBitmap,
+    paint: &CanvasPathPaint<'_>,
+    stroke: CanvasStrokeStyle,
+) {
+    if !stroke.width.is_finite() || stroke.width <= 0.0 {
+        return;
+    }
+    let subpaths = flatten_subpaths(paint.commands, false);
+    if subpaths.is_empty() {
+        return;
+    }
+    let pad = (stroke.width * 0.5).max(0.5) + 1.0;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for path in &subpaths {
+        for &[x, y] in path {
+            min_x = min_x.min(x - pad);
+            min_y = min_y.min(y - pad);
+            max_x = max_x.max(x + pad);
+            max_y = max_y.max(y + pad);
+        }
+    }
+    let x0 = floor_to_u32(min_x, bitmap.width);
+    let y0 = floor_to_u32(min_y, bitmap.height);
+    let x1 = ceil_to_u32(max_x, bitmap.width);
+    let y1 = ceil_to_u32(max_y, bitmap.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let mask_w = usize::try_from(x1 - x0).unwrap_or(0);
+    let mask_h = usize::try_from(y1 - y0).unwrap_or(0);
+    let Some(mask_len) = mask_w.checked_mul(mask_h) else {
+        return;
+    };
+    if mask_len == 0 || mask_len > MAX_BYTES / 4 {
+        return;
+    }
+    let mut mask = vec![0.0_f64; mask_len];
+    accumulate_stroke_mask(
+        &mut mask,
+        mask_w,
+        [x0, y0, x1, y1],
+        bitmap.width,
+        bitmap.height,
+        &subpaths,
+        stroke,
+    );
+
+    for row in 0..mask_h {
+        let Ok(py) = u32::try_from(row).map(|r| y0 + r) else {
+            continue;
+        };
+        for col in 0..mask_w {
+            let cov = mask[row * mask_w + col];
+            if cov <= 0.0 {
+                continue;
+            }
+            let Ok(px) = u32::try_from(col).map(|c| x0 + c) else {
+                continue;
+            };
+            let dst = read_pixel_at(bitmap, px, py);
+            let out = composite_pixel(dst, paint.color, paint.alpha * cov, paint.blend);
+            write_pixel(bitmap, px, py, out);
+        }
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn blit_canvas(dst: &mut CanvasBitmap, src: &CanvasBitmap, draw: CanvasDrawImage) {
+    let [m0, m1, m2, m3, offset_x, offset_y] = draw.transform;
+    let det = m0 * m3 - m1 * m2;
+    if det.abs() <= 1e-12 {
+        return;
+    }
+    let inv = 1.0 / det;
+    let inv_a = m3 * inv;
+    let inv_b = -m1 * inv;
+    let inv_c = -m2 * inv;
+    let inv_d = m0 * inv;
+
+    let corners = [
+        [draw.dx, draw.dy],
+        [draw.dx + draw.dw, draw.dy],
+        [draw.dx, draw.dy + draw.dh],
+        [draw.dx + draw.dw, draw.dy + draw.dh],
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for [ux, uy] in corners {
+        let tx = m0 * ux + m2 * uy + offset_x;
+        let ty = m1 * ux + m3 * uy + offset_y;
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    let x0 = floor_to_u32(min_x, dst.width);
+    let y0 = floor_to_u32(min_y, dst.height);
+    let x1 = ceil_to_u32(max_x, dst.width);
+    let y1 = ceil_to_u32(max_y, dst.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let empty_src = src.rgba.is_empty();
+    let src_w_usize = src.width as usize;
+    let dst_w_usize = dst.width as usize;
+    let src_width = i64::from(src.width);
+    let src_height = i64::from(src.height);
+    let scale_x = draw.sw / draw.dw;
+    let scale_y = draw.sh / draw.dh;
+    let copy_op = draw.blend == CanvasBlendMode::Copy;
+    let opaque_source_over = draw.blend == CanvasBlendMode::SourceOver && draw.alpha >= 1.0 - 1e-6;
+
+    for py in y0..y1 {
+        let rel_y = f64::from(py) + 0.5 - offset_y;
+        let dst_row_start = (py as usize) * dst_w_usize * 4;
+        for px in x0..x1 {
+            let rel_x = f64::from(px) + 0.5 - offset_x;
+            let ux = inv_a * rel_x + inv_c * rel_y;
+            let uy = inv_b * rel_x + inv_d * rel_y;
+            let rx = (ux - draw.dx) / draw.dw;
+            let ry = (uy - draw.dy) / draw.dh;
+            if !(0.0..1.0).contains(&rx) || !(0.0..1.0).contains(&ry) {
+                continue;
+            }
+            let spx = if empty_src {
+                [0, 0, 0, 0]
+            } else {
+                let fx = draw.sx + (ux - draw.dx) * scale_x;
+                let fy = draw.sy + (uy - draw.dy) * scale_y;
+                let ix = fx.floor() as i64;
+                let iy = fy.floor() as i64;
+                if ix < 0 || ix >= src_width || iy < 0 || iy >= src_height {
+                    [0, 0, 0, 0]
+                } else {
+                    let sidx = ((iy as usize) * src_w_usize + (ix as usize)) * 4;
+                    if let Some(s) = src.rgba.get(sidx..sidx + 4) {
+                        [s[0], s[1], s[2], s[3]]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
+                }
+            };
+            if spx[3] == 0 && !copy_op {
+                continue;
+            }
+            let didx = dst_row_start + (px as usize) * 4;
+            let Some(dst_px) = dst.rgba.get_mut(didx..didx + 4) else {
+                continue;
+            };
+            if opaque_source_over && spx[3] == 255 {
+                dst_px.copy_from_slice(&spx);
+                continue;
+            }
+            let dpx = [dst_px[0], dst_px[1], dst_px[2], dst_px[3]];
+            let out = composite_pixel(dpx, spx, draw.alpha, draw.blend);
+            dst_px.copy_from_slice(&out);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -491,6 +1304,116 @@ mod tests {
         assert_eq!(read, [0, 128, 0, 255]);
         document.clear_canvas(canvas)?;
         assert!(document.canvas_bitmap(canvas).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn path_fill_stroke_and_canvas_blit_render_pixels() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let src = document.create_element("canvas")?;
+        let dst = document.create_element("canvas")?;
+        let rect_cmds = [
+            CanvasPathCommand::MoveTo { x: 1.0, y: 1.0 },
+            CanvasPathCommand::LineTo { x: 4.0, y: 1.0 },
+            CanvasPathCommand::LineTo { x: 4.0, y: 4.0 },
+            CanvasPathCommand::LineTo { x: 1.0, y: 4.0 },
+            CanvasPathCommand::Close,
+        ];
+        document.fill_canvas_path(
+            src,
+            &CanvasPathPaint {
+                bitmap_width: 8,
+                bitmap_height: 8,
+                color_space: CanvasColorSpace::Srgb,
+                commands: &rect_cmds,
+                color: [200, 10, 20, 255],
+                alpha: 1.0,
+                blend: CanvasBlendMode::SourceOver,
+                even_odd: false,
+            },
+        )?;
+        let (_, center) = document.read_canvas_pixels(src, 8, 8, 2, 2, 1, 1)?;
+        assert_eq!(center, [200, 10, 20, 255]);
+
+        let stroke_cmds = [
+            CanvasPathCommand::MoveTo { x: 1.0, y: 6.0 },
+            CanvasPathCommand::LineTo { x: 7.0, y: 6.0 },
+        ];
+        document.stroke_canvas_path(
+            src,
+            &CanvasPathPaint {
+                bitmap_width: 8,
+                bitmap_height: 8,
+                color_space: CanvasColorSpace::Srgb,
+                commands: &stroke_cmds,
+                color: [0, 255, 0, 255],
+                alpha: 1.0,
+                blend: CanvasBlendMode::SourceOver,
+                even_odd: false,
+            },
+            CanvasStrokeStyle {
+                width: 2.0,
+                cap: CanvasLineCap::Round,
+                join: CanvasLineJoin::Round,
+                miter_limit: 10.0,
+            },
+        )?;
+        let (_, line_px) = document.read_canvas_pixels(src, 8, 8, 4, 6, 1, 1)?;
+        assert!(line_px[1] > 200 && line_px[3] > 200);
+
+        // Cross-canvas blit with transform translation and Lighter blend.
+        document.draw_canvas_from_canvas(
+            dst,
+            src,
+            CanvasDrawImage {
+                dst_width: 8,
+                dst_height: 8,
+                color_space: CanvasColorSpace::Srgb,
+                src_width: 8,
+                src_height: 8,
+                sx: 1.0,
+                sy: 1.0,
+                sw: 3.0,
+                sh: 3.0,
+                dx: 0.0,
+                dy: 0.0,
+                dw: 3.0,
+                dh: 3.0,
+                transform: [1.0, 0.0, 0.0, 1.0, 2.0, 2.0],
+                alpha: 1.0,
+                blend: CanvasBlendMode::SourceOver,
+            },
+        )?;
+        let (_, blitted) = document.read_canvas_pixels(dst, 8, 8, 3, 3, 1, 1)?;
+        assert_eq!(blitted, [200, 10, 20, 255]);
+
+        // Self-blit must safely snapshot source without corrupting destination.
+        document.draw_canvas_from_canvas(
+            dst,
+            dst,
+            CanvasDrawImage {
+                dst_width: 8,
+                dst_height: 8,
+                color_space: CanvasColorSpace::Srgb,
+                src_width: 8,
+                src_height: 8,
+                sx: 2.0,
+                sy: 2.0,
+                sw: 3.0,
+                sh: 3.0,
+                dx: 4.0,
+                dy: 4.0,
+                dw: 3.0,
+                dh: 3.0,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                alpha: 1.0,
+                blend: CanvasBlendMode::Lighter,
+            },
+        )?;
+        let (_, overlap_px) = document.read_canvas_pixels(dst, 8, 8, 4, 4, 1, 1)?;
+        assert_eq!(overlap_px, [255, 20, 40, 255]);
+        let (_, shifted_px) = document.read_canvas_pixels(dst, 8, 8, 5, 5, 1, 1)?;
+        assert_eq!(shifted_px, [200, 10, 20, 255]);
         Ok(())
     }
 }

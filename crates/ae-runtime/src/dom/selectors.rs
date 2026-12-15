@@ -315,6 +315,28 @@ pub(crate) fn get_elements_by_class_name(
     Ok(matches)
 }
 
+/// `Document.getElementsByName` (WHATWG HTML §3.1.1): HTML-namespace
+/// descendants whose `name` attribute equals `name`.
+///
+/// # Errors
+/// Returns [`SelectorError::Dom`] when the tree cannot be read.
+pub(crate) fn get_elements_by_name(
+    document: &Document,
+    scope: NodeSlot,
+    name: &str,
+) -> Result<Vec<NodeSlot>, SelectorError> {
+    const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+    let mut matches = Vec::new();
+    for node in descendant_elements(document, scope)? {
+        if document.element_namespace_uri(node)? == Some(HTML_NS)
+            && document.attribute(node, "name")? == Some(name)
+        {
+            matches.push(node);
+        }
+    }
+    Ok(matches)
+}
+
 /// `getElementById` restricted to descendants of `scope`.
 ///
 /// WHATWG DOM §4.5 puts `getElementById` on `NonElementParentNode` (Document and
@@ -680,6 +702,34 @@ mod tests {
             None,
             "the id lookup is scoped to descendants"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn get_elements_by_name_matches_html_namespace_only() -> Result<(), SelectorError> {
+        let mut sample = sample().map_err(SelectorError::Dom)?;
+        sample
+            .document
+            .set_attribute(sample.span, "name", "field")
+            .map_err(SelectorError::Dom)?;
+        let svg = sample
+            .document
+            .create_element_ns(ae_dom::Namespace::Svg, "svg")
+            .map_err(SelectorError::Dom)?;
+        sample
+            .document
+            .set_attribute(svg, "name", "field")
+            .map_err(SelectorError::Dom)?;
+        sample
+            .document
+            .append_child(sample.body, svg)
+            .map_err(SelectorError::Dom)?;
+        let root = sample.document.root();
+        assert_eq!(
+            get_elements_by_name(&sample.document, root, "field")?,
+            vec![sample.span]
+        );
+        assert_eq!(get_elements_by_name(&sample.document, root, "missing")?, []);
         Ok(())
     }
 

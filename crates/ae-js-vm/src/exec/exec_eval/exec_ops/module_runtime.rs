@@ -1090,7 +1090,7 @@ impl<'gc> Interp<'gc> {
         let object = Val::from_cell(instance);
         self.scope
             .mutate_cell(env, |cell, _| {
-                cell.bindings.push(crate::cell::Binding {
+                cell.push_binding(crate::cell::Binding {
                     name: "*module-source*".to_owned(),
                     kind: crate::cell::BIND_CONST,
                     mutable: false,

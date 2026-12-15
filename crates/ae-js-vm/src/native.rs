@@ -423,6 +423,34 @@ pub(crate) const N_DOM_SELECT_REMOVE: u32 = 24_006;
 pub(crate) const N_DOM_SELECT_ITEM: u32 = 24_007;
 /// `HTMLSelectElement.namedItem(name)` (WHATWG HTML §4.10.7).
 pub(crate) const N_DOM_SELECT_NAMED_ITEM: u32 = 24_008;
+/// `Element.scroll` / `Element.scrollTo` (CSSOM View §6.5).
+pub(crate) const N_DOM_ELEMENT_SCROLL: u32 = 24_009;
+/// `Element.scrollBy` (CSSOM View §6.5).
+pub(crate) const N_DOM_ELEMENT_SCROLL_BY: u32 = 24_010;
+/// `Element.scrollIntoView` (CSSOM View §6.5).
+pub(crate) const N_DOM_ELEMENT_SCROLL_INTO_VIEW: u32 = 24_011;
+/// `Document.hasFocus` (WHATWG HTML §6.6.2).
+pub(crate) const N_DOM_DOC_HAS_FOCUS: u32 = 24_012;
+/// `HTMLElement.title` getter/setter (WHATWG HTML §3.2.6.1).
+pub(crate) const N_DOM_HTML_TITLE: u32 = 24_013;
+pub(crate) const N_DOM_HTML_TITLE_SET: u32 = 24_014;
+/// `HTMLElement.lang` getter/setter (WHATWG HTML §3.2.6.2).
+pub(crate) const N_DOM_HTML_LANG: u32 = 24_015;
+pub(crate) const N_DOM_HTML_LANG_SET: u32 = 24_016;
+/// `HTMLElement.dir` getter/setter (WHATWG HTML §3.2.6.4).
+pub(crate) const N_DOM_HTML_DIR: u32 = 24_017;
+pub(crate) const N_DOM_HTML_DIR_SET: u32 = 24_018;
+/// `HTMLElement.hidden` getter/setter (WHATWG HTML §6.1).
+pub(crate) const N_DOM_HTML_HIDDEN: u32 = 24_019;
+pub(crate) const N_DOM_HTML_HIDDEN_SET: u32 = 24_020;
+/// `HTMLElement.accessKey` getter/setter (WHATWG HTML §6.7.2).
+pub(crate) const N_DOM_HTML_ACCESS_KEY: u32 = 24_021;
+pub(crate) const N_DOM_HTML_ACCESS_KEY_SET: u32 = 24_022;
+/// `HTMLElement.nonce` getter/setter (WHATWG HTML §3.2.6.6).
+pub(crate) const N_DOM_HTML_NONCE: u32 = 24_023;
+pub(crate) const N_DOM_HTML_NONCE_SET: u32 = 24_024;
+/// `Node.compareDocumentPosition(other)` (WHATWG DOM §4.4).
+pub(crate) const N_DOM_COMPARE_DOCUMENT_POSITION: u32 = 24_025;
 /// `Element.relList` getter (WHATWG HTML §4.6).
 pub(crate) const N_DOM_REL_LIST: u32 = 3170;
 /// `Element.sizes` getter (WHATWG HTML §4.6).
@@ -2277,7 +2305,13 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let object_proto = ordinary(scope)?;
     let function_proto = blank(scope, KIND_FUNCTION)?;
     let array_proto = blank(scope, KIND_ARRAY)?;
-    let string_proto = blank(scope, KIND_STRING)?;
+    // Spec: ECMA-262 §22.1.3 `%String.prototype%` is a String exotic object
+    // (`derived = true`), never a primitive string, even if frozen by script.
+    let string_proto = scope.alloc_with(|_| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.derived = true;
+        cell
+    })?;
     let number_proto = blank(scope, KIND_NUMBER)?;
     let boolean_proto = blank(scope, KIND_BOOL)?;
     let error_proto = blank(scope, KIND_ERROR)?;
@@ -6088,6 +6122,7 @@ pub(crate) fn call<'gc>(
         N_DOM_CLONE_NODE => vm.dom_clone_node(this, arg(0)),
         N_DOM_TEMPLATE_CONTENT => vm.dom_template_content(this),
         N_DOM_CONTAINS => vm.dom_contains(this, arg(0)),
+        N_DOM_COMPARE_DOCUMENT_POSITION => vm.dom_compare_document_position(this, arg(0)),
         N_DOM_REMOVE => {
             let value = vm.dom_remove(this)?;
             vm.ce_after_mutation(value)
@@ -6240,6 +6275,19 @@ pub(crate) fn call<'gc>(
         N_FONT_SET_LOAD => vm.font_set_load(this),
         N_DOM_BODY => vm.dom_body(this),
         N_DOM_SCROLLING_ELEMENT => vm.dom_scrolling_element(this),
+        N_DOM_DOC_HAS_FOCUS => vm.dom_document_has_focus(this),
+        N_DOM_HTML_TITLE => vm.dom_html_reflected_attr_get(this, "title"),
+        N_DOM_HTML_TITLE_SET => vm.dom_html_reflected_attr_set(this, "title", arg(0)),
+        N_DOM_HTML_LANG => vm.dom_html_reflected_attr_get(this, "lang"),
+        N_DOM_HTML_LANG_SET => vm.dom_html_reflected_attr_set(this, "lang", arg(0)),
+        N_DOM_HTML_DIR => vm.dom_html_reflected_attr_get(this, "dir"),
+        N_DOM_HTML_DIR_SET => vm.dom_html_reflected_attr_set(this, "dir", arg(0)),
+        N_DOM_HTML_HIDDEN => vm.dom_html_bool_attr_get(this, "hidden"),
+        N_DOM_HTML_HIDDEN_SET => vm.dom_html_bool_attr_set(this, "hidden", arg(0)),
+        N_DOM_HTML_ACCESS_KEY => vm.dom_html_reflected_attr_get(this, "accesskey"),
+        N_DOM_HTML_ACCESS_KEY_SET => vm.dom_html_reflected_attr_set(this, "accesskey", arg(0)),
+        N_DOM_HTML_NONCE => vm.dom_html_nonce_get(this),
+        N_DOM_HTML_NONCE_SET => vm.dom_html_reflected_attr_set(this, "nonce", arg(0)),
         N_DOM_HEAD => vm.dom_document_head(this),
         N_DOM_DOCUMENT_CTOR => vm.dom_document_constructor(new_target, construct),
         N_DOM_URL => vm.dom_document_url(this),
@@ -14702,6 +14750,12 @@ pub(crate) fn install_dom(
         ("DOCUMENT_NODE", 9.0),
         ("DOCUMENT_TYPE_NODE", 10.0),
         ("DOCUMENT_FRAGMENT_NODE", 11.0),
+        ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
+        ("DOCUMENT_POSITION_PRECEDING", 2.0),
+        ("DOCUMENT_POSITION_FOLLOWING", 4.0),
+        ("DOCUMENT_POSITION_CONTAINS", 8.0),
+        ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
+        ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
     ] {
         let bits = value::float_bits(value);
         def_num(scope, node_ctor, name, bits, false, false, false)?;
@@ -14749,6 +14803,11 @@ pub(crate) fn install_dom(
             Method {
                 name: "contains",
                 id: N_DOM_CONTAINS,
+                length: 1,
+            },
+            Method {
+                name: "compareDocumentPosition",
+                id: N_DOM_COMPARE_DOCUMENT_POSITION,
                 length: 1,
             },
             Method {
@@ -14959,6 +15018,30 @@ pub(crate) fn install_dom(
         N_DOM_DATASET,
         function_proto,
     )?;
+    // Spec: WHATWG HTML §3.2.6 & §6.1 global reflected `HTMLElement` attributes.
+    for (key, id, setter_id) in [
+        ("title", N_DOM_HTML_TITLE, N_DOM_HTML_TITLE_SET),
+        ("lang", N_DOM_HTML_LANG, N_DOM_HTML_LANG_SET),
+        ("dir", N_DOM_HTML_DIR, N_DOM_HTML_DIR_SET),
+        ("hidden", N_DOM_HTML_HIDDEN, N_DOM_HTML_HIDDEN_SET),
+        (
+            "accessKey",
+            N_DOM_HTML_ACCESS_KEY,
+            N_DOM_HTML_ACCESS_KEY_SET,
+        ),
+        ("nonce", N_DOM_HTML_NONCE, N_DOM_HTML_NONCE_SET),
+    ] {
+        let getter = make_fn(scope, &format!("get {key}"), 0, id, function_proto, false)?;
+        let setter = make_fn(
+            scope,
+            &format!("set {key}"),
+            1,
+            setter_id,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair(scope, html_element_proto, key, Some(getter), Some(setter))?;
+    }
     // WHATWG HTML §3.2.6.5: `[SameObject, PutForwards=cssText] attribute
     // CSSStyleDeclaration style`. The setter writes the declaration block; it
     // does not replace the declaration object.
@@ -15329,6 +15412,16 @@ pub(crate) fn install_dom(
             false,
         )?;
         def_accessor_pair(scope, element_proto, key, Some(getter), Some(setter))?;
+    }
+    // Spec: CSSOM View §6.5 (`Element.prototype.{scroll, scrollTo, scrollBy, scrollIntoView}`).
+    for (name, id) in [
+        ("scroll", N_DOM_ELEMENT_SCROLL),
+        ("scrollTo", N_DOM_ELEMENT_SCROLL),
+        ("scrollBy", N_DOM_ELEMENT_SCROLL_BY),
+        ("scrollIntoView", N_DOM_ELEMENT_SCROLL_INTO_VIEW),
+    ] {
+        let func = make_fn(scope, name, 0, id, function_proto, false)?;
+        def_gc(scope, element_proto, name, func, true, true, true)?;
     }
     // WHATWG DOM §4.6: `[SameObject, PutForwards=value] readonly attribute
     // DOMTokenList classList`. The setter is the `PutForwards` target, so an
@@ -15864,6 +15957,24 @@ pub(crate) fn install_dom(
         "activeElement",
         N_DOM_ACTIVE_ELEMENT,
         function_proto,
+    )?;
+    // Spec: WHATWG HTML §6.6.2 `Document.prototype.hasFocus()`.
+    let has_focus = make_fn(
+        scope,
+        "hasFocus",
+        0,
+        N_DOM_DOC_HAS_FOCUS,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        document_proto,
+        "hasFocus",
+        has_focus,
+        true,
+        true,
+        true,
     )?;
 
     // `DocumentFragment` (WHATWG DOM §4.12): Node members, the `ParentNode`
@@ -20435,7 +20546,7 @@ pub(crate) fn restore_promise_intrinsics(
             prop.writable = true;
             prop.enumerable = false;
             prop.configurable = true;
-            cell.props.push(prop);
+            cell.push_prop(prop);
         }
     })?;
     Ok(Some((scope.root(proto)?, scope.root(ctor)?)))
@@ -20532,7 +20643,7 @@ pub(crate) fn restore_aggregate_error_intrinsics(
             prop.writable = true;
             prop.enumerable = false;
             prop.configurable = true;
-            cell.props.push(prop);
+            cell.push_prop(prop);
         }
     })?;
     Ok(Some(scope.root(proto)?))
@@ -21308,11 +21419,15 @@ pub(crate) fn def_gc<'gc>(
     )
 }
 
-fn upsert_prop(props: &mut Vec<Prop>, prop: Prop) {
-    if let Some(existing) = props.iter_mut().find(|entry| entry.key == prop.key) {
-        *existing = prop;
+fn upsert_prop(cell: &mut JsCell, prop: Prop) {
+    let pos = match &prop.key {
+        Key::Str(name) => cell.prop_pos_str(name),
+        Key::Sym(sym) => cell.prop_pos_sym(*sym),
+    };
+    if let Some(index) = pos {
+        cell.props[index] = prop;
     } else {
-        props.push(prop);
+        cell.push_prop(prop);
     }
 }
 
@@ -21331,7 +21446,7 @@ pub(crate) fn def_gc_key<'gc>(
         prop.writable = writable;
         prop.enumerable = enumerable;
         prop.configurable = configurable;
-        upsert_prop(&mut cell.props, prop);
+        upsert_prop(cell, prop);
     })?;
     Ok(())
 }
@@ -21392,7 +21507,7 @@ fn def_accessor_pair_key_enumerable<'gc>(
         if let Some(setter) = setter {
             prop.setter = token.field(setter);
         }
-        upsert_prop(&mut cell.props, prop);
+        upsert_prop(cell, prop);
     })?;
     Ok(())
 }
@@ -21429,7 +21544,7 @@ pub(crate) fn def_num<'gc>(
         prop.writable = writable;
         prop.enumerable = enumerable;
         prop.configurable = configurable;
-        upsert_prop(&mut cell.props, prop);
+        upsert_prop(cell, prop);
     })?;
     Ok(())
 }

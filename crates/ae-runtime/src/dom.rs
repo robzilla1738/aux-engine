@@ -1926,6 +1926,11 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn cryptographic_nonce(&mut self, handle: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| document.cryptographic_nonce(slot))
+    }
+
     fn get_attribute_ns(
         &mut self,
         handle: u64,

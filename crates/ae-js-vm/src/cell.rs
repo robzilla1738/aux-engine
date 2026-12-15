@@ -4,7 +4,7 @@
 //! Every strong edge is a [`GcField`]. The NaN-box bits stored beside an edge are a cache;
 //! after a moving collection the VM rebuilds them from the field.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ae_gc::cage::CompressedPtr;
 use ae_gc::snapshot::{SnapshotCodec, SnapshotEdgeBuilder};
@@ -438,6 +438,21 @@ pub(crate) struct Binding {
     pub alias_index: u32,
 }
 
+/// Lazy `O(1)` lookup index for own properties on cells with many properties.
+#[derive(Debug, Default)]
+pub(crate) struct PropIndex {
+    str_keys: HashMap<String, usize>,
+    sym_keys: HashMap<u32, usize>,
+}
+
+/// Lazy `O(1)` lookup index for environment bindings on scopes with many bindings.
+#[derive(Debug, Default)]
+pub(crate) struct BindingIndex {
+    names: HashMap<String, usize>,
+}
+
+const INDEX_THRESHOLD: usize = 16;
+
 /// JavaScript object, environment, or primitive box allocated in the cage.
 #[derive(Debug)]
 pub(crate) struct JsCell {
@@ -498,6 +513,8 @@ pub(crate) struct JsCell {
     pub proto: GcField<JsCell>,
     /// Own string and symbol properties, in insertion order.
     pub props: Vec<Prop>,
+    /// Lazy hash index for [`Self::props`], built once `props.len() >= 16`.
+    pub prop_index: Option<Box<PropIndex>>,
     /// Array-index elements.
     pub elements: BTreeMap<u32, Element>,
     /// Captured environment for a closure.
@@ -513,6 +530,8 @@ pub(crate) struct JsCell {
     pub realm: GcField<JsCell>,
     /// Environment bindings.
     pub bindings: Vec<Binding>,
+    /// Lazy hash index for [`Self::bindings`], built once `bindings.len() >= 16`.
+    pub binding_index: Option<Box<BindingIndex>>,
     /// Arrow-captured `this` bits.
     pub captured_this_imm: u64,
     /// Arrow-captured `this` object.
@@ -639,6 +658,7 @@ impl JsCell {
             keys: Vec::new(),
             proto: GcField::null(),
             props: Vec::new(),
+            prop_index: None,
             elements: BTreeMap::new(),
             env: GcField::null(),
             home: GcField::null(),
@@ -646,6 +666,7 @@ impl JsCell {
             target: GcField::null(),
             realm: GcField::null(),
             bindings: Vec::new(),
+            binding_index: None,
             captured_this_imm: value::undef(),
             captured_this: GcField::null(),
             captured_target_imm: value::undef(),
@@ -662,6 +683,137 @@ impl JsCell {
             temporal: None,
         }
     }
+
+    /// `O(1)` own string-property slot lookup when indexed, linear scan on small objects.
+    #[inline]
+    #[must_use]
+    pub(crate) fn prop_pos_str(&self, key: &str) -> Option<usize> {
+        if let Some(index) = &self.prop_index {
+            return index.str_keys.get(key).copied();
+        }
+        self.props
+            .iter()
+            .position(|prop| matches!(&prop.key, Key::Str(found) if found == key))
+    }
+
+    /// `O(1)` own symbol-property slot lookup when indexed, linear scan on small objects.
+    #[inline]
+    #[must_use]
+    pub(crate) fn prop_pos_sym(&self, sym: u32) -> Option<usize> {
+        if let Some(index) = &self.prop_index {
+            return index.sym_keys.get(&sym).copied();
+        }
+        self.props
+            .iter()
+            .position(|prop| matches!(&prop.key, Key::Sym(found) if *found == sym))
+    }
+
+    /// Appends an own property and keeps [`Self::prop_index`] synchronized.
+    pub(crate) fn push_prop(&mut self, prop: Prop) {
+        let pos = self.props.len();
+        if let Some(index) = &mut self.prop_index {
+            match &prop.key {
+                Key::Str(name) => {
+                    index.str_keys.insert(name.clone(), pos);
+                }
+                Key::Sym(sym) => {
+                    index.sym_keys.insert(*sym, pos);
+                }
+            }
+            self.props.push(prop);
+        } else {
+            self.props.push(prop);
+            if self.props.len() >= INDEX_THRESHOLD {
+                self.rebuild_prop_index();
+            }
+        }
+    }
+
+    /// Removes the own property at `index` and keeps [`Self::prop_index`] synchronized.
+    pub(crate) fn remove_prop(&mut self, index: usize) -> Prop {
+        let removed = self.props.remove(index);
+        if self.prop_index.is_some() {
+            if self.props.len() < INDEX_THRESHOLD {
+                self.prop_index = None;
+            } else {
+                self.rebuild_prop_index();
+            }
+        }
+        removed
+    }
+
+    /// Retains matching own properties and keeps [`Self::prop_index`] synchronized.
+    pub(crate) fn retain_props(&mut self, f: impl FnMut(&Prop) -> bool) {
+        let before = self.props.len();
+        self.props.retain(f);
+        if self.props.len() != before && self.prop_index.is_some() {
+            if self.props.len() < INDEX_THRESHOLD {
+                self.prop_index = None;
+            } else {
+                self.rebuild_prop_index();
+            }
+        }
+    }
+
+    fn rebuild_prop_index(&mut self) {
+        let mut index = PropIndex::default();
+        for (pos, prop) in self.props.iter().enumerate() {
+            match &prop.key {
+                Key::Str(name) => {
+                    index.str_keys.insert(name.clone(), pos);
+                }
+                Key::Sym(sym) => {
+                    index.sym_keys.insert(*sym, pos);
+                }
+            }
+        }
+        self.prop_index = Some(Box::new(index));
+    }
+
+    /// `O(1)` environment binding lookup when indexed, linear scan on small scopes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn binding_pos(&self, name: &str) -> Option<usize> {
+        if let Some(index) = &self.binding_index {
+            return index.names.get(name).copied();
+        }
+        self.bindings.iter().position(|b| b.name == name)
+    }
+
+    /// Appends an environment binding and keeps [`Self::binding_index`] synchronized.
+    pub(crate) fn push_binding(&mut self, binding: Binding) {
+        let pos = self.bindings.len();
+        if let Some(index) = &mut self.binding_index {
+            index.names.insert(binding.name.clone(), pos);
+            self.bindings.push(binding);
+        } else {
+            self.bindings.push(binding);
+            if self.bindings.len() >= INDEX_THRESHOLD {
+                self.rebuild_binding_index();
+            }
+        }
+    }
+
+    /// Removes the environment binding at `index` and keeps [`Self::binding_index`] synchronized.
+    pub(crate) fn remove_binding(&mut self, index: usize) -> Binding {
+        let removed = self.bindings.remove(index);
+        if self.binding_index.is_some() {
+            if self.bindings.len() < INDEX_THRESHOLD {
+                self.binding_index = None;
+            } else {
+                self.rebuild_binding_index();
+            }
+        }
+        removed
+    }
+
+    fn rebuild_binding_index(&mut self) {
+        let mut names = HashMap::with_capacity(self.bindings.len());
+        for (pos, binding) in self.bindings.iter().enumerate() {
+            names.insert(binding.name.clone(), pos);
+        }
+        self.binding_index = Some(Box::new(BindingIndex { names }));
+    }
 }
 
 fn mark_slot(slot: &Slot, tracer: &mut Tracer<'_>) {
@@ -677,11 +829,23 @@ fn update_slot(slot: &mut Slot, updater: &mut PointerUpdater<'_>) {
 // target, captured this, captured new.target, each binding slot, each map entry
 // key and value, the RegExp `lastIndex` slot, the promise result, both promise
 // reaction handler/capability lists, and both promise capability function slots.
+// The `KIND_STRING` early return applies only to primitive string cells
+// (`!derived && !extensible && props.is_empty() && elements.is_empty()`), which
+// are allocated via `JsCell::blank(KIND_STRING)` with only `proto` populated;
+// every other `GcField` on a primitive string is null and every collection is empty.
 // String, Vec, and BTreeMap payloads own their bytes; they are not compressed pointers.
 #[allow(unsafe_code)]
 unsafe impl Trace for JsCell {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.mark_field(&self.proto);
+        if self.kind == KIND_STRING
+            && !self.derived
+            && !self.extensible
+            && self.props.is_empty()
+            && self.elements.is_empty()
+        {
+            return;
+        }
         for prop in &self.props {
             mark_slot(&prop.value, tracer);
             tracer.mark_field(&prop.getter);
@@ -722,6 +886,14 @@ unsafe impl Trace for JsCell {
 
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
         updater.update_field(&mut self.proto);
+        if self.kind == KIND_STRING
+            && !self.derived
+            && !self.extensible
+            && self.props.is_empty()
+            && self.elements.is_empty()
+        {
+            return;
+        }
         for prop in &mut self.props {
             update_slot(&mut prop.value, updater);
             updater.update_field(&mut prop.getter);
@@ -922,7 +1094,7 @@ impl SnapshotCodec for JsCell {
             let edge = cur.u32()?;
             let getter = cur.u32()?;
             let setter = cur.u32()?;
-            cell.props.push(Prop {
+            cell.push_prop(Prop {
                 key,
                 value: Slot {
                     imm,
@@ -969,7 +1141,7 @@ impl SnapshotCodec for JsCell {
             } else {
                 (GcField::null(), 0)
             };
-            cell.bindings.push(Binding {
+            cell.push_binding(Binding {
                 name,
                 kind,
                 mutable,

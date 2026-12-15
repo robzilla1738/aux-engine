@@ -9,13 +9,13 @@ use crate::ClientRect;
 use crate::cell::{JsCell, KIND_DOM_RECT_LIST};
 use crate::native::{
     DOM_RECT_LIST_PROTO_ROOT, N_DOM_CLIENT_HEIGHT, N_DOM_CLIENT_LEFT, N_DOM_CLIENT_TOP,
-    N_DOM_CLIENT_WIDTH, N_DOM_ELEMENT_FROM_POINT, N_DOM_ELEMENTS_FROM_POINT,
-    N_DOM_GET_BOUNDING_CLIENT_RECT, N_DOM_GET_CLIENT_RECTS, N_DOM_OFFSET_HEIGHT, N_DOM_OFFSET_LEFT,
-    N_DOM_OFFSET_PARENT, N_DOM_OFFSET_TOP, N_DOM_OFFSET_WIDTH, N_DOM_RECT_LIST_ITEM,
-    N_DOM_RECT_LIST_LENGTH, N_DOM_SCROLL_HEIGHT, N_DOM_SCROLL_LEFT, N_DOM_SCROLL_LEFT_SET,
-    N_DOM_SCROLL_TOP, N_DOM_SCROLL_TOP_SET, N_DOM_SCROLL_WIDTH, N_WINDOW_INNER_HEIGHT,
-    N_WINDOW_INNER_WIDTH, N_WINDOW_SCROLL, N_WINDOW_SCROLL_BY, N_WINDOW_SCROLL_X,
-    N_WINDOW_SCROLL_Y,
+    N_DOM_CLIENT_WIDTH, N_DOM_ELEMENT_FROM_POINT, N_DOM_ELEMENT_SCROLL, N_DOM_ELEMENT_SCROLL_BY,
+    N_DOM_ELEMENT_SCROLL_INTO_VIEW, N_DOM_ELEMENTS_FROM_POINT, N_DOM_GET_BOUNDING_CLIENT_RECT,
+    N_DOM_GET_CLIENT_RECTS, N_DOM_OFFSET_HEIGHT, N_DOM_OFFSET_LEFT, N_DOM_OFFSET_PARENT,
+    N_DOM_OFFSET_TOP, N_DOM_OFFSET_WIDTH, N_DOM_RECT_LIST_ITEM, N_DOM_RECT_LIST_LENGTH,
+    N_DOM_SCROLL_HEIGHT, N_DOM_SCROLL_LEFT, N_DOM_SCROLL_LEFT_SET, N_DOM_SCROLL_TOP,
+    N_DOM_SCROLL_TOP_SET, N_DOM_SCROLL_WIDTH, N_WINDOW_INNER_HEIGHT, N_WINDOW_INNER_WIDTH,
+    N_WINDOW_SCROLL, N_WINDOW_SCROLL_BY, N_WINDOW_SCROLL_X, N_WINDOW_SCROLL_Y,
 };
 
 /// Whether `id` is a hit-testing native.
@@ -25,6 +25,7 @@ pub(crate) fn owns(id: u32) -> bool {
         N_DOM_ELEMENT_FROM_POINT..=N_WINDOW_INNER_HEIGHT
             | N_DOM_CLIENT_TOP..=N_DOM_SCROLL_LEFT_SET
             | N_WINDOW_SCROLL_X..=N_WINDOW_SCROLL_BY
+            | N_DOM_ELEMENT_SCROLL..=N_DOM_ELEMENT_SCROLL_INTO_VIEW
     )
 }
 
@@ -53,6 +54,9 @@ pub(crate) fn call<'gc>(
         N_DOM_CLIENT_TOP..=N_DOM_SCROLL_HEIGHT => vm.element_client_scroll_member(this, id),
         N_DOM_SCROLL_TOP_SET => vm.element_scroll_offset_set(this, arg(0), true),
         N_DOM_SCROLL_LEFT_SET => vm.element_scroll_offset_set(this, arg(0), false),
+        N_DOM_ELEMENT_SCROLL => vm.element_scroll_apply(this, args, false),
+        N_DOM_ELEMENT_SCROLL_BY => vm.element_scroll_apply(this, args, true),
+        N_DOM_ELEMENT_SCROLL_INTO_VIEW => vm.element_scroll_into_view(this),
         _ => Err(host("unknown hit-test native")),
     }
 }
@@ -191,6 +195,89 @@ impl<'gc> Interp<'gc> {
                 false,
                 true,
             )?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// `Element.prototype.scroll` / `scrollTo` / `scrollBy` (CSSOM View §6.5).
+    fn element_scroll_apply(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+        relative: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let _ = self.dom_element_handle(this)?;
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let first = args.first().copied().unwrap_or_else(Val::undef);
+            let second = args.get(1).copied().unwrap_or_else(Val::undef);
+            let first_root = vm.root_native(first);
+            let second_root = vm.root_native(second);
+            let mut set_x = None;
+            let mut set_y = None;
+            if args.len() == 1 && vm.is_object(first_root.get(vm))? {
+                let left = vm.get_str(first_root.get(vm), "left")?;
+                if !vm.is_undefined(left) {
+                    let v = vm.to_number(left)?;
+                    if v.is_finite() {
+                        set_x = Some(v);
+                    }
+                }
+                let top = vm.get_str(first_root.get(vm), "top")?;
+                if !vm.is_undefined(top) {
+                    let v = vm.to_number(top)?;
+                    if v.is_finite() {
+                        set_y = Some(v);
+                    }
+                }
+            } else if args.len() >= 2 {
+                let x = vm.to_number(first_root.get(vm))?;
+                let y = vm.to_number(second_root.get(vm))?;
+                if x.is_finite() {
+                    set_x = Some(x);
+                }
+                if y.is_finite() {
+                    set_y = Some(y);
+                }
+            } else if !vm.is_undefined(first_root.get(vm)) && !vm.is_null(first_root.get(vm)) {
+                return Err(vm.type_error("Invalid scroll options"));
+            }
+            if let Some(dx) = set_x {
+                let target_x = if relative {
+                    let cur =
+                        vm.element_client_scroll_member(this_root.get(vm), N_DOM_SCROLL_LEFT)?;
+                    vm.to_number(cur)? + dx
+                } else {
+                    dx
+                };
+                let _ =
+                    vm.element_scroll_offset_set(this_root.get(vm), Val::number(target_x), false)?;
+            }
+            if let Some(dy) = set_y {
+                let target_y = if relative {
+                    let cur =
+                        vm.element_client_scroll_member(this_root.get(vm), N_DOM_SCROLL_TOP)?;
+                    vm.to_number(cur)? + dy
+                } else {
+                    dy
+                };
+                let _ =
+                    vm.element_scroll_offset_set(this_root.get(vm), Val::number(target_y), true)?;
+            }
+            Ok(Val::undef())
+        })
+    }
+
+    /// `Element.prototype.scrollIntoView(arg)` (CSSOM View §6.5).
+    fn element_scroll_into_view(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let rect = self.dom_host_call(|host| host.bounding_client_rect(element))?;
+        let cur_y = self.window_scroll_get(false)?;
+        let cur_y = self.to_number(cur_y)?;
+        let next_y = (cur_y + rect.y).max(0.0);
+        if next_y.is_finite() {
+            let cache = self.dom_cache_value()?;
+            self.set_str(cache, "\0winScrollY", Val::number(next_y), true)?;
         }
         Ok(Val::undef())
     }

@@ -1891,3 +1891,36 @@ fn standalone_svg_style_element_applies_class_and_cascade_rules() -> TestResult 
     );
     Ok(())
 }
+
+/// Spec: WHATWG HTML §4.8.9 & §15.5.4 — `<video>` lays out as a replaced
+/// element using its `width`/`height` attributes or the 300x150 default size.
+#[test]
+fn video_element_uses_width_height_or_default_replaced_size() -> TestResult {
+    let (doc, arena) = built(
+        "<!doctype html><video id=\"sized\" width=\"250\" height=\"159\"></video>\
+         <video id=\"bare\"></video>",
+        "body { margin: 0; }",
+    )?;
+    let sized = doc
+        .get_element_by_id("sized")?
+        .ok_or_else(|| missing("no sized video"))?;
+    let bare = doc
+        .get_element_by_id("bare")?
+        .ok_or_else(|| missing("no bare video"))?;
+    let laid = arena.layout(&ConstraintSpace::horizontal(800.0))?;
+    let mut all = Vec::new();
+    fragments(&laid.fragment_tree.root, &mut all);
+    let sized_rect = all
+        .iter()
+        .find(|f| f.node == Some(sized))
+        .ok_or_else(|| missing("sized video fragment"))?
+        .rect;
+    let bare_rect = all
+        .iter()
+        .find(|f| f.node == Some(bare))
+        .ok_or_else(|| missing("bare video fragment"))?
+        .rect;
+    assert!(near(sized_rect.width, 250.0) && near(sized_rect.height, 159.0));
+    assert!(near(bare_rect.width, 300.0) && near(bare_rect.height, 150.0));
+    Ok(())
+}

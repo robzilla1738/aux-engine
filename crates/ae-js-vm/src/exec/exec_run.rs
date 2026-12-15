@@ -80,6 +80,38 @@ pub(crate) fn prop_matches(key: &Key, want: &PKey) -> bool {
     }
 }
 
+/// `O(1)` own property lookup on indexed cells, linear scan on small cells.
+#[inline]
+pub(crate) fn prop_pos_pkey(object: &JsCell, want: &PKey) -> Option<usize> {
+    match want {
+        PKey::Str(name) => object.prop_pos_str(name),
+        PKey::Sym(sym) => object.prop_pos_sym(*sym),
+        PKey::Index(index) => {
+            if object.prop_index.is_some() {
+                let mut buf = [0u8; 10];
+                let mut n = *index;
+                let mut pos = buf.len();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                std::str::from_utf8(&buf[pos..])
+                    .ok()
+                    .and_then(|text| object.prop_pos_str(text))
+            } else {
+                object
+                    .props
+                    .iter()
+                    .position(|prop| prop_matches(&prop.key, want))
+            }
+        }
+    }
+}
+
 /// True when `text` is exactly the canonical decimal spelling of `index` — the
 /// form [`stored_key`] gives an indexed property.
 ///

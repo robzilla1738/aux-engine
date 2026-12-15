@@ -1202,6 +1202,77 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(contains))
     }
 
+    /// `Node.prototype.compareDocumentPosition(other)` (WHATWG DOM §4.4).
+    pub(crate) fn dom_compare_document_position(
+        &mut self,
+        this: Val<'gc>,
+        other: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        const DISCONNECTED: u32 = 1;
+        const PRECEDING: u32 = 2;
+        const FOLLOWING: u32 = 4;
+        const CONTAINS: u32 = 8;
+        const CONTAINED_BY: u32 = 16;
+        const IMPL_SPECIFIC: u32 = 32;
+
+        let a = self.dom_handle(this)?;
+        let b = self.dom_node_argument(other)?;
+        if a == b {
+            return Ok(Val::number(0.0));
+        }
+        let chain_a = self.dom_host_call(|host| {
+            let mut chain = vec![a];
+            let mut cur = a;
+            while let Some(p) = host.parent(cur)? {
+                chain.push(p);
+                cur = p;
+            }
+            Ok(chain)
+        })?;
+        let chain_b = self.dom_host_call(|host| {
+            let mut chain = vec![b];
+            let mut cur = b;
+            while let Some(p) = host.parent(cur)? {
+                chain.push(p);
+                cur = p;
+            }
+            Ok(chain)
+        })?;
+        if chain_a.last() != chain_b.last() {
+            let order = if b < a { PRECEDING } else { FOLLOWING };
+            return Ok(Val::number(f64::from(DISCONNECTED | IMPL_SPECIFIC | order)));
+        }
+        if chain_a.contains(&b) {
+            return Ok(Val::number(f64::from(CONTAINS | PRECEDING)));
+        }
+        if chain_b.contains(&a) {
+            return Ok(Val::number(f64::from(CONTAINED_BY | FOLLOWING)));
+        }
+        let mut ia = chain_a.len();
+        let mut ib = chain_b.len();
+        let mut lca = *chain_a.last().unwrap_or(&a);
+        while ia > 0 && ib > 0 && chain_a[ia - 1] == chain_b[ib - 1] {
+            lca = chain_a[ia - 1];
+            ia -= 1;
+            ib -= 1;
+        }
+        let child_a = chain_a[ia - 1];
+        let child_b = chain_b[ib - 1];
+        let b_precedes_a = self.dom_host_call(|host| {
+            for child in host.children(lca)? {
+                if child == child_b {
+                    return Ok(true);
+                }
+                if child == child_a {
+                    return Ok(false);
+                }
+            }
+            Ok(false)
+        })?;
+        let mask = if b_precedes_a { PRECEDING } else { FOLLOWING };
+        Ok(Val::number(f64::from(mask)))
+    }
+
     pub(crate) fn dom_remove(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if let Some(parent) = self.dom_host_call(|host| host.parent(handle))? {
@@ -1999,6 +2070,79 @@ impl<'gc> Interp<'gc> {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
+    }
+
+    /// `Document.prototype.hasFocus()` (WHATWG HTML §6.6.2).
+    pub(crate) fn dom_document_has_focus(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let _ = self.dom_document_handle(this)?;
+        Ok(Val::bool(true))
+    }
+
+    /// String-reflecting global `HTMLElement` content attribute getter
+    /// (`title`, `lang`, `dir`, `accessKey`, `nonce`; WHATWG HTML §3.2.6).
+    pub(crate) fn dom_html_reflected_attr_get(
+        &mut self,
+        this: Val<'gc>,
+        attr: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let value = self
+            .dom_host_call(|host| host.get_attribute(handle, attr))?
+            .unwrap_or_default();
+        self.new_string(&value)
+    }
+
+    /// `HTMLOrSVGElement.nonce` getter reading `[[CryptographicNonce]]`
+    /// (WHATWG HTML §3.2.6.6).
+    pub(crate) fn dom_html_nonce_get(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let value = self.dom_host_call(|host| host.cryptographic_nonce(handle))?;
+        self.new_string(&value)
+    }
+
+    /// String-reflecting global `HTMLElement` content attribute setter
+    /// (`title`, `lang`, `dir`, `accessKey`, `nonce`; WHATWG HTML §3.2.6).
+    pub(crate) fn dom_html_reflected_attr_set(
+        &mut self,
+        this: Val<'gc>,
+        attr: &str,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let text = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute(handle, attr, &text))?;
+        Ok(Val::undef())
+    }
+
+    /// Boolean-reflecting global `HTMLElement` content attribute getter
+    /// (`hidden`; WHATWG HTML §6.1).
+    pub(crate) fn dom_html_bool_attr_get(
+        &mut self,
+        this: Val<'gc>,
+        attr: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let present = self
+            .dom_host_call(|host| host.get_attribute(handle, attr))?
+            .is_some();
+        Ok(Val::bool(present))
+    }
+
+    /// Boolean-reflecting global `HTMLElement` content attribute setter
+    /// (`hidden`; WHATWG HTML §6.1).
+    pub(crate) fn dom_html_bool_attr_set(
+        &mut self,
+        this: Val<'gc>,
+        attr: &str,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        if self.to_boolean(value)? {
+            self.dom_host_call(|host| host.set_attribute(handle, attr, ""))?;
+        } else {
+            self.dom_host_call(|host| host.remove_attribute(handle, attr))?;
+        }
+        Ok(Val::undef())
     }
 
     /// `HTMLElement.click()`.

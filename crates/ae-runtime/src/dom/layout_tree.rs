@@ -494,18 +494,18 @@ impl Builder<'_> {
             return self.select_control(slot, style);
         }
         if html
-            && matches!(name.as_str(), "iframe" | "object")
+            && matches!(name.as_str(), "iframe" | "object" | "video")
             && let Some(&(width, height)) = self.images.get(&slot)
         {
             let width = canvas_bitmap_px(self.document, slot, "width", f64::from(width))?;
             let height = canvas_bitmap_px(self.document, slot, "height", f64::from(height))?;
             return Ok(atomic_replaced(&name, slot, &style, width, height));
         }
-        if html && matches!(name.as_str(), "iframe" | "embed") {
-            // A nested browsing context that has no bitmap yet still occupies
-            // its UA-default replaced box (CSS 2.2 §10.3.2: 300x150), sized by
-            // its `width`/`height` attributes when present (WHATWG HTML
-            // §4.8.5). Refusing the page is never acceptable for a placeholder.
+        if html && matches!(name.as_str(), "iframe" | "embed" | "video") {
+            // A nested browsing context or `<video>` without a decoded frame
+            // occupies its UA-default replaced box (CSS 2.2 §10.3.2 & WHATWG
+            // HTML §4.8.9 / §15.5.4: 300x150), sized by its `width`/`height`
+            // attributes when present.
             return self.unloaded_frame(slot, &name, &style);
         }
         if html

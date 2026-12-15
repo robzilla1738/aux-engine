@@ -48,7 +48,8 @@ fn private_keyed(key: &PKey) -> bool {
 
 use super::super::exec_run::{
     ChainSeen, advance_string_index, binding_edge, element_edge, fail_gc, json_escape,
-    json_escape_units, parse_key, prop_matches, slice_units, stored_key, utf16_units, write_slot,
+    json_escape_units, parse_key, prop_matches, prop_pos_pkey, slice_units, stored_key,
+    utf16_units, write_slot,
 };
 use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
@@ -466,10 +467,7 @@ impl<'gc> Interp<'gc> {
         let stored = stored_key(key);
         self.scope
             .mutate_cell(cell, |object, token| {
-                let existing = object
-                    .props
-                    .iter()
-                    .position(|prop| prop_matches(&prop.key, key));
+                let existing = prop_pos_pkey(object, key);
                 let mut prop = Prop::data(stored, value::undef());
                 prop.accessor = true;
                 prop.writable = false;
@@ -489,7 +487,7 @@ impl<'gc> Interp<'gc> {
                 if let Some(pos) = existing {
                     object.props[pos] = prop;
                 } else {
-                    object.props.push(prop);
+                    object.push_prop(prop);
                 }
             })
             .map_err(fail_gc)?;
@@ -2158,14 +2156,10 @@ impl<'gc> Interp<'gc> {
                         prop.configurable = configurable;
                         prop.getter = token.field_option(getter.cell);
                         prop.setter = token.field_option(setter.cell);
-                        if let Some(pos) = object
-                            .props
-                            .iter()
-                            .position(|prop| prop_matches(&prop.key, key))
-                        {
+                        if let Some(pos) = prop_pos_pkey(object, key) {
                             object.props[pos] = prop;
                         } else {
-                            object.props.push(prop);
+                            object.push_prop(prop);
                         }
                     })
                     .map_err(fail_gc)?;
@@ -2180,7 +2174,7 @@ impl<'gc> Interp<'gc> {
                 if shadowed {
                     self.scope
                         .mutate_cell(cell, |object, token| {
-                            object.props.retain(|prop| !prop_matches(&prop.key, key));
+                            object.retain_props(|prop| !prop_matches(&prop.key, key));
                             let element = object.elements.entry(*index).or_default();
                             write_slot(token, &mut element.slot, value);
                             element.writable = writable;
@@ -2221,14 +2215,10 @@ impl<'gc> Interp<'gc> {
                 } else {
                     write_slot(token, &mut prop.value, value);
                 }
-                if let Some(pos) = object
-                    .props
-                    .iter()
-                    .position(|prop| prop_matches(&prop.key, key))
-                {
+                if let Some(pos) = prop_pos_pkey(object, key) {
                     object.props[pos] = prop;
                 } else {
-                    object.props.push(prop);
+                    object.push_prop(prop);
                 }
             })
             .map_err(fail_gc)?;
@@ -4108,7 +4098,7 @@ impl<'gc> Interp<'gc> {
                 self.scope
                     .mutate_cell(env, |cell, _| {
                         if index < cell.bindings.len() {
-                            cell.bindings.remove(index);
+                            let _ = cell.remove_binding(index);
                         }
                     })
                     .map_err(fail_gc)?;
@@ -10861,11 +10851,7 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
     ) -> Result<Option<PropView>, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        let Some(index) = object
-            .props
-            .iter()
-            .position(|prop| prop_matches(&prop.key, key))
-        else {
+        let Some(index) = prop_pos_pkey(object, key) else {
             return Ok(None);
         };
         let Some(prop) = object.props.get(index) else {
@@ -10933,7 +10919,7 @@ impl<'gc> Interp<'gc> {
                 prop.writable = writable;
                 prop.enumerable = enumerable;
                 prop.configurable = configurable;
-                cell.props.push(prop);
+                cell.push_prop(prop);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -10943,7 +10929,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(obj, |cell, _| {
                 if index < cell.props.len() {
-                    cell.props.remove(index);
+                    let _ = cell.remove_prop(index);
                 }
             })
             .map_err(fail_gc)?;
@@ -12199,10 +12185,7 @@ impl<'gc> Interp<'gc> {
             // loop once per enclosing scope.
             let (with_obj, binding, parent, target) = {
                 let object = self.scope.get(env).map_err(fail_gc)?;
-                let binding = object
-                    .bindings
-                    .iter()
-                    .position(|binding| binding.name == name);
+                let binding = object.binding_pos(name);
                 let parent = self.scope.resolve_field(&object.parent).map_err(fail_gc)?;
                 // The target edge backs a `with` object environment only;
                 // resolving it elsewhere would validate a null edge per level.
@@ -12266,7 +12249,7 @@ impl<'gc> Interp<'gc> {
         let owned = name.to_owned();
         self.scope
             .mutate_cell(env, |cell, _| {
-                cell.bindings.push(Binding {
+                cell.push_binding(Binding {
                     name: owned,
                     kind,
                     mutable,

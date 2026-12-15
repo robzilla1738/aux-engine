@@ -4,14 +4,14 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T08:00:00Z",
+  "updated_utc": "2026-12-15T08:22:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "c694e432c",
+        "commit": "939903636",
         "workspace_suites": 219,
-        "workspace_passed": 4206,
+        "workspace_passed": 4207,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
@@ -19,7 +19,7 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "c694e432c passed and pushed to origin/main; re-verifying after merging compat-lab 131f6b27d + shell-ui a63bad400"
+        "note": "939903636 passed (4207 passed, 219 suites) and local perf_lab passed (26.06ms cold start); verifying merged preview/render-eng 95c0c13d1"
       },
       "github_actions": {
         "ci_run_id": 49484664139,

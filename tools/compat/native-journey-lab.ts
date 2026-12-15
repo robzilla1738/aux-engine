@@ -4,12 +4,15 @@
 // JSON kept strictly separate from headless PNG metrics.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import { detectChallengeUrl } from "./cdp-oracle.ts";
 import { loadJourneyManifest, type PinnedJourneySpec } from "./journey-lab.ts";
+import { asObject, parseJsonValue } from "./json-schema.ts";
 import {
+  computeNativeHeadlessOverlap,
+  loadNativeJourneyReport,
   NATIVE_JOURNEY_REPORT_SCHEMA,
   parseNativeJourneyReport,
   summarizeNativeJourneyReport,
@@ -17,6 +20,62 @@ import {
   type NativeJourneyReport,
   type NativeJourneyStatus,
 } from "./native-report.ts";
+
+export interface BatchSlice {
+  offset: number;
+  limit: number;
+}
+
+export function parseBatchSpec(raw: string): BatchSlice {
+  const parts = raw.split(":");
+  if (parts.length !== 2) {
+    throw new Error(`--batch expects <offset:limit>, got '${raw}'`);
+  }
+  const offset = Number.parseInt(parts[0], 10);
+  const limit = Number.parseInt(parts[1], 10);
+  if (
+    !Number.isInteger(offset) ||
+    !Number.isInteger(limit) ||
+    offset < 0 ||
+    limit <= 0 ||
+    String(offset) !== parts[0].trim() ||
+    String(limit) !== parts[1].trim()
+  ) {
+    throw new Error(`--batch expects non-negative offset and positive limit, got '${raw}'`);
+  }
+  return { offset, limit };
+}
+
+export function selectJourneysForRun(
+  allJourneys: PinnedJourneySpec[],
+  priorityOnly: boolean,
+  siteFilter: Set<string> | null,
+  batch: BatchSlice | null,
+): PinnedJourneySpec[] {
+  let selected = allJourneys;
+  if (priorityOnly) {
+    selected = selected.filter((j) => j.priority);
+  }
+  if (siteFilter) {
+    selected = selected.filter((j) => siteFilter.has(j.id) || siteFilter.has(j.initialUrl));
+  }
+  if (batch) {
+    selected = selected.slice(batch.offset, batch.offset + batch.limit);
+  }
+  return selected;
+}
+
+export function mergeResumedJourneys(
+  orderedSpecs: PinnedJourneySpec[],
+  completedById: Map<string, NativeJourneyEntry>,
+): NativeJourneyEntry[] {
+  const merged: NativeJourneyEntry[] = [];
+  for (const spec of orderedSpecs) {
+    const existing = completedById.get(spec.id);
+    if (existing) merged.push(existing);
+  }
+  return merged;
+}
 
 export interface NativeScriptTranslation {
   scriptText: string;
@@ -271,6 +330,34 @@ function isScreenshotValid(path: string): boolean {
   return statSync(path).size > 1000;
 }
 
+const activeChildPids = new Set<number>();
+
+function terminateChildGroup(pid: number | undefined): void {
+  if (pid === undefined || pid <= 0) return;
+  try {
+    if (process.platform !== "win32") {
+      // Negative PID terminates the entire POSIX process group (ae-shell + child ae-renderer).
+      process.kill(-pid, "SIGKILL");
+    } else {
+      process.kill(pid, "SIGKILL");
+    }
+  } catch {
+    // Process already exited.
+  }
+}
+
+function cleanupAllActiveChildren(): void {
+  for (const pid of activeChildPids) {
+    terminateChildGroup(pid);
+  }
+  activeChildPids.clear();
+}
+
+function onTerminationSignal(): void {
+  cleanupAllActiveChildren();
+  process.exit(130);
+}
+
 async function runSingleNativeJourney(
   binaryPath: string,
   spec: PinnedJourneySpec,
@@ -317,18 +404,33 @@ async function runSingleNativeJourney(
         scriptPath,
       ],
       {
+        detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, TMPDIR: workDir },
       },
     );
+    const pid = child.pid;
+    if (pid !== undefined) activeChildPids.add(pid);
+
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let settled = false;
 
+    const finish = (exitCode: number | null, signal: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (pid !== undefined) {
+        activeChildPids.delete(pid);
+        terminateChildGroup(pid);
+      }
+      resolveRun({ exitCode, signal, timedOut, stdout, stderr });
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      terminateChildGroup(pid);
     }, hardTimeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -338,16 +440,11 @@ async function runSingleNativeJourney(
       if (stderr.length < 32_768) stderr += chunk.toString("utf8");
     });
     child.once("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveRun({ exitCode: null, signal: "SPAWN", timedOut: false, stdout, stderr: err.message });
+      stderr = err.message;
+      finish(null, "SPAWN");
     });
     child.once("close", (exitCode, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveRun({ exitCode, signal, timedOut, stdout, stderr });
+      finish(exitCode, signal);
     });
   });
 
@@ -385,8 +482,12 @@ async function runSingleNativeJourney(
 interface CliOptions {
   manifestPath: string;
   binaryPath: string;
+  runAll: boolean;
   priorityOnly: boolean;
   siteFilter: Set<string> | null;
+  batch: BatchSlice | null;
+  resumePath: string;
+  headlessReportPath: string;
   runLabel: string;
   width: number;
   height: number;
@@ -399,8 +500,12 @@ function parseCli(repoRoot: string): CliOptions {
   const args = process.argv.slice(2);
   let manifestPath = join(repoRoot, "evidence/compat-lab/journeys-100.json");
   let binaryPath = "";
+  let runAll = false;
   let priorityOnly = false;
   let siteFilter: Set<string> | null = null;
+  let batch: BatchSlice | null = null;
+  let resumePath = "";
+  let headlessReportPath = "";
   let runLabel = `native-journeys-${new Date().toISOString().replaceAll(":", "-").slice(0, 19)}`;
   let width = 1120;
   let height = 760;
@@ -414,10 +519,18 @@ function parseCli(repoRoot: string): CliOptions {
       manifestPath = resolve(args[++i]);
     } else if (flag === "--binary" && i + 1 < args.length) {
       binaryPath = resolve(args[++i]);
+    } else if (flag === "--all") {
+      runAll = true;
     } else if (flag === "--priority-only") {
       priorityOnly = true;
     } else if (flag === "--sites" && i + 1 < args.length) {
       siteFilter = new Set(args[++i].split(",").map((s) => s.trim()).filter(Boolean));
+    } else if (flag === "--batch" && i + 1 < args.length) {
+      batch = parseBatchSpec(args[++i]);
+    } else if (flag === "--resume" && i + 1 < args.length) {
+      resumePath = resolve(args[++i]);
+    } else if (flag === "--headless-report" && i + 1 < args.length) {
+      headlessReportPath = resolve(args[++i]);
     } else if (flag === "--label" && i + 1 < args.length) {
       runLabel = args[++i];
     } else if (flag === "--width" && i + 1 < args.length) {
@@ -445,8 +558,12 @@ function parseCli(repoRoot: string): CliOptions {
   return {
     manifestPath,
     binaryPath,
+    runAll,
     priorityOnly,
     siteFilter,
+    batch,
+    resumePath,
+    headlessReportPath,
     runLabel,
     width,
     height,
@@ -456,57 +573,12 @@ function parseCli(repoRoot: string): CliOptions {
   };
 }
 
-async function runCli(): Promise<void> {
-  const repoRoot = resolve(import.meta.dirname, "../..");
-  const opts = parseCli(repoRoot);
-  const manifest = loadJourneyManifest(opts.manifestPath);
-  const binaryPath = resolveAeShellBinary(repoRoot, opts.binaryPath);
-  const engineSha = readEngineSha(repoRoot);
-
-  let selected = manifest.journeys;
-  if (opts.priorityOnly) {
-    selected = selected.filter((j) => j.priority);
-  }
-  if (opts.siteFilter) {
-    selected = selected.filter((j) => opts.siteFilter?.has(j.id) || opts.siteFilter?.has(j.initialUrl));
-  }
-  if (selected.length === 0) {
-    throw new Error("No pinned journeys matched selection");
-  }
-
-  const workDir = join(opts.outDir, "scripts");
-  const shotsDir = join(opts.outDir, "screenshots");
-  mkdirSync(workDir, { recursive: true });
-  mkdirSync(shotsDir, { recursive: true });
-
-  console.log(
-    `native-journey-lab: ${selected.length} native window journeys via ${binaryPath} ` +
-      `(${opts.width}x${opts.height}, theme=${opts.theme}, engineSha=${engineSha.slice(0, 9)})`,
-  );
-
-  const entries: NativeJourneyEntry[] = [];
-  const runSeq = async (idx: number): Promise<void> => {
-    if (idx >= selected.length) return;
-    const spec = selected[idx];
-    const entry = await runSingleNativeJourney(
-      binaryPath,
-      spec,
-      workDir,
-      shotsDir,
-      opts.width,
-      opts.height,
-      opts.theme,
-    );
-    entries.push(entry);
-    console.log(
-      `[${idx + 1}/${selected.length}] #${spec.rank} ${spec.id} -> ${entry.status} ` +
-        `(scripts=${entry.scriptsExecuted}/${entry.scriptErrors}, ${entry.elapsedMs}ms) | ${entry.detail}`,
-    );
-    await runSeq(idx + 1);
-  };
-  await runSeq(0);
-
-  const report: NativeJourneyReport = parseNativeJourneyReport({
+function buildValidatedReport(
+  opts: CliOptions,
+  engineSha: string,
+  entries: NativeJourneyEntry[],
+): NativeJourneyReport {
+  return parseNativeJourneyReport({
     schema: NATIVE_JOURNEY_REPORT_SCHEMA,
     runLabel: opts.runLabel,
     generatedAt: new Date().toISOString(),
@@ -531,9 +603,88 @@ async function runCli(): Promise<void> {
       detail: e.detail,
     })),
   });
+}
 
-  const summary = summarizeNativeJourneyReport(report);
+async function runCli(): Promise<void> {
+  const repoRoot = resolve(import.meta.dirname, "../..");
+  const opts = parseCli(repoRoot);
+  const manifest = loadJourneyManifest(opts.manifestPath);
+  const binaryPath = resolveAeShellBinary(repoRoot, opts.binaryPath);
+  const engineSha = readEngineSha(repoRoot);
+
+  const selected = selectJourneysForRun(
+    manifest.journeys,
+    opts.runAll ? false : opts.priorityOnly,
+    opts.runAll ? null : opts.siteFilter,
+    opts.batch,
+  );
+  if (selected.length === 0) {
+    throw new Error("No pinned journeys matched selection");
+  }
+
+  const completedById = new Map<string, NativeJourneyEntry>();
+  if (opts.resumePath && existsSync(opts.resumePath)) {
+    const prior = loadNativeJourneyReport(opts.resumePath);
+    for (const entry of prior.journeys) {
+      completedById.set(entry.id, entry);
+    }
+    console.log(`native-journey-lab: loaded ${completedById.size} prior results from ${opts.resumePath}`);
+  }
+
+  const workDir = join(opts.outDir, "scripts");
+  const shotsDir = join(opts.outDir, "screenshots");
   const outReport = join(opts.outDir, "native-journey-report.json");
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(shotsDir, { recursive: true });
+
+  process.on("SIGINT", onTerminationSignal);
+  process.on("SIGTERM", onTerminationSignal);
+
+  const toRun = selected.filter((spec) => !completedById.has(spec.id));
+  console.log(
+    `native-journey-lab: ${toRun.length} to run (${selected.length} selected, ${completedById.size} resumed) ` +
+      `via ${binaryPath} (${opts.width}x${opts.height}, theme=${opts.theme}, engineSha=${engineSha.slice(0, 9)})`,
+  );
+
+  try {
+    const runSeq = async (idx: number): Promise<void> => {
+      if (idx >= toRun.length) return;
+      const spec = toRun[idx];
+      const entry = await runSingleNativeJourney(
+        binaryPath,
+        spec,
+        workDir,
+        shotsDir,
+        opts.width,
+        opts.height,
+        opts.theme,
+      );
+      completedById.set(spec.id, entry);
+      const checkpoint = buildValidatedReport(
+        opts,
+        engineSha,
+        mergeResumedJourneys(manifest.journeys, completedById),
+      );
+      writeFileSync(outReport, `${JSON.stringify(checkpoint, null, 2)}\n`);
+      console.log(
+        `[${idx + 1}/${toRun.length}] #${spec.rank} ${spec.id} -> ${entry.status} ` +
+          `(scripts=${entry.scriptsExecuted}/${entry.scriptErrors}, ${entry.elapsedMs}ms) | ${entry.detail}`,
+      );
+      await runSeq(idx + 1);
+    };
+    await runSeq(0);
+  } finally {
+    cleanupAllActiveChildren();
+    process.off("SIGINT", onTerminationSignal);
+    process.off("SIGTERM", onTerminationSignal);
+  }
+
+  const finalOrdered =
+    opts.resumePath || opts.batch
+      ? mergeResumedJourneys(manifest.journeys, completedById)
+      : mergeResumedJourneys(selected, completedById);
+  const report = buildValidatedReport(opts, engineSha, finalOrdered);
+  const summary = summarizeNativeJourneyReport(report);
   writeFileSync(outReport, `${JSON.stringify(report, null, 2)}\n`);
   if (opts.saveEvidencePath) {
     // Strip machine-local screenshot paths before writing Git-tracked evidence JSON.
@@ -579,6 +730,18 @@ async function runCli(): Promise<void> {
     `Matched reachable: ${summary.matchedReachablePassed}/${summary.matchedReachableDenominator} ` +
       `(${summary.matchedReachablePassRatePct}%)`,
   );
+  if (opts.headlessReportPath && existsSync(opts.headlessReportPath)) {
+    const headlessObj = asObject(
+      parseJsonValue(readFileSync(opts.headlessReportPath, "utf8"), opts.headlessReportPath),
+      opts.headlessReportPath,
+    );
+    const overlap = computeNativeHeadlessOverlap(report, headlessObj);
+    console.log(
+      `Overlap vs headless: ${overlap.nativePassedOnRecognizableDesktop}/${overlap.matchedSiteCount} ` +
+        `native passed on recognizable desktop (priority: ${overlap.nativePassedOnPriorityRecognizableDesktop}, ` +
+        `headless recognizable: ${overlap.headlessRecognizableDesktop}/${overlap.headlessDenominator})`,
+    );
+  }
   console.log(`Saved: ${opts.saveEvidencePath || outReport}`);
 }
 

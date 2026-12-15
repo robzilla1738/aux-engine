@@ -13,10 +13,14 @@ import { loadJourneyManifest, summarizeJourneyValidation } from "./journey-lab.t
 import { asArray, asObject, asString, parseJsonValue } from "./json-schema.ts";
 import {
   classifyNativeJourneyOutcome,
+  mergeResumedJourneys,
+  parseBatchSpec,
   parseNativeReceipt,
+  selectJourneysForRun,
   translatePinnedJourneyToNativeScript,
 } from "./native-journey-lab.ts";
 import {
+  computeNativeHeadlessOverlap,
   loadNativeJourneyReport,
   NATIVE_JOURNEY_REPORT_SCHEMA,
   parseNativeJourneyReport,
@@ -474,4 +478,41 @@ test("Wave 6 evidence reports at b43213b4a pass dual-series and native schema in
   const pinned12Sum = summarizeNativeJourneyReport(pinned12);
   assert.equal(pinned12Sum.allDenominator, 12);
   assert.equal(pinned12Sum.allPassed, 7);
+
+  const overlap = computeNativeHeadlessOverlap(pinned12, w6Raw);
+  assert.equal(overlap.nativeDenominator, 12);
+  assert.equal(overlap.nativePassed, 7);
+  assert.equal(overlap.headlessDenominator, 100);
+  assert.equal(overlap.headlessRecognizableDesktop, 47);
+  assert.equal(overlap.matchedSiteCount, 12);
+  assert.equal(overlap.nativePassedOnRecognizableDesktop, 6);
+  assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 4);
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("react-dev"));
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("rust-lang-org"));
+  assert.ok(overlap.nativePassedOnRecognizableIds.includes("docs-rs"));
+});
+
+test("native-journey-lab batch slicing and resume merging preserve full 100-site corpus order", () => {
+  const manifest = loadJourneyManifest(join(evidenceDir, "journeys-100.json"));
+  assert.deepEqual(parseBatchSpec("0:25"), { offset: 0, limit: 25 });
+  assert.deepEqual(parseBatchSpec("25:25"), { offset: 25, limit: 25 });
+  assert.throws(() => parseBatchSpec("-1:10"));
+  assert.throws(() => parseBatchSpec("0:0"));
+  assert.throws(() => parseBatchSpec("abc"));
+
+  const all100 = selectJourneysForRun(manifest.journeys, false, null, null);
+  assert.equal(all100.length, 100);
+  const batch2 = selectJourneysForRun(manifest.journeys, false, null, parseBatchSpec("25:25"));
+  assert.equal(batch2.length, 25);
+  assert.equal(batch2[0].rank, 26);
+  assert.equal(batch2[24].rank, 50);
+
+  const pinned12 = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-pinned12-wave6-2026-12-15.json"),
+  );
+  const completedMap = new Map(pinned12.journeys.map((j) => [j.id, j]));
+  const merged = mergeResumedJourneys(manifest.journeys, completedMap);
+  assert.equal(merged.length, 12);
+  assert.equal(merged[0].id, "withaux-com");
+  assert.equal(merged[merged.length - 1].id, "docs-rs");
 });

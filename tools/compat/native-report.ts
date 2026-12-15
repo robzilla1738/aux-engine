@@ -69,6 +69,17 @@ export interface NativeJourneySummary {
   timeouts: number;
 }
 
+export interface NativeHeadlessOverlapSummary {
+  nativeDenominator: number;
+  nativePassed: number;
+  headlessDenominator: number;
+  headlessRecognizableDesktop: number;
+  matchedSiteCount: number;
+  nativePassedOnRecognizableDesktop: number;
+  nativePassedOnPriorityRecognizableDesktop: number;
+  nativePassedOnRecognizableIds: string[];
+}
+
 function parseNativeStatus(raw: string, context: string): NativeJourneyStatus {
   if (raw === "passed" || raw === "failed" || raw === "blocked-external") {
     return raw;
@@ -176,5 +187,50 @@ export function summarizeNativeJourneyReport(report: NativeJourneyReport): Nativ
     inputOkCount: rows.filter((r) => r.inputOk).length,
     crashes: rows.filter((r) => r.crashed).length,
     timeouts: rows.filter((r) => r.timedOut).length,
+  };
+}
+
+export function computeNativeHeadlessOverlap(
+  nativeReport: NativeJourneyReport,
+  headlessCompactReport: JsonObject,
+): NativeHeadlessOverlapSummary {
+  const rawSites = asArray(headlessCompactReport.sites, "headless.sites");
+  const recognizableById = new Map<string, boolean>();
+  let headlessRecognizableDesktop = 0;
+
+  for (let i = 0; i < rawSites.length; i++) {
+    const site = asObject(rawSites[i], `headless.sites[${i}]`);
+    const id = asString(site.id, `headless.sites[${i}].id`);
+    const desktop = asObject(site.desktop, `headless.sites[${i}].desktop`);
+    const rec = asBoolean(desktop.recognizablyCorrect, `headless.sites[${i}].desktop.recognizablyCorrect`);
+    recognizableById.set(id, rec);
+    if (rec) headlessRecognizableDesktop++;
+  }
+
+  let matchedSiteCount = 0;
+  let nativePassedOnRecognizableDesktop = 0;
+  let nativePassedOnPriorityRecognizableDesktop = 0;
+  const nativePassedOnRecognizableIds: string[] = [];
+
+  for (const entry of nativeReport.journeys) {
+    const rec = recognizableById.get(entry.id);
+    if (rec === undefined) continue;
+    matchedSiteCount++;
+    if (entry.status === "passed" && rec) {
+      nativePassedOnRecognizableDesktop++;
+      if (entry.priority) nativePassedOnPriorityRecognizableDesktop++;
+      nativePassedOnRecognizableIds.push(entry.id);
+    }
+  }
+
+  return {
+    nativeDenominator: nativeReport.journeys.length,
+    nativePassed: nativeReport.journeys.filter((j) => j.status === "passed").length,
+    headlessDenominator: rawSites.length,
+    headlessRecognizableDesktop,
+    matchedSiteCount,
+    nativePassedOnRecognizableDesktop,
+    nativePassedOnPriorityRecognizableDesktop,
+    nativePassedOnRecognizableIds,
   };
 }

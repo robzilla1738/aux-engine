@@ -273,6 +273,26 @@ impl LengthUnit {
         )
     }
 
+    /// Returns `true` if this is a viewport-percentage length unit (CSS Values 4 §5.1.2).
+    #[must_use]
+    pub const fn is_viewport_relative(self) -> bool {
+        matches!(
+            self,
+            Self::Vw
+                | Self::Vh
+                | Self::Vi
+                | Self::Vb
+                | Self::Vmin
+                | Self::Vmax
+                | Self::Svw
+                | Self::Svh
+                | Self::Lvw
+                | Self::Lvh
+                | Self::Dvw
+                | Self::Dvh
+        )
+    }
+
     /// Returns `true` if this unit requires layout/typography context to resolve to `px`.
     #[must_use]
     pub const fn is_relative(self) -> bool {
@@ -2246,6 +2266,91 @@ impl LengthPercentage {
             Self::Length(v, unit) => Some(unit.resolve_px(*v, ctx)),
             Self::Percentage(p) => ctx.percentage_basis.map(|b| b * (*p / 100.0)),
             Self::Calc(expr) => expr.resolve_length(ctx),
+        }
+    }
+
+    /// Resolves viewport-percentage units (`vw`, `vh`, `svh`, `dvh`, `lvh`, etc.)
+    /// into CSS `px` using `ctx`, preserving percentages and font-relative units.
+    ///
+    /// Spec: CSS Values 4 §5.1.2 (viewport-percentage lengths resolve against the
+    /// initial containing block size).
+    #[must_use]
+    pub fn absolutize_viewport(&self, ctx: &ValueContext) -> Self {
+        match self {
+            Self::Length(v, unit) if unit.is_viewport_relative() => {
+                Self::Length(unit.resolve_px(*v, ctx), LengthUnit::Px)
+            }
+            Self::Calc(expr) => {
+                let mut cloned = expr.clone();
+                cloned.absolutize_viewport(ctx);
+                Self::Calc(cloned)
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+impl CalcExpr {
+    /// Rewrites every viewport-percentage leaf in place into CSS `px` using `ctx`.
+    ///
+    /// Spec: CSS Values 4 §5.1.2.
+    pub fn absolutize_viewport(&mut self, ctx: &ValueContext) {
+        match self {
+            Self::Length(value, unit) if unit.is_viewport_relative() => {
+                *value = unit.resolve_px(*value, ctx);
+                *unit = LengthUnit::Px;
+            }
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Atan2(a, b)
+            | Self::Pow(a, b)
+            | Self::Mod(a, b)
+            | Self::Rem(a, b) => {
+                a.absolutize_viewport(ctx);
+                b.absolutize_viewport(ctx);
+            }
+            Self::Min(items) | Self::Max(items) | Self::Hypot(items) => {
+                for item in items {
+                    item.absolutize_viewport(ctx);
+                }
+            }
+            Self::Clamp { min, val, max } => {
+                min.absolutize_viewport(ctx);
+                val.absolutize_viewport(ctx);
+                max.absolutize_viewport(ctx);
+            }
+            Self::Sin(x)
+            | Self::Cos(x)
+            | Self::Tan(x)
+            | Self::Asin(x)
+            | Self::Acos(x)
+            | Self::Atan(x)
+            | Self::Sqrt(x)
+            | Self::Exp(x)
+            | Self::Abs(x)
+            | Self::Sign(x) => x.absolutize_viewport(ctx),
+            Self::Log(x, base) => {
+                x.absolutize_viewport(ctx);
+                if let Some(base) = base {
+                    base.absolutize_viewport(ctx);
+                }
+            }
+            Self::Round(_, a, b) => {
+                a.absolutize_viewport(ctx);
+                if let Some(b) = b {
+                    b.absolutize_viewport(ctx);
+                }
+            }
+            Self::Number(_)
+            | Self::Percentage(_)
+            | Self::Length(_, _)
+            | Self::Angle(_)
+            | Self::Time(_)
+            | Self::Resolution(_)
+            | Self::TreeCount(_)
+            | Self::ChannelVar(_) => {}
         }
     }
 }

@@ -4144,7 +4144,7 @@ fn parse_tracks(parse: &TrackParse<'_>) -> Result<ParsedTracks, LayoutError> {
             None => Err(LayoutError::unsupported(parse.name, keyword)),
         },
         Some(PropertyValue::LengthPercentage(length)) => Ok(plain_tracks(vec![Track::Px(
-            length_px(length, parse.font, parse.root, parse.basis),
+            length_px(parse.style, length, parse.font, parse.root, parse.basis),
         )])),
         Some(PropertyValue::Percentage(percent)) => Ok(plain_tracks(vec![Track::Px(
             parse
@@ -4272,6 +4272,7 @@ fn push_track(
             let length = LengthPercentage::parse(std::slice::from_ref(value))
                 .map_err(|_| LayoutError::unsupported(parse.name, name))?;
             tracks.push(Track::Px(length_px(
+                parse.style,
                 &length,
                 parse.font,
                 parse.root,
@@ -4294,6 +4295,7 @@ fn push_track(
             let unit = LengthUnit::from_ident(unit)
                 .ok_or_else(|| LayoutError::unsupported(parse.name, unit))?;
             tracks.push(Track::Px(length_px(
+                parse.style,
                 &LengthPercentage::Length(*value, unit),
                 parse.font,
                 parse.root,
@@ -4650,6 +4652,7 @@ fn track_sizing(
             let length = LengthPercentage::parse(std::slice::from_ref(value))
                 .map_err(|_| LayoutError::unsupported(parse.name, name))?;
             Ok(TrackSizing::Fixed(length_px(
+                parse.style,
                 &length,
                 parse.font,
                 parse.root,
@@ -4665,6 +4668,7 @@ fn track_sizing(
             let unit = LengthUnit::from_ident(unit)
                 .ok_or_else(|| LayoutError::unsupported(parse.name, unit))?;
             Ok(TrackSizing::Fixed(length_px(
+                parse.style,
                 &LengthPercentage::Length(*value, unit),
                 parse.font,
                 parse.root,
@@ -4752,12 +4756,18 @@ fn skip_space(args: &[ComponentValue], index: &mut usize) {
     }
 }
 
-fn length_px(length: &LengthPercentage, font: f64, root: f64, basis: Option<f64>) -> f64 {
+fn length_px(
+    style: &ComputedStyle,
+    length: &LengthPercentage,
+    font: f64,
+    root: f64,
+    basis: Option<f64>,
+) -> f64 {
     match length {
         LengthPercentage::Percentage(percent) => {
             basis.map_or(0.0, |width| width * percent / 100.0).max(0.0)
         }
-        _ => used::resolve_length(length, font, root, basis)
+        _ => used::resolve_length_for(style, length, font, root, basis)
             .unwrap_or(0.0)
             .max(0.0),
     }

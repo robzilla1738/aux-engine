@@ -56,7 +56,9 @@ pub fn contains_var_reference_pub(values: &[ComponentValue]) -> bool {
 fn contains_var_reference(values: &[ComponentValue]) -> bool {
     values.iter().any(|value| match value {
         ComponentValue::Function { name, value } => {
-            name.eq_ignore_ascii_case("var") || contains_var_reference(value)
+            name.eq_ignore_ascii_case("var")
+                || name.eq_ignore_ascii_case("env")
+                || contains_var_reference(value)
         }
         ComponentValue::SimpleBlock { value, .. } => contains_var_reference(value),
         ComponentValue::PreservedToken(_) => false,

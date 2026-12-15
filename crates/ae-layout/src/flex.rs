@@ -681,7 +681,10 @@ fn flex_item<'a>(
     let row = ctx.direction.row;
     let intrinsic = flex_basis_intrinsic(element.style);
     let basis = match (intrinsic, element.style.get("flex-basis")) {
-        (None, Some(value)) => used::specified_from(value, false, "flex-basis")?,
+        (None, Some(value)) => used::absolutize_specified(
+            element.style,
+            used::specified_from(value, false, "flex-basis")?,
+        ),
         _ => Specified::Auto,
     };
     let main_spec = if matches!(basis, Specified::Auto) {

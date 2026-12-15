@@ -1196,14 +1196,21 @@ fn best_match_iter(
     best.map(|(index, _, _)| index)
 }
 
-/// CSS Fonts 4 §5.2: preferred side first, then the other side. Lower rank wins.
+/// Spec: CSS Fonts 4 §5.2 (`font-weight` matching). Lower rank wins.
+///
+/// For `400..=500`, check `target..=500` ascending, then `< target` descending,
+/// then `> 500` ascending. For `< 400`, check `<= target` descending, then
+/// `> target` ascending. For `> 500`, check `>= target` ascending, then
+/// `< target` descending.
 pub(crate) fn weight_rank(target: u16, candidate: u16) -> (u8, u16) {
     let gap = target.abs_diff(candidate);
     if (400..=500).contains(&target) {
-        if candidate >= target {
+        if candidate >= target && candidate <= 500 {
             (0, gap)
-        } else {
+        } else if candidate < target {
             (1, gap)
+        } else {
+            (2, gap)
         }
     } else if target < 400 {
         if candidate <= target {
@@ -1691,8 +1698,14 @@ mod tests {
         assert_eq!(weight_rank(400, 400), (0, 0));
         assert_eq!(weight_rank(400, 500), (0, 100));
         assert_eq!(weight_rank(400, 300), (1, 100));
-        assert_eq!(weight_rank(500, 600), (0, 100));
+        assert_eq!(weight_rank(400, 600), (2, 200));
+        assert_eq!(weight_rank(500, 500), (0, 0));
         assert_eq!(weight_rank(500, 400), (1, 100));
+        assert_eq!(weight_rank(500, 600), (2, 100));
+        assert!(weight_rank(500, 400) < weight_rank(500, 600));
+        assert!(weight_rank(500, 400) < weight_rank(500, 700));
+        assert!(weight_rank(480, 500) < weight_rank(480, 400));
+        assert!(weight_rank(480, 400) < weight_rank(480, 700));
         assert_eq!(weight_rank(300, 200), (0, 100));
         assert_eq!(weight_rank(300, 400), (1, 100));
         assert!(weight_rank(300, 200) < weight_rank(300, 400));

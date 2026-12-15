@@ -1976,20 +1976,28 @@ impl StyleResolver {
         style.registered_colors =
             crate::computed::RegisteredColors::compute(&style, registry, dark);
         style.had_invalid_var = had_invalid_var;
-        Self::absolutize_font_size(&mut style, parent_style);
+        if self.media.width > 0.0 && self.media.height > 0.0 {
+            style.viewport_width = Some(self.media.width);
+            style.viewport_height = Some(self.media.height);
+        }
+        self.absolutize_font_size(&mut style, parent_style);
         Arc::new(style)
     }
 
-    /// Spec: CSS Fonts 4 §5 and CSS Values 4 §6.1.1. Relative font sizes
-    /// compute once before inheritance. On the root, rem and rlh refer to
-    /// initial metrics to avoid a circular dependency.
-    fn absolutize_font_size(style: &mut ComputedStyle, parent_style: Option<&Arc<ComputedStyle>>) {
+    /// Spec: CSS Fonts 4 §5 and CSS Values 4 §5.1.2, §6.1.1. Relative and
+    /// viewport-percentage font sizes compute once before inheritance. On the
+    /// root, rem and rlh refer to initial metrics to avoid a circular dependency.
+    fn absolutize_font_size(
+        &self,
+        style: &mut ComputedStyle,
+        parent_style: Option<&Arc<ComputedStyle>>,
+    ) {
         use crate::computed::PropertyValue;
         use ae_css::values::{LengthPercentage, LengthUnit};
         let parent_px = parent_style
             .and_then(|parent| parent.font_size_px())
             .unwrap_or(16.0);
-        let mut context = Self::font_value_context(parent_px);
+        let mut context = Self::font_value_context(parent_px, self.media.width, self.media.height);
         if let Some(parent) = parent_style {
             style.root_font_size_px = parent.root_font_size_px;
             style.root_line_height_px = parent.root_line_height_px;
@@ -2002,6 +2010,7 @@ impl StyleResolver {
             Some(PropertyValue::LengthPercentage(length)) => match length {
                 LengthPercentage::Length(value, unit)
                     if unit.is_element_font_relative()
+                        || unit.is_viewport_relative()
                         || *unit == LengthUnit::Rlh
                         || (*unit == LengthUnit::Rem && parent_style.is_none()) =>
                 {
@@ -2040,17 +2049,22 @@ impl StyleResolver {
         }
     }
 
-    /// Value context for font-relative and root-relative `font-size` resolution.
-    fn font_value_context(parent_px: f64) -> ae_css::values::ValueContext {
+    /// Value context for font-relative, root-relative, and viewport-relative
+    /// `font-size` resolution (CSS Values 4 §5.1.1–§5.1.2).
+    fn font_value_context(
+        parent_px: f64,
+        viewport_width: f64,
+        viewport_height: f64,
+    ) -> ae_css::values::ValueContext {
         ae_css::values::ValueContext {
-            viewport_width: 0.0,
-            viewport_height: 0.0,
-            small_viewport_width: 0.0,
-            small_viewport_height: 0.0,
-            large_viewport_width: 0.0,
-            large_viewport_height: 0.0,
-            dynamic_viewport_width: 0.0,
-            dynamic_viewport_height: 0.0,
+            viewport_width,
+            viewport_height,
+            small_viewport_width: viewport_width,
+            small_viewport_height: viewport_height,
+            large_viewport_width: viewport_width,
+            large_viewport_height: viewport_height,
+            dynamic_viewport_width: viewport_width,
+            dynamic_viewport_height: viewport_height,
             font_size: parent_px,
             root_font_size: 16.0,
             line_height: parent_px * 1.2,
@@ -5438,6 +5452,58 @@ mod probe_regressions {
             style.get("background-image"),
             Some(&crate::computed::PropertyValue::Keyword("none".to_owned()))
         );
+    }
+
+    #[test]
+    fn env_safe_area_and_fallbacks_substitute_in_calc_and_shorthands() {
+        // Spec: CSS Environment Variables 1 §2 — known safe-area insets resolve to 0px;
+        // unknown env() variables use their fallback or invalidate the declaration.
+        let style = resolve_single(
+            "div { --frame: 12px; padding: calc(var(--frame) + 12px + env(safe-area-inset-top)) 14px 0; margin-top: env(unknown-inset, 18px); margin-bottom: 10px; margin-bottom: env(unknown-no-fallback); }",
+        );
+        let ctx = ae_css::values::ValueContext::default();
+        let pad_top = match style.get("padding-top") {
+            Some(crate::computed::PropertyValue::LengthPercentage(lp)) => lp.resolve(&ctx),
+            _ => None,
+        };
+        assert_eq!(pad_top, Some(24.0));
+        let margin_top = match style.get("margin-top") {
+            Some(crate::computed::PropertyValue::LengthPercentage(lp)) => lp.resolve(&ctx),
+            _ => None,
+        };
+        assert_eq!(margin_top, Some(18.0));
+        // Unknown env() without fallback is invalid at computed-value time (resets to initial 0px).
+        assert_ne!(
+            style.get("margin-bottom"),
+            Some(&crate::computed::PropertyValue::LengthPercentage(
+                ae_css::values::LengthPercentage::Length(10.0, ae_css::values::LengthUnit::Px)
+            ))
+        );
+    }
+
+    #[test]
+    fn viewport_units_in_font_size_resolve_against_media_environment() {
+        // Spec: CSS Values 4 §5.1.2 — vw/vh/svh in font-size and clamp() resolve
+        // against the active MediaEnvironment viewport dimensions.
+        let tree = Rc::new(TestTree::new());
+        let root = tree.add("html", None);
+        let h1 = tree.add("h1", Some(root));
+        let h2 = tree.add("h2", Some(root));
+        let sheet = Stylesheet::parse(
+            "h1 { font-size: clamp(44px, 5.4vw, 96px); } h2 { font-size: 8.9vw; }",
+        );
+        let env = MediaEnvironment {
+            width: 1280.0,
+            height: 800.0,
+            ..MediaEnvironment::default()
+        };
+        let mut resolver = StyleResolver::new(&[sheet], env);
+        let h1_style = resolver.resolve(&tree.element(h1));
+        let h2_style = resolver.resolve(&tree.element(h2));
+        assert!((h1_style.font_size_px().unwrap_or(0.0) - 69.12).abs() < 0.01);
+        assert!((h2_style.font_size_px().unwrap_or(0.0) - 113.92).abs() < 0.01);
+        assert_eq!(h1_style.viewport_width, Some(1280.0));
+        assert_eq!(h1_style.viewport_height, Some(800.0));
     }
 
     fn custom_ident(style: &ComputedStyle, name: &str) -> Option<String> {

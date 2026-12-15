@@ -378,6 +378,10 @@ impl<'a> Parser<'a> {
         } else {
             allows_regexp(&self.cur.kind)
         };
+        self.advance_with_regex(regex)
+    }
+
+    fn advance_with_regex(&mut self, regex: bool) -> Result<(), SyntaxError> {
         if matches!(self.cur.kind, Tok::LBrace) {
             self.brace_stack.push(self.last_regex_flag);
         }
@@ -385,6 +389,17 @@ impl<'a> Parser<'a> {
         self.cur = self.lex.read(regex)?;
         self.last_regex_flag = regex;
         Ok(())
+    }
+
+    /// Consumes the closing `)` of a statement header (`if`, `while`, `for`, `with`,
+    /// `do..while`), after which a statement begins so `/` opens a
+    /// `RegularExpressionLiteral` rather than dividing (ECMA-262 §12 / §14).
+    fn expect_stmt_rparen(&mut self) -> Result<(), SyntaxError> {
+        if self.cur.kind == Tok::RParen {
+            self.advance_with_regex(true)
+        } else {
+            Err(self.err("expected ')'"))
+        }
     }
 
     /// Source text between byte offsets `start` and `end`, exactly as written.
@@ -1389,7 +1404,7 @@ impl<'a> Parser<'a> {
         self.advance()?;
         self.expect(Tok::LParen, "'('")?;
         let test = self.parse_expression(depth + 1, true)?;
-        self.expect(Tok::RParen, "')'")?;
+        self.expect_stmt_rparen()?;
         let consequent = Box::new(self.parse_body_stmt(depth)?);
         let alternate = if self.eat_kw(Kw::Else)? {
             Some(Box::new(self.parse_body_stmt(depth)?))
@@ -1407,7 +1422,7 @@ impl<'a> Parser<'a> {
         self.advance()?;
         self.expect(Tok::LParen, "'('")?;
         let test = self.parse_expression(depth + 1, true)?;
-        self.expect(Tok::RParen, "')'")?;
+        self.expect_stmt_rparen()?;
         let body = Box::new(self.parse_body_stmt(depth)?);
         Ok(Stmt::While { test, body })
     }
@@ -1420,7 +1435,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(Tok::LParen, "'('")?;
         let test = self.parse_expression(depth + 1, true)?;
-        self.expect(Tok::RParen, "')'")?;
+        self.expect_stmt_rparen()?;
         let _ = self.bump_if(Tok::Semi)?;
         Ok(Stmt::Do { body, test })
     }
@@ -1672,7 +1687,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_expression(depth + 1, true)?
         };
-        self.expect(Tok::RParen, "')'")?;
+        self.expect_stmt_rparen()?;
         // Spec: ECMA-262 §14.7.5 static semantics — a lexical declaration in
         // the head may not bind the same name twice (var duplicates are fine).
         if let ForLeft::Decl { kind, binding, .. } = &left {
@@ -1714,7 +1729,7 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.parse_expression(depth + 1, true)?)
         };
-        self.expect(Tok::RParen, "')'")?;
+        self.expect_stmt_rparen()?;
         let body = Box::new(self.parse_body_stmt(depth)?);
         Ok(Stmt::For {
             init,
@@ -1874,7 +1889,7 @@ impl<'a> Parser<'a> {
         self.advance()?;
         self.expect(Tok::LParen, "'('")?;
         let object = self.parse_expression(depth + 1, true)?;
-        self.expect(Tok::RParen, "')'")?;
+        self.expect_stmt_rparen()?;
         let saved_fn = self.no_fn_decl;
         self.no_fn_decl = true;
         let body = self.parse_body_stmt(depth);

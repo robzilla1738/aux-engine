@@ -2,13 +2,15 @@
 //! Resolve resources in the referencing tree, before any output clipping.
 
 use ae_base::NodeSlot;
-use ae_css::{Rgba, parse_color};
+use ae_css::parser::serialize_component_values;
+use ae_css::{Rgba, parse_color, parse_component_values_str};
 use ae_dom::DomError;
 use ae_layout::{
     PhysicalRect, SvgDiffuseLighting, SvgLinearGradient, SvgPaint, SvgPreserveAspectRatio, SvgRect,
     SvgSpread, ViewBox, ViewportTransform,
 };
 use ae_style::computed::PropertyValue;
+use ae_style::substitute_var;
 
 use super::{Viewport, intersect, is_svg, local_fragment};
 
@@ -122,7 +124,18 @@ impl Viewport<'_> {
         {
             return Ok(Some(value.serialize()));
         }
-        Ok(self.document.attribute(node, name)?.map(str::to_owned))
+        let Some(raw) = self.document.attribute(node, name)? else {
+            return Ok(None);
+        };
+        if contains_ascii_ignore_case(raw, "var(")
+            && let Some(style) = self.styles.style(node)
+        {
+            let tokens = parse_component_values_str(raw);
+            if let Ok(resolved) = substitute_var(&tokens, &style.custom_properties) {
+                return Ok(Some(serialize_component_values(&resolved)));
+            }
+        }
+        Ok(Some(raw.to_owned()))
     }
 
     /// Spec: SVG 2 §13.11 and Filter Effects 1 §9.2. Inherited presentation
@@ -313,6 +326,12 @@ impl Viewport<'_> {
         fill: PaintRequest,
         budget: &mut usize,
     ) -> Result<Option<Operation>, DomError> {
+        if self
+            .value(node, "mask")?
+            .is_some_and(|raw| !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("none"))
+        {
+            return Ok(None);
+        }
         let mut paint = match fill {
             PaintRequest::Solid(color) => SvgPaint::Solid(color),
             PaintRequest::Server(server) => {
@@ -474,4 +493,13 @@ pub(super) struct Operation {
     pub shape: Option<SvgRect>,
     pub paint: SvgPaint,
     pub lighting: Option<SvgDiffuseLighting>,
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }

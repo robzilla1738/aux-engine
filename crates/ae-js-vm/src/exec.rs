@@ -95,8 +95,40 @@ pub struct RealmSnapshot {
 /// Tier 0 resume.
 pub mod jit;
 
-/// Reads the source of a resolved module id for `import()`.
-pub(crate) type ModuleSourceLoader = Box<dyn Fn(&str) -> Result<String, String> + Send>;
+/// Reads the source of a resolved module id for `import()` and `<script type="module">`.
+pub(crate) type ModuleSourceLoader = Box<dyn Fn(&str) -> Result<String, String>>;
+
+struct SavedModuleProgress {
+    status: u8,
+    dfs_ancestor: u32,
+    pending: u32,
+    cycle_root: u32,
+    parents: Vec<u32>,
+    order: Option<u32>,
+    done: bool,
+    has_tla: bool,
+    body: Option<ae_gc::Root<JsCell>>,
+    error_cell: Option<ae_gc::Root<JsCell>>,
+    error_bits: u64,
+}
+
+struct SavedImportWaiter {
+    watch: usize,
+    promise: ae_gc::Root<JsCell>,
+    phase: u8,
+    result: usize,
+}
+
+#[derive(Default)]
+struct PageModuleState {
+    graph: Vec<crate::module_rec::PreparedModule>,
+    mains: Vec<u32>,
+    eval_pcs: Vec<u32>,
+    envs: Vec<ae_gc::Root<JsCell>>,
+    progress: Vec<SavedModuleProgress>,
+    async_counter: u32,
+    waiters: Vec<SavedImportWaiter>,
+}
 
 /// One JavaScript realm. Objects live in `heap`; symbols and bytecode live beside it.
 pub struct Realm {
@@ -128,6 +160,9 @@ pub struct Realm {
     module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     /// Path `import()` resolves against when the running code is a script.
     script_referrer: String,
+    /// Persistent ES module graph shared across `<script type="module">` and
+    /// dynamic `import()` on a web page (WHATWG HTML §8.1.6 module map).
+    page_modules: PageModuleState,
     instruction_fuel: u64,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
@@ -267,6 +302,7 @@ impl Realm {
             module_loader: None,
             module_byte_loader: None,
             script_referrer: String::new(),
+            page_modules: PageModuleState::default(),
             instruction_fuel: u64::MAX,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
@@ -274,11 +310,8 @@ impl Realm {
         })
     }
 
-    /// Installs the host that reads module source for `import()`.
-    pub fn set_module_loader(
-        &mut self,
-        loader: impl Fn(&str) -> Result<String, String> + Send + 'static,
-    ) {
+    /// Installs the host that reads module source for `import()` and `<script type="module">`.
+    pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
         self.module_loader = Some(Box::new(loader));
     }
 
@@ -824,7 +857,7 @@ impl Realm {
             mains.push(main);
             eval_pcs.push(compiled.eval_pc);
         }
-        self.with_interp(move |vm| {
+        self.with_interp_raw(false, move |vm| {
             vm.module_graph = prepared;
             vm.module_mains = mains;
             vm.module_eval_pcs = eval_pcs;
@@ -839,6 +872,27 @@ impl Realm {
                 Ok(()) => vm.module_outcome(),
                 Err(fail) => Err(vm.fail_to_vm(fail)),
             }
+        })
+    }
+
+    /// Evaluates one page module (`<script type="module">`), persisting its
+    /// module record, environment, and exports in the realm's module map so
+    /// subsequent `<script type="module">` elements and dynamic `import()`
+    /// calls share one graph.
+    ///
+    /// Spec: WHATWG HTML §8.1.6 ("module map" & "fetch a module script graph").
+    ///
+    /// # Errors
+    /// Syntax, resolution, compile, exception, or host failure.
+    pub fn eval_page_module(
+        &mut self,
+        entry_id: &str,
+        inline_source: Option<&str>,
+    ) -> Result<EvalOutcome, VmError> {
+        let entry_owned = entry_id.to_owned();
+        let inline_owned = inline_source.map(str::to_owned);
+        self.with_interp_raw(true, move |vm| {
+            vm.run_page_module(&entry_owned, inline_owned.as_deref())
         })
     }
 
@@ -895,6 +949,15 @@ impl Realm {
         &mut self,
         run: impl for<'gc> FnOnce(&mut Interp<'gc>) -> Result<T, VmError>,
     ) -> Result<T, VmError> {
+        self.with_interp_raw(true, run)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn with_interp_raw<T>(
+        &mut self,
+        preserve_modules: bool,
+        run: impl for<'gc> FnOnce(&mut Interp<'gc>) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
         let program = self.program.clone();
         let symbols = std::mem::take(&mut self.symbols);
         let symbol_registry = std::mem::take(&mut self.symbol_registry);
@@ -909,6 +972,11 @@ impl Realm {
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
+        let mut page_modules = if preserve_modules {
+            Some(std::mem::take(&mut self.page_modules))
+        } else {
+            None
+        };
         let instruction_fuel = self.instruction_fuel;
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
@@ -936,7 +1004,120 @@ impl Realm {
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
+            if let Some(saved) = page_modules.as_mut() {
+                vm.module_graph = std::mem::take(&mut saved.graph);
+                vm.module_mains = std::mem::take(&mut saved.mains);
+                vm.module_eval_pcs = std::mem::take(&mut saved.eval_pcs);
+                vm.module_async_counter = saved.async_counter;
+                for root in &saved.envs {
+                    vm.module_envs
+                        .push(vm.scope.handle_from_root(root).map_err(host_gc)?);
+                }
+                for entry in &saved.progress {
+                    let body = entry
+                        .body
+                        .as_ref()
+                        .map(|r| vm.scope.handle_from_root(r))
+                        .transpose()
+                        .map_err(host_gc)?;
+                    let error = match (&entry.error_cell, entry.error_bits) {
+                        (Some(r), _) => Some(Val::from_cell(
+                            vm.scope.handle_from_root(r).map_err(host_gc)?,
+                        )),
+                        (None, bits) if bits != 0 => Some(Val::from_parts(bits, None)),
+                        _ => None,
+                    };
+                    vm.module_progress.push(ModuleProgress {
+                        status: entry.status,
+                        dfs_ancestor: entry.dfs_ancestor,
+                        pending: entry.pending,
+                        cycle_root: entry.cycle_root,
+                        parents: entry.parents.clone(),
+                        order: entry.order,
+                        done: entry.done,
+                        has_tla: entry.has_tla,
+                        body,
+                        error,
+                    });
+                }
+                for w in &saved.waiters {
+                    vm.module_import_waiters.push((
+                        w.watch,
+                        vm.scope.handle_from_root(&w.promise).map_err(host_gc)?,
+                        w.phase,
+                        w.result,
+                    ));
+                }
+            }
             let result = run(&mut vm);
+            let saved_out: Result<Option<PageModuleState>, VmError> = if preserve_modules {
+                (|| {
+                    let mut envs = page_modules.take().map(|s| s.envs).unwrap_or_default();
+                    for env in vm.module_envs.iter().skip(envs.len()) {
+                        envs.push(vm.scope.root(*env).map_err(host_gc)?);
+                    }
+                    let mut progress = Vec::with_capacity(vm.module_progress.len());
+                    for p in &vm.module_progress {
+                        let body = p
+                            .body
+                            .map(|c| vm.scope.root(c))
+                            .transpose()
+                            .map_err(host_gc)?;
+                        let (error_cell, error_bits) = match p.error {
+                            Some(v) if v.cell.is_some() => (
+                                v.cell
+                                    .map(|c| vm.scope.root(c))
+                                    .transpose()
+                                    .map_err(host_gc)?,
+                                0,
+                            ),
+                            Some(v) => (None, v.bits),
+                            None => (None, 0),
+                        };
+                        progress.push(SavedModuleProgress {
+                            status: p.status,
+                            dfs_ancestor: p.dfs_ancestor,
+                            pending: p.pending,
+                            cycle_root: p.cycle_root,
+                            parents: p.parents.clone(),
+                            order: p.order,
+                            done: p.done,
+                            has_tla: p.has_tla,
+                            body,
+                            error_cell,
+                            error_bits,
+                        });
+                    }
+                    let mut waiters = Vec::with_capacity(vm.module_import_waiters.len());
+                    for (watch, p_cell, phase, res_idx) in &vm.module_import_waiters {
+                        waiters.push(SavedImportWaiter {
+                            watch: *watch,
+                            promise: vm.scope.root(*p_cell).map_err(host_gc)?,
+                            phase: *phase,
+                            result: *res_idx,
+                        });
+                    }
+                    Ok(Some(PageModuleState {
+                        graph: std::mem::take(&mut vm.module_graph),
+                        mains: std::mem::take(&mut vm.module_mains),
+                        eval_pcs: std::mem::take(&mut vm.module_eval_pcs),
+                        envs,
+                        progress,
+                        async_counter: vm.module_async_counter,
+                        waiters,
+                    }))
+                })()
+            } else {
+                Ok(None)
+            };
+            let result = match (result, saved_out) {
+                (Ok(v), Ok(saved)) => Ok((v, saved)),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+            let (result, saved_out) = match result {
+                Ok((v, saved)) => (Ok(v), saved),
+                Err(e) => (Err(e), None),
+            };
             let program = std::mem::replace(
                 &mut vm.program,
                 Program {
@@ -961,6 +1142,7 @@ impl Realm {
                 vm.module_byte_loader.take(),
                 vm.canvas2d,
                 vm.jit,
+                saved_out,
             ))
         });
         match packed {
@@ -980,6 +1162,7 @@ impl Realm {
                 byte_loader,
                 canvas2d_out,
                 jit,
+                saved_out,
             )) => {
                 self.program = program;
                 self.symbols = symbols;
@@ -995,6 +1178,11 @@ impl Realm {
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
                 self.canvas2d = canvas2d_out;
                 self.jit = jit;
+                if let Some(saved) = saved_out {
+                    self.page_modules = saved;
+                } else if let Some(saved) = page_modules {
+                    self.page_modules = saved;
+                }
                 result
             }
             Err(error) => {
@@ -1006,6 +1194,9 @@ impl Realm {
                 self.module_byte_loader = module_byte_loader;
                 self.canvas2d = canvas2d.unwrap_or_default();
                 self.jit = jit.unwrap_or_default();
+                if let Some(saved) = page_modules {
+                    self.page_modules = saved;
+                }
                 Err(error)
             }
         }
@@ -2111,6 +2302,7 @@ pub(crate) mod perf_api;
 mod promise;
 mod safepoint;
 pub(crate) use safepoint::{NativeCell, NativeRoot};
+pub(crate) mod html_globals;
 mod selection;
 mod shadow;
 pub(crate) mod streams_blob;
@@ -2124,6 +2316,7 @@ pub(crate) mod web_animation;
 mod web_storage;
 pub(crate) mod web_url;
 mod window_event;
+pub(crate) mod xhr;
 
 pub(crate) use animation_frame::install as install_animation_frames;
 pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};

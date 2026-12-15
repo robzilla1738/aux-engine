@@ -1026,14 +1026,28 @@ fn wire_window_url_and_fetch(
         window.set_url_base(doc_url).map_err(RenderError::Script)?;
     }
     let view = Rc::clone(view);
+    let fetch_view = Rc::clone(&view);
     window.set_fetch_handler(move |request| {
-        let opened = view.opened.try_borrow().map_err(|err| err.to_string())?;
+        let opened = fetch_view
+            .opened
+            .try_borrow()
+            .map_err(|err| err.to_string())?;
         match &*opened {
             OpenedLoader::Net(loader) => loader.fetch_for_script(request),
             OpenedLoader::File(_) | OpenedLoader::None => {
                 Err("Fetch requires a network document".to_owned())
             }
         }
+    });
+    window.set_module_loader(move |specifier| {
+        let opened = view.opened.try_borrow().map_err(|err| err.to_string())?;
+        let Some(page) = opened.as_page_ref() else {
+            return Err(format!(
+                "Cannot load module '{specifier}' without a page loader"
+            ));
+        };
+        page.read_script(specifier)
+            .ok_or_else(|| format!("Failed to fetch module '{specifier}'"))
     });
     Ok(())
 }
@@ -1374,7 +1388,7 @@ fn run_dynamic_scripts(
 ) -> Result<(), RenderError> {
     let dynamic = event_loop
         .window()
-        .run_pending_scripts_with(|src| {
+        .run_pending_all_scripts_with(|src| {
             load_classic_script(opened.borrow_mut().as_page().as_deref(), src)
         })
         .map_err(RenderError::Script)?;
@@ -1729,7 +1743,7 @@ fn run_scripts(
 ) -> Result<ae_runtime::ClassicScriptReport, RenderError> {
     let mut scripts = event_loop
         .window()
-        .run_classic_scripts_with(|src| {
+        .run_all_scripts_with(|src| {
             load_classic_script(opened.borrow_mut().as_page().as_deref(), src)
         })
         .map_err(RenderError::Script)?;

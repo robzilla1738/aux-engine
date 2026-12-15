@@ -196,6 +196,13 @@ impl<'gc> Interp<'gc> {
             .scope
             .handle_from_named_root::<JsCell>(proto_root)
             .map_err(fail_gc)?;
+        if node_type == 4
+            && let Some(cdata_proto) = self
+                .get_str(Val::from_cell(cache_cell), "cdataSection.proto")?
+                .cell
+        {
+            proto = cdata_proto;
+        }
         if node_type == NODE_TYPE_ELEMENT
             && self
                 .dom_host_call(|host| host.namespace_uri(handle))?

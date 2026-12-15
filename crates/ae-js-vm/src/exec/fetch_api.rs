@@ -20,7 +20,7 @@ use crate::native::{
     def_accessor_pair, def_gc, def_gc_key, make_fn,
 };
 
-type HeaderList = Vec<(String, String)>;
+pub(crate) type HeaderList = Vec<(String, String)>;
 
 /// Request record passed from JavaScript `fetch()` to the embedder's [`FetchHost`].
 ///
@@ -546,7 +546,7 @@ pub(crate) fn install<'gc>(
 }
 
 /// RFC 9110 §5.6.2 HTTP token characters.
-fn is_valid_header_name(name: &str) -> bool {
+pub(crate) fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -570,12 +570,12 @@ fn is_valid_header_name(name: &str) -> bool {
         })
 }
 
-fn is_byte_string(s: &str) -> bool {
+pub(crate) fn is_byte_string(s: &str) -> bool {
     s.chars().all(|c| (c as u32) <= 0xFF)
 }
 
 /// WHATWG Fetch §2.2.2 header value normalization and validation.
-fn normalize_header_value(raw: &str) -> Option<String> {
+pub(crate) fn normalize_header_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     if trimmed
         .chars()
@@ -587,7 +587,7 @@ fn normalize_header_value(raw: &str) -> Option<String> {
 }
 
 /// WHATWG Fetch §2.2.2 forbidden request-header check.
-fn is_forbidden_request_header(lower_name: &str, value: &str) -> bool {
+pub(crate) fn is_forbidden_request_header(lower_name: &str, value: &str) -> bool {
     match lower_name {
         "accept-charset"
         | "accept-encoding"
@@ -643,7 +643,7 @@ fn is_cors_unsafe_request_header_byte(b: u8) -> bool {
         )
 }
 
-fn parse_simple_mime_essence(raw: &str) -> Option<String> {
+pub(crate) fn parse_simple_mime_essence(raw: &str) -> Option<String> {
     let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     let (essence, params) = match trimmed.split_once(';') {
         Some((e, p)) => (e, Some(p)),
@@ -735,23 +735,29 @@ fn is_no_cors_safelisted_request_header(lower_name: &str, value: &str) -> bool {
     ) && is_cors_safelisted_request_header(lower_name, value)
 }
 
-/// WHATWG Fetch §2.2.1 method normalization and forbidden-method check.
-fn normalize_method(raw: &str) -> Option<String> {
-    if !is_valid_header_name(raw) {
-        return None;
-    }
-    if raw.eq_ignore_ascii_case("CONNECT")
+/// WHATWG Fetch §2.2.1 forbidden method check (`CONNECT`, `TRACE`, `TRACK`).
+pub(crate) fn is_forbidden_method(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("CONNECT")
         || raw.eq_ignore_ascii_case("TRACE")
         || raw.eq_ignore_ascii_case("TRACK")
-    {
-        return None;
-    }
+}
+
+/// WHATWG Fetch §2.2.1 method uppercase normalization (without forbidding).
+pub(crate) fn normalize_method_casing(raw: &str) -> String {
     for std_m in ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"] {
         if raw.eq_ignore_ascii_case(std_m) {
-            return Some(std_m.to_owned());
+            return std_m.to_owned();
         }
     }
-    Some(raw.to_owned())
+    raw.to_owned()
+}
+
+/// WHATWG Fetch §2.2.1 method normalization and forbidden-method check.
+pub(crate) fn normalize_method(raw: &str) -> Option<String> {
+    if !is_valid_header_name(raw) || is_forbidden_method(raw) {
+        return None;
+    }
+    Some(normalize_method_casing(raw))
 }
 
 /// WHATWG Fetch §2.8 bad ports list.
@@ -856,7 +862,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_forgiving_base64(raw: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_forgiving_base64(raw: &str) -> Option<Vec<u8>> {
     let filtered: Vec<u8> = raw
         .bytes()
         .filter(|b| !matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' '))
@@ -947,6 +953,34 @@ fn parse_data_url(url: &str) -> Option<(String, Vec<u8>)> {
     Some((content_type, body))
 }
 
+pub(crate) struct FetchNetworkParams {
+    pub url: String,
+    pub method: String,
+    pub headers: HeaderList,
+    pub body: Vec<u8>,
+    pub mode: String,
+    pub credentials: String,
+    pub redirect: String,
+    pub reject_url_credentials: bool,
+}
+
+pub(crate) enum FetchNetworkOutcome {
+    OpaqueRedirect {
+        url: String,
+    },
+    Opaque,
+    Response {
+        resp_type: &'static str,
+        final_url: String,
+        redirected: bool,
+        status: u16,
+        status_text: String,
+        headers: HeaderList,
+        body: Vec<u8>,
+    },
+    Error(String),
+}
+
 enum ExtractedBody<'gc> {
     Bytes(Vec<u8>),
     Stream(Val<'gc>),
@@ -1020,7 +1054,7 @@ impl<'gc> Interp<'gc> {
         self.get_str(Val::from_cell(cell), key)
     }
 
-    fn document_base_url(&mut self) -> Result<Option<ParsedUrl>, Fail<'gc>> {
+    pub(crate) fn document_base_url(&mut self) -> Result<Option<ParsedUrl>, Fail<'gc>> {
         let base_cell = self
             .scope
             .handle_from_named_root::<JsCell>(URL_BASE_ROOT)
@@ -1041,7 +1075,7 @@ impl<'gc> Interp<'gc> {
     }
 
     #[allow(clippy::wrong_self_convention)]
-    fn to_byte_string(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+    pub(crate) fn to_byte_string(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
         let s = self.to_string(val)?;
         if !is_byte_string(&s) {
             return Err(self.type_error("Value is not a valid ByteString"));
@@ -2865,74 +2899,146 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         };
 
-        let mut url = self.string_property(req, "\0url")?;
-        let mut method = self.string_property(req, "\0method")?;
-        let mode = self.string_property(req, "\0mode")?;
-        let credentials = self.string_property(req, "\0credentials")?;
-        let redirect = self.string_property(req, "\0redirect")?;
-        let mut headers = if let Some(hc) = self.get_str(req, "\0headers")?.cell {
-            self.headers_load_pairs(hc)?
-        } else {
-            Vec::new()
+        let params = FetchNetworkParams {
+            url: self.string_property(req, "\0url")?,
+            method: self.string_property(req, "\0method")?,
+            mode: self.string_property(req, "\0mode")?,
+            credentials: self.string_property(req, "\0credentials")?,
+            redirect: self.string_property(req, "\0redirect")?,
+            headers: if let Some(hc) = self.get_str(req, "\0headers")?.cell {
+                self.headers_load_pairs(hc)?
+            } else {
+                Vec::new()
+            },
+            body: self.read_stored_body_bytes(req)?.unwrap_or_default(),
+            reject_url_credentials: true,
         };
-        let mut body = self.read_stored_body_bytes(req)?.unwrap_or_default();
+        let head_request = params.method == "HEAD";
+        let outcome = self.run_fetch_network(params)?;
+        match outcome {
+            FetchNetworkOutcome::OpaqueRedirect { url } => {
+                let js_resp = self.alloc_response_with_guard(
+                    "opaqueredirect",
+                    &url,
+                    false,
+                    0,
+                    "",
+                    &[],
+                    "response",
+                    None,
+                )?;
+                self.set_str(task, "response", js_resp, true)?;
+                self.async_resolve_result(promise, js_resp)?;
+            }
+            FetchNetworkOutcome::Opaque => {
+                let js_resp = self.alloc_response_with_guard(
+                    "opaque",
+                    "",
+                    false,
+                    0,
+                    "",
+                    &[],
+                    "response",
+                    None,
+                )?;
+                self.set_str(task, "response", js_resp, true)?;
+                self.async_resolve_result(promise, js_resp)?;
+            }
+            FetchNetworkOutcome::Response {
+                resp_type,
+                final_url,
+                redirected,
+                status,
+                status_text,
+                headers,
+                body,
+            } => {
+                let body_opt = if head_request || matches!(status, 101 | 204 | 205 | 304) {
+                    None
+                } else {
+                    Some(ExtractedBody::Bytes(body))
+                };
+                let js_resp = self.alloc_response_with_guard(
+                    resp_type,
+                    &final_url,
+                    redirected,
+                    status,
+                    &status_text,
+                    &headers,
+                    "response",
+                    body_opt,
+                )?;
+                self.set_str(task, "response", js_resp, true)?;
+                self.async_resolve_result(promise, js_resp)?;
+            }
+            FetchNetworkOutcome::Error(msg) => {
+                let err = self.make_type_error_val(&msg)?;
+                self.async_reject_result(promise, err)?;
+            }
+        }
+        Ok(Val::undef())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn run_fetch_network(
+        &mut self,
+        params: FetchNetworkParams,
+    ) -> Result<FetchNetworkOutcome, Fail<'gc>> {
+        let mut url = params.url;
+        let mut method = params.method;
+        let mode = params.mode;
+        let credentials = params.credentials;
+        let redirect = params.redirect;
+        let mut headers = params.headers;
+        let mut body = params.body;
 
         // 1. `data:` scheme (WHATWG Fetch §4.2)
         if url.starts_with("data:") {
             let Some((ct, mut data_bytes)) = parse_data_url(&url) else {
-                let err = self.make_type_error_val("Failed to fetch invalid data: URL")?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+                return Ok(FetchNetworkOutcome::Error(
+                    "Failed to fetch invalid data: URL".to_owned(),
+                ));
             };
             if method == "HEAD" {
                 data_bytes.clear();
             }
-            let js_resp = self.alloc_response_with_guard(
-                "basic",
-                &url,
-                false,
-                200,
-                "OK",
-                &[("content-type".to_owned(), ct)],
-                "response",
-                Some(ExtractedBody::Bytes(data_bytes)),
-            )?;
-            self.set_str(task, "response", js_resp, true)?;
-            self.async_resolve_result(promise, js_resp)?;
-            return Ok(Val::undef());
+            return Ok(FetchNetworkOutcome::Response {
+                resp_type: "basic",
+                final_url: url,
+                redirected: false,
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: vec![("content-type".to_owned(), ct)],
+                body: data_bytes,
+            });
         }
 
         // 2. `blob:` scheme (W3C File API §8 / Fetch §4.2)
         if url.starts_with("blob:") {
             if method != "GET" {
-                let err = self.make_type_error_val("blob: URL fetch only supports GET")?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+                return Ok(FetchNetworkOutcome::Error(
+                    "blob: URL fetch only supports GET".to_owned(),
+                ));
             }
             let Some((blob_bytes, mime)) = self.resolve_blob_url(&url)? else {
-                let err =
-                    self.make_type_error_val("Failed to fetch revoked or unknown blob: URL")?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+                return Ok(FetchNetworkOutcome::Error(
+                    "Failed to fetch revoked or unknown blob: URL".to_owned(),
+                ));
             };
             let mut resp_headers =
                 vec![("content-length".to_owned(), blob_bytes.len().to_string())];
             if !mime.is_empty() {
                 resp_headers.push(("content-type".to_owned(), mime));
             }
-            let js_resp = self.alloc_response_with_guard(
-                "basic",
-                &url,
-                false,
-                200,
-                "OK",
-                &resp_headers,
-                "response",
-                Some(ExtractedBody::Bytes(blob_bytes)),
-            )?;
-            self.set_str(task, "response", js_resp, true)?;
-            self.async_resolve_result(promise, js_resp)?;
-            return Ok(Val::undef());
+            return Ok(FetchNetworkOutcome::Response {
+                resp_type: "basic",
+                final_url: url,
+                redirected: false,
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: resp_headers,
+                body: blob_bytes,
+            });
         }
 
         let base_parsed = self.document_base_url()?;
@@ -2947,29 +3053,27 @@ impl<'gc> Interp<'gc> {
         loop {
             // 3. `http:` / `https:` validation & CORS / preflight / redirect logic
             let Ok(target_parsed) = ParsedUrl::parse(&url) else {
-                let err = self.make_type_error_val("Invalid fetch URL")?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+                return Ok(FetchNetworkOutcome::Error("Invalid fetch URL".to_owned()));
             };
             if !matches!(target_parsed.scheme(), "http" | "https") {
-                let err = self.make_type_error_val(&format!(
+                return Ok(FetchNetworkOutcome::Error(format!(
                     "Fetch scheme '{}' is not supported",
                     target_parsed.scheme()
-                ))?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+                )));
             }
-            if !target_parsed.username().is_empty() || !target_parsed.password().is_empty() {
-                let err = self.make_type_error_val("Fetch URL cannot include credentials")?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+            if params.reject_url_credentials
+                && (!target_parsed.username().is_empty() || !target_parsed.password().is_empty())
+            {
+                return Ok(FetchNetworkOutcome::Error(
+                    "Fetch URL cannot include credentials".to_owned(),
+                ));
             }
             if let Some(port) = target_parsed.port()
                 && is_bad_port(port)
             {
-                let err = self.make_type_error_val(&format!("Fetch blocked bad port {port}"))?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+                return Ok(FetchNetworkOutcome::Error(format!(
+                    "Fetch blocked bad port {port}"
+                )));
             }
 
             let is_same_origin =
@@ -2977,9 +3081,9 @@ impl<'gc> Interp<'gc> {
 
             crossed_origin = !is_same_origin;
             if !is_same_origin && mode == "same-origin" {
-                let err = self.make_type_error_val("Fetch blocked by 'same-origin' mode")?;
-                self.async_reject_result(promise, err)?;
-                return Ok(Val::undef());
+                return Ok(FetchNetworkOutcome::Error(
+                    "Fetch blocked by 'same-origin' mode".to_owned(),
+                ));
             }
 
             // Attach Origin header on cross-origin requests and non-GET/HEAD requests.
@@ -3032,11 +3136,10 @@ impl<'gc> Interp<'gc> {
                         credentials: "omit".to_owned(),
                         redirect: "error".to_owned(),
                     };
-                    let pre_res = self.invoke_fetch_host(&pre_req);
-                    let Ok(pre_resp) = pre_res else {
-                        let err = self.make_type_error_val("CORS preflight failed")?;
-                        self.async_reject_result(promise, err)?;
-                        return Ok(Val::undef());
+                    let Ok(pre_resp) = self.invoke_fetch_host(&pre_req) else {
+                        return Ok(FetchNetworkOutcome::Error(
+                            "CORS preflight failed".to_owned(),
+                        ));
                     };
                     if !verify_cors_preflight(
                         &pre_resp,
@@ -3045,9 +3148,9 @@ impl<'gc> Interp<'gc> {
                         &method,
                         &unsafe_headers,
                     ) {
-                        let err = self.make_type_error_val("CORS preflight rejected by server")?;
-                        self.async_reject_result(promise, err)?;
-                        return Ok(Val::undef());
+                        return Ok(FetchNetworkOutcome::Error(
+                            "CORS preflight rejected by server".to_owned(),
+                        ));
                     }
                 }
             }
@@ -3087,32 +3190,19 @@ impl<'gc> Interp<'gc> {
                             with_cors_credentials,
                         )
                     {
-                        let err = self.make_type_error_val("Redirect blocked by CORS policy")?;
-                        self.async_reject_result(promise, err)?;
-                        return Ok(Val::undef());
+                        return Ok(FetchNetworkOutcome::Error(
+                            "Redirect blocked by CORS policy".to_owned(),
+                        ));
                     }
                     if redirect == "manual" && is_redirect && location.is_some() {
-                        let js_resp = self.alloc_response_with_guard(
-                            "opaqueredirect",
-                            &url,
-                            false,
-                            0,
-                            "",
-                            &[],
-                            "response",
-                            None,
-                        )?;
-                        self.set_str(task, "response", js_resp, true)?;
-                        self.async_resolve_result(promise, js_resp)?;
-                        return Ok(Val::undef());
+                        return Ok(FetchNetworkOutcome::OpaqueRedirect { url });
                     }
                     if redirect == "error"
                         && (resp.redirected || (is_redirect && location.is_some()))
                     {
-                        let err = self
-                            .make_type_error_val("Fetch redirect blocked by redirect: 'error'")?;
-                        self.async_reject_result(promise, err)?;
-                        return Ok(Val::undef());
+                        return Ok(FetchNetworkOutcome::Error(
+                            "Fetch redirect blocked by redirect: 'error'".to_owned(),
+                        ));
                     }
 
                     // Spec: WHATWG Fetch §4.5. Re-enter main fetch for every hop
@@ -3120,14 +3210,12 @@ impl<'gc> Interp<'gc> {
                     if is_redirect && let Some(location) = location {
                         let Ok(next) = ParsedUrl::parse_with_base(location, Some(&target_parsed))
                         else {
-                            let err = self.make_type_error_val("Invalid redirect URL")?;
-                            self.async_reject_result(promise, err)?;
-                            return Ok(Val::undef());
+                            return Ok(FetchNetworkOutcome::Error(
+                                "Invalid redirect URL".to_owned(),
+                            ));
                         };
                         if redirects == 20 {
-                            let err = self.make_type_error_val("Too many redirects")?;
-                            self.async_reject_result(promise, err)?;
-                            return Ok(Val::undef());
+                            return Ok(FetchNetworkOutcome::Error("Too many redirects".to_owned()));
                         }
                         redirects += 1;
                         headers = host_req.headers;
@@ -3164,25 +3252,12 @@ impl<'gc> Interp<'gc> {
 
                     if effective_cross_origin {
                         if mode == "same-origin" {
-                            let err =
-                                self.make_type_error_val("Cross-origin fetch redirect blocked")?;
-                            self.async_reject_result(promise, err)?;
-                            return Ok(Val::undef());
+                            return Ok(FetchNetworkOutcome::Error(
+                                "Cross-origin fetch redirect blocked".to_owned(),
+                            ));
                         }
                         if mode == "no-cors" {
-                            let js_resp = self.alloc_response_with_guard(
-                                "opaque",
-                                "",
-                                false,
-                                0,
-                                "",
-                                &[],
-                                "response",
-                                None,
-                            )?;
-                            self.set_str(task, "response", js_resp, true)?;
-                            self.async_resolve_result(promise, js_resp)?;
-                            return Ok(Val::undef());
+                            return Ok(FetchNetworkOutcome::Opaque);
                         }
                         // `mode == "cors"` check:
                         if !verify_cors_response(
@@ -3190,11 +3265,9 @@ impl<'gc> Interp<'gc> {
                             &doc_origin_serialized,
                             with_cors_credentials,
                         ) {
-                            let err = self.make_type_error_val(
-                                "Cross-origin response blocked by CORS policy",
-                            )?;
-                            self.async_reject_result(promise, err)?;
-                            return Ok(Val::undef());
+                            return Ok(FetchNetworkOutcome::Error(
+                                "Cross-origin response blocked by CORS policy".to_owned(),
+                            ));
                         }
                     }
 
@@ -3208,31 +3281,28 @@ impl<'gc> Interp<'gc> {
                         effective_cross_origin,
                         with_cors_credentials,
                     );
-                    let body_opt =
+                    let resp_body =
                         if method == "HEAD" || matches!(resp.status, 101 | 204 | 205 | 304) {
-                            None
+                            Vec::new()
                         } else {
-                            Some(ExtractedBody::Bytes(resp.body))
+                            resp.body
                         };
-                    let js_resp = self.alloc_response_with_guard(
+                    return Ok(FetchNetworkOutcome::Response {
                         resp_type,
-                        &final_url,
-                        redirects > 0 || resp.redirected,
-                        resp.status,
-                        &resp.status_text,
-                        &filtered_headers,
-                        "response",
-                        body_opt,
-                    )?;
-                    self.set_str(task, "response", js_resp, true)?;
-                    self.async_resolve_result(promise, js_resp)?;
+                        final_url,
+                        redirected: redirects > 0 || resp.redirected,
+                        status: resp.status,
+                        status_text: resp.status_text,
+                        headers: filtered_headers,
+                        body: resp_body,
+                    });
                 }
                 Err(err_msg) => {
-                    let err = self.make_type_error_val(&format!("Failed to fetch: {err_msg}"))?;
-                    self.async_reject_result(promise, err)?;
+                    return Ok(FetchNetworkOutcome::Error(format!(
+                        "Failed to fetch: {err_msg}"
+                    )));
                 }
             }
-            return Ok(Val::undef());
         }
     }
 

@@ -917,7 +917,7 @@ fn canvas_lays_out_at_its_bitmap_size() -> TestResult {
         (
             "<html><body><canvas id=c width=40 style=\"width: 80px\"></canvas></body></html>",
             80.0,
-            150.0,
+            300.0,
         ),
         (
             "<html><body><canvas id=c style=\"position: relative; width: 192px; height: 192px; opacity: 0.2\"></canvas></body></html>",

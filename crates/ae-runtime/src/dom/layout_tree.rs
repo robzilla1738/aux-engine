@@ -2195,9 +2195,11 @@ fn split_first_letter(text: &str) -> Option<(&str, &str, &str)> {
 
 /// An atomic replaced box with no children.
 ///
-/// Inline and layout-internal boxes become atomic before table fixup.
-/// A cascaded size that is not `auto` wins; an `auto` axis takes the
-/// intrinsic size.
+/// Spec: CSS 2.2 §10.3.2 & §10.6.2 (replaced element intrinsic ratio).
+/// When both `width` and `height` are `auto`, each takes its intrinsic size.
+/// When only one axis is `auto` and the opposite axis is a definite `px` length
+/// with a positive intrinsic aspect ratio, the `auto` axis scales
+/// proportionally instead of snapping unscaled to its intrinsic pixel size.
 fn atomic_replaced(
     name: &str,
     slot: NodeSlot,
@@ -2207,16 +2209,37 @@ fn atomic_replaced(
 ) -> OwnedElement {
     let mut owned = (**style).clone();
     adjust_atomic_display(&mut owned);
-    if is_auto_size(owned.properties.get("width")) {
+    let width_val = owned.properties.get("width").cloned();
+    let height_val = owned.properties.get("height").cloned();
+    let width_auto = is_auto_size(width_val.as_ref());
+    let height_auto = is_auto_size(height_val.as_ref());
+    let has_ratio = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
+    if width_auto {
+        let resolved_w = if !height_auto
+            && has_ratio
+            && let Some(h_px) = definite_px(height_val.as_ref())
+        {
+            (h_px * (width / height)).max(0.0)
+        } else {
+            width
+        };
         owned.properties.insert(
             "width".to_owned(),
-            PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(resolved_w, LengthUnit::Px)),
         );
     }
-    if is_auto_size(owned.properties.get("height")) {
+    if height_auto {
+        let resolved_h = if !width_auto
+            && has_ratio
+            && let Some(w_px) = definite_px(width_val.as_ref())
+        {
+            (w_px * (height / width)).max(0.0)
+        } else {
+            height
+        };
         owned.properties.insert(
             "height".to_owned(),
-            PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(resolved_h, LengthUnit::Px)),
         );
     }
     OwnedElement {
@@ -2227,6 +2250,15 @@ fn atomic_replaced(
         marker: None,
         ran_in: false,
         children: Vec::new(),
+    }
+}
+
+fn definite_px(value: Option<&PropertyValue>) -> Option<f64> {
+    match value {
+        Some(PropertyValue::LengthPercentage(LengthPercentage::Length(px, LengthUnit::Px))) => {
+            Some(*px)
+        }
+        _ => None,
     }
 }
 
@@ -2605,5 +2637,51 @@ fn unsupported(property: &str, value: &str) -> LayoutTreeError {
     LayoutTreeError::Unsupported {
         property: property.to_owned(),
         value: value.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_replaced_preserves_intrinsic_ratio_when_one_axis_is_auto() -> Result<(), DomError> {
+        let doc = Document::new()?;
+        let slot = doc.root();
+
+        let mut h_only = ComputedStyle::default();
+        h_only.properties.insert(
+            "height".to_owned(),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(32.0, LengthUnit::Px)),
+        );
+        let h_el = atomic_replaced("img", slot, &Arc::new(h_only), 540.0, 180.0);
+        assert_eq!(definite_px(h_el.style.properties.get("width")), Some(96.0));
+        assert_eq!(definite_px(h_el.style.properties.get("height")), Some(32.0));
+
+        let mut w_only = ComputedStyle::default();
+        w_only.properties.insert(
+            "width".to_owned(),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(100.0, LengthUnit::Px)),
+        );
+        let w_el = atomic_replaced("img", slot, &Arc::new(w_only), 200.0, 100.0);
+        assert_eq!(definite_px(w_el.style.properties.get("width")), Some(100.0));
+        assert_eq!(definite_px(w_el.style.properties.get("height")), Some(50.0));
+
+        let both_auto = atomic_replaced(
+            "img",
+            slot,
+            &Arc::new(ComputedStyle::default()),
+            540.0,
+            180.0,
+        );
+        assert_eq!(
+            definite_px(both_auto.style.properties.get("width")),
+            Some(540.0)
+        );
+        assert_eq!(
+            definite_px(both_auto.style.properties.get("height")),
+            Some(180.0)
+        );
+        Ok(())
     }
 }

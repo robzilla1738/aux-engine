@@ -111,3 +111,23 @@ fn unsupported_transforms_are_counted_without_painting_misplaced_shapes() -> Tes
     assert_eq!(actual.png, reference.png);
     Ok(())
 }
+
+#[test]
+fn zero_css_transform_allows_svg_while_nonzero_transform_rejects() -> TestResult {
+    compare(
+        r#"<style>.zero { transform: translate(calc(0 * 6px)); }</style>
+        <svg style="display:block" width="80" height="20">
+          <g class="zero"><rect width="80" height="20" fill="green"/></g>
+        </svg>"#,
+        "<div style='width:80px;height:20px;background:green'></div>",
+    )?;
+    let nonzero = render_html(
+        r#"<!doctype html><body style="margin:0"><style>.move { transform: translateX(5px); }</style>
+        <svg style="display:block" width="80" height="20">
+          <rect class="move" width="80" height="20" fill="red"/>
+        </svg>"#,
+        &RenderOptions::new(80.0),
+    )?;
+    assert_eq!(nonzero.diagnostics.unsupported_svg_elements, 1);
+    Ok(())
+}

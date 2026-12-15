@@ -74,7 +74,7 @@ fn deferred_scripts_keep_document_order_and_dynamic_src_loads() -> TestResult {
     Ok(())
 }
 
-/// A module script is skipped, never executed as a classic script.
+/// A module script executes after classic scripts, never before or as a classic script.
 #[test]
 fn module_scripts_are_not_run_as_classic() -> TestResult {
     let page = render_html(
@@ -87,6 +87,6 @@ fn module_scripts_are_not_run_as_classic() -> TestResult {
         &RenderOptions::new(96.0),
     )?;
     assert_eq!(page.diagnostics.script_errors, 0);
-    assert_eq!(page.diagnostics.scripts_executed, 1);
+    assert_eq!(page.diagnostics.scripts_executed, 2);
     Ok(())
 }

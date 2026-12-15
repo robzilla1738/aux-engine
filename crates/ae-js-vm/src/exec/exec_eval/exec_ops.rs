@@ -3778,23 +3778,30 @@ impl<'gc> Interp<'gc> {
         // assignment, not environment surgery), so a with-scope object
         // carrying the name absorbs the write exactly as it would for a
         // plain assignment.
-        match self.lookup(name)? {
-            Some(Found::Binding { env, index }) => self.write_binding(env, index, value, true),
-            Some(Found::Object(obj)) => {
-                // SetMutableBinding (ECMA-262 §8.1.1.2.3) re-checks existence
-                // before writing — a strict reference to a deleted binding
-                // throws rather than recreating the property.
-                let exists = self.has(obj, &parse_key(name))?;
-                if !exists && self.frame_strict() {
-                    return Err(self.reference_error(&format!("{name} is not defined")));
+        self.with_native_roots(|vm| {
+            let value_root = vm.root_native(value);
+            match vm.lookup(name)? {
+                Some(Found::Binding { env, index }) => {
+                    vm.write_binding(env, index, value_root.get(vm), true)
                 }
-                self.set_str(obj, name, value, self.frame_strict())
+                Some(Found::Object(obj)) => {
+                    let obj_root = vm.root_native(obj);
+                    // SetMutableBinding (ECMA-262 §8.1.1.2.3) re-checks existence
+                    // before writing — a strict reference to a deleted binding
+                    // throws rather than recreating the property.
+                    let exists = vm.has(obj_root.get(vm), &parse_key(name))?;
+                    if !exists && vm.frame_strict() {
+                        return Err(vm.reference_error(&format!("{name} is not defined")));
+                    }
+                    let strict = vm.frame_strict();
+                    vm.set_str(obj_root.get(vm), name, value_root.get(vm), strict)
+                }
+                None => {
+                    let global = vm.name_global()?;
+                    vm.set(global, parse_key(name), value_root.get(vm), global, false)
+                }
             }
-            None => {
-                let global = self.name_global()?;
-                self.set(global, parse_key(name), value, global, false)
-            }
-        }
+        })
     }
 
     /// The annex-B block-function copy targets the variable environment
@@ -3860,30 +3867,33 @@ impl<'gc> Interp<'gc> {
     fn read_found(&mut self, name: &str, found: Option<Found<'gc>>) -> Result<Val<'gc>, Fail<'gc>> {
         match found {
             Some(Found::Binding { env, index }) => self.read_binding(env, index, true),
-            Some(Found::Object(obj)) => {
+            Some(Found::Object(obj)) => self.with_native_roots(|vm| {
+                let obj_root = vm.root_native(obj);
                 // Object-environment GetBindingValue (ECMA-262 §8.1.1.2.2)
                 // re-checks existence after the lookup's HasBinding — the
                 // pair of `has` traps is observable through a proxy, and a
                 // binding deleted in between answers undefined in sloppy
                 // mode rather than reading through.
-                let exists = self.has(obj, &parse_key(name))?;
+                let exists = vm.has(obj_root.get(vm), &parse_key(name))?;
                 if !exists {
-                    if self.frame_strict() {
-                        return Err(self.reference_error(&format!("{name} is not defined")));
+                    if vm.frame_strict() {
+                        return Err(vm.reference_error(&format!("{name} is not defined")));
                     }
                     return Ok(Val::undef());
                 }
-                self.get_str(obj, name)
-            }
-            None => {
-                let global = self.name_global()?;
+                vm.get_str(obj_root.get(vm), name)
+            }),
+            None => self.with_native_roots(|vm| {
+                let global = vm.name_global()?;
+                let global_root = vm.root_native(global);
                 let key = parse_key(name);
-                if self.has(global, &key)? {
-                    self.get(global, key, global)
+                if vm.has(global_root.get(vm), &key)? {
+                    let g = global_root.get(vm);
+                    vm.get(g, key, g)
                 } else {
-                    Err(self.reference_error(&format!("{name} is not defined")))
+                    Err(vm.reference_error(&format!("{name} is not defined")))
                 }
-            }
+            }),
         }
     }
 
@@ -3915,15 +3925,16 @@ impl<'gc> Interp<'gc> {
         match self.lookup(name)? {
             Some(Found::Object(obj)) => Ok(obj),
             Some(Found::Binding { env, .. }) => Ok(Val::from_cell(env)),
-            None => {
-                let global = self.name_global()?;
+            None => self.with_native_roots(|vm| {
+                let global = vm.name_global()?;
+                let global_root = vm.root_native(global);
                 let key = parse_key(name);
-                if self.has(global, &key)? {
-                    Ok(global)
+                if vm.has(global_root.get(vm), &key)? {
+                    Ok(global_root.get(vm))
                 } else {
                     Ok(Val::null())
                 }
-            }
+            }),
         }
     }
 
@@ -3942,18 +3953,21 @@ impl<'gc> Interp<'gc> {
             return self.read_binding(env, index, true);
         }
         if self.is_object(base)? {
-            // GetBindingValue re-checks existence before reading — the second
-            // `has` trap is observable, and a binding deleted since the
-            // lookup answers undefined in sloppy mode rather than reading
-            // through (ECMA-262 §8.1.1.2.2).
-            let key = parse_key(name);
-            if !self.has(base, &key)? {
-                if self.frame_strict() {
-                    return Err(self.reference_error(&format!("{name} is not defined")));
+            return self.with_native_roots(|vm| {
+                let base_root = vm.root_native(base);
+                // GetBindingValue re-checks existence before reading — the second
+                // `has` trap is observable, and a binding deleted since the
+                // lookup answers undefined in sloppy mode rather than reading
+                // through (ECMA-262 §8.1.1.2.2).
+                let key = parse_key(name);
+                if !vm.has(base_root.get(vm), &key)? {
+                    if vm.frame_strict() {
+                        return Err(vm.reference_error(&format!("{name} is not defined")));
+                    }
+                    return Ok(Val::undef());
                 }
-                return Ok(Val::undef());
-            }
-            return self.get_str(base, name);
+                vm.get_str(base_root.get(vm), name)
+            });
         }
         self.get_name(name)
     }
@@ -4002,16 +4016,20 @@ impl<'gc> Interp<'gc> {
             return self.write_binding(env, index, value, true);
         }
         if self.is_object(base)? {
-            let strict = self.frame_strict();
-            // SetMutableBinding re-checks existence unconditionally — the
-            // `has` trap pair is observable through a proxy in either mode;
-            // only the consequence of a missing binding depends on
-            // strictness (ECMA-262 §8.1.1.2.3).
-            let key = parse_key(name);
-            if !self.has(base, &key)? && strict {
-                return Err(self.reference_error(&format!("{name} is not defined")));
-            }
-            return self.set_str(base, name, value, strict);
+            return self.with_native_roots(|vm| {
+                let base_root = vm.root_native(base);
+                let value_root = vm.root_native(value);
+                let strict = vm.frame_strict();
+                // SetMutableBinding re-checks existence unconditionally — the
+                // `has` trap pair is observable through a proxy in either mode;
+                // only the consequence of a missing binding depends on
+                // strictness (ECMA-262 §8.1.1.2.3).
+                let key = parse_key(name);
+                if !vm.has(base_root.get(vm), &key)? && strict {
+                    return Err(vm.reference_error(&format!("{name} is not defined")));
+                }
+                vm.set_str(base_root.get(vm), name, value_root.get(vm), strict)
+            });
         }
         // A null capsule means the reference was unresolvable when it was
         // created. PutValue then throws for a strict reference regardless of
@@ -4024,48 +4042,56 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn set_name(&mut self, name: &str, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        match self.lookup(name)? {
-            Some(Found::Binding { env, index }) => {
-                let view = self.binding_view(env, index)?;
-                if !view.initialized {
-                    return Err(self.reference_error(&format!(
-                        "Cannot access '{name}' before initialization"
-                    )));
-                }
-                if !view.mutable {
-                    // `const` writes throw in either mode, but every other
-                    // immutable binding — function-expression self-names in
-                    // particular — follows SetMutableBinding literally: the
-                    // write throws only when the reference is strict and is
-                    // silently ignored otherwise (ECMA-262 §9.1.1.1.3).
-                    if view.kind == BIND_CONST || self.frame_strict() {
-                        return Err(
-                            self.type_error(&format!("Assignment to constant variable '{name}'"))
-                        );
+        self.with_native_roots(|vm| {
+            let value_root = vm.root_native(value);
+            match vm.lookup(name)? {
+                Some(Found::Binding { env, index }) => {
+                    let view = vm.binding_view(env, index)?;
+                    if !view.initialized {
+                        return Err(vm.reference_error(&format!(
+                            "Cannot access '{name}' before initialization"
+                        )));
                     }
-                    return Ok(());
+                    if !view.mutable {
+                        // `const` writes throw in either mode, but every other
+                        // immutable binding — function-expression self-names in
+                        // particular — follows SetMutableBinding literally: the
+                        // write throws only when the reference is strict and is
+                        // silently ignored otherwise (ECMA-262 §9.1.1.1.3).
+                        if view.kind == BIND_CONST || vm.frame_strict() {
+                            return Err(
+                                vm.type_error(&format!("Assignment to constant variable '{name}'"))
+                            );
+                        }
+                        return Ok(());
+                    }
+                    vm.write_binding(env, index, value_root.get(vm), true)
                 }
-                self.write_binding(env, index, value, true)
-            }
-            Some(Found::Object(obj)) => {
-                // SetMutableBinding (ECMA-262 §8.1.1.2.3) re-checks existence
-                // before writing — a strict reference to a deleted binding
-                // throws rather than recreating the property.
-                let exists = self.has(obj, &parse_key(name))?;
-                if !exists && self.frame_strict() {
-                    return Err(self.reference_error(&format!("{name} is not defined")));
+                Some(Found::Object(obj)) => {
+                    let obj_root = vm.root_native(obj);
+                    // SetMutableBinding (ECMA-262 §8.1.1.2.3) re-checks existence
+                    // before writing — a strict reference to a deleted binding
+                    // throws rather than recreating the property.
+                    let exists = vm.has(obj_root.get(vm), &parse_key(name))?;
+                    let strict = vm.frame_strict();
+                    if !exists && strict {
+                        return Err(vm.reference_error(&format!("{name} is not defined")));
+                    }
+                    vm.set_str(obj_root.get(vm), name, value_root.get(vm), strict)
                 }
-                self.set_str(obj, name, value, self.frame_strict())
-            }
-            None => {
-                let global = self.name_global()?;
-                let key = parse_key(name);
-                if self.frame_strict() && !self.has(global, &key)? {
-                    return Err(self.reference_error(&format!("{name} is not defined")));
+                None => {
+                    let global = vm.name_global()?;
+                    let global_root = vm.root_native(global);
+                    let key = parse_key(name);
+                    let strict = vm.frame_strict();
+                    if strict && !vm.has(global_root.get(vm), &key)? {
+                        return Err(vm.reference_error(&format!("{name} is not defined")));
+                    }
+                    let g = global_root.get(vm);
+                    vm.set(g, key, value_root.get(vm), g, strict)
                 }
-                self.set(global, key, value, global, self.frame_strict())
             }
-        }
+        })
     }
 
     pub(crate) fn typeof_name(&mut self, name: &str) -> Result<String, Fail<'gc>> {
@@ -4078,16 +4104,18 @@ impl<'gc> Interp<'gc> {
                 let value = self.get_str(obj, name)?;
                 self.type_name(value)
             }
-            None => {
-                let global = self.name_global()?;
+            None => self.with_native_roots(|vm| {
+                let global = vm.name_global()?;
+                let global_root = vm.root_native(global);
                 let key = parse_key(name);
-                if self.has(global, &key)? {
-                    let value = self.get(global, key, global)?;
-                    self.type_name(value)
+                if vm.has(global_root.get(vm), &key)? {
+                    let g = global_root.get(vm);
+                    let value = vm.get(g, key, g)?;
+                    vm.type_name(value)
                 } else {
                     Ok("undefined".to_owned())
                 }
-            }
+            }),
         }
     }
 
@@ -4122,15 +4150,17 @@ impl<'gc> Interp<'gc> {
                 Ok(true)
             }
             Some(Found::Object(obj)) => self.delete(obj, parse_key(name), self.frame_strict()),
-            None => {
-                let global = self.name_global()?;
+            None => self.with_native_roots(|vm| {
+                let global = vm.name_global()?;
+                let global_root = vm.root_native(global);
                 let key = parse_key(name);
-                if self.has(global, &key)? {
-                    self.delete(global, key, self.frame_strict())
+                if vm.has(global_root.get(vm), &key)? {
+                    let strict = vm.frame_strict();
+                    vm.delete(global_root.get(vm), key, strict)
                 } else {
                     Ok(true)
                 }
-            }
+            }),
         }
     }
 
@@ -4382,28 +4412,33 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn call_name(&mut self, dst: u32, name: &str) -> Result<(), Fail<'gc>> {
         // One resolution (ECMA-262 §13.3.6.1). A second lookup would fire
         // `has` and `@@unscopables` again before GetBindingValue.
-        let found = self.lookup(name)?;
-        let this = match &found {
-            Some(Found::Object(obj)) => *obj,
-            _ => Val::undef(),
-        };
-        let callee = self.read_found(name, found)?;
-        let args = self.take_args()?;
-        match self.launch(callee, this, args, Val::undef(), false, dst, false) {
-            Err(fail)
-                if !self.is_callable(callee).unwrap_or(true)
-                    && callee
-                        .cell
-                        .is_none_or(|c| !matches!(self.kind(c), Ok(KIND_PROXY | KIND_HTMLDDA))) =>
-            {
-                let _ = fail;
-                Err(self.uncallable_fail(callee, Some(name.to_owned())))
+        self.with_native_roots(|vm| {
+            let found = vm.lookup(name)?;
+            let this_root = match &found {
+                Some(Found::Object(obj)) => Some(vm.root_native(*obj)),
+                _ => None,
+            };
+            let callee = vm.read_found(name, found)?;
+            let callee_root = vm.root_native(callee);
+            let args = vm.take_args()?;
+            let this = this_root.map_or_else(Val::undef, |r| r.get(vm));
+            let callee = callee_root.get(vm);
+            match vm.launch(callee, this, args, Val::undef(), false, dst, false) {
+                Err(fail)
+                    if !vm.is_callable(callee_root.get(vm)).unwrap_or(true)
+                        && callee_root.get(vm).cell.is_none_or(|c| {
+                            !matches!(vm.kind(c), Ok(KIND_PROXY | KIND_HTMLDDA))
+                        }) =>
+                {
+                    let _ = fail;
+                    Err(vm.uncallable_fail(callee_root.get(vm), Some(name.to_owned())))
+                }
+                other => {
+                    let _invoked = other?;
+                    Ok(())
+                }
             }
-            other => {
-                let _invoked = other?;
-                Ok(())
-            }
-        }
+        })
     }
 
     pub(crate) fn call_value(
@@ -12339,7 +12374,7 @@ impl<'gc> Interp<'gc> {
             // reading it again for the binding index would validate the same
             // environment twice per level, and an identifier read walks this
             // loop once per enclosing scope.
-            let (with_obj, binding, parent, target) = {
+            let (with_obj, binding, mut parent, target) = {
                 let object = self.scope.get(env).map_err(fail_gc)?;
                 let binding = object.binding_pos(name);
                 let parent = self.scope.resolve_field(&object.parent).map_err(fail_gc)?;
@@ -12352,8 +12387,8 @@ impl<'gc> Interp<'gc> {
                 };
                 (object.with_obj, binding, parent, target)
             };
+            let mut env = env;
             if with_obj && let Some(target) = target {
-                let target_val = Val::from_cell(target);
                 let key = match object_key.take() {
                     Some(key) => key,
                     None => parse_key(name),
@@ -12362,11 +12397,31 @@ impl<'gc> Interp<'gc> {
                 // the property-existence check runs first and a miss ends
                 // the lookup without ever reading `Symbol.unscopables` —
                 // only a present binding consults the exclusion list.
-                let found = self.has(target_val, &key)? && !self.unscopable(target_val, name)?;
+                // Root `env` and `target` across `has` / `unscopable` because a
+                // Proxy `has` trap or `@@unscopables` getter can run arbitrary JS
+                // and trigger moving/compacting GC, relocating `env`, `target`,
+                // and `parent`.
+                let (found_obj, updated_env, updated_parent) = self.with_native_roots(|vm| {
+                    let env_root = vm.root_cell(env);
+                    let target_root = vm.root_native(Val::from_cell(target));
+                    let found = vm.has(target_root.get(vm), &key)?
+                        && !vm.unscopable(target_root.get(vm), name)?;
+                    if found {
+                        return Ok((Some(target_root.get(vm)), env_root.get(vm), None));
+                    }
+                    let cur_env = env_root.get(vm);
+                    let cur_parent = {
+                        let object = vm.scope.get(cur_env).map_err(fail_gc)?;
+                        vm.scope.resolve_field(&object.parent).map_err(fail_gc)?
+                    };
+                    Ok((None, cur_env, cur_parent))
+                })?;
                 object_key = Some(key);
-                if found {
+                if let Some(target_val) = found_obj {
                     return Ok(Some(Found::Object(target_val)));
                 }
+                env = updated_env;
+                parent = updated_parent;
             }
             if let Some(index) = binding {
                 return Ok(Some(Found::Binding { env, index }));

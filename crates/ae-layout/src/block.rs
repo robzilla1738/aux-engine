@@ -3773,8 +3773,14 @@ fn count_owned_out_of_flow(
 
 /// Properties whose specified value other than `none` makes a box the
 /// containing block of absolute and fixed descendants.
-const FIXED_CB_PROPERTIES: [&str; 5] = [
+///
+/// Spec: CSS Transforms 1 §2, CSS Transforms 2 §2 (`translate`/`rotate`/`scale`),
+/// CSS Filter Effects 1 §2 (`filter`), and Filter Effects 2 (`backdrop-filter`).
+const FIXED_CB_PROPERTIES: [&str; 8] = [
     "transform",
+    "translate",
+    "rotate",
+    "scale",
     "perspective",
     "filter",
     "backdrop-filter",

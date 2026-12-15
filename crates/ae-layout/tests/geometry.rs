@@ -15626,3 +15626,34 @@ fn percentage_height_does_not_leak_through_indefinite_flex_and_grid_ancestors() 
     )?;
     Ok(())
 }
+
+#[test]
+fn overflow_wrap_anywhere_and_word_break_break_word_prefer_word_boundaries() -> Result<(), String> {
+    // Spec: CSS Text 3 §5.2 & §5.5 — `overflow-wrap: anywhere` and its legacy
+    // alias `word-break: break-word` MUST wrap at normal word boundaries before
+    // breaking mid-word (mid-word breaks are emergency-only when a single word
+    // exceeds the line width).
+    let widths = mono_run_widths(&["alpha beta", "alpha", "beta"])?;
+    // Container fits "alpha" plus part of "beta", but not "alpha beta".
+    let container_w = widths[1] + widths[2] * 0.6;
+    let width_str = format!("{container_w}px");
+    for prop in [("word-break", "break-word"), ("overflow-wrap", "anywhere")] {
+        let style = mono_styles(&[("display", "block"), ("width", &width_str), prop]);
+        let root = element(&style, vec![Node::Text("alpha beta")]);
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(container_w))
+            .map_err(|err| err.to_string())?;
+        let lines: Vec<_> = laid.fragment_tree.root.line_boxes().collect();
+        if lines.len() != 2 {
+            return Err(format!("{prop:?}: expected 2 lines, got {}", lines.len()));
+        }
+        // Line 1 should hold only "alpha" (5 glyphs), NOT "alpha be" (chopped mid-word).
+        let line1_glyphs: usize = lines[0].children.iter().map(|c| c.glyphs.len()).sum();
+        let line2_glyphs: usize = lines[1].children.iter().map(|c| c.glyphs.len()).sum();
+        if line1_glyphs > 6 || line2_glyphs != 4 {
+            return Err(format!(
+                "{prop:?}: broke mid-word instead of space boundary (line1={line1_glyphs}, line2={line2_glyphs})"
+            ));
+        }
+    }
+    Ok(())
+}

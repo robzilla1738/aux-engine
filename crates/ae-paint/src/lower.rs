@@ -1276,13 +1276,25 @@ fn lower_item_kind(
             lower_glyph_run(run, paint, transform, clip, text, commands)?;
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
+            let dest = transform.transform_rect_bounds(*rect);
+            let tile_rect = transform.transform_rect_bounds(tile.rect);
+            // Spec: CSS Transforms 1 §2 & CSS Backgrounds 3 §3.9 — a singular
+            // transform (e.g. `scale(0)`) or empty painting area / tile draws
+            // nothing instead of emitting an invalid zero-sized raster tile.
+            if dest.is_empty()
+                || tile_rect.is_empty()
+                || !tile_rect.width().is_finite()
+                || !tile_rect.height().is_finite()
+            {
+                return Ok(());
+            }
             for _ in transfers {
                 commands.push(DisplayCommand::BeginLayer);
             }
             let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
             commands.push(DisplayCommand::RepeatedImage {
-                rect: transform.transform_rect_bounds(*rect),
-                tile: transform.transform_rect_bounds(tile.rect),
+                rect: dest,
+                tile: tile_rect,
                 image: Arc::clone(&tile.image),
                 opacity: item_opacity,
                 clip,
@@ -1462,10 +1474,6 @@ fn lower_image_item(
     clip: Option<Rect>,
     commands: &mut Vec<DisplayCommand>,
 ) {
-    for _ in transfers {
-        commands.push(DisplayCommand::BeginLayer);
-    }
-    let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
     let rect = if is_axis_aligned(transform) {
         transform.transform_rect_bounds(tile.rect)
     } else {
@@ -1476,6 +1484,13 @@ fn lower_image_item(
         bounds.y1 = bounds.y1.ceil();
         bounds
     };
+    if rect.is_empty() || !rect.width().is_finite() || !rect.height().is_finite() {
+        return;
+    }
+    for _ in transfers {
+        commands.push(DisplayCommand::BeginLayer);
+    }
+    let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
     commands.push(DisplayCommand::Image {
         rect,
         image: Arc::clone(&tile.image),
@@ -1797,4 +1812,60 @@ fn scale_opacity(mut color: LinearColor, opacity: f32) -> LinearColor {
 
 fn is_axis_aligned(transform: AffineTransform) -> bool {
     transform.b == 0.0 && transform.c == 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ae_base::NodeSlot;
+    use ae_raster::{AffineTransform, Image, LinearColor, Rect};
+
+    use crate::display::{
+        DisplayItem, DisplayItemKind, DisplayList, ImageTile, PaintPropertyTrees,
+    };
+    use crate::lower::lower_display_list;
+    use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
+
+    #[test]
+    fn repeated_image_under_singular_scale_zero_transform_skips_cleanly() -> Result<(), String> {
+        // Spec: CSS Transforms 1 §2 & CSS Backgrounds 3 §3.9 — a `scale(0)`
+        // transform collapses a `RepeatedImage` tile to 0 width/height; lowering
+        // must skip the empty tile instead of failing raster validation.
+        let mut trees = PaintPropertyTrees::new();
+        let scale_zero = trees
+            .transforms
+            .insert(
+                TransformNodeId::ROOT,
+                AffineTransform {
+                    a: 0.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    e: 0.0,
+                    f: 0.0,
+                },
+            )
+            .map_err(|err| err.to_string())?;
+        let image = Arc::new(Image::new(2, 2, vec![255; 16]).map_err(|err| err.to_string())?);
+        let rect = Rect::from_xywh(0.0, 0.0, 40.0, 40.0).map_err(|err| err.to_string())?;
+        let tile = ImageTile {
+            rect: Rect::from_xywh(0.0, 0.0, 8.0, 8.0).map_err(|err| err.to_string())?,
+            image,
+        };
+        let list = DisplayList {
+            items: vec![DisplayItem {
+                node: NodeSlot::new(1, 0),
+                kind: DisplayItemKind::RepeatedImage { rect, tile },
+                transform: scale_zero,
+                clip: None,
+                effect: EffectNodeId::ROOT,
+                scroll: ScrollNodeId::ROOT,
+            }],
+        };
+        let scene = lower_display_list(100, 100, LinearColor::WHITE, &list, &trees)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(scene.commands.len(), 0);
+        Ok(())
+    }
 }

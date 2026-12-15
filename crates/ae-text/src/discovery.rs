@@ -211,8 +211,8 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
     let mut blobs: HashMap<String, Option<Blob>> = HashMap::new();
 
     for family in [
-        "sans-serif",
         "serif",
+        "sans-serif",
         "monospace",
         "system-ui",
         "Helvetica Neue",
@@ -278,22 +278,28 @@ pub fn load_cjk_fallback_faces(fonts: &[SystemFont]) -> Vec<Face> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut blobs: HashMap<String, Option<Blob>> = HashMap::new();
     for cjk_family in [
-        "Arial Unicode MS",
         "Hiragino Sans GB",
         "PingFang SC",
         "Noto Sans CJK SC",
         "WenQuanYi Zen Hei",
+        "Arial Unicode MS",
     ] {
-        if try_load_indexed(
-            fonts,
-            &index,
-            cjk_family,
-            400,
-            false,
-            &mut seen,
-            &mut blobs,
-            &mut loaded,
-        ) {
+        let mut loaded_any = false;
+        for weight in [400u16, 700u16] {
+            if try_load_indexed(
+                fonts,
+                &index,
+                cjk_family,
+                weight,
+                false,
+                &mut seen,
+                &mut blobs,
+                &mut loaded,
+            ) {
+                loaded_any = true;
+            }
+        }
+        if loaded_any {
             break;
         }
     }

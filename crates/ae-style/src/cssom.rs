@@ -320,7 +320,7 @@ fn cssom_fallback_initial(name: &str) -> Option<&'static str> {
         "flex-grow" | "order" => "0",
         "flex-shrink" => "1",
         "flood-color" | "stop-color" => "rgb(0, 0, 0)",
-        "font-family" => "sans-serif",
+        "font-family" => "serif",
         "font-stretch" => "100%",
         "font-weight" => "400",
         "grid-auto-flow" => "row",

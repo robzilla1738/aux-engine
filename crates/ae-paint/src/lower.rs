@@ -1276,40 +1276,7 @@ fn lower_item_kind(
             lower_glyph_run(run, paint, transform, clip, text, commands)?;
         }
         DisplayItemKind::RepeatedImage { rect, tile } => {
-            let dest = transform.transform_rect_bounds(*rect);
-            let tile_rect = transform.transform_rect_bounds(tile.rect);
-            // Spec: CSS Transforms 1 §2 & CSS Backgrounds 3 §3.9 — a singular
-            // transform (e.g. `scale(0)`) or empty painting area / tile draws
-            // nothing instead of emitting an invalid zero-sized raster tile.
-            if dest.is_empty()
-                || tile_rect.is_empty()
-                || !tile_rect.width().is_finite()
-                || !tile_rect.height().is_finite()
-            {
-                return Ok(());
-            }
-            for _ in transfers {
-                commands.push(DisplayCommand::BeginLayer);
-            }
-            let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
-            commands.push(DisplayCommand::RepeatedImage {
-                rect: dest,
-                tile: tile_rect,
-                image: Arc::clone(&tile.image),
-                opacity: item_opacity,
-                clip,
-            });
-            for (idx, transfer) in transfers.iter().enumerate() {
-                let layer_opacity = if idx + 1 == transfers.len() {
-                    opacity
-                } else {
-                    1.0
-                };
-                commands.push(DisplayCommand::EndLayer {
-                    opacity: layer_opacity,
-                    filter: transfer.layer_filter(),
-                });
-            }
+            lower_repeated_image_item(*rect, tile, transfers, opacity, transform, clip, commands);
         }
         DisplayItemKind::Image(tile) => {
             lower_image_item(tile, transfers, opacity, transform, clip, commands);
@@ -1319,6 +1286,109 @@ fn lower_item_kind(
                 layers, mask, transfers, opacity, transform, clip, text, commands,
             )?;
         }
+        DisplayItemKind::AlphaMaskedGroup {
+            layers,
+            mask_layers,
+            ..
+        } => {
+            lower_alpha_masked_group(
+                layers,
+                mask_layers,
+                transfers,
+                opacity,
+                transform,
+                clip,
+                text,
+                commands,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn lower_repeated_image_item(
+    rect: Rect,
+    tile: &crate::display::ImageTile,
+    transfers: &[ColorTransfer],
+    opacity: f32,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    let dest = transform.transform_rect_bounds(rect);
+    let tile_rect = transform.transform_rect_bounds(tile.rect);
+    // Spec: CSS Transforms 1 §2 & CSS Backgrounds 3 §3.9 — a singular
+    // transform (e.g. `scale(0)`) or empty painting area / tile draws
+    // nothing instead of emitting an invalid zero-sized raster tile.
+    if dest.is_empty()
+        || tile_rect.is_empty()
+        || !tile_rect.width().is_finite()
+        || !tile_rect.height().is_finite()
+    {
+        return;
+    }
+    for _ in transfers {
+        commands.push(DisplayCommand::BeginLayer);
+    }
+    let item_opacity = if transfers.is_empty() { opacity } else { 1.0 };
+    commands.push(DisplayCommand::RepeatedImage {
+        rect: dest,
+        tile: tile_rect,
+        image: Arc::clone(&tile.image),
+        opacity: item_opacity,
+        clip,
+    });
+    for (idx, transfer) in transfers.iter().enumerate() {
+        let layer_opacity = if idx + 1 == transfers.len() {
+            opacity
+        } else {
+            1.0
+        };
+        commands.push(DisplayCommand::EndLayer {
+            opacity: layer_opacity,
+            filter: transfer.layer_filter(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_alpha_masked_group(
+    layers: &[DisplayItemKind],
+    mask_layers: &[DisplayItemKind],
+    transfers: &[ColorTransfer],
+    opacity: f32,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    for _ in transfers {
+        commands.push(DisplayCommand::BeginLayer);
+    }
+    commands.push(DisplayCommand::BeginLayer);
+    for layer in layers {
+        lower_item_kind(layer, &[], 1.0, transform, clip, text, commands)?;
+    }
+    commands.push(DisplayCommand::BeginAlphaMask);
+    for mask_layer in mask_layers {
+        lower_item_kind(mask_layer, &[], 1.0, transform, clip, text, commands)?;
+    }
+    commands.push(DisplayCommand::EndAlphaMask);
+    let inner_opacity = if transfers.is_empty() { opacity } else { 1.0 };
+    commands.push(DisplayCommand::EndLayer {
+        opacity: inner_opacity,
+        filter: LayerFilter::None,
+    });
+    for (idx, transfer) in transfers.iter().enumerate() {
+        let layer_opacity = if idx + 1 == transfers.len() {
+            opacity
+        } else {
+            1.0
+        };
+        commands.push(DisplayCommand::EndLayer {
+            opacity: layer_opacity,
+            filter: transfer.layer_filter(),
+        });
     }
     Ok(())
 }

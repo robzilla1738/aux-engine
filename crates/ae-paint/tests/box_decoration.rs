@@ -133,6 +133,7 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
         | DisplayItemKind::BackdropFilter { .. }
         | DisplayItemKind::GlyphRun(_)
         | DisplayItemKind::ClippedTextBackground { .. }
+        | DisplayItemKind::AlphaMaskedGroup { .. }
         | DisplayItemKind::RepeatedImage { .. }
         | DisplayItemKind::Image(_) => None,
     }
@@ -146,7 +147,8 @@ fn fill_bounds(item: &DisplayItem) -> Option<Rect> {
         DisplayItemKind::SolidRect { rect, .. }
         | DisplayItemKind::RepeatedImage { rect, .. }
         | DisplayItemKind::LinearGradientRect { rect, .. }
-        | DisplayItemKind::BackdropFilter { rect, .. } => Some(*rect),
+        | DisplayItemKind::BackdropFilter { rect, .. }
+        | DisplayItemKind::AlphaMaskedGroup { bounds: rect, .. } => Some(*rect),
         DisplayItemKind::Image(tile) => Some(tile.rect),
         DisplayItemKind::GlyphRun(run)
         | DisplayItemKind::ClippedTextBackground { mask: run, .. } => {

@@ -1068,8 +1068,11 @@ impl FontSet {
     /// preferred when requested and present, then the CSS weight distance, then
     /// the closest stretch percentage.
     ///
-    /// When no entry matches, the first face stands in for the user agent's
-    /// default font.
+    /// When no entry matches, matches `query`'s weight/italic/stretch within
+    /// the user agent's default family (the family of `faces[0]`), falling back
+    /// to `Some(0)` if that lookup is empty.
+    ///
+    /// Spec: CSS Fonts 4 §5.2 (matching font styles).
     #[must_use]
     pub fn match_family(&self, query: &FontQuery) -> Option<usize> {
         if self.faces.is_empty() {
@@ -1079,6 +1082,13 @@ impl FontSet {
             if let Some(index) = self.best_in_family(family, query) {
                 return Some(index);
             }
+        }
+        let default_family = self.faces[0].family.to_ascii_lowercase();
+        if let Some(matches) = self.by_family.get(&default_family)
+            && !matches.is_empty()
+            && let Some(index) = best_match(&self.faces, matches, query)
+        {
+            return Some(index);
         }
         Some(0)
     }
@@ -1684,6 +1694,26 @@ mod tests {
         assert_eq!(set.match_family(&query(&["ui-monospace"])), Some(1));
         // A generic no face classified falls through to the UA default.
         assert_eq!(set.match_family(&query(&["sans-serif"])), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn default_family_fallback_respects_weight_and_italic() -> Result<(), String> {
+        // Spec: CSS Fonts 4 §5.2 — empty or unmatched font-family lists still
+        // select the closest weight/italic face within the UA default family.
+        let regular = face("Aux Serif", 400, 100.0, false, ASCII_END)?;
+        let bold = face("Aux Serif", 700, 100.0, false, ASCII_END)?;
+        let italic = face("Aux Serif", 400, 100.0, true, ASCII_END)?;
+        let other = face("Aux Sans", 700, 100.0, false, ASCII_END)?;
+        let set = FontSet::new(vec![regular, bold, italic, other]);
+
+        let mut bold_empty = query(&[]);
+        bold_empty.weight = 700;
+        assert_eq!(set.match_family(&bold_empty), Some(1));
+
+        let mut italic_unmatched = query(&["Missing Family"]);
+        italic_unmatched.italic = true;
+        assert_eq!(set.match_family(&italic_unmatched), Some(2));
         Ok(())
     }
 

@@ -1111,6 +1111,13 @@ fn parsed_z_index(style: &ComputedStyle) -> Option<i32> {
                         ..
                     }),
                 ] => i32::try_from(*value).ok(),
+                [ae_css::ComponentValue::Function { name, value }] => {
+                    ae_css::values::CalcExpr::parse_function(name, value)
+                        .ok()
+                        .and_then(|expr| expr.resolve_number())
+                        .filter(|n| n.is_finite())
+                        .map(|n| (n + 0.5).floor() as i32)
+                }
                 _ => None,
             }
         }

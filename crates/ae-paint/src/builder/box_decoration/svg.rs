@@ -250,6 +250,71 @@ pub(super) fn emit_path_draw(
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) -> bool {
+    let mut kinds = Vec::new();
+    let overflows = collect_path_draw_kinds(viewport, draw, diagnostics, &mut kinds);
+    for kind in kinds {
+        diagnostics.image_items += 1;
+        items.push(DisplayItem {
+            node: slot,
+            kind,
+            transform: TransformNodeId::ROOT,
+            clip: None,
+            effect: EffectNodeId::ROOT,
+            scroll: ScrollNodeId::ROOT,
+        });
+    }
+    overflows
+}
+
+/// Emits one [`DisplayItemKind::AlphaMaskedGroup`] for a batch of SVG paths
+/// sharing an `<mask>` definition (CSS Masking 1 §7).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_masked_path_group(
+    viewport: BoxRect,
+    bounds: ae_raster::Rect,
+    draws: &[&SvgPathDraw],
+    mask_draws: &[SvgPathDraw],
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) -> bool {
+    let mut overflows = false;
+    let mut layers = Vec::new();
+    for draw in draws {
+        overflows |= collect_path_draw_kinds(viewport, draw, diagnostics, &mut layers);
+    }
+    if layers.is_empty() {
+        return overflows;
+    }
+    let mut mask_layers = Vec::new();
+    for mask_draw in mask_draws {
+        let _ = collect_path_draw_kinds(viewport, mask_draw, diagnostics, &mut mask_layers);
+    }
+    if mask_layers.is_empty() {
+        return overflows;
+    }
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::AlphaMaskedGroup {
+            layers,
+            mask_layers,
+            bounds,
+        },
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    });
+    overflows
+}
+
+fn collect_path_draw_kinds(
+    viewport: BoxRect,
+    draw: &SvgPathDraw,
+    diagnostics: &mut BuildDiagnostics,
+    kinds: &mut Vec<DisplayItemKind>,
+) -> bool {
     let mut overflows = false;
     if let Some((paint, rule, opacity)) = &draw.fill
         && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, viewport.x0, viewport.y0)
@@ -264,16 +329,15 @@ pub(super) fn emit_path_draw(
             SvgFillRule::NonZero => FillRule::NonZero,
             SvgFillRule::EvenOdd => FillRule::EvenOdd,
         };
-        emit_svg_paint(
+        push_svg_paint_kind(
             path,
             fill_rule,
             paint,
             None,
             *opacity,
             viewport,
-            slot,
             diagnostics,
-            items,
+            kinds,
         );
     } else if let Some((radial, rule, opacity)) = &draw.radial_fill
         && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, viewport.x0, viewport.y0)
@@ -288,16 +352,15 @@ pub(super) fn emit_path_draw(
             SvgFillRule::NonZero => FillRule::NonZero,
             SvgFillRule::EvenOdd => FillRule::EvenOdd,
         };
-        emit_svg_paint(
+        push_svg_paint_kind(
             path,
             fill_rule,
             &SvgPaint::Solid(Rgba::TRANSPARENT),
             Some(radial),
             *opacity,
             viewport,
-            slot,
             diagnostics,
-            items,
+            kinds,
         );
     }
     if let Some(stroke) = &draw.stroke
@@ -311,47 +374,37 @@ pub(super) fn emit_path_draw(
                 || f64::from(bounds.x1) > viewport.x1
                 || f64::from(bounds.y1) > viewport.y1;
         }
-        emit_svg_paint(
+        push_svg_paint_kind(
             path,
             FillRule::NonZero,
             &stroke.paint,
             stroke.radial.as_ref(),
             stroke.opacity,
             viewport,
-            slot,
             diagnostics,
-            items,
+            kinds,
         );
     }
     overflows
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_svg_paint(
+fn push_svg_paint_kind(
     path: Path,
     fill_rule: FillRule,
     paint: &SvgPaint,
     radial: Option<&SvgRadialGradient>,
     opacity: f64,
     viewport: BoxRect,
-    slot: NodeSlot,
     diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
+    kinds: &mut Vec<DisplayItemKind>,
 ) {
     let Some(kind) = paint_to_display_kind(path, fill_rule, paint, radial, opacity, viewport)
     else {
         diagnostics.unresolved_images += 1;
         return;
     };
-    diagnostics.image_items += 1;
-    items.push(DisplayItem {
-        node: slot,
-        kind,
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    });
+    kinds.push(kind);
 }
 
 fn paint_to_display_kind(
@@ -469,59 +522,109 @@ pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option
         y1: f64::from(height),
     };
     let mut commands = Vec::new();
-    for draw in draws {
-        if let SvgDraw::Path(path_draw) = draw {
-            if let Some((paint, rule, opacity)) = &path_draw.fill
-                && let Some(path) =
-                    ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
-            {
-                let fill_rule = match rule {
-                    SvgFillRule::NonZero => FillRule::NonZero,
-                    SvgFillRule::EvenOdd => FillRule::EvenOdd,
-                };
-                if let Some(cmd) = display_kind_to_command(paint_to_display_kind(
-                    path, fill_rule, paint, None, *opacity, viewport,
-                )?) {
-                    commands.push(cmd);
-                }
-            } else if let Some((radial, rule, opacity)) = &path_draw.radial_fill
-                && let Some(path) =
-                    ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
-            {
-                let fill_rule = match rule {
-                    SvgFillRule::NonZero => FillRule::NonZero,
-                    SvgFillRule::EvenOdd => FillRule::EvenOdd,
-                };
-                if let Some(cmd) = display_kind_to_command(paint_to_display_kind(
-                    path,
-                    fill_rule,
-                    &SvgPaint::Solid(Rgba::TRANSPARENT),
-                    Some(radial),
-                    *opacity,
-                    viewport,
-                )?) {
-                    commands.push(cmd);
+    let mut idx = 0;
+    while idx < draws.len() {
+        let SvgDraw::Path(path_draw) = &draws[idx] else {
+            idx += 1;
+            continue;
+        };
+        if let Some(mask) = &path_draw.mask {
+            let mut end = idx + 1;
+            while end < draws.len() {
+                if let SvgDraw::Path(next) = &draws[end]
+                    && next
+                        .mask
+                        .as_ref()
+                        .is_some_and(|other| Arc::ptr_eq(mask, other) || mask == other)
+                {
+                    end += 1;
+                } else {
+                    break;
                 }
             }
-            if let Some(stroke) = &path_draw.stroke
-                && stroke.width > 0.0
-                && let Some(path) =
-                    stroke_ops_to_path(&path_draw.ops, path_draw.transform, 0.0, 0.0, stroke)
-                && let Some(cmd) = display_kind_to_command(paint_to_display_kind(
-                    path,
-                    FillRule::NonZero,
-                    &stroke.paint,
-                    stroke.radial.as_ref(),
-                    stroke.opacity,
-                    viewport,
-                )?)
-            {
-                commands.push(cmd);
+            let mut content_cmds = Vec::new();
+            for draw in &draws[idx..end] {
+                if let SvgDraw::Path(p) = draw {
+                    push_path_draw_commands(p, viewport, &mut content_cmds);
+                }
             }
+            let mut mask_cmds = Vec::new();
+            for mask_draw in mask.iter() {
+                push_path_draw_commands(mask_draw, viewport, &mut mask_cmds);
+            }
+            if !content_cmds.is_empty() && !mask_cmds.is_empty() {
+                commands.push(DisplayCommand::BeginLayer);
+                commands.extend(content_cmds);
+                commands.push(DisplayCommand::BeginAlphaMask);
+                commands.extend(mask_cmds);
+                commands.push(DisplayCommand::EndAlphaMask);
+                commands.push(DisplayCommand::EndLayer {
+                    opacity: 1.0,
+                    filter: ae_raster::LayerFilter::None,
+                });
+            }
+            idx = end;
+            continue;
         }
+        push_path_draw_commands(path_draw, viewport, &mut commands);
+        idx += 1;
     }
     let scene = DisplayScene::new(width, height, LinearColor::TRANSPARENT, commands).ok()?;
     CpuRasterizer::new().rasterize(&scene).ok()
+}
+
+fn push_path_draw_commands(
+    path_draw: &SvgPathDraw,
+    viewport: BoxRect,
+    commands: &mut Vec<DisplayCommand>,
+) {
+    if let Some((paint, rule, opacity)) = &path_draw.fill
+        && let Some(path) = ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
+    {
+        let fill_rule = match rule {
+            SvgFillRule::NonZero => FillRule::NonZero,
+            SvgFillRule::EvenOdd => FillRule::EvenOdd,
+        };
+        if let Some(kind) = paint_to_display_kind(path, fill_rule, paint, None, *opacity, viewport)
+            && let Some(cmd) = display_kind_to_command(kind)
+        {
+            commands.push(cmd);
+        }
+    } else if let Some((radial, rule, opacity)) = &path_draw.radial_fill
+        && let Some(path) = ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
+    {
+        let fill_rule = match rule {
+            SvgFillRule::NonZero => FillRule::NonZero,
+            SvgFillRule::EvenOdd => FillRule::EvenOdd,
+        };
+        if let Some(kind) = paint_to_display_kind(
+            path,
+            fill_rule,
+            &SvgPaint::Solid(Rgba::TRANSPARENT),
+            Some(radial),
+            *opacity,
+            viewport,
+        ) && let Some(cmd) = display_kind_to_command(kind)
+        {
+            commands.push(cmd);
+        }
+    }
+    if let Some(stroke) = &path_draw.stroke
+        && stroke.width > 0.0
+        && let Some(path) =
+            stroke_ops_to_path(&path_draw.ops, path_draw.transform, 0.0, 0.0, stroke)
+        && let Some(kind) = paint_to_display_kind(
+            path,
+            FillRule::NonZero,
+            &stroke.paint,
+            stroke.radial.as_ref(),
+            stroke.opacity,
+            viewport,
+        )
+        && let Some(cmd) = display_kind_to_command(kind)
+    {
+        commands.push(cmd);
+    }
 }
 
 fn display_kind_to_command(kind: DisplayItemKind) -> Option<DisplayCommand> {
@@ -934,4 +1037,85 @@ fn emit_poly_ring(ring: &[[f64; 2]], builder: &mut PathBuilder) -> Option<()> {
     }
     builder.close();
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_layout::{SvgNode, collect_svg_node_draws};
+
+    #[test]
+    fn rasterize_svg_alpha_mask_modulates_content_alpha() -> Result<(), String> {
+        // Spec: CSS Masking 1 §7 — an alpha mask with `stop-opacity: 0.1` -> `0`
+        // attenuates a solid opaque stroke inside the center and fades to 0 at edges.
+        let s0 = SvgNode::new(
+            "stop",
+            &[("stop-color", "#d9d9d9"), ("stop-opacity", "0.1")],
+            &[],
+        );
+        let s1 = SvgNode::new(
+            "stop",
+            &[
+                ("offset", "0.5"),
+                ("stop-color", "#d9d9d9"),
+                ("stop-opacity", "0"),
+            ],
+            &[],
+        );
+        let stops = [s0, s1];
+        let rg = SvgNode::new(
+            "radialGradient",
+            &[
+                ("id", "rg"),
+                ("cx", "0"),
+                ("cy", "0"),
+                ("r", "1"),
+                ("gradientUnits", "userSpaceOnUse"),
+                ("gradientTransform", "translate(50 50) scale(50 50)"),
+            ],
+            &stops,
+        );
+        let defs_children = [rg];
+        let defs = SvgNode::new("defs", &[], &defs_children);
+        let mask_rect = SvgNode::new(
+            "rect",
+            &[("width", "100"), ("height", "100"), ("fill", "url(#rg)")],
+            &[],
+        );
+        let mask_children = [mask_rect];
+        let mask = SvgNode::new(
+            "mask",
+            &[("id", "m"), ("style", "mask-type:alpha")],
+            &mask_children,
+        );
+        let line = SvgNode::new(
+            "rect",
+            &[
+                ("x", "0"),
+                ("y", "45"),
+                ("width", "100"),
+                ("height", "10"),
+                ("fill", "#000000"),
+            ],
+            &[],
+        );
+        let group_children = [line];
+        let group = SvgNode::new("g", &[("mask", "url(#m)")], &group_children);
+        let root_children = [defs, mask, group];
+        let svg = SvgNode::new("svg", &[("viewBox", "0 0 100 100")], &root_children);
+
+        let draws = collect_svg_node_draws(&svg, 100.0, 100.0, Rgba::BLACK);
+        let img = rasterize_svg_draws(100, 100, &draws).ok_or("rasterize_svg_draws failed")?;
+        let center_alpha = img.pixels[(50 * 100 + 50) * 4 + 3];
+        let edge_alpha = img.pixels[(50 * 100 + 5) * 4 + 3];
+        assert!(
+            (15..=40).contains(&center_alpha),
+            "expected ~10% alpha at center, got {center_alpha}"
+        );
+        assert_eq!(
+            edge_alpha, 0,
+            "expected 0 alpha outside gradient fade radius"
+        );
+        Ok(())
+    }
 }

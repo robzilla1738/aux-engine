@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use ae_css::color::{Rgba, parse_color_from_values};
 use ae_css::parse_component_values_str;
@@ -138,6 +139,10 @@ pub struct SvgPathDraw {
     /// Cumulative affine matrix `[a, b, c, d, e, f]` mapping local user coords
     /// into CSS-pixel viewport coords (`x' = a*x + c*y + e, y' = b*x + d*y + f`).
     pub transform: [f64; 6],
+    /// Optional shared alpha-mask shapes from an ancestor or self SVG `<mask>`
+    /// reference (`mask="url(#id)"`, CSS Masking 1 §7). Consecutive draws
+    /// sharing the same `Arc` pointer are composited as one masked group.
+    pub mask: Option<Arc<[SvgPathDraw]>>,
 }
 
 /// Converts a [`ViewportTransform`] into `[a, b, c, d, e, f]`.
@@ -1276,10 +1281,27 @@ fn walk_svg_node<'a>(
     if let Some(local) = node.attribute("transform").and_then(parse_svg_transform) {
         tx = mul_svg_affine(tx, local);
     }
+    // Spec: CSS Masking 1 §7 — `mask="url(#id)"` composites the element's
+    // subtree through the referenced `<mask>` definition's alpha (or luminance).
+    let mask_arc = match svg_prop(node, "mask").and_then(extract_url_fragment_id) {
+        Some(mask_id) => {
+            match resolve_svg_mask(mask_id, &state, tx, viewport, defs, grads, depth) {
+                Some(arc) if arc.is_empty() => return,
+                other => other,
+            }
+        }
+        None => None,
+    };
+    let mut masked_buf = Vec::new();
+    let target_out: &mut Vec<SvgDraw> = if mask_arc.is_some() {
+        &mut masked_buf
+    } else {
+        &mut *out
+    };
     match node.name {
         "g" | "a" => {
             *depth += 1;
-            walk_svg_children(node, &state, tx, viewport, defs, grads, depth, out);
+            walk_svg_children(node, &state, tx, viewport, defs, grads, depth, target_out);
             *depth -= 1;
         }
         "svg" => {
@@ -1298,57 +1320,169 @@ fn walk_svg_node<'a>(
                 defs,
                 grads,
                 depth,
-                out,
+                target_out,
             );
             *depth -= 1;
         }
-        "use" => walk_svg_use(node, &state, tx, viewport, defs, grads, depth, out),
-        _ => {
-            if let Some(ops) = shape_ops(node, viewport) {
-                let bbox = ops_transformed_bounds(&ops, tx);
-                let fill_opacity = state.fill_opacity * state.opacity;
-                let (fill, radial_fill) =
-                    match resolve_paint(state.fill_raw.as_deref(), true, &state, grads, tx, bbox) {
-                        Some(ResolvedPathPaint::Standard(p)) => {
-                            (Some((p, state.fill_rule, fill_opacity)), None)
-                        }
-                        Some(ResolvedPathPaint::Radial(r)) => {
-                            (None, Some((r, state.fill_rule, fill_opacity)))
-                        }
-                        None => (None, None),
-                    };
-                let stroke = if state.stroke_width > 0.0 {
-                    resolve_paint(state.stroke_raw.as_deref(), false, &state, grads, tx, bbox).map(
-                        |resolved| {
-                            let (paint, radial) = match resolved {
-                                ResolvedPathPaint::Standard(p) => (p, None),
-                                ResolvedPathPaint::Radial(r) => {
-                                    (SvgPaint::Solid(Rgba::TRANSPARENT), Some(r))
-                                }
-                            };
-                            SvgStroke {
-                                paint,
-                                radial,
-                                width: state.stroke_width,
-                                line_cap: state.stroke_linecap,
-                                line_join: state.stroke_linejoin,
-                                miter_limit: state.stroke_miterlimit,
-                                opacity: state.stroke_opacity * state.opacity,
-                            }
-                        },
-                    )
-                } else {
-                    None
-                };
-                if fill.is_some() || radial_fill.is_some() || stroke.is_some() {
-                    out.push(SvgDraw::Path(Box::new(SvgPathDraw {
-                        ops,
-                        fill,
-                        radial_fill,
-                        stroke,
-                        transform: tx,
-                    })));
+        "use" => walk_svg_use(node, &state, tx, viewport, defs, grads, depth, target_out),
+        _ => push_svg_shape_draw(node, &state, tx, viewport, grads, target_out),
+    }
+    if let Some(mask) = mask_arc {
+        for mut draw in masked_buf {
+            if let SvgDraw::Path(ref mut path) = draw
+                && path.mask.is_none()
+            {
+                path.mask = Some(Arc::clone(&mask));
+            }
+            out.push(draw);
+        }
+    }
+}
+
+fn push_svg_shape_draw(
+    node: &SvgNode<'_>,
+    state: &DrawState,
+    tx: [f64; 6],
+    viewport: (f64, f64),
+    grads: &HashMap<&str, GradientDef>,
+    out: &mut Vec<SvgDraw>,
+) {
+    let Some(ops) = shape_ops(node, viewport) else {
+        return;
+    };
+    let bbox = ops_transformed_bounds(&ops, tx);
+    let fill_opacity = state.fill_opacity * state.opacity;
+    let (fill, radial_fill) =
+        match resolve_paint(state.fill_raw.as_deref(), true, state, grads, tx, bbox) {
+            Some(ResolvedPathPaint::Standard(p)) => {
+                (Some((p, state.fill_rule, fill_opacity)), None)
+            }
+            Some(ResolvedPathPaint::Radial(r)) => (None, Some((r, state.fill_rule, fill_opacity))),
+            None => (None, None),
+        };
+    let stroke = if state.stroke_width > 0.0 {
+        resolve_paint(state.stroke_raw.as_deref(), false, state, grads, tx, bbox).map(|resolved| {
+            let (paint, radial) = match resolved {
+                ResolvedPathPaint::Standard(p) => (p, None),
+                ResolvedPathPaint::Radial(r) => (SvgPaint::Solid(Rgba::TRANSPARENT), Some(r)),
+            };
+            SvgStroke {
+                paint,
+                radial,
+                width: state.stroke_width,
+                line_cap: state.stroke_linecap,
+                line_join: state.stroke_linejoin,
+                miter_limit: state.stroke_miterlimit,
+                opacity: state.stroke_opacity * state.opacity,
+            }
+        })
+    } else {
+        None
+    };
+    if fill.is_some() || radial_fill.is_some() || stroke.is_some() {
+        out.push(SvgDraw::Path(Box::new(SvgPathDraw {
+            ops,
+            fill,
+            radial_fill,
+            stroke,
+            transform: tx,
+            mask: None,
+        })));
+    }
+}
+
+fn extract_url_fragment_id(raw: &str) -> Option<&str> {
+    let inner = raw
+        .trim()
+        .strip_prefix("url(")
+        .and_then(|s| s.strip_suffix(')'))?
+        .trim()
+        .trim_matches(['"', '\'']);
+    inner.strip_prefix('#').filter(|id| !id.is_empty())
+}
+
+/// Resolves an SVG `<mask id="...">` element into alpha-mask [`SvgPathDraw`]s.
+///
+/// Spec: CSS Masking 1 §7.1 & §7.4 (`mask-type: luminance | alpha`).
+#[allow(clippy::too_many_arguments)]
+fn resolve_svg_mask<'a>(
+    mask_id: &str,
+    state: &DrawState,
+    tx: [f64; 6],
+    viewport: (f64, f64),
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+    grads: &HashMap<&'a str, GradientDef>,
+    depth: &mut usize,
+) -> Option<Arc<[SvgPathDraw]>> {
+    if *depth > 28 {
+        return None;
+    }
+    let &mask_node = defs.get(mask_id)?;
+    if mask_node.name != "mask" {
+        return None;
+    }
+    let alpha_mode =
+        svg_prop(mask_node, "mask-type").is_some_and(|v| v.trim().eq_ignore_ascii_case("alpha"));
+    let mask_state = DrawState::root(state.current_color).child(mask_node);
+    let mut raw_draws = Vec::new();
+    *depth += 1;
+    walk_svg_children(
+        mask_node,
+        &mask_state,
+        tx,
+        viewport,
+        defs,
+        grads,
+        depth,
+        &mut raw_draws,
+    );
+    *depth -= 1;
+    let paths: Vec<SvgPathDraw> = raw_draws
+        .into_iter()
+        .filter_map(|draw| match draw {
+            SvgDraw::Path(mut path) => {
+                if !alpha_mode {
+                    convert_mask_draw_to_luminance_alpha(&mut path);
                 }
+                Some(*path)
+            }
+            SvgDraw::Fill(_) | SvgDraw::Text(_) => None,
+        })
+        .collect();
+    Some(Arc::from(paths))
+}
+
+fn rgba_to_luminance_alpha(rgba: Rgba) -> Rgba {
+    // Spec: CSS Masking 1 §7.1 — Rec.709 luminance weight multiplied by alpha.
+    let lum = (0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b).clamp(0.0, 1.0);
+    Rgba::new(1.0, 1.0, 1.0, (lum * rgba.a).clamp(0.0, 1.0))
+}
+
+fn convert_paint_to_luminance_alpha(paint: &mut SvgPaint) {
+    match paint {
+        SvgPaint::Solid(rgba) => *rgba = rgba_to_luminance_alpha(*rgba),
+        SvgPaint::Linear(grad) => {
+            for (_, rgba) in &mut grad.stops {
+                *rgba = rgba_to_luminance_alpha(*rgba);
+            }
+        }
+    }
+}
+
+fn convert_mask_draw_to_luminance_alpha(draw: &mut SvgPathDraw) {
+    if let Some((ref mut paint, _, _)) = draw.fill {
+        convert_paint_to_luminance_alpha(paint);
+    }
+    if let Some((ref mut radial, _, _)) = draw.radial_fill {
+        for (_, rgba) in &mut radial.stops {
+            *rgba = rgba_to_luminance_alpha(*rgba);
+        }
+    }
+    if let Some(ref mut stroke) = draw.stroke {
+        convert_paint_to_luminance_alpha(&mut stroke.paint);
+        if let Some(ref mut radial) = stroke.radial {
+            for (_, rgba) in &mut radial.stops {
+                *rgba = rgba_to_luminance_alpha(*rgba);
             }
         }
     }
@@ -1519,14 +1653,16 @@ fn resolve_gradient_def(
             let (cx, cy, rx, ry) = if g.user_space {
                 let m = mul_svg_affine(tx, g.transform);
                 let [cx, cy] = apply_affine(m, g.cx, g.cy);
-                let rx = g.r * m[0].hypot(m[1]);
-                let ry = g.r * m[2].hypot(m[3]);
+                // Spec: SVG 2 §13.2.3 — horizontal/vertical bounding radii of the
+                // transformed unit circle are the row norms `hypot(a, c)` and `hypot(b, d)`.
+                let rx = g.r * m[0].hypot(m[2]);
+                let ry = g.r * m[1].hypot(m[3]);
                 (cx, cy, rx, ry)
             } else {
                 let (bx, by, bw, bh) = bbox.unwrap_or((0.0, 0.0, 1.0, 1.0));
                 let [ux, uy] = apply_affine(g.transform, g.cx, g.cy);
-                let rx = g.r * g.transform[0].hypot(g.transform[1]) * bw;
-                let ry = g.r * g.transform[2].hypot(g.transform[3]) * bh;
+                let rx = g.r * g.transform[0].hypot(g.transform[2]) * bw;
+                let ry = g.r * g.transform[1].hypot(g.transform[3]) * bh;
                 (bx + ux * bw, by + uy * bh, rx, ry)
             };
             ResolvedPathPaint::Radial(SvgRadialGradient {
@@ -1790,6 +1926,99 @@ mod tests {
         assert!((rg.ry - 30.0).abs() < 1e-6);
         assert!((rg.stops[0].1.g - 1.0).abs() < 1e-6);
         assert!((rg.stops[0].1.a - 0.5).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_radial_gradient_and_alpha_mask_preserve_radii_and_shared_mask() -> Result<(), String>
+    {
+        // Spec: SVG 2 §13.2.3 & CSS Masking 1 §7 — `rotate(90) scale(40 80)` maps
+        // the unit circle to rx=80, ry=40, and `<g mask="url(#m)">` shares one mask Arc.
+        let s0 = SvgNode::new(
+            "stop",
+            &[("stop-color", "#d9d9d9"), ("stop-opacity", "0.1")],
+            &[],
+        );
+        let s1 = SvgNode::new(
+            "stop",
+            &[
+                ("offset", "0.8"),
+                ("stop-color", "#d9d9d9"),
+                ("stop-opacity", "0"),
+            ],
+            &[],
+        );
+        let stops = [s0, s1];
+        let rg = SvgNode::new(
+            "radialGradient",
+            &[
+                ("id", "rg"),
+                ("cx", "0"),
+                ("cy", "0"),
+                ("r", "1"),
+                ("gradientUnits", "userSpaceOnUse"),
+                (
+                    "gradientTransform",
+                    "translate(100 50) rotate(90) scale(40 80)",
+                ),
+            ],
+            &stops,
+        );
+        let defs_children = [rg];
+        let defs = SvgNode::new("defs", &[], &defs_children);
+        let mask_rect = SvgNode::new(
+            "rect",
+            &[("width", "200"), ("height", "100"), ("fill", "url(#rg)")],
+            &[],
+        );
+        let mask_children = [mask_rect];
+        let mask = SvgNode::new(
+            "mask",
+            &[("id", "m"), ("style", "mask-type:alpha")],
+            &mask_children,
+        );
+        let p1 = SvgNode::new(
+            "path",
+            &[
+                ("d", "M0 0 L100 100"),
+                ("stroke", "#000000"),
+                ("stroke-width", "2"),
+            ],
+            &[],
+        );
+        let p2 = SvgNode::new(
+            "path",
+            &[
+                ("d", "M100 0 L0 100"),
+                ("stroke", "#000000"),
+                ("stroke-width", "2"),
+            ],
+            &[],
+        );
+        let g_children = [p1, p2];
+        let group = SvgNode::new("g", &[("mask", "url(#m)")], &g_children);
+        let root_children = [mask, group, defs];
+        let svg = SvgNode::new("svg", &[("viewBox", "0 0 200 100")], &root_children);
+
+        let draws = collect_svg_node_draws(&svg, 200.0, 100.0, Rgba::BLACK);
+        assert_eq!(draws.len(), 2);
+        let (SvgDraw::Path(d0), SvgDraw::Path(d1)) = (&draws[0], &draws[1]) else {
+            return Err("expected two SvgDraw::Path items".to_owned());
+        };
+        let m0 = d0.mask.as_ref().ok_or("expected mask on first path")?;
+        let m1 = d1.mask.as_ref().ok_or("expected mask on second path")?;
+        assert!(
+            Arc::ptr_eq(m0, m1),
+            "siblings in masked group share one Arc"
+        );
+        assert_eq!(m0.len(), 1);
+        let (rad, _, _) = m0[0]
+            .radial_fill
+            .as_ref()
+            .ok_or("expected radial gradient in mask")?;
+        assert!((rad.rx - 80.0).abs() < 1e-6, "got rx={}", rad.rx);
+        assert!((rad.ry - 40.0).abs() < 1e-6, "got ry={}", rad.ry);
+        assert!((rad.stops[0].1.a - 0.1).abs() < 1e-6);
         Ok(())
     }
 }

@@ -1260,6 +1260,10 @@ fn emit_background(
         diagnostics.empty_backgrounds += 1;
         return;
     }
+    let Some(color) = linear_color(rgba) else {
+        diagnostics.unresolved_backgrounds += 1;
+        return;
+    };
     if let Some(mask_url) = mask_image_url(computed) {
         if emit_masked_background(
             rect,
@@ -1276,10 +1280,9 @@ fn emit_background(
         diagnostics.unresolved_images += 1;
         return;
     }
-    let Some(color) = linear_color(rgba) else {
-        diagnostics.unresolved_backgrounds += 1;
+    if emit_gradient_masked_background(rect, corners, computed, color, slot, diagnostics, items) {
         return;
-    };
+    }
     if corners.is_zero() {
         let Some(raster) = rect.raster() else {
             diagnostics.invalid_rects += 1;
@@ -1669,102 +1672,113 @@ fn emit_gradient_background(
                 diagnostics.unresolved_images += 1;
                 return;
             }
-            let Some(area) = padding_box.raster() else {
-                diagnostics.invalid_rects += 1;
-                return;
-            };
-            let shape_path = if corners.is_zero() {
-                None
-            } else {
-                let mut builder = PathBuilder::new();
-                if rounded_rect_path(&mut builder, padding_box, corners, true).is_err() {
+            emit_gradient_layers(corners, padding_box, layers, slot, diagnostics, items);
+        }
+    }
+}
+
+fn emit_gradient_layers(
+    corners: Corners,
+    box_rect: BoxRect,
+    layers: Vec<gradient::ResolvedGradient>,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let Some(area) = box_rect.raster() else {
+        diagnostics.invalid_rects += 1;
+        return;
+    };
+    let shape_path = if corners.is_zero() {
+        None
+    } else {
+        let mut builder = PathBuilder::new();
+        if rounded_rect_path(&mut builder, box_rect, corners, true).is_err() {
+            diagnostics.invalid_rects += 1;
+            return;
+        }
+        Some(builder.finish())
+    };
+    let rect_path = || -> Option<Path> {
+        let mut builder = PathBuilder::new();
+        builder.move_to(area.x0, area.y0).ok()?;
+        builder.line_to(area.x1, area.y0).ok()?;
+        builder.line_to(area.x1, area.y1).ok()?;
+        builder.line_to(area.x0, area.y1).ok()?;
+        builder.close();
+        Some(builder.finish())
+    };
+    for layer in layers {
+        match layer {
+            gradient::ResolvedGradient::TwoStopLinear(linear) if corners.is_zero() => {
+                diagnostics.image_items += 1;
+                items.push(DisplayItem {
+                    node: slot,
+                    kind: DisplayItemKind::LinearGradientRect {
+                        rect: area,
+                        gradient: linear,
+                    },
+                    transform: TransformNodeId::ROOT,
+                    clip: None,
+                    effect: EffectNodeId::ROOT,
+                    scroll: ScrollNodeId::ROOT,
+                });
+            }
+            other => {
+                let Some(path) = shape_path.clone().or_else(rect_path) else {
                     diagnostics.invalid_rects += 1;
                     return;
-                }
-                Some(builder.finish())
-            };
-            let rect_path = || -> Option<Path> {
-                let mut builder = PathBuilder::new();
-                builder.move_to(area.x0, area.y0).ok()?;
-                builder.line_to(area.x1, area.y0).ok()?;
-                builder.line_to(area.x1, area.y1).ok()?;
-                builder.line_to(area.x0, area.y1).ok()?;
-                builder.close();
-                Some(builder.finish())
-            };
-            for layer in layers {
-                match layer {
-                    gradient::ResolvedGradient::TwoStopLinear(linear) if corners.is_zero() => {
-                        diagnostics.image_items += 1;
-                        items.push(DisplayItem {
-                            node: slot,
-                            kind: DisplayItemKind::LinearGradientRect {
-                                rect: area,
-                                gradient: linear,
+                };
+                let (kind, stops, repeating, space) = match other {
+                    gradient::ResolvedGradient::TwoStopLinear(linear) => (
+                        ae_raster::GradientKind::Linear {
+                            x0: linear.x0,
+                            y0: linear.y0,
+                            x1: linear.x1,
+                            y1: linear.y1,
+                        },
+                        vec![
+                            ae_raster::GradientStop {
+                                offset: linear.start_pos,
+                                color: linear.start_color,
                             },
-                            transform: TransformNodeId::ROOT,
-                            clip: None,
-                            effect: EffectNodeId::ROOT,
-                            scroll: ScrollNodeId::ROOT,
-                        });
-                    }
-                    other => {
-                        let Some(path) = shape_path.clone().or_else(rect_path) else {
-                            diagnostics.invalid_rects += 1;
-                            return;
-                        };
-                        let (kind, stops, repeating, space) = match other {
-                            gradient::ResolvedGradient::TwoStopLinear(linear) => (
-                                ae_raster::GradientKind::Linear {
-                                    x0: linear.x0,
-                                    y0: linear.y0,
-                                    x1: linear.x1,
-                                    y1: linear.y1,
-                                },
-                                vec![
-                                    ae_raster::GradientStop {
-                                        offset: linear.start_pos,
-                                        color: linear.start_color,
-                                    },
-                                    ae_raster::GradientStop {
-                                        offset: linear.end_pos,
-                                        color: linear.end_color,
-                                    },
-                                ],
-                                false,
-                                match linear.interpolation {
-                                    ae_raster::ColorSpace::Srgb => ae_raster::GradientSpace::Srgb,
-                                    ae_raster::ColorSpace::LinearSrgb
-                                    | ae_raster::ColorSpace::DisplayP3 => {
-                                        ae_raster::GradientSpace::LinearSrgb
-                                    }
-                                },
-                            ),
-                            gradient::ResolvedGradient::Multi {
-                                kind,
-                                stops,
-                                repeating,
-                                space,
-                            } => (kind, stops, repeating, space),
-                        };
-                        diagnostics.image_items += 1;
-                        items.push(DisplayItem {
-                            node: slot,
-                            kind: DisplayItemKind::FillGradient {
-                                path,
-                                fill_rule: FillRule::NonZero,
-                                kind,
-                                stops,
-                                repeating,
-                                space,
+                            ae_raster::GradientStop {
+                                offset: linear.end_pos,
+                                color: linear.end_color,
                             },
-                            transform: TransformNodeId::ROOT,
-                            clip: None,
-                            effect: EffectNodeId::ROOT,
-                            scroll: ScrollNodeId::ROOT,
-                        });
-                    }
-                }
+                        ],
+                        false,
+                        match linear.interpolation {
+                            ae_raster::ColorSpace::Srgb => ae_raster::GradientSpace::Srgb,
+                            ae_raster::ColorSpace::LinearSrgb
+                            | ae_raster::ColorSpace::DisplayP3 => {
+                                ae_raster::GradientSpace::LinearSrgb
+                            }
+                        },
+                    ),
+                    gradient::ResolvedGradient::Multi {
+                        kind,
+                        stops,
+                        repeating,
+                        space,
+                    } => (kind, stops, repeating, space),
+                };
+                diagnostics.image_items += 1;
+                items.push(DisplayItem {
+                    node: slot,
+                    kind: DisplayItemKind::FillGradient {
+                        path,
+                        fill_rule: FillRule::NonZero,
+                        kind,
+                        stops,
+                        repeating,
+                        space,
+                    },
+                    transform: TransformNodeId::ROOT,
+                    clip: None,
+                    effect: EffectNodeId::ROOT,
+                    scroll: ScrollNodeId::ROOT,
+                });
             }
         }
     }
@@ -1836,6 +1850,66 @@ fn background_image_url(computed: &ComputedStyle) -> Option<String> {
         }
     }
     None
+}
+
+/// Paints a `background-color` modulated by a gradient `mask-image` when
+/// CSS Masking 1 §7.4 applies. Returns `true` when a gradient mask handled
+/// (or skipped as unsupported) painting so solid unmasked fallback does not run.
+fn emit_gradient_masked_background(
+    rect: BoxRect,
+    corners: Corners,
+    computed: &ComputedStyle,
+    base: LinearColor,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) -> bool {
+    let gradient::BackgroundGradients::Layers(mut layers) =
+        gradient::resolve_mask_gradients(computed, rect)
+    else {
+        return false;
+    };
+    if layers.len() != 1 {
+        return false;
+    }
+    let luminance_mode = matches!(
+        computed.get("mask-mode"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("luminance")
+    );
+    let mask_alpha = |stop: LinearColor| -> f32 {
+        let factor = if luminance_mode {
+            let luma = (0.2126 * stop.r + 0.7152 * stop.g + 0.0722 * stop.b).clamp(0.0, 1.0);
+            luma * stop.a
+        } else {
+            stop.a
+        };
+        (base.a * factor).clamp(0.0, 1.0)
+    };
+    let tint = |stop: LinearColor| -> Option<LinearColor> {
+        LinearColor::new(base.r, base.g, base.b, mask_alpha(stop)).ok()
+    };
+    for layer in &mut layers {
+        match layer {
+            gradient::ResolvedGradient::TwoStopLinear(linear) => {
+                let (Some(start), Some(end)) = (tint(linear.start_color), tint(linear.end_color))
+                else {
+                    return false;
+                };
+                linear.start_color = start;
+                linear.end_color = end;
+            }
+            gradient::ResolvedGradient::Multi { stops, .. } => {
+                for stop in stops {
+                    let Some(color) = tint(stop.color) else {
+                        return false;
+                    };
+                    stop.color = color;
+                }
+            }
+        }
+    }
+    emit_gradient_layers(corners, rect, layers, slot, diagnostics, items);
+    true
 }
 
 /// First `url()` reference in CSS `mask-image` / `-webkit-mask-image` / `mask` / `-webkit-mask`.
@@ -1956,20 +2030,45 @@ fn first_url(tokens: &[ComponentValue]) -> Option<String> {
 }
 
 /// Whether `background-repeat`/`background-size`/`background-position` ask for
-/// anything but default `repeat` tiling (used by URL backgrounds).
+/// anything but default `repeat` tiling from the top-left origin (used by URL backgrounds).
 fn has_non_repeat_background(computed: &ComputedStyle) -> bool {
-    for property in [
-        "background-repeat",
-        "background-size",
-        "background-position",
-    ] {
-        match computed.get(property) {
-            None => {}
-            Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("repeat") => {}
-            Some(_) => return true,
-        }
-    }
-    false
+    let repeat_ok = match computed.get("background-repeat") {
+        None => true,
+        Some(PropertyValue::Keyword(kw)) => kw.eq_ignore_ascii_case("repeat"),
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
+            ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => true,
+            ComponentValue::PreservedToken(Token::Ident(kw)) => kw.eq_ignore_ascii_case("repeat"),
+            _ => false,
+        }),
+        Some(_) => false,
+    };
+    let size_ok = match computed.get("background-size") {
+        None => true,
+        Some(PropertyValue::Keyword(kw)) => kw.eq_ignore_ascii_case("auto"),
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
+            ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => true,
+            ComponentValue::PreservedToken(Token::Ident(kw)) => kw.eq_ignore_ascii_case("auto"),
+            _ => false,
+        }),
+        Some(_) => false,
+    };
+    let pos_ok = match computed.get("background-position") {
+        None => true,
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
+            ComponentValue::PreservedToken(Token::Whitespace) => true,
+            ComponentValue::PreservedToken(
+                Token::Percentage { value, .. }
+                | Token::Number { value, .. }
+                | Token::Dimension { value, .. },
+            ) => *value == 0.0,
+            ComponentValue::PreservedToken(Token::Ident(kw)) => {
+                kw.eq_ignore_ascii_case("left") || kw.eq_ignore_ascii_case("top")
+            }
+            _ => false,
+        }),
+        Some(_) => false,
+    };
+    !(repeat_ok && size_ok && pos_ok)
 }
 fn clips_to_border_box(computed: &ComputedStyle) -> bool {
     match computed.get("background-clip") {

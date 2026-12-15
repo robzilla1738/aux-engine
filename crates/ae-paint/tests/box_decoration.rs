@@ -1039,6 +1039,39 @@ fn mask_image_tints_background_color_with_mask_alpha() -> TestResult {
 }
 
 #[test]
+fn linear_gradient_mask_image_modulates_background_alpha() -> TestResult {
+    let masked = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "20px"),
+        ("background-color", "rgb(255, 255, 255)"),
+        ("mask-image", "linear-gradient(90deg, #0000, #000 75%)"),
+    ]);
+    let root_style = styles(&[("padding", "0px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&masked, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| masked.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+    let gradient = list
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            DisplayItemKind::LinearGradientRect { gradient, .. } => Some(gradient),
+            _ => None,
+        })
+        .ok_or("expected LinearGradientRect for gradient mask-image")?;
+    assert!((gradient.start_color.a - 0.0).abs() < 1e-6);
+    assert!((gradient.end_color.a - 1.0).abs() < 1e-6);
+    assert!((gradient.start_color.r - 1.0).abs() < 1e-6);
+    assert!((gradient.end_pos - 0.75).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
 fn rasterize_svg_draws_renders_path_fill_and_stroke() -> TestResult {
     let nodes = [ae_layout::SvgNode::new(
         "path",

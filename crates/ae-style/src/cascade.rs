@@ -1090,15 +1090,74 @@ fn expand_background(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>
         emit_background(declaration, &BackgroundPaint::Color(trimmed), out);
         return;
     }
-    // Unparsed backgrounds stay a single shorthand. Dropping them would erase a value
-    // this engine does not fully parse yet.
+    if is_background_position(trimmed) {
+        emit_background(declaration, &BackgroundPaint::Position(trimmed), out);
+        return;
+    }
+    if is_single_background_image(trimmed) {
+        emit_background(declaration, &BackgroundPaint::Image(trimmed), out);
+        return;
+    }
+    // Unparsed multi-layer/multi-component backgrounds stay a single shorthand.
+    // Dropping them would erase a value this engine does not fully parse yet.
     out.push(declaration.clone());
+}
+
+/// Spec: CSS Backgrounds 3 §3.10 & CSS Values 4 §4.3 (`<position>`). Recognizes
+/// standalone position-only `background` shorthands such as minified `background: 0 0`
+/// so omitted sub-properties (notably `background-color: transparent`) still reset.
+fn is_background_position(trimmed: &[ComponentValue]) -> bool {
+    let items: Vec<&ComponentValue> = trimmed
+        .iter()
+        .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    let is_lp = |v: &ComponentValue| {
+        ae_css::values::LengthPercentage::parse(std::slice::from_ref(v)).is_ok()
+    };
+    let is_x = |v: &ComponentValue| {
+        matches!(
+            v,
+            ComponentValue::PreservedToken(Token::Ident(kw))
+                if kw.eq_ignore_ascii_case("left") || kw.eq_ignore_ascii_case("right")
+        )
+    };
+    let is_y = |v: &ComponentValue| {
+        matches!(
+            v,
+            ComponentValue::PreservedToken(Token::Ident(kw))
+                if kw.eq_ignore_ascii_case("top") || kw.eq_ignore_ascii_case("bottom")
+        )
+    };
+    let is_center = |v: &ComponentValue| is_ident(std::slice::from_ref(v), "center");
+    match items.as_slice() {
+        [a] => is_x(a) || is_y(a) || is_center(a) || is_lp(a),
+        [a, b] => {
+            ((is_x(a) || is_center(a) || is_lp(a)) && (is_y(b) || is_center(b) || is_lp(b)))
+                || ((is_x(a) || is_y(a) || is_center(a)) && (is_x(b) || is_y(b) || is_center(b)))
+                    && !(is_x(a) && is_x(b))
+                    && !(is_y(a) && is_y(b))
+        }
+        _ => false,
+    }
+}
+
+fn is_single_background_image(trimmed: &[ComponentValue]) -> bool {
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Url(_))] => true,
+        [ComponentValue::Function { name, .. }] => {
+            let lower = name.to_ascii_lowercase();
+            lower == "url" || lower.ends_with("gradient")
+        }
+        _ => false,
+    }
 }
 
 enum BackgroundPaint<'a> {
     Wide(&'a [ComponentValue]),
     Reset,
     Color(&'a [ComponentValue]),
+    Position(&'a [ComponentValue]),
+    Image(&'a [ComponentValue]),
 }
 
 fn emit_background(
@@ -1127,7 +1186,12 @@ fn background_value(paint: &BackgroundPaint<'_>, name: &str, initial: &str) -> V
     match paint {
         BackgroundPaint::Wide(tokens) => tokens.to_vec(),
         BackgroundPaint::Color(tokens) if name == "background-color" => tokens.to_vec(),
-        BackgroundPaint::Reset | BackgroundPaint::Color(_) => parse_component_values_str(initial),
+        BackgroundPaint::Position(tokens) if name == "background-position" => tokens.to_vec(),
+        BackgroundPaint::Image(tokens) if name == "background-image" => tokens.to_vec(),
+        BackgroundPaint::Reset
+        | BackgroundPaint::Color(_)
+        | BackgroundPaint::Position(_)
+        | BackgroundPaint::Image(_) => parse_component_values_str(initial),
     }
 }
 
@@ -2122,5 +2186,29 @@ mod tests {
             expand_shorthands(&[decl("flex-flow", "row column", false)]),
             []
         );
+    }
+
+    #[test]
+    fn background_position_and_image_shorthands_reset_background_color() {
+        let zero_pos = expand_shorthands(&[decl("background", "0 0", false)]);
+        assert_eq!(zero_pos.len(), BACKGROUND_LONGHANDS.len());
+        let bg_color = zero_pos
+            .iter()
+            .find(|d| d.name == "background-color")
+            .map(|d| &d.value);
+        assert_eq!(bg_color, Some(&parse_component_values_str("transparent")));
+        let bg_pos = zero_pos
+            .iter()
+            .find(|d| d.name == "background-position")
+            .map(|d| &d.value);
+        assert_eq!(bg_pos, Some(&parse_component_values_str("0 0")));
+
+        let grad = expand_shorthands(&[decl("background", "linear-gradient(red, blue)", false)]);
+        assert_eq!(grad.len(), BACKGROUND_LONGHANDS.len());
+        let grad_color = grad
+            .iter()
+            .find(|d| d.name == "background-color")
+            .map(|d| &d.value);
+        assert_eq!(grad_color, Some(&parse_component_values_str("transparent")));
     }
 }

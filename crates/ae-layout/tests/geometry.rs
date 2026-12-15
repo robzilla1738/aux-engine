@@ -15003,3 +15003,35 @@ fn absolute_flex_static_position_aligns_by_child_used_size() -> Result<(), Strin
     near("100% abs x", full.rect.x, 0.0)?;
     Ok(())
 }
+
+#[test]
+fn absolute_shrink_to_fit_sizes_nested_replaced_inline_child() -> Result<(), String> {
+    let cb_style = styles(&[
+        ("position", "relative"),
+        ("width", "400px"),
+        ("height", "200px"),
+    ]);
+    let abs_wrap = styles(&[("position", "absolute"), ("top", "0px"), ("left", "0px")]);
+    let picture_style = styles(&[("display", "inline")]);
+    let img_style = styles(&[
+        ("display", "inline"),
+        ("width", "240px"),
+        ("height", "80px"),
+    ]);
+    let mut img = element(&img_style, Vec::new());
+    img.name = "img";
+    let mut picture = element(&picture_style, vec![Node::Element(img)]);
+    picture.name = "picture";
+    let root = element(
+        &cb_style,
+        vec![Node::Element(element(
+            &abs_wrap,
+            vec![Node::Element(picture)],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let abs_frag = &laid.fragment_tree.root.children[0];
+    near("abs shrink-to-fit width", abs_frag.rect.width, 240.0)?;
+    Ok(())
+}

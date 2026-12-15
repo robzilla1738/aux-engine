@@ -73,25 +73,17 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
     assert_eq!(failures.count(SubtestStatus::Fail), 3);
     assert_eq!(failures.count(SubtestStatus::Unsupported), 0);
 
-    // Unsupported rows name the globals the bridge does not expose. The
-    // MutationObserver row is a live interface now, so it must pass here.
+    // DOMParser, FileReader and MutationObserver must pass. Only the two
+    // unimplemented globals should contribute missing API diagnostics.
     let unsupported = file(&report, "unsupported-globals.html")?;
-    // `DOMParser` and `MutationObserver` are real interfaces now, so only the
-    // still-absent surfaces report as unsupported.
-    assert_eq!(unsupported.count(SubtestStatus::Unsupported), 3);
-    assert_eq!(unsupported.count(SubtestStatus::Pass), 2);
+    assert_eq!(unsupported.count(SubtestStatus::Unsupported), 2);
+    assert_eq!(unsupported.count(SubtestStatus::Pass), 3);
     let names: Vec<&str> = report
         .missing_apis
         .iter()
         .map(|api| api.name.as_str())
         .collect();
-    for expected in ["FileReader", "Worker", "WebSocket"] {
-        assert!(names.contains(&expected), "missing {expected}: {names:?}");
-    }
-    assert!(
-        !names.contains(&"DOMParser") && !names.contains(&"MutationObserver"),
-        "DOMParser and MutationObserver are installed: {names:?}"
-    );
+    assert_eq!(names, ["WebSocket", "Worker"]);
 
     // Single-test files and any.js files are executed, not skipped.
     assert_eq!(

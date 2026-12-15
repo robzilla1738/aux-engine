@@ -11,8 +11,13 @@ test(function () {
 }, "DOMParser builds a second document");
 
 test(function () {
-  new FileReader();
-}, "the FileReader interface is not exposed");
+  var reader = new FileReader();
+  assert_true(reader instanceof EventTarget);
+  var calls = 0;
+  reader.addEventListener("load", function () { calls += 1; });
+  reader.dispatchEvent(new Event("load"));
+  assert_equals(calls, 1);
+}, "FileReader dispatches events through EventTarget");
 
 test(function () {
   var seen = 0;

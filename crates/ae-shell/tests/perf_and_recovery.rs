@@ -10,8 +10,8 @@ use std::time::Instant;
 use ae_embed::sdk::HostSurface;
 use ae_kernel::FrameBox;
 use ae_shell::window_chrome::{ThemeMode, paint_overlay_scrollbar};
-use ae_shell::{InteractiveBrowser, ProcessLauncher};
-use ae_shell_headless::render::{RenderOptions, render_live_document_view};
+use ae_shell::{InteractiveBrowser, ProcessLauncher, ViewportRenderer};
+use ae_shell_headless::render::RenderOptions;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -48,6 +48,69 @@ const SCROLL_ANIM_DOC: &str = r#"<!doctype html>
   <div class="card"><h3>Card 12</h3><p>Scrollable content block for real Retina raster benchmark.</p></div>
 </body>
 </html>"#;
+
+fn measure_input_latency_ms(
+    browser: &mut InteractiveBrowser,
+    renderer: &mut ViewportRenderer,
+    options: &RenderOptions,
+    vw: u32,
+) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
+    browser.scroll_to(0, 0)?;
+    let (ix, iy, _) = browser
+        .visible_text_input_center()?
+        .ok_or("benchmark input must be visible")?;
+    let _ = browser.click_at(ix, iy)?;
+    let _ = browser.with_root_document(|doc| renderer.render_document_view(doc, options))??;
+    let mut input_ms = Vec::with_capacity(BENCH_INPUT_STEPS.len());
+    for &ch in BENCH_INPUT_STEPS {
+        let started = Instant::now();
+        let _ = browser.type_into_focused(&ch.to_string())?;
+        let live =
+            browser.with_root_document(|doc| renderer.render_document_view(doc, options))??;
+        assert_eq!(live.image.width, vw * 2);
+        input_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let expected: String = BENCH_INPUT_STEPS.iter().collect();
+    assert_eq!(
+        browser.focused_control_value()?.as_deref(),
+        Some(expected.as_str())
+    );
+    Ok(input_ms)
+}
+
+fn write_perf_report(
+    path: &str,
+    viewport: (u32, u32),
+    frame_ms: &[f64],
+    input_ms: &[f64],
+    missed_60hz: usize,
+    frame_pcts: (f64, f64),
+    input_pcts: (f64, f64),
+) -> TestResult {
+    let frame_list = frame_ms
+        .iter()
+        .map(|v| format!("{v:.2}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let input_list = input_ms
+        .iter()
+        .map(|v| format!("{v:.2}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let json = format!(
+        "{{\n  \"viewport\": [{}, {}],\n  \"device_scale\": 2.0,\n  \"frames\": {},\n  \"missed_60hz\": {missed_60hz},\n  \"frame_p50_ms\": {:.2},\n  \"frame_p95_ms\": {:.2},\n  \"input_samples\": {},\n  \"input_p50_ms\": {:.2},\n  \"input_p95_ms\": {:.2},\n  \"frame_ms_samples\": [{frame_list}],\n  \"input_ms_samples\": [{input_list}]\n}}\n",
+        viewport.0,
+        viewport.1,
+        frame_ms.len(),
+        frame_pcts.0,
+        frame_pcts.1,
+        input_ms.len(),
+        input_pcts.0,
+        input_pcts.1,
+    );
+    std::fs::write(path, json)?;
+    Ok(())
+}
 
 fn percentile_ms(samples: &mut [f64], pct: f64) -> f64 {
     if samples.is_empty() {
@@ -98,16 +161,21 @@ fn retina_scroll_and_animation_frame_deadlines_and_input_latency() -> TestResult
     options.canvas_covers_viewport = true;
     options.system_fonts = false;
 
+    let mut renderer = ViewportRenderer::new();
+    // Prime the initial cold frame (just like opening a tab before scrolling).
+    let _ = browser.with_root_document(|doc| renderer.render_document_view(doc, &options))??;
+
     // 1. Measure real 2x Retina scroll + animation frames.
     let mut frame_ms = Vec::with_capacity(usize::try_from(BENCH_SCROLL_FRAMES)?);
     let mut prev_pixels_sample: Option<Vec<u8>> = None;
     let mut visible_changes = 0_usize;
+    let mut blitted_frames = 0_usize;
     for step in 0..BENCH_SCROLL_FRAMES {
         let started = Instant::now();
         let _ = browser.tick(step * 16)?;
         let _ = browser.scroll_at(120.0, 120.0, 0.0, 24.0)?;
         let mut live =
-            browser.with_root_document(|doc| render_live_document_view(doc, &options))??;
+            browser.with_root_document(|doc| renderer.render_document_view(doc, &options))??;
         paint_overlay_scrollbar(
             &mut live.image,
             0,
@@ -119,6 +187,9 @@ fn retina_scroll_and_animation_frame_deadlines_and_input_latency() -> TestResult
         );
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         frame_ms.push(elapsed);
+        if renderer.last_stats().blitted_previous {
+            blitted_frames += 1;
+        }
         assert_eq!((live.image.width, live.image.height), (vw * 2, vh * 2));
         let sample: Vec<u8> = live.image.pixels.iter().step_by(2048).copied().collect();
         if prev_pixels_sample.as_ref() != Some(&sample) {
@@ -130,26 +201,13 @@ fn retina_scroll_and_animation_frame_deadlines_and_input_latency() -> TestResult
         visible_changes >= 3,
         "scrolling + animation must produce real visible Retina pixel updates"
     );
+    assert!(
+        blitted_frames > 0,
+        "incremental viewport renderer must reuse unchanged scrolled rows"
+    );
 
     // 2. Measure real input-to-visible-response latency (focus + type + Retina paint).
-    browser.scroll_to(0, 0)?;
-    let (ix, iy, _) = browser
-        .visible_text_input_center()?
-        .ok_or("benchmark input must be visible")?;
-    let _ = browser.click_at(ix, iy)?;
-    let mut input_ms = Vec::with_capacity(BENCH_INPUT_STEPS.len());
-    for &ch in BENCH_INPUT_STEPS {
-        let started = Instant::now();
-        let _ = browser.type_into_focused(&ch.to_string())?;
-        let live = browser.with_root_document(|doc| render_live_document_view(doc, &options))??;
-        assert_eq!(live.image.width, vw * 2);
-        input_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-    }
-    let expected: String = BENCH_INPUT_STEPS.iter().collect();
-    assert_eq!(
-        browser.focused_control_value()?.as_deref(),
-        Some(expected.as_str())
-    );
+    let input_ms = measure_input_latency_ms(&mut browser, &mut renderer, &options, vw)?;
 
     let frame_p50 = percentile_ms(&mut frame_ms.clone(), 0.50);
     let frame_p95 = percentile_ms(&mut frame_ms.clone(), 0.95);
@@ -157,24 +215,24 @@ fn retina_scroll_and_animation_frame_deadlines_and_input_latency() -> TestResult
     let input_p50 = percentile_ms(&mut input_ms.clone(), 0.50);
     let input_p95 = percentile_ms(&mut input_ms.clone(), 0.95);
     if let Ok(report_path) = std::env::var("AUX_PERF_REPORT_PATH") {
-        let frame_list = frame_ms
-            .iter()
-            .map(|v| format!("{v:.2}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let input_list = input_ms
-            .iter()
-            .map(|v| format!("{v:.2}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let json = format!(
-            "{{\n  \"viewport\": [{vw}, {vh}],\n  \"device_scale\": 2.0,\n  \"frames\": {},\n  \"missed_60hz\": {missed_60hz},\n  \"frame_p50_ms\": {frame_p50:.2},\n  \"frame_p95_ms\": {frame_p95:.2},\n  \"input_samples\": {},\n  \"input_p50_ms\": {input_p50:.2},\n  \"input_p95_ms\": {input_p95:.2},\n  \"frame_ms_samples\": [{frame_list}],\n  \"input_ms_samples\": [{input_list}]\n}}\n",
-            frame_ms.len(),
-            input_ms.len(),
-        );
-        std::fs::write(report_path, json)?;
+        write_perf_report(
+            &report_path,
+            (vw, vh),
+            &frame_ms,
+            &input_ms,
+            missed_60hz,
+            (frame_p50, frame_p95),
+            (input_p50, input_p95),
+        )?;
     }
     assert!(frame_p50 > 0.0 && input_p50 > 0.0);
+    #[cfg(not(debug_assertions))]
+    assert!(
+        frame_p50 <= 16.67 && input_p95 < 100.0,
+        "Wave 9 release budget exceeded: frames={} missed_60hz={missed_60hz} frame_p50={frame_p50:.2}ms frame_p95={frame_p95:.2}ms input_p50={input_p50:.2}ms input_p95={input_p95:.2}ms",
+        frame_ms.len()
+    );
+    #[cfg(debug_assertions)]
     assert!(
         frame_p95 < 10_000.0 && input_p95 < 10_000.0,
         "sanity bound exceeded: frames={} missed_60hz={missed_60hz} frame_p50={frame_p50:.2}ms frame_p95={frame_p95:.2}ms input_p50={input_p50:.2}ms input_p95={input_p95:.2}ms",

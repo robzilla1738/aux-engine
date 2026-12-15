@@ -26,7 +26,9 @@ use ae_shell::window_chrome::{
     error_page_html, hit_test_state, new_tab_html, paint_chrome_overlays, paint_overlay_scrollbar,
     resolve_omnibox_input, scrollbar_offset_for_click, truncate,
 };
-use ae_shell::{ClickNavigation, InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
+use ae_shell::{
+    ClickNavigation, InteractiveBrowser, ProcessLauncher, ViewportRenderer, locate_renderer_binary,
+};
 use ae_shell_headless::net_loader::FetchedDocument;
 use ae_shell_headless::render::SharedSubresourceCache;
 
@@ -109,6 +111,7 @@ struct Tab {
     /// `setTimeout` timers prematurely based on total window uptime.
     nav_started: Instant,
     subresource_cache: SharedSubresourceCache,
+    viewport_renderer: ViewportRenderer,
 }
 
 impl Tab {
@@ -166,6 +169,13 @@ impl Tab {
     /// reused without full CPU re-rasterization.
     fn invalidate_for_scroll(&mut self) {
         self.cached_page = None;
+    }
+
+    /// Resets per-document render caches and time origin on a navigation commit.
+    fn reset_for_navigation(&mut self) {
+        self.invalidate_cache();
+        self.viewport_renderer.invalidate();
+        self.nav_started = Instant::now();
     }
 }
 
@@ -231,7 +241,7 @@ struct Session {
     spinner_phase: f32,
     counters: Counters,
     cached_chrome: Option<CachedChrome>,
-    chrome_subresource_cache: SharedSubresourceCache,
+    chrome_renderer: ViewportRenderer,
     content_height: Cell<f64>,
     animated: Cell<bool>,
     last_anim_present: Instant,
@@ -352,7 +362,7 @@ impl Session {
             return Ok(frame);
         }
         let (logical_w, logical_h, device_scale) = page_render_dimensions(width, page_h, dpr, zoom);
-        let tab = self.active();
+        let tab = self.active_mut();
         let mut options = ae_shell_headless::render::RenderOptions::new(logical_w);
         options.viewport_height = logical_h;
         options.device_scale = device_scale;
@@ -365,13 +375,17 @@ impl Session {
             options.document_dir.clone_from(&tab.base_dir);
         }
         let render_started = Instant::now();
+        let Tab {
+            browser,
+            viewport_renderer,
+            ..
+        } = tab;
         let frame = Rc::new(
-            tab.browser
+            browser
                 .with_root_document(|document| {
-                    ae_shell_headless::render::render_live_document_view(document, &options)
+                    viewport_renderer.render_document_view(document, &options)
                 })
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?,
+                .map_err(|error| error.to_string())??,
         );
         self.last_page_render_ms =
             u64::try_from(render_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -411,13 +425,10 @@ impl Session {
             return Ok(Rc::clone(&cached.image));
         }
         let html = chrome_html_scaled(state, dpr);
-        let mut img = render_ui_html_rgba(
-            &html,
-            state.width * dpr,
-            state.total_height() * dpr,
-            &self.chrome_subresource_cache,
-        )
-        .map_err(|error| format!("chrome render failed: {error}"))?;
+        let mut img = self
+            .chrome_renderer
+            .render_static_html_rgba(&html, state.width * dpr, state.total_height() * dpr, true)
+            .map_err(|error| format!("chrome render failed: {error}"))?;
         paint_chrome_overlays(&mut img, state, dpr);
         let shared = Rc::new(img);
         self.cached_chrome = Some(CachedChrome {
@@ -476,11 +487,11 @@ impl Session {
                 self.dpr,
                 self.theme,
             );
-            if let Ok(overlay) = render_ui_html_rgba(
+            if let Ok(overlay) = self.chrome_renderer.render_static_html_rgba(
                 &html,
                 rect.2 * self.dpr,
                 rect.3 * self.dpr,
-                &self.chrome_subresource_cache,
+                true,
             ) {
                 composite_overlay(
                     &mut frame,
@@ -674,6 +685,7 @@ impl Session {
             scroll_frames: Vec::new(),
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
+            viewport_renderer: ViewportRenderer::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.focus = InputFocus::Omnibox;
@@ -708,6 +720,7 @@ impl Session {
             scroll_frames: Vec::new(),
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
+            viewport_renderer: ViewportRenderer::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
@@ -769,6 +782,7 @@ impl Session {
             scroll_frames: Vec::new(),
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
+            viewport_renderer: ViewportRenderer::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
@@ -788,7 +802,7 @@ impl Session {
         tab.pending_reload_url = None;
         tab.base_dir = None;
         tab.crashed = false;
-        tab.nav_started = Instant::now();
+        tab.reset_for_navigation();
         tab.invalidate_cache();
         Ok(())
     }
@@ -806,7 +820,7 @@ impl Session {
             tab.crashed = false;
             tab.loading = false;
             tab.loading_progress = None;
-            tab.nav_started = Instant::now();
+            tab.reset_for_navigation();
             tab.invalidate_cache();
         }
         if tab_idx == self.active {
@@ -837,7 +851,7 @@ impl Session {
             tab.crashed = true;
             tab.loading = false;
             tab.loading_progress = None;
-            tab.nav_started = Instant::now();
+            tab.reset_for_navigation();
             tab.invalidate_cache();
         }
     }
@@ -1008,7 +1022,7 @@ impl Session {
                             tab.pending_reload_url = None;
                             tab.base_dir = base_dir_for_url(&tab.url);
                             tab.crashed = false;
-                            tab.nav_started = Instant::now();
+                            tab.reset_for_navigation();
                             tab.invalidate_cache();
                             self.counters.navigations = self.counters.navigations.saturating_add(1);
                         }
@@ -1045,7 +1059,7 @@ impl Session {
         tab.pending_reload_url = None;
         tab.base_dir = base_dir_for_url(&tab.url);
         tab.crashed = false;
-        tab.nav_started = Instant::now();
+        tab.reset_for_navigation();
         tab.invalidate_cache();
         self.counters.navigations = self.counters.navigations.saturating_add(1);
         Ok(())
@@ -2026,26 +2040,6 @@ fn page_render_dimensions(width: u32, page_h: u32, dpr: f64, zoom_percent: u32) 
     (logical_w, logical_h, device_scale)
 }
 
-/// Rasterizes internal shell UI HTML (chrome toolbar or context menu) directly
-/// to RGBA without PNG encode/decode round-trips, reusing `cache` for fonts.
-fn render_ui_html_rgba(
-    html: &str,
-    width_px: f64,
-    height_px: f64,
-    cache: &SharedSubresourceCache,
-) -> Result<Image, String> {
-    let mut doc = ae_dom::Document::new().map_err(|err| err.to_string())?;
-    doc.set_document_html(html).map_err(|err| err.to_string())?;
-    let mut options = ae_shell_headless::render::RenderOptions::new(width_px);
-    options.viewport_height = height_px;
-    options.canvas_covers_viewport = true;
-    options.system_fonts = true;
-    options.subresource_cache = Some(cache.clone());
-    let live = ae_shell_headless::render::render_live_document_view(&doc, &options)
-        .map_err(|err| err.to_string())?;
-    Ok(live.image)
-}
-
 /// Resizes/upscales `page` (`1x` or `zoom`-sized) into `(target_w, target_h)` and
 /// stacks it directly below `chrome`.
 fn composite_retina(
@@ -2296,6 +2290,7 @@ fn open_initial_tabs(
                     scroll_frames: Vec::new(),
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
+                    viewport_renderer: ViewportRenderer::new(),
                 });
             }
             LaunchTarget::Url(url) => {
@@ -2324,6 +2319,7 @@ fn open_initial_tabs(
                     scroll_frames: Vec::new(),
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
+                    viewport_renderer: ViewportRenderer::new(),
                 });
             }
             LaunchTarget::NewTab => {
@@ -2345,6 +2341,7 @@ fn open_initial_tabs(
                     scroll_frames: Vec::new(),
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
+                    viewport_renderer: ViewportRenderer::new(),
                 });
             }
         }
@@ -2429,7 +2426,7 @@ fn build_session(
         spinner_phase: 0.0,
         counters: Counters::default(),
         cached_chrome: None,
-        chrome_subresource_cache: SharedSubresourceCache::new(),
+        chrome_renderer: ViewportRenderer::new(),
         content_height: Cell::new(0.0),
         animated: Cell::new(false),
         last_anim_present: Instant::now(),

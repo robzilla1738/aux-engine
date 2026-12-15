@@ -14,6 +14,7 @@
 pub mod chrome_icons;
 pub mod clipboard;
 pub mod interactive;
+pub mod viewport_renderer;
 pub mod window_chrome;
 
 pub use interactive::{
@@ -23,3 +24,4 @@ pub use interactive::{
     PartitionIsolationReceipt, ProcessLauncher, SelectionOutcome, StitchedA11yNode,
     locate_renderer_binary, printable_key_text, replay_canonical_journey,
 };
+pub use viewport_renderer::{FrameRenderStats, ViewportRenderer};

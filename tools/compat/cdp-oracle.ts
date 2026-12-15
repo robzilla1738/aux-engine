@@ -2,9 +2,9 @@
 // Captures screenshots, HTTP status, final URL, failed subresources, JS exceptions,
 // visible text, layout landmarks, and safe read-only interaction probes.
 
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
   asBoolean,
@@ -89,6 +89,64 @@ export interface ChromeBinaryLocation {
   binaryPath: string;
 }
 
+export type JourneyInputKind = "text-input" | "navigate-same-origin-link" | "scroll-and-focus";
+export type JourneyPostconditionKind =
+  | "input-value-updated"
+  | "same-origin-navigation"
+  | "viewport-or-focus-changed";
+
+export interface PinnedJourneyRequest {
+  initialUrl: string;
+  width: number;
+  height: number;
+  allowedOrigins: string[];
+  precondition: {
+    httpStatusMin: number;
+    httpStatusMax: number;
+    rejectChallengeOrAuthWall: boolean;
+    minVisibleWords: number;
+    requiredSelector: string;
+  };
+  input: {
+    kind: JourneyInputKind;
+    selector: string;
+    textValue?: string;
+    scrollDeltaY?: number;
+  };
+  postcondition: {
+    kind: JourneyPostconditionKind;
+    mustStayInAllowedOrigins: boolean;
+    expectedTextFragment?: string;
+    minDestinationWords?: number;
+    minScrollDeltaPx?: number;
+  };
+  timeoutMs: number;
+  beforeScreenshotPath?: string;
+  afterScreenshotPath?: string;
+}
+
+export interface PinnedJourneyExecution {
+  status: "passed" | "failed" | "blocked-external";
+  reason: string;
+  initialUrl: string;
+  loadedUrl: string;
+  finalUrl: string;
+  httpStatus: number;
+  originAllowed: boolean;
+  challengeOrAuthWall: boolean;
+  challengeKind: string;
+  preconditionMet: boolean;
+  preconditionDetail: string;
+  inputApplied: boolean;
+  inputDetail: string;
+  postconditionMet: boolean;
+  postconditionDetail: string;
+  jsExceptionsBefore: number;
+  jsExceptionsAfter: number;
+  resetCompleted: boolean;
+  elapsedMs: number;
+}
+
 export function resolveChromeForTestingBinary(repoRoot: string): ChromeBinaryLocation {
   const pins = readFileSync(join(repoRoot, "corpus-pins.toml"), "utf8");
   const version = /^\[oracle\.chrome-for-testing\][^[]*?^version = "([\d.]+)"/m.exec(pins)?.[1];
@@ -104,10 +162,28 @@ export function resolveChromeForTestingBinary(repoRoot: string): ChromeBinaryLoc
         )
       : join(".corpora/oracles/chrome-for-testing", version, "chrome-linux64/chrome");
 
-  const candidates = [
-    join(repoRoot, relPath),
-    resolve(repoRoot, "../..", relPath),
-  ];
+  const candidates: string[] = [];
+  if (process.env.AUX_CORPORA_ROOT) {
+    candidates.push(
+      join(
+        resolve(process.env.AUX_CORPORA_ROOT),
+        relPath.replace(/^\.corpora\/?/, ""),
+      ),
+    );
+  }
+  candidates.push(join(repoRoot, relPath), resolve(repoRoot, "../..", relPath));
+  try {
+    const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (commonDir) {
+      candidates.push(join(dirname(resolve(repoRoot, commonDir)), relPath));
+    }
+  } catch {
+    // Non-git invocations fall back to explicit candidate paths above.
+  }
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return { version, binaryPath: candidate };
@@ -834,6 +910,540 @@ export class ChromeOracle {
           .call("Target.disposeBrowserContext", { browserContextId: contextId })
           .catch(() => {});
       }
+    }
+  }
+
+  async executePinnedJourney(req: PinnedJourneyRequest): Promise<PinnedJourneyExecution> {
+    const first = await this.executePinnedJourneyAttempt(req);
+    if (first.httpStatus === 0 && first.status === "blocked-external") {
+      await sleep(750);
+      return await this.executePinnedJourneyAttempt(req);
+    }
+    return first;
+  }
+
+  private async executePinnedJourneyAttempt(req: PinnedJourneyRequest): Promise<PinnedJourneyExecution> {
+    const started = Date.now();
+    const out: PinnedJourneyExecution = {
+      status: "failed",
+      reason: "",
+      initialUrl: req.initialUrl,
+      loadedUrl: req.initialUrl,
+      finalUrl: req.initialUrl,
+      httpStatus: 0,
+      originAllowed: false,
+      challengeOrAuthWall: false,
+      challengeKind: "",
+      preconditionMet: false,
+      preconditionDetail: "",
+      inputApplied: false,
+      inputDetail: "",
+      postconditionMet: false,
+      postconditionDetail: "",
+      jsExceptionsBefore: 0,
+      jsExceptionsAfter: 0,
+      resetCompleted: false,
+      elapsedMs: 0,
+    };
+
+    if (!this.browserSession) {
+      await this.start();
+    }
+    const browser = this.browserSession;
+    if (!browser) throw new Error("Chrome browser session missing");
+
+    let contextId = "";
+    let targetId = "";
+    let pageSession: CdpSession | null = null;
+
+    const isOriginAllowed = (rawUrl: string): boolean => {
+      try {
+        return req.allowedOrigins.includes(new URL(rawUrl).origin);
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      const ctxRes = await browser.call("Target.createBrowserContext", { disposeOnDetach: true });
+      contextId = asString(ctxRes.browserContextId, "browserContextId");
+      const targetRes = await browser.call("Target.createTarget", {
+        url: "about:blank",
+        width: req.width,
+        height: req.height,
+        browserContextId: contextId,
+      });
+      targetId = asString(targetRes.targetId, "targetId");
+      const pageWs = `${this.browserWs.replace(/\/devtools\/browser\/.*$/, "")}/devtools/page/${targetId}`;
+      pageSession = await CdpSession.connect(pageWs);
+
+      await pageSession.call("Emulation.setDeviceMetricsOverride", {
+        width: req.width,
+        height: req.height,
+        deviceScaleFactor: 1,
+        mobile: req.width < 500,
+      });
+      await pageSession.call("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-color-scheme", value: "light" }],
+      });
+      await pageSession.call("Network.enable", {});
+      await pageSession.call("Page.enable", {});
+      await pageSession.call("Runtime.enable", {});
+
+      let docRequestId = "";
+      let httpStatus = 0;
+      const jsExceptions: string[] = [];
+
+      pageSession.on("Network.requestWillBeSent", (params) => {
+        const reqId = optionalString(params, "requestId", "");
+        const type = optionalString(params, "type", "Other");
+        if (type === "Document" && !docRequestId) {
+          docRequestId = reqId;
+        }
+      });
+
+      pageSession.on("Network.responseReceived", (params) => {
+        const reqId = optionalString(params, "requestId", "");
+        const type = optionalString(params, "type", "Other");
+        const resp = params.response ? asObject(params.response, "response") : {};
+        const status = optionalNumber(resp, "status", 0);
+        if (type === "Document" && (reqId === docRequestId || httpStatus === 0)) {
+          httpStatus = status;
+        }
+      });
+
+      pageSession.on("Runtime.exceptionThrown", (params) => {
+        if (jsExceptions.length >= 25) return;
+        const details = params.exceptionDetails
+          ? asObject(params.exceptionDetails, "exceptionDetails")
+          : {};
+        jsExceptions.push(optionalString(details, "text", "Uncaught exception").slice(0, 200));
+      });
+
+      const navTimeout = Math.min(16_000, req.timeoutMs);
+      let markLoadFired: (() => void) | null = null;
+      const waitForLoad = new Promise<void>((resolveLoad) => {
+        const timer = setTimeout(() => {
+          markLoadFired = null;
+          resolveLoad();
+        }, navTimeout);
+        markLoadFired = () => {
+          clearTimeout(timer);
+          markLoadFired = null;
+          resolveLoad();
+        };
+      });
+      pageSession.on("Page.loadEventFired", () => {
+        if (markLoadFired) markLoadFired();
+      });
+
+      const navRes = await pageSession.call("Page.navigate", { url: req.initialUrl }, navTimeout);
+      if (navRes.errorText !== undefined && navRes.errorText !== null) {
+        const errText = asString(navRes.errorText, "Page.navigate.errorText");
+        out.status = "blocked-external";
+        out.reason = `navigation-failed: ${errText}`;
+        out.elapsedMs = Date.now() - started;
+        return out;
+      }
+      await waitForLoad;
+      await sleep(900);
+
+      out.httpStatus = httpStatus;
+      const pollInitialDom = async (attemptsLeft: number): Promise<JsonObject> => {
+        const evalInitial = await pageSession.call(
+          "Runtime.evaluate",
+          { expression: DOM_INSPECT_SCRIPT, returnByValue: true, awaitPromise: false },
+          8000,
+        );
+        const initialResObj = evalInitial.result ? asObject(evalInitial.result, "eval.result") : {};
+        const parsedDom =
+          initialResObj.value !== undefined && initialResObj.value !== null
+            ? asObject(initialResObj.value, "domInfo")
+            : {};
+        const words = optionalNumber(parsedDom, "wordCount", 0);
+        if (
+          attemptsLeft <= 1 ||
+          words >= req.precondition.minVisibleWords ||
+          parsedDom.challengeDetected === true ||
+          parsedDom.authWallDetected === true ||
+          httpStatus >= 400 ||
+          httpStatus === 0
+        ) {
+          return parsedDom;
+        }
+        await sleep(250);
+        return await pollInitialDom(attemptsLeft - 1);
+      };
+      const dom = await pollInitialDom(8);
+      const wordCount = optionalNumber(dom, "wordCount", 0);
+      out.loadedUrl = optionalString(dom, "finalUrl", req.initialUrl);
+      out.finalUrl = out.loadedUrl;
+      const challengeDetected =
+        dom.challengeDetected === true || httpStatus === 403 || httpStatus === 429;
+      const authWallDetected = dom.authWallDetected === true || httpStatus === 401;
+      out.challengeOrAuthWall = challengeDetected || authWallDetected;
+      out.challengeKind =
+        optionalString(dom, "challengeKind", "") ||
+        (httpStatus === 401 || httpStatus === 403 || httpStatus === 429 ? `http-${httpStatus}` : "");
+      out.originAllowed = isOriginAllowed(out.loadedUrl);
+      out.jsExceptionsBefore = jsExceptions.length;
+
+      if (httpStatus === 0) {
+        out.status = "blocked-external";
+        out.reason = "network-unreachable (HTTP 0)";
+        out.elapsedMs = Date.now() - started;
+        return out;
+      }
+      if (req.precondition.rejectChallengeOrAuthWall && out.challengeOrAuthWall) {
+        out.status = "blocked-external";
+        out.reason = `external-gate (${out.challengeKind || "challenge-or-auth"})`;
+        out.elapsedMs = Date.now() - started;
+        return out;
+      }
+      if (httpStatus < req.precondition.httpStatusMin || httpStatus > req.precondition.httpStatusMax) {
+        out.status = "blocked-external";
+        out.reason = `http-status-${httpStatus}`;
+        out.elapsedMs = Date.now() - started;
+        return out;
+      }
+      if (!out.originAllowed) {
+        out.status = "failed";
+        out.reason = `loaded-origin-not-allowed (${out.loadedUrl})`;
+        out.elapsedMs = Date.now() - started;
+        return out;
+      }
+
+      if (req.beforeScreenshotPath) {
+        const beforeShot = await pageSession.call(
+          "Page.captureScreenshot",
+          { format: "png", fromSurface: true },
+          8000,
+        );
+        writeFileSync(req.beforeScreenshotPath, Buffer.from(asString(beforeShot.data, "beforeShot"), "base64"));
+      }
+
+      const preExpr = `(() => {
+        const sel = ${JSON.stringify(req.precondition.requiredSelector)};
+        const nodes = Array.from(document.querySelectorAll(sel));
+        const visible = nodes.filter((el) => {
+          const r = el.getBoundingClientRect();
+          const st = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none";
+        });
+        return { matched: nodes.length, visible: visible.length };
+      })()`;
+      const preEval = await pageSession.call(
+        "Runtime.evaluate",
+        { expression: preExpr, returnByValue: true, awaitPromise: false },
+        5000,
+      );
+      const preResObj = preEval.result ? asObject(preEval.result, "pre.result") : {};
+      const preVal =
+        preResObj.value !== undefined && preResObj.value !== null
+          ? asObject(preResObj.value, "preVal")
+          : {};
+      const preVisible = optionalNumber(preVal, "visible", 0);
+      out.preconditionMet = wordCount >= req.precondition.minVisibleWords && preVisible > 0;
+      out.preconditionDetail = `http=${httpStatus}, words=${wordCount}/${req.precondition.minVisibleWords}, visibleTargets=${preVisible}`;
+      if (!out.preconditionMet) {
+        out.status = "failed";
+        out.reason = `precondition-unmet (${out.preconditionDetail})`;
+        out.jsExceptionsAfter = jsExceptions.length;
+        out.elapsedMs = Date.now() - started;
+        return out;
+      }
+
+      if (req.input.kind === "text-input") {
+        const textToType = req.input.textValue ?? "aux engine";
+        const locateExpr = `(() => {
+          const sel = ${JSON.stringify(req.input.selector)};
+          const minLen = ${textToType.length};
+          const nodes = Array.from(document.querySelectorAll(sel));
+          const target = nodes.find((el) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            const ml = typeof el.maxLength === "number" ? el.maxLength : -1;
+            const lenOk = ml < 0 || ml >= minLen;
+            return r.width > 8 && r.height > 8 && st.visibility !== "hidden" && st.display !== "none" && st.opacity !== "0" && !el.disabled && !el.readOnly && lenOk;
+          });
+          if (!target) return { found: false };
+          target.scrollIntoView({ block: "center", inline: "center" });
+          target.focus();
+          const rect = target.getBoundingClientRect();
+          target.setAttribute("data-aux-journey-target", "1");
+          return {
+            found: true,
+            x: Math.max(1, Math.min(window.innerWidth - 1, Math.round(rect.x + rect.width / 2))),
+            y: Math.max(1, Math.min(window.innerHeight - 1, Math.round(rect.y + rect.height / 2))),
+            tag: target.tagName.toLowerCase(),
+            initialValue: String(target.value ?? "")
+          };
+        })()`;
+        const locEval = await pageSession.call(
+          "Runtime.evaluate",
+          { expression: locateExpr, returnByValue: true, awaitPromise: false },
+          5000,
+        );
+        const locObj = locEval.result ? asObject(locEval.result, "loc.result") : {};
+        const loc = locObj.value ? asObject(locObj.value, "loc") : {};
+        if (loc.found !== true) {
+          out.status = "failed";
+          out.reason = `input-target-not-found (${req.input.selector})`;
+          out.jsExceptionsAfter = jsExceptions.length;
+          out.elapsedMs = Date.now() - started;
+          return out;
+        }
+        const cx = asNumber(loc.x, "loc.x");
+        const cy = asNumber(loc.y, "loc.y");
+        await pageSession.call("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: cx,
+          y: cy,
+          button: "left",
+          clickCount: 1,
+        });
+        await pageSession.call("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: cx,
+          y: cy,
+          button: "left",
+          clickCount: 1,
+        });
+        await pageSession.call("Input.insertText", { text: textToType });
+        await sleep(250);
+        out.inputApplied = true;
+        out.inputDetail = `typed "${textToType}" into <${optionalString(loc, "tag", "input")}> at (${cx},${cy})`;
+
+        const verifyExpr = `(() => {
+          const el = document.querySelector("[data-aux-journey-target='1']") || document.activeElement;
+          const val = el && "value" in el ? String(el.value ?? "") : (el ? el.textContent || "" : "");
+          return {
+            value: val,
+            activeMatches: el === document.activeElement,
+            finalUrl: location.href
+          };
+        })()`;
+        const verEval = await pageSession.call(
+          "Runtime.evaluate",
+          { expression: verifyExpr, returnByValue: true, awaitPromise: false },
+          5000,
+        );
+        const verObj = verEval.result ? asObject(verEval.result, "ver.result") : {};
+        const ver = verObj.value ? asObject(verObj.value, "ver") : {};
+        const actualVal = optionalString(ver, "value", "");
+        out.finalUrl = optionalString(ver, "finalUrl", out.loadedUrl);
+        out.originAllowed = isOriginAllowed(out.finalUrl);
+        const expectedFrag = req.postcondition.expectedTextFragment ?? textToType;
+        out.postconditionMet =
+          actualVal.includes(expectedFrag) &&
+          (!req.postcondition.mustStayInAllowedOrigins || out.originAllowed);
+        out.postconditionDetail = `value="${actualVal.slice(0, 60)}", originAllowed=${out.originAllowed}`;
+      } else if (req.input.kind === "navigate-same-origin-link") {
+        const pickLinkExpr = `(() => {
+          const allowed = new Set(${JSON.stringify(req.allowedOrigins)});
+          const current = new URL(location.href);
+          const blockedPattern = /(login|signin|sign-in|signup|sign-up|logout|signout|auth|oauth|cart|checkout|delete|account|createaccount|special:|returnto=)/i;
+          const binaryExt = /\\.(pdf|zip|dmg|tar|gz|png|jpg|jpeg|svg|mp4|xml|rss)$/i;
+          const links = Array.from(document.querySelectorAll(${JSON.stringify(req.input.selector)}));
+          for (const a of links) {
+            const rawHref = a.getAttribute("href") || "";
+            if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:") || rawHref.startsWith("tel:")) continue;
+            if ((a.getAttribute("target") || "").toLowerCase() === "_blank") continue;
+            let resolved;
+            try { resolved = new URL(rawHref, location.href); } catch { continue; }
+            if (!allowed.has(resolved.origin)) continue;
+            if (resolved.pathname === current.pathname && resolved.search === current.search) continue;
+            if (binaryExt.test(resolved.pathname)) continue;
+            if (blockedPattern.test(resolved.pathname + resolved.search)) continue;
+            const r = a.getBoundingClientRect();
+            const st = getComputedStyle(a);
+            if (r.width < 12 || r.height < 10 || st.visibility === "hidden" || st.display === "none" || st.opacity === "0") continue;
+            a.scrollIntoView({ block: "center", inline: "center" });
+            const rect = a.getBoundingClientRect();
+            if (rect.width < 12 || rect.height < 10) continue;
+            const cx = Math.max(1, Math.min(window.innerWidth - 1, Math.round(rect.x + rect.width / 2)));
+            const cy = Math.max(1, Math.min(window.innerHeight - 1, Math.round(rect.y + rect.height / 2)));
+            const hit = document.elementFromPoint(cx, cy);
+            if (!hit || (hit !== a && !a.contains(hit))) continue;
+            return {
+              found: true,
+              href: resolved.href,
+              text: (a.innerText || a.textContent || "").trim().slice(0, 60),
+              x: cx,
+              y: cy
+            };
+          }
+          return { found: false };
+        })()`;
+        const pickEval = await pageSession.call(
+          "Runtime.evaluate",
+          { expression: pickLinkExpr, returnByValue: true, awaitPromise: false },
+          5000,
+        );
+        const pickObj = pickEval.result ? asObject(pickEval.result, "pick.result") : {};
+        const picked = pickObj.value ? asObject(pickObj.value, "picked") : {};
+        if (picked.found !== true) {
+          out.status = "failed";
+          out.reason = "no-safe-same-origin-link-found";
+          out.jsExceptionsAfter = jsExceptions.length;
+          out.elapsedMs = Date.now() - started;
+          return out;
+        }
+        const cx = asNumber(picked.x, "picked.x");
+        const cy = asNumber(picked.y, "picked.y");
+        const targetHref = asString(picked.href, "picked.href");
+
+        let navDone: (() => void) | null = null;
+        const waitAfterClick = new Promise<void>((resolveNav) => {
+          const timer = setTimeout(() => {
+            navDone = null;
+            resolveNav();
+          }, 5500);
+          navDone = () => {
+            clearTimeout(timer);
+            navDone = null;
+            resolveNav();
+          };
+        });
+        pageSession.on("Page.loadEventFired", () => {
+          if (navDone) navDone();
+        });
+
+        await pageSession.call("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: cx,
+          y: cy,
+          button: "left",
+          clickCount: 1,
+        });
+        await pageSession.call("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: cx,
+          y: cy,
+          button: "left",
+          clickCount: 1,
+        });
+        await waitAfterClick;
+        await sleep(600);
+
+        out.inputApplied = true;
+        out.inputDetail = `clicked "${optionalString(picked, "text", "")}" -> ${targetHref}`;
+
+        const afterEval = await pageSession.call(
+          "Runtime.evaluate",
+          { expression: DOM_INSPECT_SCRIPT, returnByValue: true, awaitPromise: false },
+          8000,
+        );
+        const afterObj = afterEval.result ? asObject(afterEval.result, "after.result") : {};
+        const afterDom =
+          afterObj.value !== undefined && afterObj.value !== null
+            ? asObject(afterObj.value, "afterDom")
+            : {};
+        out.finalUrl = optionalString(afterDom, "finalUrl", out.loadedUrl);
+        out.originAllowed = isOriginAllowed(out.finalUrl);
+        const destWords = optionalNumber(afterDom, "wordCount", 0);
+        const minDestWords = req.postcondition.minDestinationWords ?? 10;
+        const urlChanged = out.finalUrl !== out.loadedUrl;
+        out.postconditionMet =
+          urlChanged &&
+          destWords >= minDestWords &&
+          (!req.postcondition.mustStayInAllowedOrigins || out.originAllowed);
+        out.postconditionDetail = `urlChanged=${urlChanged} (${out.finalUrl}), destWords=${destWords}, originAllowed=${out.originAllowed}`;
+      } else {
+        const scrollDelta = req.input.scrollDeltaY ?? 360;
+        const beforeStateEval = await pageSession.call(
+          "Runtime.evaluate",
+          {
+            expression: `({ scrollY: window.scrollY, maxScroll: Math.max(0, (document.documentElement ? document.documentElement.scrollHeight : 0) - window.innerHeight) })`,
+            returnByValue: true,
+            awaitPromise: false,
+          },
+          4000,
+        );
+        const bObj = beforeStateEval.result ? asObject(beforeStateEval.result, "beforeState") : {};
+        const bState = bObj.value ? asObject(bObj.value, "bState") : {};
+        const scrollBefore = optionalNumber(bState, "scrollY", 0);
+        const maxScroll = optionalNumber(bState, "maxScroll", 0);
+
+        if (maxScroll >= 60) {
+          await pageSession.call("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: Math.round(req.width / 2),
+            y: Math.round(req.height / 2),
+            deltaX: 0,
+            deltaY: scrollDelta,
+          });
+          await sleep(350);
+        }
+
+        const focusExpr = `(() => {
+          const nodes = Array.from(document.querySelectorAll(${JSON.stringify(req.input.selector)}));
+          const target = nodes.find((el) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 4 && r.height > 4 && st.visibility !== "hidden" && st.display !== "none" && !el.disabled;
+          });
+          let focused = false;
+          let tag = "";
+          if (target && "focus" in target) {
+            target.focus();
+            focused = document.activeElement === target;
+            tag = target.tagName.toLowerCase();
+          }
+          return { scrollY: window.scrollY, focused, tag, finalUrl: location.href };
+        })()`;
+        const afterEval = await pageSession.call(
+          "Runtime.evaluate",
+          { expression: focusExpr, returnByValue: true, awaitPromise: false },
+          5000,
+        );
+        const aObj = afterEval.result ? asObject(afterEval.result, "afterState") : {};
+        const aState = aObj.value ? asObject(aObj.value, "aState") : {};
+        const scrollAfter = optionalNumber(aState, "scrollY", 0);
+        const focused = aState.focused === true;
+        out.finalUrl = optionalString(aState, "finalUrl", out.loadedUrl);
+        out.originAllowed = isOriginAllowed(out.finalUrl);
+        const scrollDeltaActual = Math.round(scrollAfter - scrollBefore);
+        const minScroll = req.postcondition.minScrollDeltaPx ?? 80;
+        out.inputApplied = true;
+        out.inputDetail = `wheel(${scrollDelta}px) + focus(<${optionalString(aState, "tag", "none")}>)`;
+        const scrolledOk = maxScroll >= 60 && scrollDeltaActual >= minScroll;
+        out.postconditionMet =
+          (scrolledOk || focused) &&
+          (!req.postcondition.mustStayInAllowedOrigins || out.originAllowed);
+        out.postconditionDetail = `scrollDelta=${scrollDeltaActual}px (max=${maxScroll}px), focused=${focused}, originAllowed=${out.originAllowed}`;
+      }
+
+      if (req.afterScreenshotPath) {
+        const afterShot = await pageSession.call(
+          "Page.captureScreenshot",
+          { format: "png", fromSurface: true },
+          8000,
+        );
+        writeFileSync(req.afterScreenshotPath, Buffer.from(asString(afterShot.data, "afterShot"), "base64"));
+      }
+
+      out.jsExceptionsAfter = jsExceptions.length;
+      out.status = out.postconditionMet ? "passed" : "failed";
+      out.reason = out.postconditionMet ? "ok" : `postcondition-unmet (${out.postconditionDetail})`;
+      out.elapsedMs = Date.now() - started;
+      return out;
+    } catch (error) {
+      out.status = "failed";
+      out.reason = error instanceof Error ? error.message : String(error);
+      out.elapsedMs = Date.now() - started;
+      return out;
+    } finally {
+      if (pageSession) pageSession.close();
+      if (targetId && this.browserSession) {
+        await this.browserSession.call("Target.closeTarget", { targetId }).catch(() => {});
+      }
+      if (contextId && this.browserSession) {
+        await this.browserSession
+          .call("Target.disposeBrowserContext", { browserContextId: contextId })
+          .catch(() => {});
+      }
+      out.resetCompleted = true;
     }
   }
 }

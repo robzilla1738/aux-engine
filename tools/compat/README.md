@@ -50,6 +50,18 @@ Scoring separates network availability, bot challenges/auth walls, meaningful re
 fidelity (SSIM, edge similarity, quadrant coverage, color histogram, MAE), and
 interactive usability while keeping all 100 sites in the denominator.
 
+## Versioned task-based scoring (`task-scoring.ts`) & pinned 100-site journeys (`journey-lab.ts`)
+
+- Legacy `v1-legacy` scoring in `tools/compat/scoring.ts` is preserved verbatim.
+- `tools/compat/task-scoring.ts` adds the `v2-task-based` scoring series reported alongside
+  `v1-legacy` on identical inputs (preserving all 100 sites in `allSites` and reporting
+  `matchedReachable` separately).
+- `evidence/compat-lab/journeys-100.json` pins 100 safe, non-destructive user journeys
+  aligned 1:1 with `corpus-100.json`. Validate against Chrome for Testing with:
+  `node tools/compat/journey-lab.ts --concurrency 6 --save-evidence evidence/compat-lab/journeys-100-chrome-validation-YYYY-MM-DD.json`
+- Run scoring and manifest verification tests with:
+  `node --test tools/compat/compat-scoring.test.ts`
+
 ## Controlled interaction fixtures & preview perf/RSS lab
 
 - `node tools/compat/interaction-lab.ts`: runs the 5 controlled local interaction

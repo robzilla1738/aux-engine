@@ -2,6 +2,7 @@
 // Captures Aux Engine vs Chrome for Testing at desktop (1280x800) and narrow (390x844),
 // computes honest multi-metric scores, writes dated evidence JSON + local HTML dashboard.
 
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
@@ -27,6 +28,11 @@ import {
   type ViewportEvaluation,
   type ViewportSpec,
 } from "./scoring.ts";
+import {
+  buildDualSeriesFromLive,
+  LEGACY_SCORING_VERSION,
+  TASK_SCORING_VERSION,
+} from "./task-scoring.ts";
 
 interface LoadedCorpus {
   version: string;
@@ -169,14 +175,28 @@ async function runViewportPair(
   return evaluateViewport(vp, chrome, aux, comparison, savedHeatmapPath);
 }
 
+function readEngineSha(repoRoot: string): string {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "unknown";
+  }
+}
+
 function buildCompactEvidence(
   runLabel: string,
   generatedAt: string,
+  engineSha: string,
   corpusVersion: string,
   chromeVersion: string,
   results: SiteEvaluation[],
 ) {
-  const metrics = summarizeCorpus(results);
+  const dual = buildDualSeriesFromLive(results);
+  const metrics = dual.legacyMetrics;
   const clusters = buildRootCauseClusters(results);
 
   const compactSites = results.map((r) => ({
@@ -242,9 +262,15 @@ function buildCompactEvidence(
     schema: "aux-engine/compat-lab-report@1",
     runLabel,
     generatedAt,
+    engineSha,
     corpusVersion,
     chromeVersion,
+    scoringVersions: {
+      legacy: LEGACY_SCORING_VERSION,
+      taskBased: TASK_SCORING_VERSION,
+    },
     metrics,
+    taskBasedMetrics: dual.taskBasedMetrics,
     rootCauseClusters: clusters,
     sites: compactSites,
   };
@@ -324,6 +350,7 @@ async function main(): Promise<void> {
   const results: SiteEvaluation[] = orderedResults.flatMap((r) => (r ? [r] : []));
 
   const generatedAt = new Date().toISOString();
+  const engineSha = readEngineSha(repoRoot);
   const metrics = summarizeCorpus(results);
   const clusters = buildRootCauseClusters(results);
 
@@ -332,6 +359,7 @@ async function main(): Promise<void> {
   const compact = buildCompactEvidence(
     opts.runLabel,
     generatedAt,
+    engineSha,
     corpus.version,
     chromeInfo.version,
     results,

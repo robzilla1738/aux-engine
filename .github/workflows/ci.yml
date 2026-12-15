@@ -174,6 +174,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install nightly Rust + Miri
         uses: dtolnay/rust-toolchain@nightly
@@ -186,7 +188,8 @@ jobs:
           RUSTFLAGS: "-D warnings -Zcrate-attr=feature(strict_provenance_lints) -D implicit_provenance_casts"
         run: |
           cargo +nightly miri test -p ae-base -p ae-ipc-schema --lib
-          cargo +nightly miri test -p ae-testing --lib
+          # Only the harness needs the runner filesystem for corpus reads and temporary fixtures.
+          MIRIFLAGS="$MIRIFLAGS -Zmiri-disable-isolation" cargo +nightly miri test -p ae-testing --lib
           cargo +nightly miri test -p xtask
 
   corpora-oracles:

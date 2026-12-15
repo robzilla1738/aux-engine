@@ -11,6 +11,7 @@
 //! §5.2 (break points, break tokens, `orphans`/`widows`, and margins at breaks).
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use ae_base::NodeSlot;
 use ae_css::{ComponentValue, Token};
@@ -18,6 +19,7 @@ use ae_style::computed::ComputedStyle;
 use ae_style::{ContainerBox, Direction, PropertyValue, WritingMode};
 use ae_text::FontSet;
 
+use crate::cache::LayoutCache;
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace};
@@ -33,8 +35,8 @@ use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
     BreakMode, ContainerKind, Display, Edges, Inherited, Position, Role, Specified, SpecifiedPx,
     UsedStyle, anonymous_style, anonymous_table_style, blockify, establishes_bfc, is_atomic_inline,
-    is_block_level, is_table_internal, margin_px, padding_px, resolve, resolve_length,
-    resolve_specified,
+    is_block_level, is_table_internal, margin_px, padding_px, resolve, resolve_cached,
+    resolve_length, resolve_specified,
 };
 
 pub(crate) struct BlockContext<'a> {
@@ -49,6 +51,8 @@ pub(crate) struct BlockContext<'a> {
     pub fixed_viewport_adjust: (f64, f64),
     /// Parent tracks adopted by a subgrid item. `None` on every other box.
     pub adopted: Option<AdoptedGrid>,
+    /// Per-pass memoization tables shared across the whole layout tree.
+    pub cache: Rc<LayoutCache>,
 }
 
 /// Tracks a subgrid takes from the parent grid area it spans.
@@ -76,6 +80,24 @@ impl<'a> BlockContext<'a> {
         resume: Option<&'a BreakToken>,
         inherited: Inherited,
     ) -> Self {
+        Self::with_cache(
+            fonts,
+            constraint,
+            role,
+            resume,
+            inherited,
+            Rc::new(LayoutCache::default()),
+        )
+    }
+
+    pub(crate) fn with_cache(
+        fonts: &'a FontSet,
+        constraint: &'a ConstraintSpace,
+        role: Role,
+        resume: Option<&'a BreakToken>,
+        inherited: Inherited,
+        cache: Rc<LayoutCache>,
+    ) -> Self {
         Self {
             fonts,
             constraint,
@@ -86,10 +108,12 @@ impl<'a> BlockContext<'a> {
             forced_content_height: None,
             fixed_viewport_adjust: (0.0, 0.0),
             adopted: None,
+            cache,
         }
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LaidBox {
     pub fragment: Fragment,
     /// Top-side collapsed margin.
@@ -148,6 +172,7 @@ pub(crate) struct FloatPlace<'a> {
     pub content_left: f64,
     pub content_right: f64,
     pub y0: f64,
+    pub cache: Option<Rc<LayoutCache>>,
 }
 
 pub(crate) fn layout_block(
@@ -174,7 +199,11 @@ fn layout_block_contents(
     if let Some(mode) = vertical_mode(element.style)? {
         return layout_vertical(element, ctx, mode);
     }
-    let mut style = resolve(element.style, &ctx.inherited)?;
+    let mut style = std::sync::Arc::unwrap_or_clone(resolve_cached(
+        element.style,
+        &ctx.inherited,
+        Some(ctx.cache.as_ref()),
+    )?);
     style.display = blockify(style.display, ctx.role);
     // Spec: CSS 2.2 §9.7. Absolute and fixed blockify and compute `float` to `none`.
     if style.position.is_out_of_flow() {
@@ -284,12 +313,16 @@ pub(crate) fn place_floated(
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let ctx = BlockContext::new(
+    let ctx = BlockContext::with_cache(
         place.fonts,
         &constraint,
         Role::Float,
         None,
         *place.inherited,
+        place
+            .cache
+            .clone()
+            .unwrap_or_else(|| Rc::new(LayoutCache::default())),
     );
     let mut inner = ExclusionSpace::new();
     let mut laid = layout_block(element, &ctx, &mut inner)?;
@@ -404,8 +437,13 @@ fn layout_vertical(
     let inline_available = match ctx.constraint.available_block {
         Some(block_size) => block_size.max(0.0),
         None => {
-            crate::flex::inline_intrinsic(&root, ctx.fonts, &ctx.inherited)?.1
-                + resolve(root.style, &ctx.inherited)?.border.horizontal()
+            crate::flex::inline_intrinsic_cached(
+                &root,
+                ctx.fonts,
+                &ctx.inherited,
+                Some(ctx.cache.as_ref()),
+            )?
+            .1 + resolve(root.style, &ctx.inherited)?.border.horizontal()
         }
     };
     let constraint = ConstraintSpace {
@@ -419,7 +457,14 @@ fn layout_vertical(
         scroll_inline: ctx.constraint.scroll_block,
         scroll_block: ctx.constraint.scroll_inline,
     };
-    let mut inner_ctx = BlockContext::new(ctx.fonts, &constraint, ctx.role, None, ctx.inherited);
+    let mut inner_ctx = BlockContext::with_cache(
+        ctx.fonts,
+        &constraint,
+        ctx.role,
+        None,
+        ctx.inherited,
+        Rc::clone(&ctx.cache),
+    );
     inner_ctx.forced_content_width = ctx.forced_content_height;
     inner_ctx.forced_content_height = ctx.forced_content_width;
     inner_ctx.fixed_viewport_adjust = (ctx.fixed_viewport_adjust.1, ctx.fixed_viewport_adjust.0);
@@ -815,6 +860,7 @@ pub(crate) struct FlowState {
     pub dropped_out_of_flow: usize,
 }
 
+#[derive(Clone, Copy)]
 struct StaticAnchor {
     x: f64,
     y: Option<f64>,
@@ -912,6 +958,56 @@ impl FlowState {
     }
 }
 
+fn needs_intrinsic_size(spec: &Specified) -> bool {
+    matches!(
+        spec,
+        Specified::MinContent | Specified::MaxContent | Specified::FitContent
+    )
+}
+
+fn solve_box_intrinsics(
+    style: &UsedStyle,
+    ctx: &BlockContext<'_>,
+    element: &ElementNode<'_>,
+    shrink: bool,
+) -> Result<(f64, f64), LayoutError> {
+    if shrink
+        || needs_intrinsic_size(&style.width)
+        || needs_intrinsic_size(&style.min_width)
+        || needs_intrinsic_size(&style.max_width)
+    {
+        // CSS Sizing 3 §4.1, §5.1 and Flexbox §9.9.1. The solver adds the outer
+        // border and padding separately. Count each in-flow item exactly once.
+        crate::flex::inline_intrinsic_cached(
+            element,
+            ctx.fonts,
+            &ctx.inherited,
+            Some(ctx.cache.as_ref()),
+        )
+    } else {
+        Ok((0.0, 0.0))
+    }
+}
+
+fn resolve_intrinsic_spec(
+    spec: &Specified,
+    min_content: f64,
+    max_content: f64,
+    available: f64,
+) -> Option<f64> {
+    match spec {
+        Specified::MinContent => Some(min_content.max(0.0)),
+        Specified::MaxContent => Some(max_content.max(0.0)),
+        Specified::FitContent => Some(
+            min_content
+                .max(available)
+                .min(max_content.max(min_content))
+                .max(0.0),
+        ),
+        _ => None,
+    }
+}
+
 fn solve_box(
     style: &UsedStyle,
     ctx: &BlockContext<'_>,
@@ -931,56 +1027,37 @@ fn solve_box(
     let margin_right = margin_px(&style.margin.right, font, root, basis);
     let specified = resolve_specified(&style.width, font, root, Some(basis));
     let mut width = content_width_spec(specified, style.box_sizing, extra);
-    let needs_intrinsic = |spec: &Specified| {
-        matches!(
-            spec,
-            Specified::MinContent | Specified::MaxContent | Specified::FitContent
-        )
-    };
     // Table shrink-to-fit is owned by `table::assign_auto_width`, not float intrinsics.
     let shrinks = matches!(ctx.role, Role::Float | Role::Atomic);
     let shrink = shrinks && width.is_none() && style.display != Display::Table;
-    let (min_content, max_content) = if shrink
-        || needs_intrinsic(&style.width)
-        || needs_intrinsic(&style.min_width)
-        || needs_intrinsic(&style.max_width)
-    {
-        // CSS Sizing 3 §4.1, §5.1 and Flexbox §9.9.1. The solver adds the outer
-        // border and padding separately. Count each in-flow item exactly once.
-        crate::flex::inline_intrinsic(element, ctx.fonts, &ctx.inherited)?
-    } else {
-        (0.0, 0.0)
-    };
+    let (min_content, max_content) = solve_box_intrinsics(style, ctx, element, shrink)?;
     let available_intrinsic = (ctx.constraint.available_inline
         - margin_left.unwrap_or(0.0)
         - margin_right.unwrap_or(0.0)
         - extra)
         .max(0.0);
-    let resolve_intrinsic = |spec: &Specified| -> Option<f64> {
-        match spec {
-            Specified::MinContent => Some(min_content.max(0.0)),
-            Specified::MaxContent => Some(max_content.max(0.0)),
-            Specified::FitContent => Some(
-                min_content
-                    .max(available_intrinsic)
-                    .min(max_content.max(min_content))
-                    .max(0.0),
-            ),
-            _ => None,
-        }
-    };
     if width.is_none() {
-        width = resolve_intrinsic(&style.width);
+        width = resolve_intrinsic_spec(&style.width, min_content, max_content, available_intrinsic);
     }
-    let min_width =
-        resolve_intrinsic(&style.min_width).unwrap_or_else(|| {
-            match resolve_specified(&style.min_width, font, root, Some(basis)) {
-                SpecifiedPx::Px(value) => value.max(0.0),
-                SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
-            }
-        });
-    let max_width = resolve_intrinsic(&style.max_width)
-        .or_else(|| resolve_specified(&style.max_width, font, root, Some(basis)).px());
+    let min_width = resolve_intrinsic_spec(
+        &style.min_width,
+        min_content,
+        max_content,
+        available_intrinsic,
+    )
+    .unwrap_or_else(
+        || match resolve_specified(&style.min_width, font, root, Some(basis)) {
+            SpecifiedPx::Px(value) => value.max(0.0),
+            SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
+        },
+    );
+    let max_width = resolve_intrinsic_spec(
+        &style.max_width,
+        min_content,
+        max_content,
+        available_intrinsic,
+    )
+    .or_else(|| resolve_specified(&style.max_width, font, root, Some(basis)).px());
     let mut solved = solve_inline(&InlineSolve {
         containing: ctx.constraint.available_inline,
         width,
@@ -1089,6 +1166,7 @@ pub(crate) fn layout_column(
         forced_content_height: None,
         fixed_viewport_adjust: env.ctx.fixed_viewport_adjust,
         adopted: env.ctx.adopted.clone(),
+        cache: Rc::clone(&env.ctx.cache),
     };
     let mut metrics = env.metrics.clone();
     metrics.solved.content = content_width;
@@ -1265,6 +1343,7 @@ fn layout_run(
         content_y: state.cursor,
         first_line,
         first_line_origin: Some(first_line_origin),
+        cache: Some(Rc::clone(&ctx.cache)),
     };
     let lines = inline::layout_lines(items, &line_ctx, exclusions, line_resume(ctx.resume))?;
     if !lines.lines.is_empty() {
@@ -1329,6 +1408,7 @@ fn line_split(
         content_y: ctx.content_y,
         first_line: ctx.first_line,
         first_line_origin: ctx.first_line_origin,
+        cache: ctx.cache.clone(),
     };
     let mut probe = exclusions.clone();
     let rest = inline::layout_lines(items, &rest_ctx, &mut probe, Some(token))?;
@@ -1469,7 +1549,8 @@ fn layout_grouped(
                 // blocks splits around them: leading/trailing inline content
                 // joins the open line run while each block child flushes the
                 // run and places as a block sibling.
-                let node_used = resolve(node.style, &ctx.inherited)?;
+                let node_used =
+                    resolve_cached(node.style, &ctx.inherited, Some(ctx.cache.as_ref()))?;
                 if node_used.display == Display::Inline
                     && inline_contains_block(node, &ctx.inherited.child(&node_used))?
                 {
@@ -2124,7 +2205,7 @@ fn push_mixed_inline<'a>(
     run_has_inline: &mut bool,
     parent_groups: &[NodeSlot],
 ) -> Result<(), LayoutError> {
-    let node_used = resolve(node.style, &env.ctx.inherited)?;
+    let node_used = resolve_cached(node.style, &env.ctx.inherited, Some(env.ctx.cache.as_ref()))?;
     let inherited = env.ctx.inherited.child(&node_used);
     let mut groups = parent_groups.to_vec();
     if inline_effect_group(node.style)
@@ -2155,7 +2236,7 @@ fn push_mixed_inline<'a>(
                 run.push(item);
             }
             Node::Element(nested) => {
-                let used = resolve(nested.style, &inherited)?;
+                let used = resolve_cached(nested.style, &inherited, Some(env.ctx.cache.as_ref()))?;
                 if used.display == Display::None || used.position.is_out_of_flow() {
                     // Mirrors `push_inline`: out-of-flow and hidden boxes inside
                     // inlines generate no inline item on this milestone.
@@ -2272,7 +2353,7 @@ fn place_block_child(
 ) -> Result<(), LayoutError> {
     let ctx = env.ctx;
     let child_inherited = ctx.inherited.child(env.style);
-    let used = resolve(element.style, &child_inherited)?;
+    let used = resolve_cached(element.style, &child_inherited, Some(ctx.cache.as_ref()))?;
     if should_break_before(element, &child_inherited, state, ctx, &used)? {
         break_before(state, index, None);
         return Ok(());
@@ -2473,12 +2554,13 @@ fn layout_bfc_avoiding_floats(
             scroll_inline: 0.0,
             scroll_block: 0.0,
         };
-        let mut child_ctx = BlockContext::new(
+        let mut child_ctx = BlockContext::with_cache(
             ctx.fonts,
             &constraint,
             Role::InFlow,
             None,
             ctx.inherited.child(style),
+            Rc::clone(&ctx.cache),
         );
         child_ctx.forced_content_height = state.fieldset_content_height;
         let mut fresh = ExclusionSpace::new();
@@ -2665,6 +2747,7 @@ fn place_float_at(
         content_left,
         content_right: content_left + metrics.solved.content,
         y0: bfc_origin.1 + state.cursor,
+        cache: Some(Rc::clone(&ctx.cache)),
     };
     state
         .floats
@@ -2765,7 +2848,14 @@ fn layout_child_in(
     } else {
         Role::InFlow
     };
-    let mut child_ctx = BlockContext::new(ctx.fonts, &constraint, role, resume, child_inherited);
+    let mut child_ctx = BlockContext::with_cache(
+        ctx.fonts,
+        &constraint,
+        role,
+        resume,
+        child_inherited,
+        Rc::clone(&ctx.cache),
+    );
     child_ctx.forced_content_height = state.fieldset_content_height;
     let Some(used) = child_used else {
         return layout_block_contents(element, &child_ctx, exclusions, run);
@@ -2845,12 +2935,13 @@ fn layout_non_bfc_child_aligned(
                 bfc_block_offset: env.bfc_origin.1 + actual_border_y,
                 ..*constraint
             };
-            let mut retry_ctx = BlockContext::new(
+            let mut retry_ctx = BlockContext::with_cache(
                 env.ctx.fonts,
                 &retry_constraint,
                 role,
                 resume,
                 env.ctx.inherited.child(env.style),
+                Rc::clone(&env.ctx.cache),
             );
             retry_ctx.forced_content_height = state.fieldset_content_height;
             laid = layout_block(element, &retry_ctx, exclusions)?;
@@ -3691,7 +3782,7 @@ fn note_ifc_static_absolutes(
     let inherited = env.ctx.inherited.child(env.style);
     for (index, child) in element.children.iter().enumerate() {
         let Node::Element(node) = child else { continue };
-        let used = resolve(node.style, &inherited)?;
+        let used = resolve_cached(node.style, &inherited, Some(env.ctx.cache.as_ref()))?;
         if used.display == Display::None {
             continue;
         }
@@ -3734,7 +3825,7 @@ fn note_nested_inline_static_absolutes(
         };
         let mut path = prefix.to_vec();
         path.push(index);
-        let used = resolve(child.style, inherited)?;
+        let used = resolve_cached(child.style, inherited, Some(env.ctx.cache.as_ref()))?;
         if used.display == Display::None {
             continue;
         }
@@ -3972,7 +4063,13 @@ fn layout_positioned_root(
         height: icb_height.unwrap_or(1.0e15),
         ltr: style.direction == ae_text::BaseDirection::Ltr,
     };
-    let inline_content = absolute_inline_content(element, style, ctx.fonts, &ctx.inherited)?;
+    let inline_content = absolute_inline_content(
+        element,
+        style,
+        ctx.fonts,
+        &ctx.inherited,
+        Some(ctx.cache.as_ref()),
+    )?;
     let block_content = absolute_block_content(element, style, ctx.fonts, &ctx.inherited)?;
     let solved = solve_absolute_basis(style, cb, None, inline_content, block_content, icb_height)?;
     let constraint = ConstraintSpace {
@@ -3986,12 +4083,13 @@ fn layout_positioned_root(
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let mut inner = BlockContext::new(
+    let mut inner = BlockContext::with_cache(
         ctx.fonts,
         &constraint,
         Role::Root,
         ctx.resume,
         ctx.inherited,
+        Rc::clone(&ctx.cache),
     );
     inner.forced_content_width = Some(solved.content_width);
     inner.forced_content_height = Some(solved.content_height);
@@ -4016,7 +4114,13 @@ fn layout_absolute(
     static_pos: Option<AbsStatic>,
 ) -> Result<LaidBox, LayoutError> {
     let used = resolve(element.style, inherited)?;
-    let intrinsic = absolute_inline_content(element, &used, ctx.fonts, inherited)?;
+    let intrinsic = absolute_inline_content(
+        element,
+        &used,
+        ctx.fonts,
+        inherited,
+        Some(ctx.cache.as_ref()),
+    )?;
     let block_intrinsic = absolute_block_content(element, &used, ctx.fonts, inherited)?;
     let constraint = ConstraintSpace {
         available_inline: cb.width,
@@ -4032,8 +4136,14 @@ fn layout_absolute(
     let (solved, mut laid) =
         match solve_absolute(&used, *cb, static_pos, intrinsic, block_intrinsic) {
             Ok(solved) => {
-                let mut abs_ctx =
-                    BlockContext::new(ctx.fonts, &constraint, Role::InFlow, None, *inherited);
+                let mut abs_ctx = BlockContext::with_cache(
+                    ctx.fonts,
+                    &constraint,
+                    Role::InFlow,
+                    None,
+                    *inherited,
+                    Rc::clone(&ctx.cache),
+                );
                 abs_ctx.forced_content_width = Some(solved.content_width);
                 abs_ctx.forced_content_height = Some(solved.content_height);
                 let mut exclusions = ExclusionSpace::new();
@@ -4046,8 +4156,14 @@ fn layout_absolute(
             // and solve the block axis from it instead of refusing the page.
             Err(err) if auto_height_needs_content(&err) => {
                 let provisional = solve_absolute(&used, *cb, static_pos, intrinsic, Some(0.0))?;
-                let mut abs_ctx =
-                    BlockContext::new(ctx.fonts, &constraint, Role::InFlow, None, *inherited);
+                let mut abs_ctx = BlockContext::with_cache(
+                    ctx.fonts,
+                    &constraint,
+                    Role::InFlow,
+                    None,
+                    *inherited,
+                    Rc::clone(&ctx.cache),
+                );
                 abs_ctx.forced_content_width = Some(provisional.content_width);
                 let mut exclusions = ExclusionSpace::new();
                 let laid = layout_block(element, &abs_ctx, &mut exclusions)?;
@@ -4104,8 +4220,9 @@ fn absolute_inline_content(
     used: &UsedStyle,
     fonts: &FontSet,
     inherited: &Inherited,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
-    content_intrinsic_used(element, used, fonts, inherited)
+    content_intrinsic_used(element, used, fonts, inherited, cache)
 }
 
 /// Max-content block size of an absolute's content, when this engine has one.
@@ -4681,6 +4798,12 @@ pub(crate) fn layout_in_context_adopted(
     inherited: &Inherited,
     request: &ItemLayout,
 ) -> Result<LaidBox, LayoutError> {
+    let memo_key = env.ctx.cache.layout_key(element, env, inherited, request);
+    if let Some(key) = &memo_key
+        && let Some(cached) = env.ctx.cache.get_layout(key)
+    {
+        return Ok(cached);
+    }
     let constraint = ConstraintSpace {
         available_inline: env.metrics.solved.content,
         available_block: env.metrics.content_height,
@@ -4695,12 +4818,23 @@ pub(crate) fn layout_in_context_adopted(
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let mut ctx = BlockContext::new(env.ctx.fonts, &constraint, request.role, None, *inherited);
+    let mut ctx = BlockContext::with_cache(
+        env.ctx.fonts,
+        &constraint,
+        request.role,
+        None,
+        *inherited,
+        Rc::clone(&env.ctx.cache),
+    );
     ctx.forced_content_width = request.width;
     ctx.forced_content_height = request.height;
     ctx.adopted.clone_from(&request.adopted);
     let mut exclusions = ExclusionSpace::new();
-    layout_block(element, &ctx, &mut exclusions)
+    let laid = layout_block(element, &ctx, &mut exclusions)?;
+    if let Some(key) = memo_key {
+        env.ctx.cache.insert_layout(key, laid.clone());
+    }
+    Ok(laid)
 }
 
 /// Accumulates min-content and max-content across consecutive inline runs and
@@ -4736,8 +4870,10 @@ impl InlineIntrinsicAcc {
         text: &str,
         style: &UsedStyle,
         fonts: &FontSet,
+        cache: Option<&LayoutCache>,
     ) -> Result<(), LayoutError> {
-        let measured = inline::measure_text_in_context(text, style, fonts, &mut self.collapse)?;
+        let measured =
+            inline::measure_text_in_context_cached(text, style, fonts, &mut self.collapse, cache)?;
         if !measured.emitted {
             return Ok(());
         }
@@ -4800,12 +4936,13 @@ fn collect_inline_intrinsic(
     used: &UsedStyle,
     fonts: &FontSet,
     inherited: &Inherited,
+    cache: Option<&LayoutCache>,
     acc: &mut InlineIntrinsicAcc,
 ) -> Result<(), LayoutError> {
     let next = inherited.child(used);
     for child in &element.children {
         match child {
-            Node::Text(text) => acc.push_text(text, used, fonts)?,
+            Node::Text(text) => acc.push_text(text, used, fonts, cache)?,
             Node::Element(nested) => {
                 let nested_used = resolve(nested.style, &next)?;
                 if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
@@ -4813,7 +4950,8 @@ fn collect_inline_intrinsic(
                 }
                 if nested_used.float_side.is_none() && is_block_level(nested_used.display) {
                     acc.flush_line();
-                    let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
+                    let (min, max) =
+                        margin_box_intrinsic_cached(nested, &nested_used, fonts, &next, cache)?;
                     acc.note_block(min, max);
                 } else if nested_used.float_side.is_none() && nested_used.display == Display::Inline
                 {
@@ -4827,7 +4965,8 @@ fn collect_inline_intrinsic(
                         || nested.name.eq_ignore_ascii_case("svg"))
                         && definite_content_width(&nested_used, None).is_some()
                     {
-                        let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
+                        let (min, max) =
+                            margin_box_intrinsic_cached(nested, &nested_used, fonts, &next, cache)?;
                         acc.push_atomic(min, max);
                         continue;
                     }
@@ -4840,10 +4979,11 @@ fn collect_inline_intrinsic(
                         + padding_px(&nested_used.padding.right, font, root, 0.0)
                         + margin_px(&nested_used.margin.right, font, root, 0.0).unwrap_or(0.0);
                     acc.push_inline_edge(lead);
-                    collect_inline_intrinsic(nested, &nested_used, fonts, &next, acc)?;
+                    collect_inline_intrinsic(nested, &nested_used, fonts, &next, cache, acc)?;
                     acc.push_inline_edge(tail);
                 } else {
-                    let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
+                    let (min, max) =
+                        margin_box_intrinsic_cached(nested, &nested_used, fonts, &next, cache)?;
                     acc.push_atomic(min, max);
                 }
             }
@@ -4857,11 +4997,20 @@ pub(crate) fn content_intrinsic(
     fonts: &FontSet,
     inherited: &Inherited,
 ) -> Result<(f64, f64), LayoutError> {
+    content_intrinsic_cached(element, fonts, inherited, None)
+}
+
+pub(crate) fn content_intrinsic_cached(
+    element: &ElementNode<'_>,
+    fonts: &FontSet,
+    inherited: &Inherited,
+    cache: Option<&LayoutCache>,
+) -> Result<(f64, f64), LayoutError> {
     if element.children.is_empty() {
         return Ok((0.0, 0.0));
     }
     let used = resolve(element.style, inherited)?;
-    content_intrinsic_used(element, &used, fonts, inherited)
+    content_intrinsic_used(element, &used, fonts, inherited, cache)
 }
 
 fn content_intrinsic_used(
@@ -4869,52 +5018,80 @@ fn content_intrinsic_used(
     used: &UsedStyle,
     fonts: &FontSet,
     inherited: &Inherited,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
     if element.children.is_empty() || used.container.is_some() {
         return Ok((0.0, 0.0));
     }
     if matches!(used.display, Display::Flex | Display::InlineFlex) {
-        return crate::flex::inline_intrinsic(element, fonts, inherited);
+        return crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache);
     }
     if matches!(used.display, Display::Grid | Display::InlineGrid) {
-        return crate::grid::inline_intrinsic(element, fonts, inherited);
+        return crate::grid::inline_intrinsic_cached(element, fonts, inherited, cache);
+    }
+    let memo = cache.and_then(|c| {
+        c.get_intrinsic(element, 1, inherited)
+            .map(Ok)
+            .or_else(|| c.node_id(element).map(Err))
+    });
+    if let Some(Ok((_, size))) = memo {
+        return Ok(size);
     }
     let mut acc = InlineIntrinsicAcc::new();
-    collect_inline_intrinsic(element, used, fonts, inherited, &mut acc)?;
-    Ok(acc.finish())
+    collect_inline_intrinsic(element, used, fonts, inherited, cache, &mut acc)?;
+    let size = acc.finish();
+    if let (Some(cache), Some(Err(node_id))) = (cache, memo) {
+        cache.insert_intrinsic(node_id, 1, inherited, size);
+    }
+    Ok(size)
 }
 
-pub(crate) fn flow_content_intrinsic(
+pub(crate) fn flow_content_intrinsic_cached(
     element: &ElementNode<'_>,
     fonts: &FontSet,
     inherited: &Inherited,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
     if element.children.is_empty() {
         return Ok((0.0, 0.0));
     }
+    let memo = cache.and_then(|c| {
+        c.get_intrinsic(element, 1, inherited)
+            .map(Ok)
+            .or_else(|| c.node_id(element).map(Err))
+    });
+    if let Some(Ok((_, size))) = memo {
+        return Ok(size);
+    }
     let used = resolve(element.style, inherited)?;
     // Spec: CSS Conditional 5 §2.1 & CSS Containment 3 §3.2 (`inline-size` / `size`
     // containment treats inner intrinsic inline sizes as zero).
-    if used.container.is_some() {
-        return Ok((0.0, 0.0));
+    let size = if used.container.is_some() {
+        (0.0, 0.0)
+    } else {
+        let mut acc = InlineIntrinsicAcc::new();
+        collect_inline_intrinsic(element, &used, fonts, inherited, cache, &mut acc)?;
+        acc.finish()
+    };
+    if let (Some(cache), Some(Err(node_id))) = (cache, memo) {
+        cache.insert_intrinsic(node_id, 1, inherited, size);
     }
-    let mut acc = InlineIntrinsicAcc::new();
-    collect_inline_intrinsic(element, &used, fonts, inherited, &mut acc)?;
-    Ok(acc.finish())
+    Ok(size)
 }
 
-pub(crate) fn margin_box_intrinsic(
+pub(crate) fn margin_box_intrinsic_cached(
     element: &ElementNode<'_>,
     used: &UsedStyle,
     fonts: &FontSet,
     inherited: &Inherited,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
     let extra = horizontal_margin_box_extra(used);
     if let Some(content) = definite_content_width(used, None) {
         let outer = content + extra;
         return Ok((outer, outer));
     }
-    let (min, max) = crate::flex::inline_intrinsic(element, fonts, inherited)?;
+    let (min, max) = crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?;
     Ok((min + extra, max + extra))
 }
 

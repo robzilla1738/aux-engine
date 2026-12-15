@@ -8,9 +8,12 @@
 //! collapsed or preserved by the container's `white-space` when the run is
 //! shaped.
 
+use std::rc::Rc;
+
 use ae_base::NodeSlot;
 use ae_text::FontSet;
 
+use crate::cache::LayoutCache;
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::ExclusionSpace;
@@ -106,11 +109,18 @@ pub(crate) struct TextLayout<'a> {
     pub height: Option<f64>,
     /// Container slot, recorded on the text fragment the way inline text is.
     pub node: Option<NodeSlot>,
+    /// Shared pass-local cache, when available.
+    pub cache: Option<Rc<LayoutCache>>,
 }
 
 /// Anonymous block whose line boxes are the shaped text run.
 pub(crate) fn layout_text(layout: &TextLayout<'_>) -> Result<Fragment, LayoutError> {
-    let (_, max_content) = inline::measure_text(layout.text, layout.used, layout.fonts)?;
+    let (_, max_content) = inline::measure_text_cached(
+        layout.text,
+        layout.used,
+        layout.fonts,
+        layout.cache.as_deref(),
+    )?;
     let content_width = layout.width.unwrap_or(max_content).max(0.0);
     let item = InlineItem::new(
         0,
@@ -130,6 +140,7 @@ pub(crate) fn layout_text(layout: &TextLayout<'_>) -> Result<Fragment, LayoutErr
         content_y: 0.0,
         first_line: None,
         first_line_origin: None,
+        cache: layout.cache.clone(),
     };
     let mut exclusions = ExclusionSpace::new();
     let laid = inline::layout_lines(std::slice::from_ref(&item), &lines, &mut exclusions, None)?;

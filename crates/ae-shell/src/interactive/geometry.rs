@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ae_a11y::{AccessibleNode, Role};
@@ -190,45 +190,8 @@ pub(super) struct LaidDocument {
     pub tree: FragmentTree,
 }
 
-fn cached_system_font_set() -> Option<Arc<FontSet>> {
-    static SET: OnceLock<Option<Arc<FontSet>>> = OnceLock::new();
-    SET.get_or_init(|| {
-        let builtin = FontSet::builtin().ok()?;
-        let faces = ae_text::discover_system_fonts()
-            .map(|system| ae_text::load_standard_system_faces(&system))
-            .unwrap_or_default();
-        if faces.is_empty() {
-            return Some(Arc::new(builtin));
-        }
-        let mut set = FontSet::new(faces);
-        for idx in 0..builtin.len() {
-            if let Some(face) = builtin.get(idx) {
-                set.push(face.clone());
-            }
-        }
-        Some(Arc::new(set))
-    })
-    .clone()
-}
-
-fn cached_builtin_font_set() -> Result<Arc<FontSet>, InteractionError> {
-    static SET: OnceLock<Option<Arc<FontSet>>> = OnceLock::new();
-    if let Some(set) = SET
-        .get_or_init(|| FontSet::builtin().ok().map(Arc::new))
-        .clone()
-    {
-        return Ok(set);
-    }
-    FontSet::builtin()
-        .map(Arc::new)
-        .map_err(|err| InteractionError::Render(err.to_string()))
-}
-
 fn build_font_set(system_fonts: bool) -> Result<Arc<FontSet>, InteractionError> {
-    if system_fonts && let Some(set) = cached_system_font_set() {
-        return Ok(set);
-    }
-    cached_builtin_font_set()
+    crate::viewport_renderer::shared_font_set(system_fonts).map_err(InteractionError::Render)
 }
 
 struct ShellStylesheetLoader<'a> {

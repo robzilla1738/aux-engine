@@ -19,11 +19,12 @@ use ae_embed::sdk::HostSurface;
 use ae_raster::Image;
 use ae_shell::clipboard;
 use ae_shell::window_chrome::{
-    CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, FindBarState, OmniboxAction,
-    OmniboxEditState, SecurityKind, ThemeMode, about_page_html, address_rect, badge_char_for_url,
-    chrome_html_scaled, compute_tab_strip_layout, crash_page_html, error_page_html, hit_test_state,
-    new_tab_html, paint_chrome_overlays, paint_overlay_scrollbar, resolve_omnibox_input,
-    scrollbar_offset_for_click, truncate,
+    CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, ContextMenuAction, ContextMenuItem,
+    ContextMenuState, FindBarState, MotionPreference, OmniboxAction, OmniboxEditState,
+    SecurityKind, ThemeMode, about_page_html, address_rect, badge_char_for_url, chrome_html_scaled,
+    composite_overlay, compute_tab_strip_layout, context_menu_html_scaled, crash_page_html,
+    error_page_html, hit_test_state, new_tab_html, paint_chrome_overlays, paint_overlay_scrollbar,
+    resolve_omnibox_input, scrollbar_offset_for_click, truncate,
 };
 use ae_shell::{ClickNavigation, InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
 use ae_shell_headless::net_loader::FetchedDocument;
@@ -202,6 +203,8 @@ struct Session {
     dpr: f64,
     theme: ThemeMode,
     theme_locked: bool,
+    motion: MotionPreference,
+    context_menu: Option<ContextMenuState>,
     focus: InputFocus,
     omnibox: OmniboxEditState,
     find_open: bool,
@@ -290,6 +293,7 @@ impl Session {
             spinner_phase: self.spinner_phase,
             zoom_percent: active_tab.zoom_percent,
             theme: self.theme,
+            motion: self.motion,
             find: FindBarState {
                 open: self.find_open,
                 focused: self.focus == InputFocus::FindBar,
@@ -413,6 +417,31 @@ impl Session {
             self.dpr,
             self.theme,
         );
+        if let Some(menu) = &self.context_menu {
+            let (rect, html) = context_menu_html_scaled(
+                menu,
+                f64::from(self.width),
+                f64::from(self.height),
+                self.dpr,
+                self.theme,
+            );
+            let mut options = ae_shell_headless::render::RenderOptions::new(rect.2 * self.dpr);
+            options.viewport_height = rect.3 * self.dpr;
+            options.canvas_covers_viewport = true;
+            options.system_fonts = true;
+            if let Ok(rendered) = ae_shell_headless::render::render_html(&html, &options)
+                && let Ok(decoded) = ae_codec::decode_png(&rendered.png)
+                && let Ok(overlay) =
+                    Image::new(decoded.width(), decoded.height(), decoded.rgba().to_vec())
+            {
+                composite_overlay(
+                    &mut frame,
+                    &overlay,
+                    scale_u32(pts_to_u32(rect.0), self.dpr),
+                    scale_u32(pts_to_u32(rect.1), self.dpr),
+                );
+            }
+        }
         window
             .present_rgba(&frame.pixels, frame.width, frame.height)
             .map_err(|error| error.to_string())
@@ -440,9 +469,136 @@ impl Session {
         if index < self.tabs.len() {
             self.active = index;
             self.focus = InputFocus::Page;
+            self.context_menu = None;
             self.status.clear();
             self.ensure_active_tab_visible();
         }
+    }
+
+    fn reorder_active_tab(&mut self, delta: isize, window: &mut Window) -> Result<(), String> {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return Ok(());
+        }
+        let target = self
+            .active
+            .cast_signed()
+            .saturating_add(delta)
+            .clamp(0, len.saturating_sub(1).cast_signed())
+            .cast_unsigned();
+        if target != self.active {
+            self.tabs.swap(self.active, target);
+            self.active = target;
+            self.ensure_active_tab_visible();
+            return self.present(window);
+        }
+        Ok(())
+    }
+
+    fn open_context_menu(&mut self, x: f64, y: f64, window: &mut Window) -> Result<(), String> {
+        let chrome_h = self.chrome_height_pts();
+        if y < chrome_h {
+            self.context_menu = None;
+            return self.present(window);
+        }
+        let zoom = f64::from(self.active().zoom_percent) / 100.0;
+        #[allow(clippy::cast_possible_truncation)]
+        let (lx, ly) = ((x / zoom) as f32, ((y - chrome_h) / zoom) as f32);
+        let link_url = self.active().browser.link_at_point(lx, ly).ok().flatten();
+        let has_copyable = self
+            .active_mut()
+            .browser
+            .copy_root_selection_or_control()
+            .is_ok_and(|text| !text.is_empty());
+        let mut items = vec![
+            ContextMenuItem {
+                label: "Back".to_owned(),
+                action: ContextMenuAction::Back,
+                enabled: self.active().browser.history().can_go_back(),
+            },
+            ContextMenuItem {
+                label: "Forward".to_owned(),
+                action: ContextMenuAction::Forward,
+                enabled: self.active().browser.history().can_go_forward(),
+            },
+            ContextMenuItem {
+                label: if self.active().loading {
+                    "Stop".to_owned()
+                } else {
+                    "Reload".to_owned()
+                },
+                action: ContextMenuAction::ReloadOrStop,
+                enabled: true,
+            },
+        ];
+        if let Some(url) = link_url {
+            items.push(ContextMenuItem {
+                label: "Open Link in New Tab".to_owned(),
+                action: ContextMenuAction::OpenLinkInNewTab(url.clone()),
+                enabled: true,
+            });
+            items.push(ContextMenuItem {
+                label: "Copy Link Address".to_owned(),
+                action: ContextMenuAction::CopyLinkAddress(url),
+                enabled: true,
+            });
+        }
+        if has_copyable {
+            items.push(ContextMenuItem {
+                label: "Copy".to_owned(),
+                action: ContextMenuAction::CopySelection,
+                enabled: true,
+            });
+        }
+        self.context_menu = Some(ContextMenuState {
+            x,
+            y,
+            items,
+            hovered: None,
+        });
+        self.present(window)
+    }
+
+    fn handle_context_menu_click(
+        &mut self,
+        x: f64,
+        y: f64,
+        window: &mut Window,
+    ) -> Result<bool, String> {
+        let Some(menu) = self.context_menu.take() else {
+            return Ok(false);
+        };
+        if let Some(idx) = menu.hit_test(x, y, f64::from(self.width), f64::from(self.height))
+            && let Some(item) = menu.items.get(idx)
+            && item.enabled
+        {
+            match item.action.clone() {
+                ContextMenuAction::Back => self.go_back(window)?,
+                ContextMenuAction::Forward => self.go_forward(window)?,
+                ContextMenuAction::ReloadOrStop => {
+                    if self.active().loading {
+                        self.stop_active_load(window)?;
+                    } else {
+                        self.reload(false, window)?;
+                    }
+                }
+                ContextMenuAction::OpenLinkInNewTab(url) => {
+                    self.open_url_in_new_tab(&url, window)?;
+                }
+                ContextMenuAction::CopyLinkAddress(url) => {
+                    let _ = clipboard::write_text(&url);
+                    "Link copied".clone_into(&mut self.status);
+                    self.present(window)?;
+                }
+                ContextMenuAction::CopySelection => {
+                    self.handle_copy(window)?;
+                    self.present(window)?;
+                }
+            }
+            return Ok(true);
+        }
+        self.present(window)?;
+        Ok(true)
     }
 
     fn open_new_tab(&mut self, window: &mut Window) -> Result<(), String> {
@@ -764,7 +920,7 @@ impl Session {
                 }
             }
         }
-        if needs_repaint {
+        if needs_repaint && self.motion != MotionPreference::Reduced {
             self.spinner_phase = (self.spinner_phase + 0.55) % std::f32::consts::TAU;
         }
         for (idx, completed_id, requested_url, result) in completed {
@@ -1289,6 +1445,12 @@ impl Session {
             (Some('0'), _) => self.adjust_zoom(0, true, window),
             (Some('{' | '['), _) if modifiers.shift() => self.cycle_tab(false, window),
             (Some('}' | ']'), _) if modifiers.shift() => self.cycle_tab(true, window),
+            (_, KeyCode::Left) if modifiers.shift() && self.focus == InputFocus::Page => {
+                self.reorder_active_tab(-1, window)
+            }
+            (_, KeyCode::Right) if modifiers.shift() && self.focus == InputFocus::Page => {
+                self.reorder_active_tab(1, window)
+            }
             (Some('['), _) | (_, KeyCode::Left)
                 if !modifiers.shift() && self.active().browser.history().can_go_back() =>
             {
@@ -1532,6 +1694,10 @@ impl Session {
         window: &mut Window,
     ) -> Result<(), String> {
         match key_code {
+            KeyCode::Escape if self.context_menu.is_some() => {
+                self.context_menu = None;
+                return self.present(window);
+            }
             KeyCode::Escape if self.active().loading => return self.stop_active_load(window),
             KeyCode::Escape if self.find_open => {
                 self.find_open = false;
@@ -1709,6 +1875,59 @@ impl Session {
         self.ensure_active_tab_visible();
         self.present(window)
     }
+}
+
+fn handle_mouse_moved(
+    session: &mut Session,
+    point: ContentPoint,
+    total_h: f64,
+    chrome_h: f64,
+    handle: &mut Window,
+) -> Result<EventDisposition, String> {
+    let (x, y) = ae_appkit::content_point_to_css(point, total_h);
+    if let Some(menu) = &mut session.context_menu {
+        let next = menu.hit_test(x, y, f64::from(session.width), f64::from(session.height));
+        if next != menu.hovered {
+            menu.hovered = next;
+            session.present(handle)?;
+        }
+        return Ok(EventDisposition::Handled);
+    }
+    let next_hover = if y < chrome_h {
+        let state = session.chrome_state();
+        match hit_test_state(&state, x, y) {
+            Some(ChromeHit::TrafficLights | ChromeHit::TitlebarDrag) => None,
+            other => other,
+        }
+    } else {
+        None
+    };
+    if next_hover != session.hovered {
+        session.hovered = next_hover;
+        session.present(handle)?;
+    }
+    Ok(EventDisposition::ForwardToAppKit)
+}
+
+fn detect_motion_preference() -> MotionPreference {
+    if let Ok(val) = std::env::var("AUX_REDUCED_MOTION") {
+        let trimmed = val.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return MotionPreference::Reduced;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .output()
+            && output.status.success()
+            && String::from_utf8_lossy(&output.stdout).trim() == "1"
+        {
+            return MotionPreference::Reduced;
+        }
+    }
+    MotionPreference::Full
 }
 
 const fn is_stale_navigation(current_seq: u64, completed_id: u64) -> bool {
@@ -2102,6 +2321,8 @@ fn build_session(
         dpr,
         theme,
         theme_locked,
+        motion: detect_motion_preference(),
+        context_menu: None,
         focus: InputFocus::Page,
         omnibox: OmniboxEditState::default(),
         find_open: false,
@@ -2160,6 +2381,7 @@ impl JourneyRunner {
             | JourneyStep::ScrollDown(_)
             | JourneyStep::ScrollUp(_)
             | JourneyStep::ClickLink(_)
+            | JourneyStep::RightClickLink(_)
             | JourneyStep::ClickSameOriginLink(_)
             | JourneyStep::FocusTextInput => self.step_input(step, session, handle, pending_scroll),
             JourneyStep::SaveScroll
@@ -2313,6 +2535,10 @@ impl JourneyRunner {
             }
             JourneyStep::ClickLink(query) => {
                 let note = dispatch_click_link(session, handle, pending_scroll, &query)?;
+                self.advance(session, &note);
+            }
+            JourneyStep::RightClickLink(query) => {
+                let note = dispatch_right_click_link(session, handle, pending_scroll, &query)?;
                 self.advance(session, &note);
             }
             JourneyStep::ClickSameOriginLink(origins) => {
@@ -2489,6 +2715,49 @@ fn dispatch_click_link(
     dispatch_viewport_click(session, handle, pending_scroll, vx, vy)?;
     Ok(format!(
         "click_link:{}->{}",
+        truncate(&text, 30),
+        truncate(&href, 48)
+    ))
+}
+
+fn dispatch_right_click_link(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+    query: &str,
+) -> Result<String, String> {
+    let target = session
+        .active()
+        .browser
+        .visible_link_center(query)
+        .map_err(|err| format!("right_click_link {query:?} layout failed: {err}"))?;
+    let Some((vx, vy, href, text)) = target else {
+        return Err(format!(
+            "right_click_link {query:?} found no visible clickable link on {}",
+            session.active().url
+        ));
+    };
+    let zoom = f64::from(session.active().zoom_percent) / 100.0;
+    let total_h = f64::from(session.height);
+    let chrome_h = session.chrome_height_pts();
+    let point = css_to_content_point(
+        f64::from(vx) * zoom,
+        chrome_h + f64::from(vy) * zoom,
+        total_h,
+    );
+    let _ = handle_rich_event(
+        session,
+        RichEvent::MouseDown {
+            point,
+            button: MouseButton::Right,
+            click_count: 1,
+            modifiers: Modifiers::NONE,
+        },
+        handle,
+        pending_scroll,
+    )?;
+    Ok(format!(
+        "right_click_link:{}->{}",
         truncate(&text, 30),
         truncate(&href, 48)
     ))
@@ -2886,14 +3155,25 @@ fn handle_rich_event(
             modifiers,
         } => {
             let (x, y) = ae_appkit::content_point_to_css(point, total_h);
+            if session.handle_context_menu_click(x, y, handle)? {
+                return Ok(EventDisposition::Handled);
+            }
             if y < chrome_h {
                 return session.handle_chrome_click(x, y, click_count, handle);
             }
             session.handle_page_click(x, y - chrome_h, modifiers, handle)?;
             Ok(EventDisposition::Handled)
         }
-        RichEvent::MouseDown { .. }
-        | RichEvent::MouseUp {
+        RichEvent::MouseDown {
+            point,
+            button: MouseButton::Right,
+            ..
+        } => {
+            let (x, y) = ae_appkit::content_point_to_css(point, total_h);
+            session.open_context_menu(x, y, handle)?;
+            Ok(EventDisposition::Handled)
+        }
+        RichEvent::MouseUp {
             button: MouseButton::Right,
             ..
         } => Ok(EventDisposition::Handled),
@@ -2909,23 +3189,12 @@ fn handle_rich_event(
             Ok(EventDisposition::Handled)
         }
         RichEvent::MouseMoved { point } => {
-            let (x, y) = ae_appkit::content_point_to_css(point, total_h);
-            let next_hover = if y < chrome_h {
-                let state = session.chrome_state();
-                match hit_test_state(&state, x, y) {
-                    Some(ChromeHit::TrafficLights | ChromeHit::TitlebarDrag) => None,
-                    other => other,
-                }
-            } else {
-                None
-            };
-            if next_hover != session.hovered {
-                session.hovered = next_hover;
-                session.present(handle)?;
-            }
-            Ok(EventDisposition::ForwardToAppKit)
+            handle_mouse_moved(session, point, total_h, chrome_h, handle)
         }
         RichEvent::ScrollWheel { point, dx, dy, .. } => {
+            if session.context_menu.take().is_some() {
+                session.present(handle)?;
+            }
             let (x, y) = ae_appkit::content_point_to_css(point, total_h);
             if y < ae_shell::window_chrome::TAB_ROW_HEIGHT {
                 session.scroll_tab_strip(dx, dy, handle)?;
@@ -3004,8 +3273,14 @@ fn idle_tick(
     }
     let is_network =
         session.active().url.starts_with("http://") || session.active().url.starts_with("https://");
+    let reduced = session.motion == MotionPreference::Reduced;
+    let anim_interval = if reduced {
+        Duration::from_millis(1200)
+    } else {
+        Duration::from_millis(500)
+    };
     let anim_due = session.animated.get()
-        && (!is_network || session.last_anim_present.elapsed() >= Duration::from_millis(500));
+        && ((!is_network && !reduced) || session.last_anim_present.elapsed() >= anim_interval);
     if ticked || scrolled || anim_due {
         session.active_mut().invalidate_cache();
         session.last_anim_present = Instant::now();

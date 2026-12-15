@@ -790,6 +790,91 @@ fn target_blank_link_requests_new_tab_and_non_text_input_refuses_typing()
     Ok(())
 }
 
+#[test]
+fn interactive_browser_wires_url_base_and_import_maps_for_modules()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("ae-shell-mod-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("helper.js"),
+        "export const greeting = 'module-ok';\n",
+    )?;
+    let html = r#"<!doctype html>
+<html><head>
+  <script type="importmap">{"imports":{"helper":"./helper.js"}}</script>
+</head><body>
+  <div id="out">pending</div>
+  <script type="module">
+    import { greeting } from "helper";
+    document.getElementById("out").textContent = greeting + ":" + document.URL;
+  </script>
+</body></html>"#;
+    let url = format!("file://{}/index.html", dir.display());
+    let browser = InteractiveBrowser::open_with_base(
+        HostSurface::Headless {
+            width: 480,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        &url,
+        html,
+        Some(dir.clone()),
+    )?;
+    assert_eq!(
+        browser.script_errors().len(),
+        0,
+        "{:?}",
+        browser.script_errors()
+    );
+    let text = browser.visible_text()?;
+    assert!(
+        text.contains("module-ok:file://"),
+        "expected module + document.URL output, got {text:?}"
+    );
+    browser.shutdown()?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn hit_testing_respects_z_index_and_ignores_visibility_hidden_overlays()
+-> Result<(), Box<dyn std::error::Error>> {
+    let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <nav style="position:fixed;left:0;top:0;width:300px;height:44px;z-index:100">
+    <a id="nav-link" href="/products">Products</a>
+  </nav>
+  <main style="position:relative;margin-top:0;width:300px;height:200px">
+    <div style="width:300px;height:80px">Underlying content</div>
+  </main>
+  <div style="position:fixed;left:0;top:0;width:300px;height:200px;z-index:200;visibility:hidden">
+    Hidden modal
+  </div>
+</body></html>"#;
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://shop.example/",
+        html,
+    )?;
+    let (lx, ly, href, _) = browser
+        .visible_same_origin_link_center(&["https://shop.example".to_owned()])?
+        .ok_or_else(|| failure("z-index navbar link should be clickable through hidden overlay"))?;
+    assert_eq!(href, "https://shop.example/products");
+    let click = browser.click_at(lx, ly)?;
+    assert_eq!(
+        click.navigation,
+        Some(ClickNavigation::Load(
+            "https://shop.example/products".to_owned()
+        ))
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

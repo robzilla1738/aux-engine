@@ -54,7 +54,19 @@ test -x "${STANDALONE_RENDERER}"
 plutil -lint "${STANDALONE_APP}/Contents/Info.plist"
 codesign --verify --deep --strict "${STANDALONE_APP}"
 
-# Launch outside the git checkout directory to prove zero dev-checkout dependency.
+# Ensure neither binary links against dev-checkout or Homebrew libraries.
+for bin in "${STANDALONE_EXE}" "${STANDALONE_RENDERER}"; do
+  BAD_DYLIBS="$(otool -L "${bin}" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/|@rpath/|@executable_path/)' || true)"
+  if [[ -n "${BAD_DYLIBS}" ]]; then
+    echo "unexpected non-system dylib dependency in ${bin}:" >&2
+    echo "${BAD_DYLIBS}" >&2
+    exit 1
+  fi
+done
+
+# Launch outside the git checkout directory with a disposable profile.
+export AUX_ENGINE_PROFILE_DIR="${ISOLATED_DIR}/profile"
+mkdir -p "${AUX_ENGINE_PROFILE_DIR}"
 OUTPUT="$(
   cd "${ISOLATED_DIR}"
   if [[ -n "${SHOT_PATH}" ]]; then

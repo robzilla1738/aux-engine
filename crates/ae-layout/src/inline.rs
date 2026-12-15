@@ -368,6 +368,18 @@ pub(crate) fn layout_lines(
                 .as_ref()
                 .is_none_or(|run| cursor.cluster >= run.clusters.len())
         {
+            // Spec: CSS 2.2 §10.3.7 & §10.6.4 — a leading static-position mark
+            // with no preceding inline content anchors at the current line's
+            // inline-start content edge and block-start `local_y` (preserving
+            // container `padding-top` and preceding blocks/lines).
+            if let Some(path) = runs[cursor.item].static_mark.as_ref() {
+                let x = if ctx.block.direction == BaseDirection::Ltr {
+                    ctx.content_x
+                } else {
+                    ctx.content_x + ctx.content_width
+                };
+                static_marks.push((path.clone(), x, local_y));
+            }
             cursor.item += 1;
             cursor.cluster = 0;
             continue;

@@ -1352,3 +1352,70 @@ fn mask_repeat_handles_extreme_position_and_tiny_size_without_hanging() -> TestR
     }
     Ok(())
 }
+
+#[test]
+fn background_clip_padding_box_and_content_box_inset_painted_rect() -> TestResult {
+    // Spec: CSS Backgrounds 3 §3.7 — `background-clip: padding-box` insets by
+    // border widths and `background-clip: content-box` insets by border + padding.
+    let root_style = styles(&[("padding", "0px")]);
+    for (clip_kw, expected_inset) in [("padding-box", 4.0_f32), ("content-box", 10.0_f32)] {
+        let box_style = styles(&[
+            ("display", "block"),
+            ("box-sizing", "border-box"),
+            ("width", "100px"),
+            ("height", "50px"),
+            ("border-top-width", "4px"),
+            ("border-right-width", "4px"),
+            ("border-bottom-width", "4px"),
+            ("border-left-width", "4px"),
+            ("border-top-style", "solid"),
+            ("border-right-style", "solid"),
+            ("border-bottom-style", "solid"),
+            ("border-left-style", "solid"),
+            ("padding-top", "6px"),
+            ("padding-right", "6px"),
+            ("padding-bottom", "6px"),
+            ("padding-left", "6px"),
+            ("background-color", "rgb(248, 109, 96)"),
+            ("background-clip", clip_kw),
+        ]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&box_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| (index == 1).then(|| box_style.clone()))?;
+        let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        assert_eq!(builder.diagnostics().unresolved_backgrounds, 0);
+        let bg = list
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                DisplayItemKind::SolidRect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .ok_or("expected SolidRect background")?;
+        assert!(
+            (bg.x0 - expected_inset).abs() < 0.05,
+            "{clip_kw}: x0={}",
+            bg.x0
+        );
+        assert!(
+            (bg.y0 - expected_inset).abs() < 0.05,
+            "{clip_kw}: y0={}",
+            bg.y0
+        );
+        assert!(
+            (bg.x1 - (100.0 - expected_inset)).abs() < 0.05,
+            "{clip_kw}: x1={}",
+            bg.x1
+        );
+        assert!(
+            (bg.y1 - (50.0 - expected_inset)).abs() < 0.05,
+            "{clip_kw}: y1={}",
+            bg.y1
+        );
+    }
+    Ok(())
+}

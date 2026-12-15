@@ -273,15 +273,25 @@ pub(super) fn emit_box(
             // `background-clip: text` paints its background layers masked to
             // descendant glyph runs via `Recorder` (`ClippedTextBackground`).
         } else {
-            if clips_to_border_box(computed) {
-                emit_background(rect, corners, computed, slot, images, diagnostics, items);
+            let clip_box = background_clip_box(rect, padding_box, corners, fragment, computed);
+            if let Some((bg_rect, bg_corners)) = clip_box {
+                emit_background(
+                    bg_rect,
+                    bg_corners,
+                    computed,
+                    slot,
+                    images,
+                    diagnostics,
+                    items,
+                );
             } else {
                 diagnostics.unresolved_backgrounds += 1;
             }
+            let (img_rect, img_corners) = clip_box.unwrap_or((rect, corners));
             emit_background_image(
-                rect,
+                img_rect,
                 fragment.padding_origin(),
-                corners,
+                img_corners,
                 padding_box,
                 computed,
                 slot,
@@ -3224,11 +3234,60 @@ fn first_url(tokens: &[ComponentValue]) -> Option<String> {
     None
 }
 
-fn clips_to_border_box(computed: &ComputedStyle) -> bool {
-    match computed.get("background-clip") {
-        None => true,
-        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("border-box"),
-        Some(_) => false,
+/// Resolves the background painting area and its corner radii from
+/// `background-clip` (`border-box`, `padding-box`, or `content-box`).
+///
+/// Spec: CSS Backgrounds 3 §3.7 (bottom-most layer governs `background-color`)
+/// and §5.3 (inner border radii shrink by the border/padding thickness).
+fn background_clip_box(
+    rect: BoxRect,
+    padding_box: BoxRect,
+    corners: Corners,
+    fragment: &Fragment,
+    computed: &ComputedStyle,
+) -> Option<(BoxRect, Corners)> {
+    let keyword = match computed.get("background-clip") {
+        None => return Some((rect, corners)),
+        Some(PropertyValue::Keyword(kw)) => kw.as_str(),
+        Some(PropertyValue::Tokens(tokens)) => {
+            let layers = split_top_level_commas(tokens);
+            let bottom = layers.last().copied().unwrap_or(tokens.as_slice());
+            let mut idents = bottom.iter().filter_map(|t| match t {
+                ComponentValue::PreservedToken(Token::Whitespace) => None,
+                ComponentValue::PreservedToken(Token::Ident(s)) => Some(s.as_str()),
+                _ => Some(""),
+            });
+            let kw = idents.next()?;
+            if idents.next().is_some() {
+                return None;
+            }
+            kw
+        }
+        Some(_) => return None,
+    };
+    if keyword.eq_ignore_ascii_case("border-box") {
+        Some((rect, corners))
+    } else if keyword.eq_ignore_ascii_case("padding-box") {
+        let border_edges = Edges {
+            top: fragment.border.top,
+            right: fragment.border.right,
+            bottom: fragment.border.bottom,
+            left: fragment.border.left,
+        };
+        let pad_corners = if corners.is_zero() || padding_box.is_empty() {
+            Corners::default()
+        } else {
+            shrink_corners_by_edges(corners, border_edges)
+                .normalize(padding_box.width(), padding_box.height())
+        };
+        Some((padding_box, pad_corners))
+    } else if keyword.eq_ignore_ascii_case("content-box") {
+        let ctx = gradient::gradient_value_context(computed);
+        Some(content_box_and_corners(
+            rect, corners, fragment, computed, &ctx,
+        ))
+    } else {
+        None
     }
 }
 

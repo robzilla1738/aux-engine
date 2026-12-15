@@ -15791,5 +15791,33 @@ fn nested_inline_absolute_with_auto_top_uses_padding_top_and_line_y() -> Result<
         abs2.rect.y,
         140.0,
     )?;
+
+    // Also verify a leading inline-level `position: absolute` inside an empty
+    // inline container (e.g. `<picture><img style="position:absolute"></picture>`)
+    // with no preceding text still records its static `y` at `padding-top`.
+    let root_leading_inline_abs = element(
+        &root_style,
+        vec![Node::Element(element(
+            &inline_style,
+            vec![Node::Element(element(&inline_abs_style, Vec::new()))],
+        ))],
+    );
+    let laid3 = layout(
+        &root_leading_inline_abs,
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let abs3 = find_box(&laid3.fragment_tree.root, 40.0, 20.0)?;
+    near(
+        "leading nested inline abs x at content edge",
+        abs3.rect.x,
+        0.0,
+    )?;
+    near(
+        "leading nested inline abs y respects padding-top",
+        abs3.rect.y,
+        140.0,
+    )?;
     Ok(())
 }

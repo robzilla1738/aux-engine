@@ -479,11 +479,23 @@ async function main(): Promise<void> {
 
   const stress = await run500OpStabilityStress(auxHeadless, repoRoot, workDir);
 
+  const engineSha = (() => {
+    try {
+      return execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      return "unknown";
+    }
+  })();
   const report = {
     schema: "aux-engine/preview-perf-rss-report@1",
     generatedAt: new Date().toISOString(),
+    engineSha,
     host: { platform: process.platform, arch: process.arch },
-    auxHeadlessBinary: auxHeadless,
+    auxHeadlessBinary: "release/ae-shell-headless",
     chromeVersion: chromeInfo.version,
     targetBenchmarks: benchmarks,
     nativeWindow: nativeWindowSummary,

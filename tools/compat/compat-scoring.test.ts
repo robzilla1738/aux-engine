@@ -17,6 +17,7 @@ import {
   translatePinnedJourneyToNativeScript,
 } from "./native-journey-lab.ts";
 import {
+  loadNativeJourneyReport,
   NATIVE_JOURNEY_REPORT_SCHEMA,
   parseNativeJourneyReport,
   summarizeNativeJourneyReport,
@@ -381,6 +382,7 @@ test("native-journey-lab translates all 3 pinned journey kinds to shell-ui Batch
   assert.ok(archive);
   const scrollScript = translatePinnedJourneyToNativeScript(archive, "/tmp/b.png", "/tmp/a.png");
   assert.ok(scrollScript.scriptText.includes("scroll_down 360\n"));
+  assert.ok(scrollScript.scriptText.includes("key Tab\n"));
   assert.ok(scrollScript.scriptText.includes("assert_scroll_or_focus_changed 80\n"));
 });
 
@@ -447,4 +449,29 @@ test("native-journey-lab parses Batch 2 ae-shell receipts and classifies pass, m
     true,
   );
   assert.equal(blocked.status, "blocked-external");
+});
+
+test("Wave 6 evidence reports at b43213b4a pass dual-series and native schema integrity checks", () => {
+  const w6Raw = readJsonObject(join(evidenceDir, "wave6-100-2026-12-15.json"));
+  assert.equal(asString(w6Raw.engineSha, "w6.engineSha"), "b43213b4a6c119d27257b05d347f52335c6a32e6");
+  const w6Dual = rescoreCompactEvidence(w6Raw);
+  assert.equal(w6Dual.legacyRecomputedMatchesStored, true);
+  assert.equal(w6Dual.taskBasedMetrics.allSites.denominator, 100);
+  assert.equal(w6Dual.taskBasedMetrics.matchedReachable.denominator, 87);
+
+  const smoke = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-smoke-wave6-2026-12-15.json"),
+  );
+  assert.equal(smoke.engineSha, "b43213b4a6c119d27257b05d347f52335c6a32e6");
+  const smokeSum = summarizeNativeJourneyReport(smoke);
+  assert.equal(smokeSum.allDenominator, 6);
+  assert.equal(smokeSum.allPassed, 5);
+
+  const pinned12 = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-pinned12-wave6-2026-12-15.json"),
+  );
+  assert.equal(pinned12.engineSha, "b43213b4a6c119d27257b05d347f52335c6a32e6");
+  const pinned12Sum = summarizeNativeJourneyReport(pinned12);
+  assert.equal(pinned12Sum.allDenominator, 12);
+  assert.equal(pinned12Sum.allPassed, 7);
 });

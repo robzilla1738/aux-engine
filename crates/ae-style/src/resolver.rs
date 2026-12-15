@@ -9,6 +9,7 @@
 #![allow(clippy::too_many_lines)]
 
 mod markers;
+mod presentational;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1370,6 +1371,36 @@ impl StyleResolver {
                         order,
                     },
                 );
+            }
+        }
+        // HTML presentational hints: author origin, pre-layer, specificity 0, order 0
+        // (WHATWG HTML §15.2 & CSS Cascade 5 §6.1). Loses to every author rule.
+        if pseudo.is_none() {
+            let hints = presentational::collect_hints(element);
+            if !hints.is_empty() {
+                let hint_layer = vec![0];
+                append_expanded_inputs(
+                    &mut inputs,
+                    &hints,
+                    &CascadeSlot {
+                        origin: CascadeOrigin::Author,
+                        context_depth: 0,
+                        element_attached: false,
+                        layer_position: &hint_layer,
+                        specificity: ae_css::selector::Specificity::ZERO,
+                        proximity: None,
+                        order: 0,
+                    },
+                );
+                profile_parts.push(b'H');
+                for hint in &hints {
+                    profile_parts.extend_from_slice(hint.name.as_bytes());
+                    profile_parts.push(b'=');
+                    profile_parts.extend_from_slice(
+                        ae_css::parser::serialize_component_values(&hint.value).as_bytes(),
+                    );
+                    profile_parts.push(b';');
+                }
             }
         }
         // Inline style: author origin, element-attached. The element-attached criterion

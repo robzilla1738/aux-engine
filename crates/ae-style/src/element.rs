@@ -9,7 +9,7 @@
 // flag per state; bit-packing would obscure the spec mapping for zero benefit at this size.
 #![allow(clippy::struct_excessive_bools)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -196,6 +196,7 @@ pub trait Element: Clone + PartialEq {
 #[derive(Debug)]
 pub struct TestTree {
     nodes: RefCell<Vec<TestNode>>,
+    quirks_mode: Cell<bool>,
 }
 
 #[derive(Debug)]
@@ -226,7 +227,13 @@ impl TestTree {
     pub fn new() -> Self {
         Self {
             nodes: RefCell::new(Vec::new()),
+            quirks_mode: Cell::new(false),
         }
+    }
+
+    /// Toggles document quirks mode on this test tree.
+    pub fn set_quirks_mode(&self, quirks: bool) {
+        self.quirks_mode.set(quirks);
     }
 
     /// Adds an element; returns its node index.
@@ -336,6 +343,10 @@ impl Element for TestElement {
 
     fn id(&self) -> Option<String> {
         self.tree.nodes.borrow()[self.idx].id.clone()
+    }
+
+    fn in_quirks_mode(&self) -> bool {
+        self.tree.quirks_mode.get()
     }
 
     fn has_class(&self, class: &str) -> bool {

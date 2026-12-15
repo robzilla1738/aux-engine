@@ -579,6 +579,33 @@ struct PlacedCell {
     row_span: usize,
 }
 
+/// Minimum height declared directly on a `<tr>` (`height` / `min-height`).
+///
+/// Spec: CSS 2.2 §17.5.3 — a row's box height is at least its specified
+/// `height` (and `min-height`), including for empty rows.
+fn row_specified_height(row: &RowRef<'_>, basis: Option<f64>) -> f64 {
+    if row.collapsed {
+        return 0.0;
+    }
+    let height = resolve_specified(
+        &row.height,
+        row.inherited.font_size,
+        row.inherited.root_font_size,
+        basis,
+    )
+    .px()
+    .unwrap_or(0.0);
+    let min_height = resolve_specified(
+        &row.min_height,
+        row.inherited.font_size,
+        row.inherited.root_font_size,
+        basis,
+    )
+    .px()
+    .unwrap_or(0.0);
+    height.max(min_height).max(0.0)
+}
+
 fn lay_row(
     env: &BoxEnv<'_>,
     row: &RowRef<'_>,
@@ -589,7 +616,7 @@ fn lay_row(
     row_index: usize,
 ) -> Result<(Vec<PlacedCell>, f64), LayoutError> {
     let mut cells = Vec::new();
-    let mut height = 0.0_f64;
+    let mut height = row_specified_height(row, env.metrics.content_height);
     for cell in &row.cells {
         if cell.column >= columns.len() {
             continue;
@@ -1218,6 +1245,8 @@ struct RowRef<'a> {
     borders: BorderSides,
     /// Border sides declared on the containing row group.
     group_borders: Option<BorderSides>,
+    height: Specified,
+    min_height: Specified,
     cells: Vec<CellRef<'a>>,
 }
 
@@ -1482,6 +1511,8 @@ fn take_child<'a>(
                 inherited: next,
                 borders: borders_of(child.style, &used)?,
                 group_borders: place.group_borders,
+                height: used.height,
+                min_height: used.min_height,
                 cells: cells_of(child, &next)?,
             });
             Ok(())
@@ -1687,6 +1718,8 @@ fn push_anon<'a>(
         inherited,
         borders: BorderSides::default(),
         group_borders: place.group_borders,
+        height: Specified::Auto,
+        min_height: Specified::Auto,
         cells,
     });
 }

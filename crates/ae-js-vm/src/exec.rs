@@ -2360,6 +2360,7 @@ pub(crate) mod html_globals;
 mod selection;
 mod shadow;
 pub(crate) mod streams_blob;
+pub(crate) mod streams_writable;
 mod structured_clone;
 mod subtle_agree;
 pub(crate) mod subtle_crypto;

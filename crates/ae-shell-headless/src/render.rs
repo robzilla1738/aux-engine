@@ -527,6 +527,7 @@ struct PageImages {
 fn load_page_images(
     document: &Document,
     styles: &ae_render_tree::StyleMap,
+    media: &MediaEnvironment,
     loader: Option<&dyn PageLoader>,
     mut cache: Option<
         &mut std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
@@ -541,7 +542,7 @@ fn load_page_images(
     // computed cascade is independent, so they are warmed together before the
     // decode loop. The loop, its keys, and its type decisions stay unchanged.
     if let Some(loader) = loader {
-        let mut hrefs = img_references(document)?;
+        let mut hrefs = img_references(document, media)?;
         hrefs.extend(style_image_references(styles));
         if let Some(cached) = cache.as_deref() {
             hrefs.retain(|raw| {
@@ -576,7 +577,7 @@ fn load_page_images(
         }
         Some(key)
     };
-    collect_img_urls(document, Some(styles), &mut load_url, &mut by_slot)?;
+    collect_img_urls(document, Some(styles), media, &mut load_url, &mut by_slot)?;
     for url in style_image_references(styles) {
         load_url(&url);
     }
@@ -673,25 +674,323 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((image.width, image.height, image.pixels))
 }
 
-/// The first image URL in a `srcset` attribute.
+/// Whether the headless decoder supports an image MIME type on `<picture><source type>`.
 ///
-/// Spec: WHATWG HTML §4.8.4.3.3 (parse a `srcset` attribute) selects a
-/// candidate by descriptor; this loader takes the first candidate's URL as the
-/// source and lets the intrinsic size come from the decoded image. A `srcset`
-/// whose first candidate is malformed yields `None` rather than a guess.
-fn srcset_first_candidate(value: &str) -> Option<String> {
-    for candidate in value.split(',') {
-        let candidate = candidate.trim();
-        if candidate.is_empty() {
+/// Spec: WHATWG HTML §4.8.4.3.5 (skipping `<source>` elements whose `type` is an
+/// unsupported MIME type so formats like `image/avif` fall through to WebP/PNG).
+fn is_supported_image_mime(raw: &str) -> bool {
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    essence.is_empty()
+        || essence.eq_ignore_ascii_case("image/png")
+        || essence.eq_ignore_ascii_case("image/jpeg")
+        || essence.eq_ignore_ascii_case("image/jpg")
+        || essence.eq_ignore_ascii_case("image/gif")
+        || essence.eq_ignore_ascii_case("image/webp")
+        || essence.eq_ignore_ascii_case("image/svg+xml")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SrcsetDescriptor {
+    Width(f64),
+    Density(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SrcsetCandidate {
+    url: String,
+    descriptor: SrcsetDescriptor,
+}
+
+/// Parses an HTML `srcset` attribute into candidates, preserving commas inside URLs.
+///
+/// Spec: WHATWG HTML §4.8.4.3.3 (parsing a `srcset` attribute).
+fn parse_srcset_candidates(value: &str) -> Vec<SrcsetCandidate> {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < len {
+        // 4. Collect leading ASCII whitespace and commas.
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        // 6. Collect URL up to ASCII whitespace.
+        let url_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let raw_url = &value[url_start..i];
+        // 8. Trailing commas terminate the candidate with no descriptor (1x).
+        if raw_url.ends_with(',') {
+            let trimmed = raw_url.trim_end_matches(',');
+            if !trimmed.is_empty() {
+                out.push(SrcsetCandidate {
+                    url: trimmed.to_owned(),
+                    descriptor: SrcsetDescriptor::Density(1.0),
+                });
+            }
             continue;
         }
-        if let Some(url) = candidate.split_ascii_whitespace().next()
-            && !url.is_empty()
+        // 9. Collect descriptor string up to the next top-level comma.
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let desc_start = i;
+        let mut parens = 0u32;
+        while i < len {
+            match bytes[i] {
+                b'(' => parens = parens.saturating_add(1),
+                b')' => parens = parens.saturating_sub(1),
+                b',' if parens == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let desc_str = value[desc_start..i].trim();
+        if i < len && bytes[i] == b',' {
+            i += 1;
+        }
+        let tokens: Vec<&str> = desc_str.split_ascii_whitespace().collect();
+        let descriptor = if tokens.is_empty() {
+            Some(SrcsetDescriptor::Density(1.0))
+        } else if tokens.len() == 1 {
+            let tok = tokens[0];
+            if let Some(num_str) = tok.strip_suffix('w')
+                && !num_str.starts_with('-')
+                && let Ok(w) = num_str.parse::<u32>()
+                && w > 0
+            {
+                Some(SrcsetDescriptor::Width(f64::from(w)))
+            } else if let Some(num_str) = tok.strip_suffix('x')
+                && let Ok(x) = num_str.parse::<f64>()
+                && x.is_finite()
+                && x > 0.0
+            {
+                Some(SrcsetDescriptor::Density(x))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(descriptor) = descriptor
+            && !raw_url.is_empty()
         {
-            return Some(url.to_owned());
+            out.push(SrcsetCandidate {
+                url: raw_url.to_owned(),
+                descriptor,
+            });
         }
     }
+    out
+}
+
+/// Evaluates an HTML `sizes` attribute to a source CSS width in pixels.
+///
+/// Spec: WHATWG HTML §4.8.4.3.4 (parsing a `sizes` attribute).
+fn parse_sizes_source_width(sizes: &str, media: &MediaEnvironment) -> f64 {
+    for raw_item in sizes.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (cond_part, len_part) = split_sizes_item(item);
+        if !cond_part.is_empty() {
+            let list =
+                ae_css::parse_media_query_list(&ae_css::parse_component_values_str(cond_part));
+            if !list.matches(media) {
+                continue;
+            }
+        }
+        if let Some(px) = parse_sizes_length(len_part, media) {
+            return px.max(1.0);
+        }
+    }
+    media.width.max(1.0)
+}
+
+fn split_sizes_item(item: &str) -> (&str, &str) {
+    // Find the last top-level ASCII whitespace separating optional media condition and length.
+    let bytes = item.as_bytes();
+    let mut parens = 0u32;
+    let mut split_at = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => parens = parens.saturating_add(1),
+            b')' => parens = parens.saturating_sub(1),
+            b if b.is_ascii_whitespace() && parens == 0 => split_at = Some(idx),
+            _ => {}
+        }
+    }
+    match split_at {
+        Some(idx) => (item[..idx].trim(), item[idx..].trim()),
+        None => ("", item),
+    }
+}
+
+fn parse_sizes_length(token: &str, media: &MediaEnvironment) -> Option<f64> {
+    let lower = token.trim().to_ascii_lowercase();
+    if let Some(v) = lower.strip_suffix("px") {
+        let n = v.parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(n);
+    }
+    if let Some(v) = lower.strip_suffix("vw") {
+        let n = v.parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(media.width * n / 100.0);
+    }
+    if let Some(v) = lower.strip_suffix("vh") {
+        let n = v.parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(media.height * n / 100.0);
+    }
+    if let Some(v) = lower
+        .strip_suffix("rem")
+        .or_else(|| lower.strip_suffix("em"))
+    {
+        let n = v.parse::<f64>().ok()?;
+        return (n.is_finite() && n >= 0.0).then_some(n * 16.0);
+    }
     None
+}
+
+/// Selects the best candidate URL from `srcset` for `media` (WHATWG HTML §4.8.4.3.5).
+fn select_srcset_candidate(
+    value: &str,
+    sizes: Option<&str>,
+    fallback_src: Option<&str>,
+    media: &MediaEnvironment,
+) -> Option<String> {
+    let mut candidates = parse_srcset_candidates(value);
+    if candidates.is_empty() {
+        return None;
+    }
+    let dppx = media.resolution_dppx.max(1.0);
+    let has_width = candidates
+        .iter()
+        .any(|c| matches!(c.descriptor, SrcsetDescriptor::Width(_)));
+    if has_width {
+        let source_width = sizes.map_or_else(
+            || media.width.max(1.0),
+            |s| parse_sizes_source_width(s, media),
+        );
+        let target_px = source_width * dppx;
+        let mut best_ge: Option<(f64, &str)> = None;
+        let mut largest: Option<(f64, &str)> = None;
+        for c in &candidates {
+            let SrcsetDescriptor::Width(w) = c.descriptor else {
+                continue;
+            };
+            if w >= target_px && best_ge.is_none_or(|(bw, _)| w < bw) {
+                best_ge = Some((w, c.url.as_str()));
+            }
+            if largest.is_none_or(|(lw, _)| w > lw) {
+                largest = Some((w, c.url.as_str()));
+            }
+        }
+        return best_ge.or(largest).map(|(_, url)| url.to_owned());
+    }
+    if let Some(src) = fallback_src {
+        let has_1x = candidates.iter().any(
+            |c| matches!(c.descriptor, SrcsetDescriptor::Density(d) if (d - 1.0).abs() < 1e-6),
+        );
+        if !has_1x {
+            candidates.push(SrcsetCandidate {
+                url: src.to_owned(),
+                descriptor: SrcsetDescriptor::Density(1.0),
+            });
+        }
+    }
+    let mut best_ge: Option<(f64, &str)> = None;
+    let mut largest: Option<(f64, &str)> = None;
+    for c in &candidates {
+        let SrcsetDescriptor::Density(d) = c.descriptor else {
+            continue;
+        };
+        if d >= dppx && best_ge.is_none_or(|(bd, _)| d < bd) {
+            best_ge = Some((d, c.url.as_str()));
+        }
+        if largest.is_none_or(|(ld, _)| d > ld) {
+            largest = Some((d, c.url.as_str()));
+        }
+    }
+    best_ge.or(largest).map(|(_, url)| url.to_owned())
+}
+
+/// The first image URL in a `srcset` attribute.
+///
+/// Spec: WHATWG HTML §4.8.4.3.3 (parse a `srcset` attribute).
+#[cfg(test)]
+fn srcset_first_candidate(value: &str) -> Option<String> {
+    parse_srcset_candidates(value)
+        .into_iter()
+        .next()
+        .map(|c| c.url)
+}
+
+/// Selects the active image URL for an `<img>` element, honoring a parent
+/// `<picture>`'s preceding `<source media/type/srcset/sizes>` children before
+/// falling back to `<img>`'s own `srcset` and `src`.
+///
+/// Spec: WHATWG HTML §4.8.4.3.5 ("Updating the image data" — select an image source).
+fn select_img_source(
+    document: &Document,
+    node: NodeSlot,
+    media: &MediaEnvironment,
+) -> Result<Option<String>, DomError> {
+    if let Some(parent) = document.parent(node)?
+        && document.node_type(parent)? == 1
+        && document.element_namespace_uri(parent)? == Some("http://www.w3.org/1999/xhtml")
+        && document.element_local_name(parent)? == "picture"
+    {
+        let mut sibling = document.first_child(parent)?;
+        while let Some(child) = sibling {
+            if child == node {
+                break;
+            }
+            if document.node_type(child)? == 1
+                && document.element_namespace_uri(child)? == Some("http://www.w3.org/1999/xhtml")
+                && document.element_local_name(child)? == "source"
+                && let Some(srcset) = document
+                    .attribute(child, "srcset")?
+                    .filter(|s| !s.trim().is_empty())
+            {
+                let type_ok = document
+                    .attribute(child, "type")?
+                    .is_none_or(is_supported_image_mime);
+                let media_ok = document
+                    .attribute(child, "media")?
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .is_none_or(|m| {
+                        ae_css::parse_media_query_list(&ae_css::parse_component_values_str(m))
+                            .matches(media)
+                    });
+                if type_ok && media_ok {
+                    let sizes = document.attribute(child, "sizes")?;
+                    if let Some(url) = select_srcset_candidate(srcset, sizes, None, media) {
+                        return Ok(Some(url));
+                    }
+                }
+            }
+            sibling = document.next_sibling(child)?;
+        }
+    }
+    let src = document
+        .attribute(node, "src")?
+        .map(str::trim)
+        .filter(|src| !src.is_empty());
+    if let Some(srcset) = document
+        .attribute(node, "srcset")?
+        .filter(|s| !s.trim().is_empty())
+    {
+        let sizes = document.attribute(node, "sizes")?;
+        if let Some(url) = select_srcset_candidate(srcset, sizes, src, media) {
+            return Ok(Some(url));
+        }
+    }
+    Ok(src.map(str::to_owned))
 }
 
 /// First `url()` reference in a token stream.
@@ -722,6 +1021,7 @@ fn first_page_url(tokens: &[ae_css::ComponentValue]) -> Option<String> {
 fn collect_img_urls(
     document: &Document,
     styles: Option<&ae_render_tree::StyleMap>,
+    media: &MediaEnvironment,
     load_url: &mut dyn FnMut(&str) -> Option<String>,
     by_slot: &mut std::collections::HashMap<NodeSlot, String>,
 ) -> Result<(), DomError> {
@@ -736,18 +1036,7 @@ fn collect_img_urls(
         let source: Option<String> = if let Some(url) = style.and_then(|s| s.replacement_url()) {
             Some(url.to_owned())
         } else if document.element_local_name(node)? == "img" {
-            // WHATWG HTML §4.8.4.3.3: `srcset` selects the source; `src` is the
-            // one-candidate fallback. This tier takes the first `srcset`
-            // candidate rather than choosing by descriptor.
-            let src = document
-                .attribute(node, "src")?
-                .filter(|src| !src.trim().is_empty());
-            match src {
-                Some(src) => Some(src.to_owned()),
-                None => document
-                    .attribute(node, "srcset")?
-                    .and_then(srcset_first_candidate),
-            }
+            select_img_source(document, node, media)?
         } else if document.element_local_name(node)? == "video" {
             // Spec: WHATWG HTML §4.8.9 (`poster` frame for `<video>` elements).
             document
@@ -1345,7 +1634,8 @@ fn drive_document_loop(
     let initial_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     let mut early_errors = Vec::new();
     publish_window_named_elements(event_loop.window(), &mut early_errors);
-    let mut scripts = run_scripts(&mut event_loop, &view.opened, &mut early_errors)?;
+    let media = media_environment(base);
+    let mut scripts = run_scripts(&mut event_loop, &view.opened, &media, &mut early_errors)?;
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
     let script_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, initial_frames, &mut scripts.errors);
@@ -1879,6 +2169,7 @@ fn run_interaction_probe(event_loop: &mut ae_runtime::EventLoop) -> InteractionP
 fn run_scripts(
     event_loop: &mut ae_runtime::EventLoop,
     opened: &RefCell<OpenedLoader>,
+    media: &MediaEnvironment,
     early_errors: &mut Vec<String>,
 ) -> Result<ae_runtime::ClassicScriptReport, RenderError> {
     // Spec: WHATWG HTML §13.2.5 (speculative resource prefetch) & §4.12.1 —
@@ -1889,7 +2180,7 @@ fn run_scripts(
     if let Some(document) = event_loop.window().document()
         && let Some(loader) = opened.borrow_mut().as_page()
     {
-        let _ = prefetch_initial_resources(&document, loader);
+        let _ = prefetch_initial_resources(&document, media, loader);
     }
     let mut scripts = event_loop
         .window()
@@ -2078,12 +2369,13 @@ fn collect_link_hrefs(
 /// initial `<img>`/`<video poster>` URLs in one parallel fetch wave.
 fn prefetch_initial_resources(
     document: &Document,
+    media: &MediaEnvironment,
     loader: &dyn PageLoader,
 ) -> Result<(), DomError> {
     let mut hrefs = Vec::new();
     collect_script_hrefs(document, &mut hrefs)?;
     collect_link_hrefs(document, true, &mut hrefs)?;
-    hrefs.extend(img_references(document)?);
+    hrefs.extend(img_references(document, media)?);
     loader.prefetch(&hrefs);
     Ok(())
 }
@@ -2095,13 +2387,14 @@ fn prefetch_sheets(document: &Document, loader: &dyn PageLoader) -> Result<(), D
     Ok(())
 }
 
-/// Image references discovered without a cascade: `img[src]` and `video[poster]`.
-fn img_references(document: &Document) -> Result<Vec<String>, DomError> {
+/// Image references discovered without a cascade: `<picture>/<source>`, `img`, and `video[poster]`.
+fn img_references(document: &Document, media: &MediaEnvironment) -> Result<Vec<String>, DomError> {
     let mut hrefs = Vec::new();
     let mut ignored = HashMap::new();
     collect_img_urls(
         document,
         None,
+        media,
         &mut |src| {
             hrefs.push(src.to_owned());
             None
@@ -2134,14 +2427,14 @@ fn fetch_subresources(
     base: &RenderOptions,
     loader: &mut dyn PageLoader,
 ) -> Result<(), RenderError> {
+    let media = media_environment(base);
     let mut hrefs = Vec::new();
     collect_link_hrefs(document, false, &mut hrefs).map_err(RenderError::Html)?;
-    hrefs.extend(img_references(document).map_err(RenderError::Html)?);
+    hrefs.extend(img_references(document, &media).map_err(RenderError::Html)?);
     loader.prefetch(&hrefs);
     let collected = loader
         .collect_sheets(document)
         .map_err(RenderError::Styles)?;
-    let media = media_environment(base);
     let sheets = collected.sheets_matching(&media);
     let shadow_sheets = collected.shadow_sheets_matching(&media);
     let charset = DocumentCharset::collect(document, &sheets, &shadow_sheets);
@@ -2558,8 +2851,14 @@ fn layout_page_with_frames(
         page_loader,
         font_cache,
     )?;
-    let mut image_store = load_page_images(document, &cascade.styles, page_loader, image_cache)
-        .map_err(RenderError::Html)?;
+    let mut image_store = load_page_images(
+        document,
+        &cascade.styles,
+        &cascade.media,
+        page_loader,
+        image_cache,
+    )
+    .map_err(RenderError::Html)?;
     for &slot in frames.keys() {
         if document.is_connected(slot).unwrap_or(false)
             && !image_store.intrinsic.contains_key(&slot)
@@ -4496,6 +4795,45 @@ mod tests {
         );
         assert_eq!(super::srcset_first_candidate(""), None);
         assert_eq!(super::srcset_first_candidate(" , ,"), None);
+    }
+
+    #[test]
+    fn picture_source_selects_supported_mime_media_and_srcset_candidate() -> Result<(), String> {
+        let html = r#"<!doctype html><html><body>
+          <picture>
+            <source media="(min-width: 800px)" type="image/avif" srcset="desktop.avif">
+            <source media="(min-width: 800px)" type="image/webp" srcset="https://cdn.example/w_600,f_auto/d-sm.webp 600w, https://cdn.example/w_1600,f_auto/d-lg.webp 1600w" sizes="100vw">
+            <source media="(min-width: 800px)" type="image/png" srcset="desktop.png">
+            <img src="mobile-fallback.png" alt="hero">
+          </picture>
+        </body></html>"#;
+        let mut doc = ae_dom::Document::new().map_err(|e| e.to_string())?;
+        doc.set_document_html(html).map_err(|e| e.to_string())?;
+        let desktop = ae_css::media::MediaEnvironment {
+            width: 1440.0,
+            height: 900.0,
+            resolution_dppx: 1.0,
+            ..ae_css::media::MediaEnvironment::default()
+        };
+        let mobile = ae_css::media::MediaEnvironment {
+            width: 390.0,
+            height: 844.0,
+            resolution_dppx: 1.0,
+            ..ae_css::media::MediaEnvironment::default()
+        };
+        let desktop_refs = super::img_references(&doc, &desktop).map_err(|e| e.to_string())?;
+        assert_eq!(
+            desktop_refs,
+            vec!["https://cdn.example/w_1600,f_auto/d-lg.webp".to_owned()],
+            "skips unsupported image/avif, matches (min-width: 800px), preserves comma in URL, selects 1600w for 1440px viewport"
+        );
+        let mobile_refs = super::img_references(&doc, &mobile).map_err(|e| e.to_string())?;
+        assert_eq!(
+            mobile_refs,
+            vec!["mobile-fallback.png".to_owned()],
+            "falls back to img[src] when no <source media> matches"
+        );
+        Ok(())
     }
 
     fn temp_png(name: &str) -> PathBuf {

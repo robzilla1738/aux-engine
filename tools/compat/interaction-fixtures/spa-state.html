@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Interaction Fixture: SPA State</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; background: #fff; color: #111; }
+  .toolbar { display: flex; gap: 8px; margin-bottom: 14px; }
+  input { padding: 8px; border: 1px solid #94a3b8; border-radius: 6px; }
+  button { padding: 8px 12px; border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 6px; cursor: pointer; }
+  button.primary { background: #16a34a; color: #fff; border-color: #16a34a; }
+  ul { list-style: none; padding: 0; margin: 0; max-width: 480px; }
+  li { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 6px; margin-bottom: 6px; }
+  li.done span { text-decoration: line-through; color: #64748b; }
+</style>
+</head>
+<body>
+  <h1>Task List State</h1>
+  <div class="toolbar">
+    <input id="new-item" type="text" placeholder="Add task">
+    <button id="add-btn" class="primary" type="button">Add</button>
+    <button id="filter-active" type="button">Active Only</button>
+    <button id="filter-all" type="button">All</button>
+  </div>
+  <div id="count-label">total:2,active:1</div>
+  <ul id="task-list"></ul>
+  <script>
+    const state = {
+      filter: "all",
+      items: [
+        { id: 1, title: "Verify parser", done: true },
+        { id: 2, title: "Measure layout", done: false }
+      ],
+      nextId: 3
+    };
+    const listEl = document.getElementById("task-list");
+    const countEl = document.getElementById("count-label");
+    const inputEl = document.getElementById("new-item");
+
+    function render() {
+      listEl.textContent = "";
+      const visible = state.filter === "active"
+        ? state.items.filter((it) => !it.done)
+        : state.items;
+      for (const item of visible) {
+        const li = document.createElement("li");
+        if (item.done) li.className = "done";
+        const span = document.createElement("span");
+        span.textContent = item.title;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = item.done ? "Undo" : "Done";
+        btn.setAttribute("data-toggle-id", String(item.id));
+        btn.addEventListener("click", () => {
+          item.done = !item.done;
+          render();
+        });
+        li.appendChild(span);
+        li.appendChild(btn);
+        listEl.appendChild(li);
+      }
+      const activeCount = state.items.filter((it) => !it.done).length;
+      countEl.textContent = "total:" + state.items.length + ",active:" + activeCount + ",filter:" + state.filter;
+    }
+
+    document.getElementById("add-btn").addEventListener("click", () => {
+      const val = inputEl.value.trim();
+      if (!val) return;
+      state.items.push({ id: state.nextId++, title: val, done: false });
+      inputEl.value = "";
+      render();
+    });
+    document.getElementById("filter-active").addEventListener("click", () => {
+      state.filter = "active";
+      render();
+    });
+    document.getElementById("filter-all").addEventListener("click", () => {
+      state.filter = "all";
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>

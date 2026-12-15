@@ -1,0 +1,102 @@
+{
+  "schema": "aux-engine/preview-perf-rss-report@1",
+  "generatedAt": "2026-12-15T06:10:43.523Z",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64"
+  },
+  "auxHeadlessBinary": "/Volumes/1TB/aux-engine/target-compat-lab/release/ae-shell-headless",
+  "chromeVersion": "160.0.8195.7",
+  "targetBenchmarks": [
+    {
+      "target": "local-article",
+      "auxColdMs": 209,
+      "auxWarmMedianMs": 203,
+      "auxWarmP95Ms": 203,
+      "auxPipelineMedianUs": 192924,
+      "auxPeakRssMb": 69.8,
+      "chromeColdMs": 716,
+      "chromeWarmMedianMs": 709,
+      "chromeBrowserOnlyPeakRssMb": 196.5,
+      "chromeProcessTreeRssMb": 695.7,
+      "auxVsChromeTreeRssPct": 10
+    },
+    {
+      "target": "live-example-com",
+      "auxColdMs": 633,
+      "auxWarmMedianMs": 525,
+      "auxWarmP95Ms": 614,
+      "auxPipelineMedianUs": 514664,
+      "auxPeakRssMb": 89.8,
+      "chromeColdMs": 2733,
+      "chromeWarmMedianMs": 2828,
+      "chromeBrowserOnlyPeakRssMb": 195.3,
+      "chromeProcessTreeRssMb": 697.4,
+      "auxVsChromeTreeRssPct": 12.9
+    },
+    {
+      "target": "live-withaux-com",
+      "auxColdMs": 7360,
+      "auxWarmMedianMs": 7517,
+      "auxWarmP95Ms": 7653,
+      "auxPipelineMedianUs": 7501126,
+      "auxPeakRssMb": 568.8,
+      "chromeColdMs": 1404,
+      "chromeWarmMedianMs": 1286,
+      "chromeBrowserOnlyPeakRssMb": 255.9,
+      "chromeProcessTreeRssMb": 731.2,
+      "auxVsChromeTreeRssPct": 77.8
+    }
+  ],
+  "nativeWindow": {
+    "available": true,
+    "cold1500ms": {
+      "ok": true,
+      "wallMs": 2021,
+      "userMs": 400,
+      "sysMs": 50,
+      "maxRssMb": 131.1,
+      "framesPresented": 1
+    },
+    "warm1500ms": {
+      "ok": true,
+      "wallMs": 2002,
+      "userMs": 400,
+      "sysMs": 50,
+      "maxRssMb": 130.7,
+      "framesPresented": 1
+    },
+    "hold4000ms": {
+      "ok": true,
+      "wallMs": 4555,
+      "userMs": 430,
+      "sysMs": 70,
+      "maxRssMb": 131.3,
+      "framesPresented": 1
+    },
+    "estimatedIdleCpuMsPerSec": 20,
+    "replayTelemetry": {
+      "startupUs": 95940,
+      "spareAssignUs": 48,
+      "framesComposited": 10,
+      "maxFrameTimeUs": 70108,
+      "scheduledRefreshHz": 120,
+      "missedDeadlines": 0,
+      "totalCommittedBytes": 1245184
+    }
+  },
+  "stability500OpStress": {
+    "serveOpsTotal": 450,
+    "serveOpsSucceeded": 450,
+    "serveElapsedMs": 120,
+    "serveOpsPerSec": 3750,
+    "serveMaxRssMb": 26.8,
+    "navRendersTotal": 50,
+    "navRendersSucceeded": 50,
+    "navFirst10MedianMs": 281,
+    "navLast10MedianMs": 290,
+    "navFirst10MedianRssMb": 69.6,
+    "navLast10MedianRssMb": 69.1,
+    "crashes": 0
+  }
+}

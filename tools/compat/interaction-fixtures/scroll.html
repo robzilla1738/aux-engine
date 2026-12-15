@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Interaction Fixture: Scroll</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #fff; color: #111; }
+  header { position: sticky; top: 0; background: #0f172a; color: #fff; padding: 12px 24px; display: flex; justify-content: space-between; }
+  main { padding: 24px; }
+  .tall { height: 2200px; background: linear-gradient(180deg, #f1f5f9 0%, #cbd5e1 100%); border-radius: 8px; padding: 20px; }
+  #bottom-marker { margin-top: 1800px; padding: 16px; background: #0969da; color: #fff; border-radius: 6px; }
+</style>
+</head>
+<body>
+  <header>
+    <span>Sticky Bar</span>
+    <span id="scroll-readout">y=0</span>
+  </header>
+  <main>
+    <div class="tall">
+      <p>Scrollable content container</p>
+      <div id="bottom-marker">Bottom Marker</div>
+    </div>
+  </main>
+  <script>
+    const readout = document.getElementById("scroll-readout");
+    window.addEventListener("scroll", () => {
+      const y = Math.round(window.scrollY);
+      readout.textContent = "y=" + y;
+      readout.setAttribute("data-scroll-y", String(y));
+    });
+  </script>
+</body>
+</html>

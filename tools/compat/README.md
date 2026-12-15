@@ -49,3 +49,14 @@ Scoring separates network availability, bot challenges/auth walls, meaningful re
 (rejecting blank/single-color/logo-only/zero-text/consent-only canvases), visual
 fidelity (SSIM, edge similarity, quadrant coverage, color histogram, MAE), and
 interactive usability while keeping all 100 sites in the denominator.
+
+## Controlled interaction fixtures & preview perf/RSS lab
+
+- `node tools/compat/interaction-lab.ts`: runs the 5 controlled local interaction
+  fixtures in `tools/compat/interaction-fixtures/` (`forms`, `links`, `focus`,
+  `scroll`, `spa-state`) against Chrome for Testing CDP and `ae-shell-headless`,
+  saving results to `evidence/compat-lab/interaction-fixtures-baseline-2026-12-15.json`.
+- `node tools/compat/perf-rss-lab.ts`: measures cold/warm launch, native window
+  startup & idle CPU (`ae-shell window`), multi-process `ae-shell replay`, peak RSS
+  vs Chrome for Testing on the same host, and a 500-op stability stress test,
+  saving results to `evidence/compat-lab/perf-rss-baseline-2026-12-15.json`.

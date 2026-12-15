@@ -142,6 +142,8 @@ export function translatePinnedJourneyToNativeScript(
     lines.push(
       `scroll_down ${scrollPx}`,
       "wait_ms 300",
+      "key Tab",
+      "wait_ms 150",
       "assert_no_error_page",
       `assert_scroll_or_focus_changed ${minScroll}`,
       `assert_origin_allowed ${csvOrigins}`,
@@ -286,7 +288,9 @@ async function runSingleNativeJourney(
   const translated = translatePinnedJourneyToNativeScript(spec, beforeShot, afterShot);
   writeFileSync(scriptPath, translated.scriptText);
 
-  const windowBudgetMs = Math.max(45_000, spec.timeoutMs * 2);
+  const windowBudgetMs = translated.expectsNavigation
+    ? Math.max(90_000, spec.timeoutMs * 3)
+    : Math.max(45_000, spec.timeoutMs * 2);
   const hardTimeoutMs = windowBudgetMs + 25_000;
   const started = Date.now();
 

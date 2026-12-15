@@ -2,6 +2,7 @@
 // Verifies real interactive journeys in Chrome for Testing via CDP and evaluates
 // Aux Engine initial render + JS execution fidelity on the exact same fixtures.
 
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -218,9 +219,21 @@ async function main(): Promise<void> {
       evidencePath = resolve(args[++i]);
     }
   }
+  const engineSha = (() => {
+    try {
+      return execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      return "unknown";
+    }
+  })();
   const report = {
     schema: "aux-engine/interaction-fixtures-report@1",
     generatedAt: new Date().toISOString(),
+    engineSha,
     chromeVersion: chromeInfo.version,
     summary: {
       totalFixtures: results.length,

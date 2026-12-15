@@ -11,6 +11,10 @@
 //! is stable, and [`candidate_order`] ranks descriptors with the §2.1.5 generic
 //! keywords and the §5.2 weight/stretch/style rules before any file is read.
 
+use std::collections::{HashMap, HashSet};
+
+use skrifa::raw::model::Blob;
+
 use crate::error::TextError;
 use crate::face::{Face, FontQuery, GenericFamily, weight_rank};
 
@@ -49,9 +53,15 @@ impl SystemFont {
     /// [`TextError::InvalidFont`] when no index parses.
     pub fn load(&self) -> Result<Face, TextError> {
         let bytes = std::fs::read(&self.path).map_err(TextError::Io)?;
+        self.load_from_blob(&Blob::from(bytes))
+    }
+
+    /// Parses a face from a pre-read shared [`Blob`] without copying its bytes,
+    /// preferring the collection index whose PostScript name matches.
+    fn load_from_blob(&self, blob: &Blob) -> Result<Face, TextError> {
         let mut fallback = None;
         for index in 0..64u32 {
-            let face = Face::from_bytes_named(&bytes, index, Some(self.family.clone()));
+            let face = Face::from_blob_named(blob.clone(), index, Some(self.family.clone()));
             let Ok(face) = face else {
                 if index == 0 && fallback.is_none() {
                     continue;
@@ -187,7 +197,8 @@ pub fn load_matching_face(fonts: &[SystemFont], query: &FontQuery) -> Result<Fac
 #[must_use]
 pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
     let mut loaded = Vec::new();
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut blobs: HashMap<String, Option<Blob>> = HashMap::new();
     let mut try_load = |family: &str, weight: u16, italic: bool| -> bool {
         let query = FontQuery {
             families: vec![family.to_owned()],
@@ -211,7 +222,13 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
             if !seen.insert(key) {
                 return false;
             }
-            if let Ok(face) = font.load() {
+            let blob = blobs
+                .entry(font.path.clone())
+                .or_insert_with(|| std::fs::read(&font.path).ok().map(Blob::from))
+                .as_ref();
+            if let Some(blob) = blob
+                && let Ok(face) = font.load_from_blob(blob)
+            {
                 loaded.push(face);
                 return true;
             }

@@ -249,7 +249,7 @@ fn is_image_component(component: &ComponentValue) -> bool {
     }
 }
 
-fn is_image_function(name: &str) -> bool {
+pub(super) fn is_image_function(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),

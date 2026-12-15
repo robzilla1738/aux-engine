@@ -153,8 +153,10 @@ pub(crate) struct LineLayout {
     pub break_token: Option<BreakToken>,
     /// Padding boxes of relative inlines, unioned when the inline split.
     pub inline_bounds: Vec<(Vec<usize>, PhysicalRect)>,
-    /// Inline-start positions of inline-level out-of-flow boxes in this IFC.
-    pub static_marks: Vec<(Vec<usize>, f64)>,
+    /// Inline-start and block-start positions of inline-level out-of-flow boxes in this IFC.
+    ///
+    /// Spec: CSS 2.2 §10.3.7 and §10.6.4.
+    pub static_marks: Vec<(Vec<usize>, f64, f64)>,
 }
 
 struct ShapedRun {
@@ -1589,8 +1591,8 @@ struct Unit {
 
 /// Inline-box padding spans painted on one line: flat box paths to their rects.
 type LineSpans = Vec<(Vec<usize>, PhysicalRect)>;
-/// Static-position marks for absolutely positioned descendants of one line.
-type StaticMarks = Vec<(Vec<usize>, f64)>;
+/// Static-position marks `(path, x, y)` for absolutely positioned descendants of one line.
+type StaticMarks = Vec<(Vec<usize>, f64, f64)>;
 
 fn build_line(
     runs: &[Run],
@@ -1628,7 +1630,9 @@ fn build_line(
         .skip(fitted.content_end.item)
     {
         if let Some(path) = run.static_mark.as_ref() {
-            painter.static_marks.push((path.clone(), painter.pen));
+            painter
+                .static_marks
+                .push((path.clone(), painter.pen, frame.y));
         }
     }
     let mut line = Fragment::new(
@@ -1671,7 +1675,7 @@ struct Painter<'a, 'b> {
     /// No cluster has been painted yet on this line.
     first_cluster: bool,
     children: Vec<Fragment>,
-    static_marks: Vec<(Vec<usize>, f64)>,
+    static_marks: Vec<(Vec<usize>, f64, f64)>,
     open: std::collections::BTreeMap<Vec<usize>, OpenInline>,
 }
 
@@ -1764,7 +1768,8 @@ impl<'a, 'b> Painter<'a, 'b> {
 
     fn place_box(&mut self, run: usize) {
         if let Some(path) = self.runs[run].static_mark.as_ref() {
-            self.static_marks.push((path.clone(), self.pen));
+            self.static_marks
+                .push((path.clone(), self.pen, self.frame.y));
             return;
         }
         let Some(atomic) = self.runs[run].atomic.as_ref() else {

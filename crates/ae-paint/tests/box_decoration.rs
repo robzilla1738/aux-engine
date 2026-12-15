@@ -1243,3 +1243,112 @@ fn background_clip_text_emits_clipped_text_background_for_block_and_inline() -> 
     assert_ne!(clipped.1.glyphs.len(), 0);
     Ok(())
 }
+
+#[test]
+fn mask_shorthand_position_size_no_repeat_places_proportional_tile() -> TestResult {
+    // Spec: CSS Masking 1 §§7.4–7.9 — `mask: none 50%/calc(100% - 16px) no-repeat`
+    // combined with `-webkit-mask-image: url(...)` preserves intrinsic aspect ratio
+    // and centers the tile inside the element box instead of stretching to full height.
+    let mut by_url = HashMap::new();
+    let mask =
+        ae_raster::Image::new(4, 3, [0, 0, 0, 255].repeat(12)).map_err(|err| err.to_string())?;
+    by_url.insert("discord.svg".to_owned(), Arc::new(mask));
+    let store = ae_paint::ImagePaintStore {
+        by_url,
+        resolve_url: Some(Arc::new(|u| Some(u.to_owned()))),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    let masked = styles(&[
+        ("display", "block"),
+        ("width", "36px"),
+        ("height", "60px"),
+        ("background-color", "rgb(100, 100, 100)"),
+        ("mask", "none 50%/calc(100% - 16px) no-repeat"),
+        ("-webkit-mask-image", "url(discord.svg)"),
+    ]);
+    let root_style = styles(&[("padding", "0px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&masked, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| masked.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().image_items, 1);
+    let tile = list
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            DisplayItemKind::Image(tile) => Some(tile),
+            _ => None,
+        })
+        .ok_or("expected masked ImageTile")?;
+    // calc(100% - 16px) = 20px wide; 4:3 intrinsic -> 15px tall; centered in 36x60 -> (8, 22.5).
+    assert!(
+        (f64::from(tile.rect.x0) - 8.0).abs() < 0.05,
+        "x0={}",
+        tile.rect.x0
+    );
+    assert!(
+        (f64::from(tile.rect.y0) - 22.5).abs() < 0.05,
+        "y0={}",
+        tile.rect.y0
+    );
+    assert!(
+        (f64::from(tile.rect.x1 - tile.rect.x0) - 20.0).abs() < 0.05,
+        "w={}",
+        tile.rect.x1 - tile.rect.x0
+    );
+    assert!(
+        (f64::from(tile.rect.y1 - tile.rect.y0) - 15.0).abs() < 0.05,
+        "h={}",
+        tile.rect.y1 - tile.rect.y0
+    );
+    Ok(())
+}
+
+#[test]
+fn mask_repeat_handles_extreme_position_and_tiny_size_without_hanging() -> TestResult {
+    let mut by_url = HashMap::new();
+    let mask =
+        ae_raster::Image::new(2, 2, [0, 0, 0, 255].repeat(4)).map_err(|err| err.to_string())?;
+    by_url.insert("tile.svg".to_owned(), Arc::new(mask));
+    let store = ae_paint::ImagePaintStore {
+        by_url,
+        resolve_url: Some(Arc::new(|u| Some(u.to_owned()))),
+        ..ae_paint::ImagePaintStore::default()
+    };
+    let root_style = styles(&[("padding", "0px")]);
+    for extra in [
+        [
+            ("mask-position", "1e20px -1e20px"),
+            ("mask-size", "10px 10px"),
+        ],
+        [
+            ("mask-position", "-1e20px 1e20px"),
+            ("mask-size", "1e-12px 1e-12px"),
+        ],
+    ] {
+        let masked = styles(&[
+            ("display", "block"),
+            ("width", "40px"),
+            ("height", "40px"),
+            ("background-color", "rgb(0, 128, 255)"),
+            ("mask-image", "url(tile.svg)"),
+            ("mask-repeat", "repeat"),
+            extra[0],
+            extra[1],
+        ]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&masked, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| (index == 1).then(|| masked.clone()))?;
+        let mut builder = ae_paint::DisplayListBuilder::with_images(&tree, &map, &store);
+        let _list = builder.build();
+        assert!(builder.diagnostics().image_items <= 256);
+    }
+    Ok(())
+}

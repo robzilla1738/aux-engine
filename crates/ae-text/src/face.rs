@@ -12,6 +12,7 @@
 use skrifa::font::attribute::Style;
 use skrifa::font::name::NameId;
 use skrifa::outline::OutlinePen;
+use skrifa::raw::model::Blob;
 use skrifa::raw::model::glyph::outline::{DrawMemory, DrawOptions};
 use skrifa::{Font, GlyphId};
 
@@ -566,8 +567,12 @@ pub struct Face {
     ascent: f64,
     descent: f64,
     line_gap: f64,
-    /// Bitmask of ASCII scalar coverage (0..128) precomputed from `cmap`.
+    /// Bitmask of ASCII scalar coverage (0..128) precomputed from `cmap`
+    /// intersected with [`unicode_ranges`](Self::unicode_ranges).
     ascii_mask: u128,
+    /// Optional CSS `@font-face` `unicode-range` inclusive intervals (CSS Fonts 4 §4.5).
+    /// Empty means unrestricted (full Unicode codespace).
+    unicode_ranges: Vec<(u32, u32)>,
 }
 
 impl std::fmt::Debug for Face {
@@ -602,7 +607,21 @@ impl Face {
         index: u32,
         family_override: Option<String>,
     ) -> Result<Self, TextError> {
-        let font = Font::new(bytes.to_vec(), index).ok_or(TextError::InvalidFont)?;
+        Self::from_blob_named(Blob::from(bytes.to_vec()), index, family_override)
+    }
+
+    /// Parses font `index` from a shared [`Blob`] without copying the underlying
+    /// font bytes, so multiple faces from one `.ttc`/`.otc` collection share a
+    /// single allocation.
+    ///
+    /// # Errors
+    /// Returns [`TextError::InvalidFont`] when Skrifa cannot read the face.
+    pub(crate) fn from_blob_named(
+        blob: Blob,
+        index: u32,
+        family_override: Option<String>,
+    ) -> Result<Self, TextError> {
+        let font = Font::new(blob, index).ok_or(TextError::InvalidFont)?;
         let attrs = font.default_attributes();
         let (ascent, descent, line_gap) = line_metrics(&font);
         let family = family_override
@@ -613,7 +632,7 @@ impl Face {
         let postscript = font_name(&font, NameId::POSTSCRIPT_NAME).unwrap_or_default();
         let upem = font.units_per_em();
         let generics = GenericFamily::classify(&family, &postscript);
-        let ascii_mask = ascii_coverage_mask(&font);
+        let ascii_mask = ascii_coverage_mask(&font, &[]);
         Ok(Self {
             font,
             family,
@@ -627,7 +646,25 @@ impl Face {
             descent,
             line_gap,
             ascii_mask,
+            unicode_ranges: Vec::new(),
         })
+    }
+
+    /// Restricts this face's effective character coverage to `ranges` (inclusive
+    /// Unicode scalar intervals). Empty `ranges` clears the restriction.
+    ///
+    /// Spec: CSS Fonts 4 §4.5 (`unicode-range` descriptor).
+    #[must_use]
+    pub fn with_unicode_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
+        self.unicode_ranges = ranges;
+        self.ascii_mask = ascii_coverage_mask(&self.font, &self.unicode_ranges);
+        self
+    }
+
+    /// Configured `@font-face` `unicode-range` intervals (empty = full codespace).
+    #[must_use]
+    pub fn unicode_ranges(&self) -> &[(u32, u32)] {
+        &self.unicode_ranges
     }
 
     /// Aux Mono, the geometry face: 1 em advance, 0.8 em ascent, −0.2 em descent.
@@ -699,17 +736,26 @@ impl Face {
         font_units * size_px / upem
     }
 
-    /// Whether every non-ignorable scalar in `text` has a cmap entry.
+    /// Whether every non-ignorable scalar in `text` falls within this face's
+    /// `unicode-range` (CSS Fonts 4 §4.5) and has a cmap entry.
     ///
     /// A variation sequence is covered only when the font maps that sequence.
     /// Glyph 0 is unmapped, matching Skrifa.
-    ///
     #[must_use]
     pub fn covers(&self, text: &str) -> bool {
         if let [byte] = text.as_bytes()
             && *byte < 128
         {
             return ((self.ascii_mask >> u32::from(*byte)) & 1) != 0;
+        }
+        if !self.unicode_ranges.is_empty()
+            && !text.chars().all(|ch| {
+                is_default_ignorable(ch)
+                    || is_variation_selector(ch)
+                    || in_unicode_ranges(u32::from(ch), &self.unicode_ranges)
+            })
+        {
+            return false;
         }
         font_covers(&self.font, text)
     }
@@ -1257,11 +1303,19 @@ fn font_name(font: &Font, id: NameId) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn ascii_coverage_mask(font: &Font) -> u128 {
+fn in_unicode_ranges(code: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| code >= start && code <= end)
+}
+
+fn ascii_coverage_mask(font: &Font, unicode_ranges: &[(u32, u32)]) -> u128 {
     let cmap = font.charmap();
     let mut mask = 0u128;
     for code in 0u32..128 {
-        if cmap.map_unicode(code).is_some() {
+        if (unicode_ranges.is_empty() || in_unicode_ranges(code, unicode_ranges))
+            && cmap.map_unicode(code).is_some()
+        {
             mask |= 1u128 << code;
         }
     }
@@ -2062,6 +2116,31 @@ mod tests {
             .map_err(|err| err.to_string())?;
         let face = Face::from_bytes(&decoded, 0).map_err(|err| err.to_string())?;
         assert!(face.line_box().0 > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn face_unicode_ranges_filter_coverage_and_fallback_selection() -> Result<(), String> {
+        // Spec: CSS Fonts 4 §4.5 — `unicode-range` restricts effective character
+        // coverage so subsetted `@font-face` entries fall through to a matching face.
+        let sfnt = crate::builtin::builtin_mono_font().map_err(|err| err.to_string())?;
+        let upper_only = Face::from_bytes_named(&sfnt, 0, Some("SubFont".to_owned()))
+            .map_err(|err| err.to_string())?
+            .with_unicode_ranges(vec![(u32::from('A'), u32::from('Z'))]);
+        let lower_only = Face::from_bytes_named(&sfnt, 0, Some("SubFont".to_owned()))
+            .map_err(|err| err.to_string())?
+            .with_unicode_ranges(vec![(u32::from('a'), u32::from('z'))]);
+        assert!(upper_only.covers("A"));
+        assert!(!upper_only.covers("a"));
+        assert!(!lower_only.covers("A"));
+        assert!(lower_only.covers("a"));
+        let set = FontSet::new(vec![upper_only, lower_only]);
+        let query = FontQuery {
+            families: vec!["SubFont".to_owned()],
+            ..FontQuery::default()
+        };
+        assert_eq!(set.face_for_cluster(&query, "A"), Some((0, false)));
+        assert_eq!(set.face_for_cluster(&query, "a"), Some((1, false)));
         Ok(())
     }
 }

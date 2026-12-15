@@ -1054,6 +1054,19 @@ fn apply_ratio_height(
     }
 }
 
+/// Spec: CSS 2.2 §10.1 & §10.5 — the root element's containing block is the
+/// initial containing block (the viewport), so percentage block sizes on the
+/// root resolve against viewport height even when the outer block constraint
+/// is indefinite. `height: auto` remains content-sized.
+fn percentage_block_basis(ctx: &BlockContext<'_>, element: &ElementNode<'_>) -> Option<f64> {
+    ctx.constraint.percentage_block_basis.or_else(|| {
+        (ctx.role == Role::Root)
+            .then_some(element.style.viewport_height)
+            .flatten()
+            .filter(|h| h.is_finite() && *h > 0.0)
+    })
+}
+
 fn solve_box(
     style: &UsedStyle,
     ctx: &BlockContext<'_>,
@@ -1070,7 +1083,7 @@ fn solve_box(
     };
     let extra = style.border.horizontal() + padding.horizontal();
     let vertical_extra = style.border.vertical() + padding.vertical();
-    let block_basis = ctx.constraint.percentage_block_basis;
+    let block_basis = percentage_block_basis(ctx, element);
     let height_spec = resolve_specified(&style.height, font, root, block_basis);
     let mut content_height = ctx
         .forced_content_height
@@ -3301,10 +3314,36 @@ fn place_absolutes(
     let padding_edge_height =
         (border_height - (if first { style.border.top } else { 0.0 }) - style.border.bottom)
             .max(0.0);
-    let cb = AbsContaining {
+    let padding_cb = AbsContaining {
         width: (env.metrics.solved.content + env.metrics.padding.horizontal()).max(0.0),
         height: padding_edge_height,
         ltr: style.direction == ae_text::BaseDirection::Ltr,
+    };
+    // Spec: CSS 2.2 §9.6.1 & §10.1 — the initial containing block and the
+    // viewport containing block for `position: fixed` have the viewport's
+    // dimensions unless the root itself establishes a positioned/transformed CB.
+    let viewport_cb = (env.ctx.role == Role::Root && !forms_fixed_cb)
+        .then(|| {
+            let w = element
+                .style
+                .viewport_width
+                .filter(|v| v.is_finite() && *v > 0.0)?;
+            let h = element
+                .style
+                .viewport_height
+                .filter(|v| v.is_finite() && *v > 0.0)?;
+            Some(AbsContaining {
+                width: w,
+                height: h,
+                ltr: style.direction == ae_text::BaseDirection::Ltr,
+            })
+        })
+        .flatten();
+    let cb = if env.ctx.role == Role::Root && style.position == Position::Static && !forms_fixed_cb
+    {
+        viewport_cb.unwrap_or(padding_cb)
+    } else {
+        padding_cb
     };
     let origin = (
         style.border.left,
@@ -3316,6 +3355,7 @@ fn place_absolutes(
     let inherited = env.ctx.inherited.child(style);
     let mut walk = AbsWalk {
         cb: &cb,
+        fixed_cb: viewport_cb,
         origin,
         ctx: env.ctx,
         fragmented,
@@ -3337,6 +3377,8 @@ fn place_absolutes(
 
 struct AbsWalk<'a> {
     cb: &'a AbsContaining,
+    /// Viewport containing block for `position: fixed` on the root walk (CSS 2.2 §9.6.1).
+    fixed_cb: Option<AbsContaining>,
     origin: (f64, f64),
     ctx: &'a BlockContext<'a>,
     fragmented: bool,
@@ -3565,7 +3607,11 @@ fn place_out_of_flow(
         return Ok(());
     }
     let row = walk.row_cb.as_ref().filter(|_| value == "absolute");
-    let cb = row.map_or(walk.cb, |row| &row.cb);
+    let cb = if value == "fixed" {
+        walk.fixed_cb.as_ref().unwrap_or(walk.cb)
+    } else {
+        row.map_or(walk.cb, |row| &row.cb)
+    };
     let origin = row.map_or(walk.origin, |row| row.origin);
     // A table-row does not record a static position. Definite insets do not need one.
     let static_pos = if row.is_some() {

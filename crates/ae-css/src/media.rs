@@ -8,7 +8,9 @@ use std::cmp::Ordering;
 
 use crate::parser::{BlockKind, ComponentValue, split_top_level_commas, trim_whitespace_slice};
 use crate::tokenizer::Token;
-use crate::values::{LengthUnit, ResolutionUnit};
+use crate::values::{
+    CalcExpr, CalcType, LengthUnit, ResolutionUnit, ValueContext, is_math_function_name,
+};
 
 /// Three-valued logic used by Media Queries Level 4.
 ///
@@ -821,6 +823,25 @@ fn parse_media_value_at(values: &[ComponentValue], start: usize) -> Option<(Medi
             pos += 1;
             MediaValue::Ident(ident.to_ascii_lowercase())
         }
+        ComponentValue::Function { name, value } if is_math_function_name(name) => {
+            // Spec: Media Queries 4 §1.3 & CSS Values 4 §10 — math functions are valid
+            // `<mf-value>` terms; relative font units resolve against initial values.
+            let expr = CalcExpr::parse_function(name, value).ok()?;
+            let resolved = match expr.calc_type().ok()? {
+                CalcType::Length => {
+                    let px = expr.resolve_length(&ValueContext::default())?;
+                    px.is_finite()
+                        .then(|| MediaValue::Dimension(px, "px".to_owned()))?
+                }
+                CalcType::Number => {
+                    let number = expr.resolve_number()?;
+                    number.is_finite().then_some(MediaValue::Number(number))?
+                }
+                _ => return None,
+            };
+            pos += 1;
+            resolved
+        }
         _ => return None,
     };
     Some((value, pos))
@@ -1315,5 +1336,29 @@ mod grid_range_tests {
         assert!(!parse("(min-grid: 0)").matches(&env));
         // Plain and boolean contexts remain valid.
         assert!(parse("(grid: 0)").matches(&env));
+    }
+
+    #[test]
+    fn math_functions_evaluate_in_media_queries() {
+        // Spec: Media Queries 4 §1.3 & CSS Values 4 §10 — calc()/min()/max()/clamp()
+        // resolve font-relative units against initial values (1rem = 16px).
+        // `1rem * 2 + (15rem + 2rem) * 2 + 31rem` = 67rem = 1072px.
+        let wide = MediaEnvironment {
+            width: 1120.0,
+            height: 760.0,
+            ..MediaEnvironment::default()
+        };
+        let narrow = MediaEnvironment {
+            width: 1000.0,
+            height: 760.0,
+            ..MediaEnvironment::default()
+        };
+        let query = parse("(width >= calc(1rem * 2 + (15rem + 2rem) * 2 + 31rem))");
+        assert!(query.matches(&wide));
+        assert!(!query.matches(&narrow));
+        assert!(parse("(width < calc(1rem * 2 + (15rem + 2rem) * 2 + 31rem))").matches(&narrow));
+        assert!(parse("(min-width: max(50rem, 900px))").matches(&wide));
+        assert!(!parse("(min-width: max(80rem, 900px))").matches(&wide));
+        assert!(parse("(width >= clamp(500px, 60rem, 1100px))").matches(&wide));
     }
 }

@@ -15178,3 +15178,97 @@ fn aspect_ratio_transfers_across_definite_and_auto_axes() -> Result<(), String> 
     near("height from definite width", children[1].rect.height, 90.0)?;
     Ok(())
 }
+
+#[test]
+fn root_percentage_height_and_fixed_abs_use_viewport_icb_height() -> Result<(), String> {
+    // Spec: CSS 2.2 §9.6.1, §10.1 & §10.5 — `html { height: 100% }` and
+    // root-level `position: fixed`/`absolute` percentage heights resolve against
+    // the viewport initial containing block instead of collapsing to 0px.
+    let mut html_style = styles(&[("display", "block"), ("height", "100%")]);
+    html_style.viewport_width = Some(1280.0);
+    html_style.viewport_height = Some(800.0);
+    let mut body_style = styles(&[("display", "block"), ("height", "100%")]);
+    body_style.viewport_width = Some(1280.0);
+    body_style.viewport_height = Some(800.0);
+    let mut panel_style = styles(&[
+        ("display", "block"),
+        ("position", "fixed"),
+        ("left", "0px"),
+        ("width", "300px"),
+        ("height", "100%"),
+        ("overflow", "auto"),
+    ]);
+    panel_style.viewport_width = Some(1280.0);
+    panel_style.viewport_height = Some(800.0);
+    let mut viewer_style = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("left", "300px"),
+        ("width", "980px"),
+        ("height", "100%"),
+        ("overflow", "auto"),
+    ]);
+    viewer_style.viewport_width = Some(1280.0);
+    viewer_style.viewport_height = Some(800.0);
+    let root = element(
+        &html_style,
+        vec![Node::Element(element(
+            &body_style,
+            vec![
+                Node::Element(element(&panel_style, Vec::new())),
+                Node::Element(element(&viewer_style, Vec::new())),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1280.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "html root height",
+        laid.fragment_tree.root.rect.height,
+        800.0,
+    )?;
+    // Out-of-flow boxes attach to the root fragment (`body` + `panel` + `viewer`).
+    let fixed_panel = laid
+        .fragment_tree
+        .root
+        .children
+        .iter()
+        .find(|f| (f.rect.width - 300.0).abs() < 0.5)
+        .ok_or("missing fixed panel fragment")?;
+    let abs_viewer = laid
+        .fragment_tree
+        .root
+        .children
+        .iter()
+        .find(|f| (f.rect.width - 980.0).abs() < 0.5)
+        .ok_or("missing absolute viewer fragment")?;
+    near("fixed panel height", fixed_panel.rect.height, 800.0)?;
+    near("absolute viewer height", abs_viewer.rect.height, 800.0)?;
+    Ok(())
+}
+
+#[test]
+fn viewport_units_resolve_against_computed_style_viewport() -> Result<(), String> {
+    // Spec: CSS Values 4 §5.1.2 — `svh`/`vh`/`vw` in min-height and clamp()
+    // resolve against the style's viewport dimensions, not a hardcoded 1280x720.
+    let mut root_style = styles(&[("display", "block"), ("width", "390px")]);
+    root_style.viewport_width = Some(390.0);
+    root_style.viewport_height = Some(844.0);
+    let mut hero_style = styles(&[
+        ("display", "block"),
+        ("min-height", "100svh"),
+        ("padding-top", "clamp(20px, 5vh, 60px)"),
+    ]);
+    hero_style.viewport_width = Some(390.0);
+    hero_style.viewport_height = Some(844.0);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&hero_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(390.0))
+        .map_err(|err| err.to_string())?;
+    let hero = &laid.fragment_tree.root.children[0];
+    // 100svh (content-box min-height) = 844 + padding-top 5% of 844 = 42.2 => 886.2
+    near("hero border-box height", hero.rect.height, 844.0 + 42.2)?;
+    Ok(())
+}

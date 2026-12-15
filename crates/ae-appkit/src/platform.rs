@@ -572,6 +572,14 @@ mod platform_impl {
         ))
     }
 
+    pub(crate) fn window_number(platform: &RefCell<PlatformWindow>) -> Result<usize, AppKitError> {
+        let ids = window_ids(platform)?;
+        Ok(ffi::send_usize0(
+            ids.window,
+            required_selector(c"windowNumber", "windowNumber")?,
+        ))
+    }
+
     pub(crate) fn window_appearance(
         platform: &RefCell<PlatformWindow>,
     ) -> Result<Appearance, AppKitError> {
@@ -1111,6 +1119,10 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn window_number(_platform: &RefCell<PlatformWindow>) -> Result<usize, AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
     pub(crate) fn window_appearance(
         _platform: &RefCell<PlatformWindow>,
     ) -> Result<Appearance, AppKitError> {
@@ -1166,5 +1178,5 @@ mod platform_impl {
 pub(crate) use platform_impl::{
     PlatformWindow, backing_scale_factor, close_window, ensure_main_thread, hide_app,
     miniaturize_window, open_about_panel, open_platform, present_platform, run_platform_with,
-    run_rich_platform_with, set_window_title, window_appearance,
+    run_rich_platform_with, set_window_title, window_appearance, window_number,
 };

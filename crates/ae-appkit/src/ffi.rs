@@ -353,8 +353,9 @@ pub(crate) fn send_rect0(receiver: Id, selector: Sel) -> NsRect {
 
 pub(crate) fn send_usize0(receiver: Id, selector: Sel) -> usize {
     // SAFETY: Call sites pass a live object and a zero-argument selector
-    // returning `NSUInteger` (`usize` on arm64 Darwin): `NSEvent type` and
-    // `NSString length`. The return is a plain integer, never a pointer.
+    // returning `NSUInteger`/`NSInteger` (`usize` on arm64 Darwin): `NSEvent
+    // type`/`modifierFlags`/`clickCount`, `NSString length`, and `NSWindow
+    // windowNumber`. The return is a plain integer, never a pointer.
     #[allow(unsafe_code)]
     unsafe {
         msg_usize0(receiver, selector)

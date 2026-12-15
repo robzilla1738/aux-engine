@@ -1,20 +1,28 @@
 //! Live layout, DOM hit-testing, accessibility bounding boxes, and frame paint.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use ae_a11y::{AccessibleNode, Role};
-use ae_base::{FrameId, NodeSlot, ProcessId};
+use ae_base::{FrameId, NodeSlot, ProcessId, StoragePartitionId};
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, Fragment, FragmentKind, FragmentTree, PhysicalRect};
+use ae_net::client::{FetchRequest, HttpClient, Timeouts};
+use ae_net::partition::NetworkPartitionKey;
+use ae_net::ua::{Platform, UserAgent};
 use ae_paint::{DisplayListBuilder, fragment_slot};
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
 use ae_runtime::dom::layout_tree::LayoutArena;
-use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
+use ae_runtime::dom::stylesheets::{
+    FileLoader, LinkRequest, NoLoader, StylesheetLoader, collect_stylesheets,
+};
 use ae_shell_headless::render::{RenderOptions, render_live_document_view};
 use ae_style::PropertyValue;
-use ae_text::FontSet;
+use ae_text::{Face, FontQuery, FontSet};
+use ae_url::Url;
 
 use super::InteractionError;
 
@@ -164,19 +172,159 @@ pub struct FrameRenderReceipt {
     pub render_us: u64,
 }
 
+pub(super) type StylesheetCache = Arc<Mutex<HashMap<String, Option<String>>>>;
+
+pub(super) struct LayoutContext<'a> {
+    pub document_url: Option<&'a str>,
+    pub base_dir: Option<&'a Path>,
+    pub system_fonts: bool,
+    pub stylesheets: Option<&'a StylesheetCache>,
+}
+
 pub(super) struct LaidDocument {
     pub styles: StyleMap,
     pub tree: FragmentTree,
+}
+
+fn system_faces() -> &'static [Face] {
+    static FACES: OnceLock<Vec<Face>> = OnceLock::new();
+    FACES.get_or_init(|| {
+        let mut faces = Vec::new();
+        if let Ok(system) = ae_text::discover_system_fonts() {
+            for family in ["sans-serif", "serif", "monospace"] {
+                for weight in [400_u16, 700_u16] {
+                    for italic in [false, true] {
+                        let query = FontQuery {
+                            families: vec![family.to_owned()],
+                            weight,
+                            italic,
+                            ..Default::default()
+                        };
+                        if let Ok(face) = ae_text::load_matching_face(&system, &query) {
+                            faces.push(face);
+                        }
+                    }
+                }
+            }
+        }
+        faces
+    })
+}
+
+fn build_font_set(system_fonts: bool) -> Result<Arc<FontSet>, InteractionError> {
+    let builtin = FontSet::builtin().map_err(|err| InteractionError::Render(err.to_string()))?;
+    if !system_fonts || system_faces().is_empty() {
+        return Ok(Arc::new(builtin));
+    }
+    let mut set = FontSet::new(system_faces().to_vec());
+    for idx in 0..builtin.len() {
+        if let Some(face) = builtin.get(idx) {
+            set.push(face.clone());
+        }
+    }
+    Ok(Arc::new(set))
+}
+
+struct ShellStylesheetLoader<'a> {
+    base: Url,
+    cache: &'a StylesheetCache,
+    client: Option<HttpClient>,
+}
+
+impl<'a> ShellStylesheetLoader<'a> {
+    fn new(base: Url, cache: &'a StylesheetCache) -> Self {
+        let platform = if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else if cfg!(target_os = "windows") {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        };
+        let client = HttpClient::new(UserAgent::chromium_compatible(platform, 131))
+            .ok()
+            .map(|mut c| {
+                c.timeouts = Timeouts {
+                    connect: Duration::from_secs(6),
+                    read: Duration::from_secs(6),
+                    write: Duration::from_secs(6),
+                    total: Some(Duration::from_secs(8)),
+                };
+                c
+            });
+        Self {
+            base,
+            cache,
+            client,
+        }
+    }
+
+    fn resolve(&self, parent: Option<&str>, href: &str) -> Option<String> {
+        let base = match parent {
+            Some(url) => Url::parse_with_base(url, Some(&self.base)).ok()?,
+            None => self.base.clone(),
+        };
+        let resolved = Url::parse_with_base(href.trim(), Some(&base)).ok()?;
+        matches!(resolved.protocol().as_str(), "http:" | "https:").then(|| resolved.serialize(true))
+    }
+}
+
+impl StylesheetLoader for ShellStylesheetLoader<'_> {
+    fn resolve_import(&self, parent: Option<&str>, href: &str) -> Option<String> {
+        self.resolve(parent, href)
+    }
+
+    fn load(&mut self, request: &LinkRequest) -> Option<String> {
+        let resolved = self.resolve(None, &request.href)?;
+        if let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.get(&resolved)
+        {
+            return cached.clone();
+        }
+        let target_url = Url::parse(&resolved).ok()?;
+        let partition =
+            NetworkPartitionKey::from_urls(StoragePartitionId::new(1), &self.base, &target_url)?;
+        let fetched = self.client.as_mut().and_then(|client| {
+            let mut req = FetchRequest::get(&resolved, partition);
+            let _ = req.headers.set_str("accept", "text/css,*/*;q=0.1");
+            let resp = client.fetch(&req).ok()?;
+            if !(200..300).contains(&resp.status) {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&resp.body).into_owned())
+        });
+        if let Ok(mut guard) = self.cache.lock()
+            && guard.len() < 256
+        {
+            guard.insert(resolved, fetched.clone());
+        }
+        fetched
+    }
 }
 
 pub(super) fn layout_live_document(
     document: &Document,
     viewport_width: f64,
     viewport_height: f64,
+    context: &LayoutContext<'_>,
 ) -> Result<LaidDocument, InteractionError> {
-    let mut loader = NoLoader;
-    let collected = collect_stylesheets(document, &mut loader)
-        .map_err(|err| InteractionError::Render(err.to_string()))?;
+    let collected = match (
+        context.document_url.and_then(|u| Url::parse(u).ok()),
+        context.stylesheets,
+    ) {
+        (Some(base), Some(cache)) if matches!(base.protocol().as_str(), "http:" | "https:") => {
+            let mut loader = ShellStylesheetLoader::new(base, cache);
+            collect_stylesheets(document, &mut loader)
+        }
+        _ if context.base_dir.is_some() => {
+            let mut loader = FileLoader::new(context.base_dir.map(Path::to_path_buf), None);
+            collect_stylesheets(document, &mut loader)
+        }
+        _ => {
+            let mut loader = NoLoader;
+            collect_stylesheets(document, &mut loader)
+        }
+    }
+    .map_err(|err| InteractionError::Render(err.to_string()))?;
     let media = MediaEnvironment {
         width: viewport_width,
         height: viewport_height,
@@ -197,8 +345,7 @@ pub(super) fn layout_live_document(
     let styles =
         RenderTree::build_scoped_with_options(document, &sheets, &shadow_sheets, &media, options)
             .map_err(|err| InteractionError::Render(err.to_string()))?;
-    let fonts =
-        Arc::new(FontSet::builtin().map_err(|err| InteractionError::Render(err.to_string()))?);
+    let fonts = build_font_set(context.system_fonts)?;
     let arena = LayoutArena::build(document, &styles, fonts)
         .map_err(|err| InteractionError::Render(err.to_string()))?;
     let laid = arena
@@ -241,8 +388,47 @@ pub(super) fn node_bounds_in_frame(
         }
     } else {
         collect_border_boxes(root, slot, &mut rects);
+        if rects.is_empty() {
+            collect_inline_descendant_boxes(root, document, slot, &mut rects)?;
+        }
     }
     Ok(union_rects(&rects))
+}
+
+fn is_ancestor_or_self(
+    document: &Document,
+    ancestor: NodeSlot,
+    mut candidate: NodeSlot,
+) -> Result<bool, DomError> {
+    for _ in 0..256 {
+        if candidate == ancestor {
+            return Ok(true);
+        }
+        let Some(parent) = document.parent(candidate)? else {
+            return Ok(false);
+        };
+        candidate = parent;
+    }
+    Ok(false)
+}
+
+fn collect_inline_descendant_boxes(
+    fragment: &Fragment,
+    document: &Document,
+    target: NodeSlot,
+    out: &mut Vec<PhysicalRect>,
+) -> Result<(), DomError> {
+    if let Some(node) = hit_target_node(fragment)
+        && fragment.rect.width > 0.0
+        && fragment.rect.height > 0.0
+        && is_ancestor_or_self(document, target, node)?
+    {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_inline_descendant_boxes(child, document, target, out)?;
+    }
+    Ok(())
 }
 
 pub(super) fn flatten_frame_a11y(
@@ -407,8 +593,10 @@ fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result
     if range.is_collapsed() {
         return Ok(false);
     }
-    if document.selection_contains_node(owner)? {
-        return Ok(true);
+    match document.selection_contains_node(owner) {
+        Ok(true) => return Ok(true),
+        Ok(false) | Err(DomError::WrongDocument) => {}
+        Err(other) => return Err(other),
     }
     let start_parent = document.parent(range.start().node)?;
     let end_parent = document.parent(range.end().node)?;
@@ -416,7 +604,7 @@ fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result
 }
 
 fn visit_hit(fragment: &Fragment, x: f64, y: f64, styles: &StyleMap, hit: &mut Option<NodeSlot>) {
-    if let Some(node) = element_border_box(fragment)
+    if let Some(node) = hit_target_node(fragment)
         && rect_contains(fragment.rect, x, y)
         && !is_pointer_events_none(styles, node)
     {
@@ -425,6 +613,22 @@ fn visit_hit(fragment: &Fragment, x: f64, y: f64, styles: &StyleMap, hit: &mut O
     for child in &fragment.children {
         visit_hit(child, x, y, styles, hit);
     }
+}
+
+/// Returns the DOM element that owns `fragment` for pointer hit-testing.
+///
+/// Inline elements (`<a>`, `<span>`, etc.) emit no separate inline border box
+/// in `ae-layout`; instead their shaped [`FragmentKind::Text`] runs carry the
+/// originating inline element in [`Fragment::node`], so matching text runs here
+/// makes inline links and controls hit-testable (CSSOM View §10).
+fn hit_target_node(fragment: &Fragment) -> Option<NodeSlot> {
+    if fragment.box_pseudo.is_some() {
+        return None;
+    }
+    if matches!(fragment.kind, FragmentKind::Text) {
+        return fragment.node;
+    }
+    element_border_box(fragment)
 }
 
 fn collect_border_boxes(fragment: &Fragment, target: NodeSlot, out: &mut Vec<PhysicalRect>) {
@@ -498,4 +702,126 @@ fn union_rects(rects: &[PhysicalRect]) -> Option<A11yBounds> {
         width: (x1 - x0) as f32,
         height: (y1 - y0) as f32,
     })
+}
+
+/// Returns `true` for HTML subtrees whose text is not rendered to the user.
+pub(super) fn is_non_rendered_element(document: &Document, slot: NodeSlot) -> bool {
+    let Ok(1) = document.node_type(slot) else {
+        return false;
+    };
+    if document.attribute(slot, "hidden").ok().flatten().is_some() {
+        return true;
+    }
+    let Ok(name) = document.element_local_name(slot) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "head" | "title" | "script" | "style" | "noscript" | "template"
+    )
+}
+
+/// Collects visible text from `document`, skipping non-rendered subtrees
+/// (`head`, `script`, `style`, `noscript`, `template`, `title`, and `hidden`).
+pub(super) fn collect_visible_text(document: &Document) -> Result<String, DomError> {
+    let mut out = String::new();
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if is_non_rendered_element(document, slot) {
+            continue;
+        }
+        if document.node_type(slot)? == TEXT_NODE {
+            let trimmed = document.character_data(slot)?.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+            }
+            continue;
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(out)
+}
+
+/// Locates a clickable viewport coordinate `(vx, vy)` for the first visible
+/// `<a href>` matching `query` (by link text or resolved href, case-insensitive).
+///
+/// Only returns links whose fragment rects lie inside the current viewport and
+/// whose hit-test point actually lands inside that link element.
+pub(super) fn find_visible_link_point(
+    laid: &LaidDocument,
+    document: &Document,
+    frame_url: &str,
+    viewport: (u32, u32),
+    scroll: (i32, i32),
+    query: &str,
+) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+    let needle = query.trim().to_ascii_lowercase();
+    let vw = f64::from(viewport.0);
+    let vh = f64::from(viewport.1);
+    let sx = f64::from(scroll.0);
+    let sy = f64::from(scroll.1);
+
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if is_non_rendered_element(document, slot) {
+            continue;
+        }
+        if document.node_type(slot)? == 1
+            && document.element_local_name(slot)? == "a"
+            && let Some(raw_href) = document.attribute(slot, "href")?
+            && let Some(resolved) = super::resolve_link(frame_url, raw_href)
+        {
+            let text = document.text_content(slot).unwrap_or_default();
+            let text_trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let matches = needle.is_empty()
+                || text_trimmed.to_ascii_lowercase().contains(&needle)
+                || resolved.to_ascii_lowercase().contains(&needle);
+            if matches {
+                let mut rects = Vec::new();
+                collect_border_boxes(&laid.tree.root, slot, &mut rects);
+                if rects.is_empty() {
+                    collect_inline_descendant_boxes(&laid.tree.root, document, slot, &mut rects)?;
+                }
+                for rect in rects {
+                    if rect.width < 2.0 || rect.height < 2.0 {
+                        continue;
+                    }
+                    let cx = rect.x + rect.width * 0.5;
+                    let cy = rect.y + rect.height * 0.5;
+                    let vx = cx - sx;
+                    let vy = cy - sy;
+                    if vx < 1.0 || vy < 1.0 || vx >= vw - 1.0 || vy >= vh - 1.0 {
+                        continue;
+                    }
+                    if let Some(hit_slot) = hit_test_element(laid, document, cx, cy)?
+                        && is_ancestor_or_self(document, slot, hit_slot)?
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        return Ok(Some((vx as f32, vy as f32, resolved, text_trimmed)));
+                    }
+                }
+            }
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
 }

@@ -4,7 +4,7 @@
 mod geometry;
 mod replay;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -266,6 +266,14 @@ pub struct InteractiveBrowser {
     scripts_executed: usize,
     /// Script failures so far, in load order.
     script_errors: Vec<String>,
+    /// Cached external stylesheets for styled hit-testing and geometry queries.
+    stylesheets: geometry::StylesheetCache,
+    /// Whether layout queries include host system fonts (matches headed renderer).
+    system_fonts: bool,
+    /// When `true`, the embedder rasterizes frames directly via
+    /// `render_live_document_view` and `composite_frame` skips duplicate CPU
+    /// rasterization.
+    external_presenter: bool,
 }
 
 impl InteractiveBrowser {
@@ -297,8 +305,60 @@ impl InteractiveBrowser {
         initial_html: &str,
         base_dir: Option<PathBuf>,
     ) -> Result<Self, InteractionError> {
-        let started = Instant::now();
         let viewport = surface_dimensions(&surface);
+        Self::open_configured(
+            surface,
+            launcher,
+            initial_url,
+            initial_html,
+            base_dir,
+            viewport,
+            false,
+            false,
+        )
+    }
+
+    /// Opens an interactive browser sized for a headed window whose host
+    /// presents Retina frames directly via `render_live_document_view`.
+    ///
+    /// Enables host system fonts for layout/hit-testing parity with the headed
+    /// painter and skips duplicate unstyled CPU rasterization inside
+    /// `composite_frame`.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_for_window(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        initial_url: &str,
+        initial_html: &str,
+        base_dir: Option<PathBuf>,
+        viewport: (u32, u32),
+    ) -> Result<Self, InteractionError> {
+        Self::open_configured(
+            surface,
+            launcher,
+            initial_url,
+            initial_html,
+            base_dir,
+            (viewport.0.max(1), viewport.1.max(1)),
+            true,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_configured(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        initial_url: &str,
+        initial_html: &str,
+        base_dir: Option<PathBuf>,
+        viewport: (u32, u32),
+        system_fonts: bool,
+        external_presenter: bool,
+    ) -> Result<Self, InteractionError> {
+        let started = Instant::now();
         let mut engine = Engine::new(EngineConfig::default())?;
         let partition = engine.partition(PartitionSpec::ephemeral("interactive-shell"));
         let partition_id = StoragePartitionId::new(partition.id().saturating_add(1));
@@ -382,6 +442,9 @@ impl InteractiveBrowser {
             base_dir,
             scripts_executed: script_report.executed,
             script_errors: script_report.errors,
+            stylesheets: Arc::new(Mutex::new(HashMap::new())),
+            system_fonts,
+            external_presenter,
         };
         let _ = browser.composite_frame(root_frame)?;
         browser.startup_us = elapsed_us(started);
@@ -512,6 +575,7 @@ impl InteractiveBrowser {
             &document,
             f64::from(frame.viewport_width),
             f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
         )?;
         let element = geometry::hit_test_element(
             &laid,
@@ -938,21 +1002,25 @@ impl InteractiveBrowser {
         dy: f32,
     ) -> Result<FrameId, InteractionError> {
         let hit = self.kernel.scroll_frame_at(root_x, root_y, dx, dy)?;
-        let frame = self.frame_mut(hit.frame_id)?;
-        frame.view.embed_mut().with_document_mut(|document| {
-            let (cur_x, cur_y) = document.scroll_offset();
-            #[allow(clippy::cast_possible_truncation)]
-            let delta_x = dx as i32;
-            #[allow(clippy::cast_possible_truncation)]
-            let delta_y = dy as i32;
-            // A negative offset is outside the scrollable region (CSS Overflow
-            // 3 §3): the paint also clamps the upper bound to the content.
-            document.set_scroll_offset(
-                cur_x.saturating_add(delta_x).max(0),
-                cur_y.saturating_add(delta_y).max(0),
-            );
-            Ok(())
-        })?;
+        let (clamped_x, clamped_y) = {
+            let frame = self.frame_mut(hit.frame_id)?;
+            frame.view.embed_mut().with_document_mut(|document| {
+                let (cur_x, cur_y) = document.scroll_offset();
+                #[allow(clippy::cast_possible_truncation)]
+                let delta_x = dx as i32;
+                #[allow(clippy::cast_possible_truncation)]
+                let delta_y = dy as i32;
+                // A negative offset is outside the scrollable region (CSS Overflow
+                // 3 §3): the paint also clamps the upper bound to the content.
+                let next_x = cur_x.saturating_add(delta_x).max(0);
+                let next_y = cur_y.saturating_add(delta_y).max(0);
+                document.set_scroll_offset(next_x, next_y);
+                Ok((next_x, next_y))
+            })?
+        };
+        #[allow(clippy::cast_precision_loss)]
+        self.kernel
+            .set_scroll(hit.frame_id, clamped_x as f32, clamped_y as f32)?;
         Ok(hit.frame_id)
     }
 
@@ -966,16 +1034,116 @@ impl InteractiveBrowser {
     /// Returns [`InteractionError`] when the root frame has no live document
     /// or re-compositing fails.
     pub fn scroll_to(&mut self, x: i32, y: i32) -> Result<(), InteractionError> {
+        self.sync_root_scroll(x, y)?;
         let root = self.root_frame();
+        let _ = self.composite_frame(root)?;
+        Ok(())
+    }
+
+    /// Synchronizes the root document and kernel scroll offsets without
+    /// triggering a full composite pass (used when clamping to painted extent).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when the root frame is unknown or has no
+    /// live document.
+    pub fn sync_root_scroll(&mut self, x: i32, y: i32) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        let (cx, cy) = (x.max(0), y.max(0));
         {
             let frame = self.frame_mut(root)?;
             frame.view.embed_mut().with_document_mut(|document| {
-                document.set_scroll_offset(x.max(0), y.max(0));
+                document.set_scroll_offset(cx, cy);
                 Ok(())
             })?;
         }
-        let _ = self.composite_frame(root)?;
+        #[allow(clippy::cast_precision_loss)]
+        self.kernel.set_scroll(root, cx as f32, cy as f32)?;
         Ok(())
+    }
+
+    /// Clears the cached external stylesheets used for styled hit-testing.
+    pub fn clear_stylesheet_cache(&self) {
+        if let Ok(mut guard) = self.stylesheets.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Computes the CSS-pixel bounding box of `slot` in root-document content
+    /// coordinates (before viewport scroll).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout fails or the root document is missing.
+    pub fn node_bounds_in_root(
+        &self,
+        slot: NodeSlot,
+    ) -> Result<Option<A11yBounds>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible `<a href>` whose text or resolved URL matches `query`
+    /// (case-insensitive). Returns `(vx, vy, resolved_href, link_text)`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_link_center(
+        &self,
+        query: &str,
+    ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+            &self.layout_context(&frame.url),
+        )?;
+        geometry::find_visible_link_point(
+            &laid,
+            &document,
+            &frame.url,
+            (frame.viewport_width, frame.viewport_height),
+            document.scroll_offset(),
+            query,
+        )
+    }
+
+    /// Collects visible text from the root document, skipping non-rendered
+    /// subtrees (`head`, `script`, `style`, `noscript`, `template`, `title`,
+    /// and `hidden` elements).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the root document is missing or unreadable.
+    pub fn visible_text(&self) -> Result<String, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        let document = frame.view.embed().document().ok_or_else(|| {
+            InteractionError::InvalidState("root frame has no live document".into())
+        })?;
+        Ok(geometry::collect_visible_text(&document)?)
+    }
+
+    fn layout_context<'a>(&'a self, frame_url: &'a str) -> geometry::LayoutContext<'a> {
+        geometry::LayoutContext {
+            document_url: Some(frame_url),
+            base_dir: self.base_dir.as_deref(),
+            system_fonts: self.system_fonts,
+            stylesheets: Some(&self.stylesheets),
+        }
     }
 
     /// Advances every frame's timers and animation-frame callbacks to
@@ -1143,6 +1311,7 @@ impl InteractiveBrowser {
                 &document,
                 f64::from(frame.viewport_width),
                 f64::from(frame.viewport_height),
+                &self.layout_context(&frame.url),
             )?;
             let mut frame_nodes = geometry::flatten_frame_a11y(
                 frame_id,
@@ -1446,6 +1615,7 @@ impl InteractiveBrowser {
                 let focus_map = collect_focusables(&view)?;
                 let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
                 self.kernel.set_focusables(root, &stops)?;
+                self.kernel.set_scroll(root, 0.0, 0.0)?;
 
                 let snapshot = DocumentSnapshot {
                     body: snapshot_html(&view)?,
@@ -1587,8 +1757,7 @@ impl InteractiveBrowser {
                 Ok((false, pid, receipt))
             }
             HistoryOutcome::Load { url, .. } => {
-                let (pid, receipt) =
-                    self.navigate_root(&url, "<!doctype html><html><body></body></html>")?;
+                let (pid, receipt) = self.navigate_to_url(&url)?;
                 Ok((false, pid, receipt))
             }
             HistoryOutcome::Aborted => Err(InteractionError::InvalidState(
@@ -1680,6 +1849,33 @@ impl InteractiveBrowser {
     ) -> Result<FrameRenderReceipt, InteractionError> {
         let started = Instant::now();
         let process_id = self.kernel.frame_process(frame_id)?;
+        if self.external_presenter {
+            let (width, height) = {
+                let frame = self.frame_ref(frame_id)?;
+                (frame.viewport_width, frame.viewport_height)
+            };
+            let _ticket = self.schedule.begin_frame(self.clock_ns)?;
+            self.clock_ns = self.clock_ns.saturating_add(8_333_333);
+            let render_us = elapsed_us(started);
+            self.frame_times_us.push(render_us);
+            let receipt = FrameRenderReceipt {
+                frame_id,
+                process_id,
+                width,
+                height,
+                png_bytes: 0,
+                non_background_pixels: 0,
+                display_items: 0,
+                selected_fragments: 0,
+                ready_tiles: 1,
+                gpu_presented: false,
+                render_us,
+            };
+            if let Some(frame) = self.frames.get_mut(&frame_id) {
+                frame.last_render = Some(receipt.clone());
+            }
+            return Ok(receipt);
+        }
         let (width, height, paint) = {
             let frame = self.frame_ref(frame_id)?;
             let document = frame.view.embed().document().ok_or_else(|| {
@@ -1689,6 +1885,7 @@ impl InteractiveBrowser {
                 &document,
                 f64::from(frame.viewport_width),
                 f64::from(frame.viewport_height),
+                &self.layout_context(&frame.url),
             )?;
             let metrics = geometry::paint_live_document(
                 &document,

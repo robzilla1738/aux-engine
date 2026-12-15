@@ -342,6 +342,7 @@ impl<'a> GridCtx<'a> {
             grow_explicit(&mut rows, &auto_rows, area_extent(&areas, true));
             area_line_names(&areas, &mut rows.lines, true);
         }
+        let rtl = style.direction == ae_text::BaseDirection::Rtl;
         Ok(Self {
             node: element.node,
             inherited: env.ctx.inherited.child(style),
@@ -359,12 +360,12 @@ impl<'a> GridCtx<'a> {
             column_sub: column_sub.frame,
             row_sub: row_sub.frame,
             items: ItemAxes {
-                inline: axis_alignment(element.style, "justify-items")?,
-                block: axis_alignment(element.style, "align-items")?,
+                inline: axis_alignment(element.style, "justify-items", rtl)?,
+                block: axis_alignment(element.style, "align-items", false)?,
             },
             tracks: StretchAxes {
-                inline: content_align(element.style, "justify-content")?,
-                block: content_align(element.style, "align-content")?,
+                inline: content_align(element.style, "justify-content", rtl)?,
+                block: content_align(element.style, "align-content", false)?,
             },
             content_width,
             content_height,
@@ -2755,11 +2756,12 @@ fn measure(
                     Some(ctx.env.ctx.cache.as_ref()),
                 )?;
                 let margins = item_margins(&used, area);
-                let align = self_alignment(element.style, "justify-self", ctx.items.inline)?;
+                let rtl = ctx.env.style.direction == ae_text::BaseDirection::Rtl;
+                let align = self_alignment(element.style, "justify-self", ctx.items.inline, rtl)?;
                 let width = force_width(element, &used, area, align, ctx, &margins)?;
                 let adopted = column_adopted(item, ctx, columns, col_collapsed);
                 let laid = layout_item(element, ctx, width, None, area, adopted)?;
-                let align_h = self_alignment(element.style, "align-self", ctx.items.block)?;
+                let align_h = self_alignment(element.style, "align-self", ctx.items.block, false)?;
                 (laid, margins, align_h)
             }
             GridSource::Text(text) => {
@@ -2918,14 +2920,20 @@ fn put_items(
     // at the row's block-start edge and a last-baseline group at its block-end.
     let first = row_baseline_groups(&pending, false);
     let last = row_baseline_groups(&pending, true);
+    let rtl = ctx.env.style.direction == ae_text::BaseDirection::Rtl;
     for item in pending {
+        let physical_align_w = if rtl {
+            flip_item_align(item.align_w)
+        } else {
+            item.align_w
+        };
         let x = item.area_x
             + axis_border_offset(
                 item.area_w,
                 item.laid.fragment.rect.width,
                 item.margins.left,
                 item.margins.right,
-                item.align_w,
+                physical_align_w,
             );
         let y = item.area_y + block_offset(&item, &first, &last);
         let mut laid = item.laid;
@@ -2990,8 +2998,9 @@ fn prepare_item(
                 Some(ctx.env.ctx.cache.as_ref()),
             )?;
             let margins = item_margins(&used, area_w);
-            let align_w = self_alignment(element.style, "justify-self", ctx.items.inline)?;
-            let align_h = self_alignment(element.style, "align-self", ctx.items.block)?;
+            let rtl = ctx.env.style.direction == ae_text::BaseDirection::Rtl;
+            let align_w = self_alignment(element.style, "justify-self", ctx.items.inline, rtl)?;
+            let align_h = self_alignment(element.style, "align-self", ctx.items.block, false)?;
             let width = force_width(element, &used, area_w, align_w, ctx, &margins)?;
             let height = force_height(element, &used, area_h, align_h, &margins, area_w);
             let adopted = adopted_grid(item, ctx, tracks);
@@ -3014,8 +3023,27 @@ fn prepare_item(
             (laid, margins, align_w, align_h)
         }
     };
-    let area_x =
-        origin_x + track_offset(tracks.columns, item.col, col_gap, tracks.col_collapsed) + lead_x;
+    let track_start =
+        track_offset(tracks.columns, item.col, col_gap, tracks.col_collapsed) + lead_x;
+    // Spec: CSS Grid 1 §4 & §11 — in `direction: rtl`, column track 1 begins at
+    // the inline-start (right) edge of the grid container and advances right-to-left.
+    let area_x = if ctx.env.style.direction == ae_text::BaseDirection::Rtl {
+        if ctx.column_sub.lock {
+            let total = span_size(
+                tracks.columns,
+                0,
+                tracks.columns.len(),
+                col_gap,
+                tracks.col_collapsed,
+            );
+            total - (track_start + area_w)
+        } else {
+            let content_left = ctx.env.style.border.left + ctx.env.metrics.padding.left;
+            content_left + ctx.content_width - (inline_place.offset + track_start + area_w)
+        }
+    } else {
+        origin_x + track_start
+    };
     let area_y =
         origin_y + track_offset(tracks.rows, item.row, row_gap, tracks.row_collapsed) + lead_y;
     let baseline = row_baseline(item, align_h, &laid.fragment, &margins);
@@ -3501,23 +3529,49 @@ fn edge_sum(used: &UsedStyle, vertical: bool, basis: f64) -> f64 {
         + used::padding_px(end, used.font_size, used.root_font_size, basis)
 }
 
-fn axis_alignment(style: &ComputedStyle, name: &str) -> Result<ItemAlign, LayoutError> {
+fn flip_item_align(align: ItemAlign) -> ItemAlign {
+    match align {
+        ItemAlign::Stretch
+        | ItemAlign::Start
+        | ItemAlign::FirstBaseline
+        | ItemAlign::LastBaseline => ItemAlign::End,
+        ItemAlign::Center => ItemAlign::Center,
+        ItemAlign::End => ItemAlign::Start,
+    }
+}
+
+fn axis_alignment(
+    style: &ComputedStyle,
+    name: &str,
+    rtl_inline: bool,
+) -> Result<ItemAlign, LayoutError> {
     let keyword = flex::align_value(style, name)?;
     // Spec: CSS Box Alignment 3 §9.2. Only the block axis (align-*) forms
     // baseline groups; inline-axis baseline alignment is not implemented.
-    item_align_keyword(name, &keyword, name == "align-items")
+    item_align_keyword(name, &keyword, name == "align-items", rtl_inline)
 }
 
 fn item_align_keyword(
     name: &str,
     keyword: &str,
     block_axis: bool,
+    rtl_inline: bool,
 ) -> Result<ItemAlign, LayoutError> {
     match keyword {
         "normal" | "stretch" => Ok(ItemAlign::Stretch),
-        "start" | "flex-start" | "self-start" | "left" => Ok(ItemAlign::Start),
+        "start" | "flex-start" | "self-start" => Ok(ItemAlign::Start),
+        "left" => Ok(if rtl_inline {
+            ItemAlign::End
+        } else {
+            ItemAlign::Start
+        }),
         "center" => Ok(ItemAlign::Center),
-        "end" | "flex-end" | "self-end" | "right" => Ok(ItemAlign::End),
+        "end" | "flex-end" | "self-end" => Ok(ItemAlign::End),
+        "right" => Ok(if rtl_inline {
+            ItemAlign::Start
+        } else {
+            ItemAlign::End
+        }),
         // Spec: CSS Box Alignment 3 §4.2. `baseline` computes to `first baseline`.
         "baseline" | "first baseline" if block_axis => Ok(ItemAlign::FirstBaseline),
         "last baseline" if block_axis => Ok(ItemAlign::LastBaseline),
@@ -3525,7 +3579,11 @@ fn item_align_keyword(
     }
 }
 
-fn content_align(style: &ComputedStyle, name: &str) -> Result<ContentAlign, LayoutError> {
+fn content_align(
+    style: &ComputedStyle,
+    name: &str,
+    rtl_inline: bool,
+) -> Result<ContentAlign, LayoutError> {
     let value = flex::align_value(style, name)?;
     // `safe` / `unsafe` only choose an overflow fallback; the distribution
     // itself is unchanged.
@@ -3539,11 +3597,25 @@ fn content_align(style: &ComputedStyle, name: &str) -> Result<ContentAlign, Layo
         // baseline content distribution is not implemented, so it keeps the
         // band at its start edge instead of aborting the page (CSS Box
         // Alignment 3 §5.2 and §5.3).
-        "start" | "flex-start" | "left" | "baseline" | "first baseline" | "last baseline" => {
+        "start" | "flex-start" | "baseline" | "first baseline" | "last baseline" => {
             ContentAlign::Start
         }
+        "left" => {
+            if rtl_inline {
+                ContentAlign::End
+            } else {
+                ContentAlign::Start
+            }
+        }
         "center" => ContentAlign::Center,
-        "end" | "flex-end" | "right" => ContentAlign::End,
+        "end" | "flex-end" => ContentAlign::End,
+        "right" => {
+            if rtl_inline {
+                ContentAlign::Start
+            } else {
+                ContentAlign::End
+            }
+        }
         "space-between" => ContentAlign::SpaceBetween,
         "space-around" => ContentAlign::SpaceAround,
         "space-evenly" => ContentAlign::SpaceEvenly,
@@ -3559,6 +3631,7 @@ fn self_alignment(
     style: &ComputedStyle,
     name: &str,
     container: ItemAlign,
+    rtl_inline: bool,
 ) -> Result<ItemAlign, LayoutError> {
     let keyword = match style.get(name) {
         None => "auto".to_owned(),
@@ -3568,7 +3641,7 @@ fn self_alignment(
     if keyword == "auto" {
         return Ok(container);
     }
-    item_align_keyword(name, &keyword, name == "align-self")
+    item_align_keyword(name, &keyword, name == "align-self", rtl_inline)
 }
 
 #[derive(Clone)]

@@ -21,13 +21,14 @@ use crate::cache::LayoutCache;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, FloatSide};
 
-/// Parent font facts needed to resolve `em`, `bolder`, and `lighter`.
+/// Parent font and containing-block direction facts needed by children.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Inherited {
     pub font_size: f64,
     pub font_weight: u16,
     pub root_font_size: f64,
     pub is_root: bool,
+    pub direction: BaseDirection,
 }
 
 impl Inherited {
@@ -37,6 +38,7 @@ impl Inherited {
             font_weight: 400,
             root_font_size: 16.0,
             is_root: true,
+            direction: BaseDirection::Ltr,
         }
     }
 
@@ -46,6 +48,7 @@ impl Inherited {
             font_weight: 400,
             root_font_size: 16.0,
             is_root: false,
+            direction: BaseDirection::Ltr,
         }
     }
 
@@ -59,6 +62,7 @@ impl Inherited {
                 self.root_font_size
             },
             is_root: false,
+            direction: style.direction,
         }
     }
 }

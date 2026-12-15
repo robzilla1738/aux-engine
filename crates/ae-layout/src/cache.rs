@@ -91,6 +91,7 @@ pub(crate) struct InheritedKey {
     font_weight: u16,
     root_font_size_bits: u64,
     is_root: bool,
+    rtl: bool,
 }
 
 impl From<&Inherited> for InheritedKey {
@@ -100,6 +101,7 @@ impl From<&Inherited> for InheritedKey {
             font_weight: inherited.font_weight,
             root_font_size_bits: inherited.root_font_size.to_bits(),
             is_root: inherited.is_root,
+            rtl: inherited.direction == ae_text::BaseDirection::Rtl,
         }
     }
 }

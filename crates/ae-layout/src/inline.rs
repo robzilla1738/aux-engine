@@ -1538,15 +1538,15 @@ fn can_break(cluster: &Cluster, run: &ShapedRun) -> bool {
     if !run.wraps {
         return false;
     }
+    // Spec: CSS Text 3 §5.2 & §5.5 — `overflow-wrap: anywhere` and
+    // `word-break: break-word` differ from `overflow-wrap: break-word` only in
+    // min-content sizing; during line breaking they prefer normal soft-wrap
+    // opportunities and only break mid-word via `emergency()` when an
+    // unbreakable run overflows the entire line.
     match run.word_break {
         WordBreak::BreakAll => true,
         WordBreak::KeepAll => cluster.is_space,
-        WordBreak::Normal => match run.overflow_wrap {
-            OverflowWrap::Anywhere => true,
-            OverflowWrap::Normal | OverflowWrap::BreakWord => {
-                cluster.break_before || cluster.is_space
-            }
-        },
+        WordBreak::Normal => cluster.break_before || cluster.is_space,
     }
 }
 

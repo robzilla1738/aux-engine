@@ -682,6 +682,10 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "quotes" => (Structural, structural),
         "transform" => (Structural, structural),
         "transform-origin" => (Structural, structural),
+        // Spec: CSS Transforms 2 §2 — individual transform properties.
+        "translate" => (Structural, structural),
+        "rotate" => (Structural, structural),
+        "scale" => (Structural, structural),
         "object-fit" => (
             Keywords(&["fill", "contain", "cover", "none", "scale-down"]),
             full,
@@ -1461,6 +1465,9 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "quotes",
     "transform",
     "transform-origin",
+    "translate",
+    "rotate",
+    "scale",
     "object-fit",
     "object-position",
     "aspect-ratio",

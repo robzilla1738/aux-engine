@@ -1492,11 +1492,6 @@ fn lower_gradient_rect(
     clip: Option<Rect>,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
-    if !is_axis_aligned(transform) {
-        return Err(PaintError::Unsupported(
-            "rotated/skewed gradient rectangles require gradient-filled path rasterization".into(),
-        ));
-    }
     let p0 = transform.transform_point(ae_raster::Point {
         x: gradient.x0,
         y: gradient.y0,
@@ -1505,13 +1500,50 @@ fn lower_gradient_rect(
         x: gradient.x1,
         y: gradient.y1,
     });
+    let start_color = scale_opacity(gradient.start_color, opacity);
+    let end_color = scale_opacity(gradient.end_color, opacity);
+    if !is_axis_aligned(transform) {
+        // Spec: CSS Transforms 1 §5 & CSS Images 3 §3.2 — lower rotated or
+        // skewed linear-gradient rectangles as a gradient-filled transformed quad.
+        let path = rect_quad_path(rect, transform)?;
+        let space = match gradient.interpolation {
+            ae_raster::ColorSpace::Srgb => ae_raster::GradientSpace::Srgb,
+            ae_raster::ColorSpace::LinearSrgb | ae_raster::ColorSpace::DisplayP3 => {
+                ae_raster::GradientSpace::LinearSrgb
+            }
+        };
+        commands.push(DisplayCommand::FillGradient {
+            path,
+            fill_rule: FillRule::NonZero,
+            kind: GradientKind::Linear {
+                x0: p0.x,
+                y0: p0.y,
+                x1: p1.x,
+                y1: p1.y,
+            },
+            stops: vec![
+                ae_raster::GradientStop {
+                    offset: gradient.start_pos,
+                    color: start_color,
+                },
+                ae_raster::GradientStop {
+                    offset: gradient.end_pos,
+                    color: end_color,
+                },
+            ],
+            repeating: false,
+            space,
+            clip,
+        });
+        return Ok(());
+    }
     let mut gradient = gradient;
     gradient.x0 = p0.x;
     gradient.y0 = p0.y;
     gradient.x1 = p1.x;
     gradient.y1 = p1.y;
-    gradient.start_color = scale_opacity(gradient.start_color, opacity);
-    gradient.end_color = scale_opacity(gradient.end_color, opacity);
+    gradient.start_color = start_color;
+    gradient.end_color = end_color;
     commands.push(DisplayCommand::LinearGradientRect {
         rect: transform.transform_rect_bounds(rect),
         gradient,

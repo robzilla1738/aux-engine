@@ -117,6 +117,9 @@ img { display: inline; }
 iframe { border: 2px solid #767676; }
 /* Spec: WHATWG HTML §15.3.1 — hidden when scripting is enabled. */
 noscript { display: none; }
+/* Spec: WHATWG HTML §15.3.5 — bidirectional rendering from `dir` attribute. */
+[dir="ltr" i] { direction: ltr; }
+[dir="rtl" i] { direction: rtl; }
 "#;
 
 /// Parses and returns the immutable UA stylesheet.
@@ -179,5 +182,26 @@ mod tests {
             })),
             "expected UA noscript rule to set display: none"
         );
+    }
+
+    #[test]
+    fn ua_sheet_maps_dir_attribute_to_css_direction() {
+        // Spec: WHATWG HTML §15.3.5 — `[dir="ltr" i]` / `[dir="rtl" i]` map to CSS `direction`.
+        let sheet = ua_stylesheet();
+        for (selector, expected) in [("[dir=\"ltr\" i]", "ltr"), ("[dir=\"rtl\" i]", "rtl")] {
+            let rule = sheet
+                .style_rules
+                .iter()
+                .find(|rule| rule.selector_text.trim() == selector);
+            assert!(rule.is_some(), "missing UA rule for {selector}");
+            assert!(
+                rule.is_some_and(|rule| rule.declarations.iter().any(|decl| {
+                    decl.name == "direction"
+                        && ae_css::parser::serialize_component_values(&decl.value).trim()
+                            == expected
+                })),
+                "expected UA rule {selector} to set direction: {expected}"
+            );
+        }
     }
 }

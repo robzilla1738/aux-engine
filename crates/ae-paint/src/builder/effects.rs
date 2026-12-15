@@ -439,34 +439,73 @@ fn clip_shape_of(plan: ClipPlan) -> Option<ClipShape> {
 // transform
 // ---------------------------------------------------------------------------
 
-/// Resolves `transform` and `transform-origin`.
+/// Resolves `translate`, `rotate`, `scale`, `transform`, and `transform-origin`.
 ///
-/// Spec: CSS Transforms 1 §5 (`transform`) and §5.1 (`transform-origin`).
+/// Spec: CSS Transforms 1 §5 (`transform`, `transform-origin`) and
+/// CSS Transforms 2 §2.1 (individual transform properties compose in the order
+/// `translate` -> `rotate` -> `scale` -> `transform`).
 fn transform_plan(
     style: &ComputedStyle,
     fragment_rect: PhysicalRect,
     ctx: &ValueContext,
     diagnostics: &mut PropertyDiagnostics,
 ) -> TransformPlan {
-    let Some(declared) = style.get("transform") else {
+    let has_translate = style.get("translate").is_some();
+    let has_rotate = style.get("rotate").is_some();
+    let has_scale = style.get("scale").is_some();
+    let has_transform = style.get("transform").is_some();
+    if !(has_translate || has_rotate || has_scale || has_transform) {
         return TransformPlan::Identity;
+    }
+    let Some(width) = finite(fragment_rect.width) else {
+        diagnostics.unsupported_transforms += 1;
+        return TransformPlan::Unsupported;
     };
-    let matrix = match declared {
-        PropertyValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("none") => {
-            return TransformPlan::Identity;
-        }
-        PropertyValue::Tokens(values) => {
-            let Some(matrix) = transform_matrix(values, fragment_rect, ctx) else {
-                diagnostics.unsupported_transforms += 1;
-                return TransformPlan::Unsupported;
-            };
-            matrix
-        }
-        _ => {
+    let Some(height) = finite(fragment_rect.height) else {
+        diagnostics.unsupported_transforms += 1;
+        return TransformPlan::Unsupported;
+    };
+    let mut matrix = AffineTransform::IDENTITY;
+    if let Some(declared) = style.get("translate") {
+        let Some(m) = individual_translate_matrix(declared, width, height, ctx) else {
             diagnostics.unsupported_transforms += 1;
             return TransformPlan::Unsupported;
-        }
-    };
+        };
+        matrix = matrix.multiply(m);
+    }
+    if let Some(declared) = style.get("rotate") {
+        let Some(m) = individual_rotate_matrix(declared) else {
+            diagnostics.unsupported_transforms += 1;
+            return TransformPlan::Unsupported;
+        };
+        matrix = matrix.multiply(m);
+    }
+    if let Some(declared) = style.get("scale") {
+        let Some(m) = individual_scale_matrix(declared) else {
+            diagnostics.unsupported_transforms += 1;
+            return TransformPlan::Unsupported;
+        };
+        matrix = matrix.multiply(m);
+    }
+    if let Some(declared) = style.get("transform") {
+        let m = match declared {
+            PropertyValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("none") => {
+                AffineTransform::IDENTITY
+            }
+            PropertyValue::Tokens(values) => {
+                let Some(m) = transform_matrix(values, fragment_rect, ctx) else {
+                    diagnostics.unsupported_transforms += 1;
+                    return TransformPlan::Unsupported;
+                };
+                m
+            }
+            _ => {
+                diagnostics.unsupported_transforms += 1;
+                return TransformPlan::Unsupported;
+            }
+        };
+        matrix = matrix.multiply(m);
+    }
     if is_identity(matrix) {
         return TransformPlan::Identity;
     }
@@ -478,6 +517,144 @@ fn transform_plan(
         .multiply(matrix)
         .multiply(AffineTransform::translation(-origin_x, -origin_y));
     TransformPlan::Local(local)
+}
+
+/// Parses the individual `translate` property (CSS Transforms 2 §2.2).
+fn individual_translate_matrix(
+    declared: &PropertyValue,
+    width: f32,
+    height: f32,
+    ctx: &ValueContext,
+) -> Option<AffineTransform> {
+    match declared {
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => {
+            Some(AffineTransform::IDENTITY)
+        }
+        PropertyValue::LengthPercentage(lp) => {
+            let local = ValueContext {
+                percentage_basis: Some(f64::from(width)),
+                ..*ctx
+            };
+            let tx = finite(lp.resolve(&local)?)?;
+            Some(AffineTransform::translation(tx, 0.0))
+        }
+        PropertyValue::Percentage(p) => {
+            let tx = finite(f64::from(width) * (*p) / 100.0)?;
+            Some(AffineTransform::translation(tx, 0.0))
+        }
+        PropertyValue::Tokens(values) => {
+            let args: Vec<&ComponentValue> = values
+                .iter()
+                .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            match args.as_slice() {
+                [ComponentValue::PreservedToken(Token::Ident(kw))]
+                    if kw.eq_ignore_ascii_case("none") =>
+                {
+                    Some(AffineTransform::IDENTITY)
+                }
+                [x] => Some(AffineTransform::translation(length(x, width, ctx)?, 0.0)),
+                [x, y] => Some(AffineTransform::translation(
+                    length(x, width, ctx)?,
+                    length(y, height, ctx)?,
+                )),
+                [x, y, z] => {
+                    let _ = length(z, width, ctx)?;
+                    Some(AffineTransform::translation(
+                        length(x, width, ctx)?,
+                        length(y, height, ctx)?,
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parses the individual `rotate` property (CSS Transforms 2 §2.3).
+fn individual_rotate_matrix(declared: &PropertyValue) -> Option<AffineTransform> {
+    match declared {
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => {
+            Some(AffineTransform::IDENTITY)
+        }
+        PropertyValue::Tokens(values) => {
+            let args: Vec<&ComponentValue> = values
+                .iter()
+                .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            match args.as_slice() {
+                [ComponentValue::PreservedToken(Token::Ident(kw))]
+                    if kw.eq_ignore_ascii_case("none") =>
+                {
+                    Some(AffineTransform::IDENTITY)
+                }
+                [angle] => rotate_z_matrix(angle_radians(angle)?),
+                [ComponentValue::PreservedToken(Token::Ident(axis)), angle]
+                | [angle, ComponentValue::PreservedToken(Token::Ident(axis))] => {
+                    let rad = angle_radians(angle)?;
+                    if axis.eq_ignore_ascii_case("x") {
+                        Some(AffineTransform::scale(1.0, rad.cos()))
+                    } else if axis.eq_ignore_ascii_case("y") {
+                        Some(AffineTransform::scale(rad.cos(), 1.0))
+                    } else if axis.eq_ignore_ascii_case("z") {
+                        rotate_z_matrix(rad)
+                    } else {
+                        None
+                    }
+                }
+                [x, y, z, angle] => parse_rotate_transform("rotate3d", &[*x, *y, *z, *angle]),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parses the individual `scale` property (CSS Transforms 2 §2.4).
+fn individual_scale_matrix(declared: &PropertyValue) -> Option<AffineTransform> {
+    match declared {
+        PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => {
+            Some(AffineTransform::IDENTITY)
+        }
+        PropertyValue::Number(n) => {
+            let s = finite(*n)?;
+            Some(AffineTransform::scale(s, s))
+        }
+        PropertyValue::Percentage(p) => {
+            let s = finite(*p / 100.0)?;
+            Some(AffineTransform::scale(s, s))
+        }
+        PropertyValue::Tokens(values) => {
+            let args: Vec<&ComponentValue> = values
+                .iter()
+                .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            match args.as_slice() {
+                [ComponentValue::PreservedToken(Token::Ident(kw))]
+                    if kw.eq_ignore_ascii_case("none") =>
+                {
+                    Some(AffineTransform::IDENTITY)
+                }
+                [s] => {
+                    let f = scale_factor(s)?;
+                    Some(AffineTransform::scale(f, f))
+                }
+                [sx, sy] => Some(AffineTransform::scale(scale_factor(sx)?, scale_factor(sy)?)),
+                [sx, sy, sz] => {
+                    let _ = scale_factor(sz)?;
+                    Some(AffineTransform::scale(scale_factor(sx)?, scale_factor(sy)?))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rotate_z_matrix(radians: f32) -> Option<AffineTransform> {
+    let (sin, cos) = radians.sin_cos();
+    AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok()
 }
 
 /// Composes a `<transform-list>` left to right into one matrix.
@@ -534,7 +711,9 @@ fn transform_function(
         "scale" | "scale3d" | "scalex" | "scaley" | "scalez" => {
             parse_scale_transform(name, &arguments)
         }
-        "rotate" | "rotatez" | "rotate3d" => parse_rotate_transform(name, &arguments),
+        "rotate" | "rotatex" | "rotatey" | "rotatez" | "rotate3d" => {
+            parse_rotate_transform(name, &arguments)
+        }
         "skew" | "skewx" | "skewy" => parse_skew_transform(name, &arguments),
         _ => None,
     }
@@ -625,18 +804,34 @@ fn parse_rotate_transform(name: &str, arguments: &[&ComponentValue]) -> Option<A
         };
         let (nx, ny, nz) = (number(x)?, number(y)?, number(z)?);
         let radians = angle_radians(angle)?;
+        if radians == 0.0 {
+            return Some(AffineTransform::IDENTITY);
+        }
         if nx == 0.0 && ny == 0.0 && nz != 0.0 {
             let signed = if nz < 0.0 { -radians } else { radians };
-            let (sin, cos) = signed.sin_cos();
-            return AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok();
+            return rotate_z_matrix(signed);
+        }
+        if ny == 0.0 && nz == 0.0 && nx != 0.0 {
+            return Some(AffineTransform::scale(1.0, radians.cos()));
+        }
+        if nx == 0.0 && nz == 0.0 && ny != 0.0 {
+            return Some(AffineTransform::scale(radians.cos(), 1.0));
         }
         return None;
     }
     let [angle] = arguments[..] else {
         return None;
     };
-    let (sin, cos) = angle_radians(angle)?.sin_cos();
-    AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok()
+    let radians = angle_radians(angle)?;
+    if name.eq_ignore_ascii_case("rotatex") {
+        // Spec: CSS Transforms 2 §6 — orthographic 2D projection of X-axis rotation.
+        return Some(AffineTransform::scale(1.0, radians.cos()));
+    }
+    if name.eq_ignore_ascii_case("rotatey") {
+        // Spec: CSS Transforms 2 §6 — orthographic 2D projection of Y-axis rotation.
+        return Some(AffineTransform::scale(radians.cos(), 1.0));
+    }
+    rotate_z_matrix(radians)
 }
 
 fn parse_skew_transform(name: &str, arguments: &[&ComponentValue]) -> Option<AffineTransform> {
@@ -1527,7 +1722,16 @@ fn scale_factor(value: &ComponentValue) -> Option<f32> {
 }
 
 /// Resolves an `<angle>` to radians.
+/// Parses a CSS transform `<angle> | <zero>` into radians.
+///
+/// Spec: CSS Transforms 1 §15 — `rotate()`, `skew()`, `skewX()`, `skewY()`,
+/// and `rotate3d()` explicitly accept unitless `0` alongside `<angle>`.
 fn angle_radians(value: &ComponentValue) -> Option<f32> {
+    if let ComponentValue::PreservedToken(Token::Number { value: n, .. }) = value
+        && *n == 0.0
+    {
+        return Some(0.0);
+    }
     finite(parse_angle(std::slice::from_ref(value)).ok()?.to_radians())
 }
 
@@ -2732,6 +2936,100 @@ mod tests {
         assert_eq!(diag.unsupported_transforms, 0);
         assert_eq!(diag.unsupported_backdrop_filters, 0);
         assert_eq!(diag.suppressed_backgrounds, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unitless_zero_angles_and_individual_transforms_resolve_cleanly() -> TestResult {
+        // Spec: CSS Transforms 1 §15 (`<angle> | <zero>` in Tailwind v3 transforms)
+        // and CSS Transforms 2 §2.1 (`translate`, `rotate`, `scale` + `transform`).
+        let root_style = styles(&[("height", "40px"), ("width", "40px")]);
+        let child_style = styles(&[("display", "block"), ("height", "20px"), ("width", "20px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let tw_v3 = "translate(0, 3px) rotate(0) skewX(0) skewY(0) scaleX(1) scaleY(1) rotateX(0) rotateY(0)";
+        let map = style_map(&all, |idx, _| {
+            if idx == 0 {
+                Some(styles(&[
+                    ("translate", "10px 4px"),
+                    ("rotate", "90deg"),
+                    ("scale", "2"),
+                    ("transform-origin", "0 0"),
+                ]))
+            } else {
+                Some(styles(&[
+                    ("background-color", "rgb(255, 0, 0)"),
+                    ("transform", tw_v3),
+                ]))
+            }
+        })?;
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let diag = builder.property_diagnostics();
+        assert_eq!(diag.unsupported_transforms, 0);
+        assert_eq!(diag.suppressed_backgrounds, 0);
+        assert_eq!(list.items.len(), 1);
+        // Verify root individual transform matrix: translate(10, 4) * rotate(90deg) * scale(2)
+        // maps (1, 0) -> (10, 6).
+        let child_item = list.items.last().ok_or("missing child display item")?;
+        let world = paint(
+            builder
+                .properties()
+                .transforms
+                .to_root(child_item.transform),
+        )?;
+        let origin_mapped =
+            world.transform_point(Point::new(0.0, 0.0).map_err(|err| err.to_string())?);
+        // Root translates (0, 0) -> (10, 4); child translates (0, 3) -> scaled/rotated by root
+        // (0, 3) -> scale(2) = (0, 6) -> rotate(90deg) = (-6, 0) -> translate(10, 4) = (4, 4).
+        assert!((origin_mapped.x - 4.0).abs() < 1e-3);
+        assert!((origin_mapped.y - 4.0).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_linear_gradient_rect_lowers_to_fill_gradient() -> TestResult {
+        // Spec: CSS Transforms 1 §5 & CSS Images 3 §3.2 — a rotated two-stop
+        // linear-gradient rectangle lowers cleanly as a transformed FillGradient
+        // quad instead of failing with PaintError::Unsupported.
+        let root_style = styles(&[("height", "40px"), ("width", "40px")]);
+        let child_style = styles(&[("display", "block"), ("height", "20px"), ("width", "20px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |idx, _| {
+            if idx == 1 {
+                Some(styles(&[
+                    (
+                        "background-image",
+                        "linear-gradient(to right, rgb(255, 0, 0), rgb(0, 0, 255))",
+                    ),
+                    ("transform", "rotate(45deg)"),
+                ]))
+            } else {
+                None
+            }
+        })?;
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let scene = paint(lower_display_list(
+            40,
+            40,
+            LinearColor::BLACK,
+            &list,
+            builder.properties(),
+        ))?;
+        assert!(
+            scene
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, ae_raster::DisplayCommand::FillGradient { .. }))
+        );
         Ok(())
     }
 }

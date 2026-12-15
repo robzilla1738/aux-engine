@@ -321,7 +321,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "pointer-events" => "auto",
         "resize" => "none",
         "user-select" => "auto",
-        "transform" => "none",
+        "transform" | "translate" | "rotate" | "scale" => "none",
         "content" => "normal",
         "cursor" => "auto",
         "top" | "right" | "bottom" | "left" => "auto",

@@ -710,14 +710,11 @@ pub(crate) fn apply_property_transitions(document: &Document, map: &mut StyleMap
     }
 }
 
-/// Spec: CSS Animations 1 §4.2. Track `@keyframes` animation lifecycles per
-/// element on the document transition clock and queue `animationstart`,
-/// `animationiteration`, `animationend`, and `animationcancel` events.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn apply_css_animation_events(document: &Document, map: &mut StyleMap) {
+/// Spec: CSS Animations 1 §4.2. Reconcile the animation list and queue
+/// cancellations. The document samples retained timing records each frame.
+pub(crate) fn apply_css_animation_events(document: &Document, map: &StyleMap) {
     let now = document.transition_time_ms();
-    let nodes: Vec<NodeSlot> = map.style_nodes().collect();
-    for node in nodes {
+    for node in map.style_nodes() {
         let Some(style) = map.style(node) else {
             continue;
         };
@@ -731,7 +728,7 @@ pub(crate) fn apply_css_animation_events(document: &Document, map: &mut StyleMap
         } else {
             ae_style::resolved_animation_timings(style)
         };
-        let still_running = document.with_transitions_mut(node, |state| {
+        let _ = document.with_transitions_mut(node, |state| {
             let removed: Vec<String> = state
                 .active_animations
                 .keys()
@@ -752,7 +749,6 @@ pub(crate) fn apply_css_animation_events(document: &Document, map: &mut StyleMap
                     });
                 }
             }
-            let mut running_any = false;
             for name in &active_names {
                 let timing = timings.iter().rev().find(
                     |item| matches!(&item.name, AnimationName::Named(n) if n.as_str() == name),
@@ -772,6 +768,7 @@ pub(crate) fn apply_css_animation_events(document: &Document, map: &mut StyleMap
                         .entry(name.clone())
                         .or_insert(ActiveCssAnimation {
                             start_ms: now,
+                            paused_at_ms: None,
                             duration_ms,
                             delay_ms,
                             iterations,
@@ -783,78 +780,12 @@ pub(crate) fn apply_css_animation_events(document: &Document, map: &mut StyleMap
                 anim.delay_ms = delay_ms;
                 anim.iterations = iterations;
                 if paused {
-                    if !anim.finished {
-                        running_any = true;
-                    }
-                    continue;
-                }
-                let elapsed = (now - anim.start_ms) - anim.delay_ms;
-                let active_duration = if anim.duration_ms <= 0.0 || anim.iterations <= 0.0 {
-                    0.0
-                } else if anim.iterations.is_infinite() {
-                    f64::INFINITY
-                } else {
-                    anim.duration_ms * anim.iterations
-                };
-                if elapsed >= 0.0 {
-                    if !anim.started {
-                        anim.started = true;
-                        let start_elapsed_ms = (-anim.delay_ms).max(0.0).min(active_duration);
-                        state.pending_animation_events.push(PendingAnimationEvent {
-                            kind: AnimationEventKind::Start,
-                            animation_name: name.clone(),
-                            elapsed_seconds: if start_elapsed_ms.is_finite() {
-                                start_elapsed_ms / 1000.0
-                            } else {
-                                0.0
-                            },
-                            pseudo_element: String::new(),
-                        });
-                        if anim.duration_ms > 0.0 && elapsed < active_duration {
-                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                            {
-                                anim.last_iteration = (elapsed / anim.duration_ms).floor() as u64;
-                            }
-                        }
-                    } else if !anim.finished && anim.duration_ms > 0.0 && elapsed < active_duration
-                    {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let current_iter = (elapsed / anim.duration_ms).floor() as u64;
-                        if current_iter > anim.last_iteration {
-                            anim.last_iteration = current_iter;
-                            #[allow(clippy::cast_precision_loss)]
-                            let iter_elapsed = (current_iter as f64 * anim.duration_ms) / 1000.0;
-                            state.pending_animation_events.push(PendingAnimationEvent {
-                                kind: AnimationEventKind::Iteration,
-                                animation_name: name.clone(),
-                                elapsed_seconds: iter_elapsed,
-                                pseudo_element: String::new(),
-                            });
-                        }
-                    }
-                    if !anim.finished && elapsed >= active_duration {
-                        anim.finished = true;
-                        state.pending_animation_events.push(PendingAnimationEvent {
-                            kind: AnimationEventKind::End,
-                            animation_name: name.clone(),
-                            elapsed_seconds: if active_duration.is_finite() {
-                                active_duration / 1000.0
-                            } else {
-                                0.0
-                            },
-                            pseudo_element: String::new(),
-                        });
-                    }
-                }
-                if !anim.finished {
-                    running_any = true;
+                    anim.paused_at_ms.get_or_insert(now);
+                } else if let Some(at) = anim.paused_at_ms.take() {
+                    anim.start_ms += now - at;
                 }
             }
-            running_any
         });
-        if still_running == Ok(true) {
-            map.transitions_active = true;
-        }
     }
 }
 

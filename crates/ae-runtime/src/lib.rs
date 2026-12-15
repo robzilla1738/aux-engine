@@ -404,18 +404,17 @@ impl WindowProxy {
         // change layout (a text run, a scroll) does not restyle here at all;
         // the next real style consumer (paint, layout, a CSSOM read) rebuilds
         // from the live tree and samples the same document clock.
-        let toggles = self.dom.is_some() && self.flush_details_toggles()? > 0;
+        let toggles = self.flush_details_toggles()? > 0;
         let mut more_work = fonts_ready || toggles;
         if self.style_pass_needed() {
-            let (pending_lifecycle, pending_trans, pending_anim) = self.run_style_pass()?;
+            let (pending_lifecycle, pending_trans) = self.run_style_pass()?;
             more_work |= !pending_lifecycle.is_empty()
                 || !pending_trans.is_empty()
-                || !pending_anim.is_empty()
                 || self.transitions_running;
             self.dispatch_transition_lifecycle(pending_lifecycle)?;
             self.dispatch_transition_ends(pending_trans)?;
-            self.dispatch_animation_events(pending_anim)?;
         }
+        more_work |= self.dispatch_animation_events()?;
         // A transition listener or any earlier callback can have connected a
         // script element; prepare the inline ones now, at this rendering
         // boundary.
@@ -436,7 +435,6 @@ impl WindowProxy {
             .and_then(|document| document.try_borrow().ok())
             .is_some_and(|document| {
                 document.has_active_transitions()
-                    || document.has_active_css_animations()
                     || document.has_pending_transition_or_animation_events()
             })
     }
@@ -444,7 +442,13 @@ impl WindowProxy {
     /// Whether the window has queued `requestAnimationFrame` callbacks, active
     /// CSS transitions/animations, or dirty styles.
     pub fn has_pending_rendering_work(&mut self) -> bool {
-        self.style_pass_needed() || self.realm.has_pending_animation_frames()
+        self.style_pass_needed()
+            || self.realm.has_pending_animation_frames()
+            || self
+                .dom
+                .as_ref()
+                .and_then(|d| d.try_borrow().ok())
+                .is_some_and(|d| d.has_active_css_animations())
     }
 
     /// Fires trusted `DOMContentLoaded` on `document` and trusted `load` on `window`.
@@ -457,12 +461,15 @@ impl WindowProxy {
     }
 
     fn flush_details_toggles(&mut self) -> Result<usize, RuntimeError> {
+        if self.dom.is_none() {
+            return Ok(0);
+        }
         self.realm
             .flush_details_toggles()
             .map_err(RuntimeError::Realm)
     }
 
-    /// Runs one full style pass and returns its transition and animation events.
+    /// Runs one full style pass and returns its transition events.
     #[allow(clippy::type_complexity)]
     fn run_style_pass(
         &mut self,
@@ -470,17 +477,16 @@ impl WindowProxy {
         (
             Vec<(ae_base::NodeSlot, ae_dom::PendingTransitionLifecycle)>,
             Vec<(ae_base::NodeSlot, ae_dom::PendingTransitionEnd)>,
-            Vec<(ae_base::NodeSlot, ae_dom::PendingAnimationEvent)>,
         ),
         RuntimeError,
     > {
         let (Some(view), Some(document_ref), Some(style)) =
             (&self.dom_view, &self.dom, &self.style)
         else {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new()));
         };
         let (overrides, adopted) = dom::primary_cssom_state(self.shared_dom.as_ref());
-        let (styles, pending_lifecycle, pending_trans, pending_anim, document_active) = {
+        let (styles, pending_lifecycle, pending_trans, document_active) = {
             let document = document_ref
                 .try_borrow()
                 .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
@@ -495,19 +501,16 @@ impl WindowProxy {
             pending_lifecycle.retain(|(slot, _)| document.is_connected(*slot).unwrap_or(false));
             let mut pending_trans = document.drain_pending_transition_events();
             pending_trans.retain(|(slot, _)| document.is_connected(*slot).unwrap_or(false));
-            let mut pending_anim = document.drain_pending_animation_events();
-            pending_anim.retain(|(slot, _)| document.is_connected(*slot).unwrap_or(false));
             (
                 styles,
                 pending_lifecycle,
                 pending_trans,
-                pending_anim,
-                document.has_active_transitions() || document.has_active_css_animations(),
+                document.has_active_transitions(),
             )
         };
         style.note_build();
         self.transitions_running = styles.transitions_active() || document_active;
-        Ok((pending_lifecycle, pending_trans, pending_anim))
+        Ok((pending_lifecycle, pending_trans))
     }
 
     fn dispatch_transition_lifecycle(
@@ -546,10 +549,19 @@ impl WindowProxy {
         Ok(())
     }
 
-    fn dispatch_animation_events(
-        &mut self,
-        pending: Vec<(ae_base::NodeSlot, ae_dom::PendingAnimationEvent)>,
-    ) -> Result<(), RuntimeError> {
+    fn dispatch_animation_events(&mut self) -> Result<bool, RuntimeError> {
+        let Some(document) = &self.dom else {
+            return Ok(false);
+        };
+        let (pending, more_work) = {
+            let document = document
+                .try_borrow()
+                .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+            let mut pending = document.drain_pending_animation_events();
+            pending.retain(|(slot, _)| document.is_connected(*slot).unwrap_or(false));
+            let more_work = !pending.is_empty() || document.has_active_css_animations();
+            (pending, more_work)
+        };
         for (slot, event) in pending {
             self.realm
                 .fire_animation_event(
@@ -561,7 +573,7 @@ impl WindowProxy {
                 )
                 .map_err(RuntimeError::Realm)?;
         }
-        Ok(())
+        Ok(more_work)
     }
 
     /// Runs one eager style pass when a restyle is pending.
@@ -582,10 +594,10 @@ impl WindowProxy {
         if !self.style_pass_needed() {
             return Ok(false);
         }
-        let (pending_lifecycle, pending_trans, pending_anim) = self.run_style_pass()?;
+        let (pending_lifecycle, pending_trans) = self.run_style_pass()?;
         self.dispatch_transition_lifecycle(pending_lifecycle)?;
         self.dispatch_transition_ends(pending_trans)?;
-        self.dispatch_animation_events(pending_anim)?;
+        self.dispatch_animation_events()?;
         self.drain_inline_pending_scripts()?;
         Ok(true)
     }
@@ -1326,6 +1338,28 @@ mod tests {
             sampled,
             "a finished transition stops forcing style passes"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn keyframe_events_advance_without_recascading() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        window.set_document_html("<style>@keyframes fade { from { opacity:0 } to { opacity:1 } } div { animation:fade 40ms linear 2 }</style><div id='box'></div>")?;
+        window.eval(
+            "var events = []; var box = document.getElementById('box');
+            for (const type of ['animationstart','animationiteration','animationend']) {
+                box.addEventListener(type, e => events.push(e.type));
+            }",
+        )?;
+        for _ in 0..8 {
+            window.pump_animation_frames()?;
+        }
+        assert_eq!(
+            window.eval("events.join(',')")?.value,
+            "animationstart,animationiteration,animationend"
+        );
+        assert_eq!(window.style_builds(), 1);
         Ok(())
     }
 

@@ -367,6 +367,8 @@ pub struct ActivePropertyTransition {
 pub struct ActiveCssAnimation {
     /// Transition-clock timestamp when the animation became attached.
     pub start_ms: f64,
+    /// Document time when playback was paused, if any.
+    pub paused_at_ms: Option<f64>,
     /// `animation-duration` in milliseconds.
     pub duration_ms: f64,
     /// `animation-delay` in milliseconds.
@@ -379,6 +381,72 @@ pub struct ActiveCssAnimation {
     pub last_iteration: u64,
     /// Whether `animationend` has already been queued.
     pub finished: bool,
+}
+
+impl ActiveCssAnimation {
+    /// Spec: CSS Animations 1 §4.2. Sample the timeline independently of style changes.
+    fn sample(&mut self, now: f64, name: &str, events: &mut Vec<PendingAnimationEvent>) {
+        if self.finished || self.paused_at_ms.is_some() {
+            return;
+        }
+        let elapsed = (now - self.start_ms) - self.delay_ms;
+        let active_duration = if self.duration_ms <= 0.0 || self.iterations <= 0.0 {
+            0.0
+        } else if self.iterations.is_infinite() {
+            f64::INFINITY
+        } else {
+            self.duration_ms * self.iterations
+        };
+        if elapsed >= 0.0 {
+            if !self.started {
+                self.started = true;
+                let start_elapsed_ms = (-self.delay_ms).max(0.0).min(active_duration);
+                events.push(PendingAnimationEvent {
+                    kind: AnimationEventKind::Start,
+                    animation_name: name.to_owned(),
+                    elapsed_seconds: if start_elapsed_ms.is_finite() {
+                        start_elapsed_ms / 1000.0
+                    } else {
+                        0.0
+                    },
+                    pseudo_element: String::new(),
+                });
+                if self.duration_ms > 0.0 && elapsed < active_duration {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        self.last_iteration = (elapsed / self.duration_ms).floor() as u64;
+                    }
+                }
+            } else if self.duration_ms > 0.0 && elapsed < active_duration {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let current_iter = (elapsed / self.duration_ms).floor() as u64;
+                if current_iter > self.last_iteration {
+                    self.last_iteration = current_iter;
+                    #[allow(clippy::cast_precision_loss)]
+                    let iter_elapsed = (current_iter as f64 * self.duration_ms) / 1000.0;
+                    events.push(PendingAnimationEvent {
+                        kind: AnimationEventKind::Iteration,
+                        animation_name: name.to_owned(),
+                        elapsed_seconds: iter_elapsed,
+                        pseudo_element: String::new(),
+                    });
+                }
+            }
+            if elapsed >= active_duration {
+                self.finished = true;
+                events.push(PendingAnimationEvent {
+                    kind: AnimationEventKind::End,
+                    animation_name: name.to_owned(),
+                    elapsed_seconds: if active_duration.is_finite() {
+                        active_duration / 1000.0
+                    } else {
+                        0.0
+                    },
+                    pseudo_element: String::new(),
+                });
+            }
+        }
+    }
 }
 
 /// CSS `@keyframes` animation event kind (CSS Animations 1 §4.2).
@@ -2240,9 +2308,13 @@ impl Document {
     /// Drains every queued CSS `@keyframes` animation event, oldest slot first.
     #[must_use]
     pub fn drain_pending_animation_events(&self) -> Vec<(NodeSlot, PendingAnimationEvent)> {
+        let now = self.transition_time_ms();
         let mut states = self.transition_states.borrow_mut();
         let mut drained: Vec<(NodeSlot, PendingAnimationEvent)> = Vec::new();
         for (node, state) in states.iter_mut() {
+            for (name, animation) in &mut state.active_animations {
+                animation.sample(now, name, &mut state.pending_animation_events);
+            }
             for event in state.pending_animation_events.drain(..) {
                 drained.push((*node, event));
             }
@@ -2267,7 +2339,10 @@ impl Document {
     pub fn has_active_css_animations(&self) -> bool {
         let states = self.transition_states.borrow();
         states.iter().any(|(slot, state)| {
-            state.active_animations.values().any(|anim| !anim.finished)
+            state
+                .active_animations
+                .values()
+                .any(|anim| !anim.finished && anim.paused_at_ms.is_none())
                 && self.is_connected(*slot).unwrap_or(false)
         })
     }

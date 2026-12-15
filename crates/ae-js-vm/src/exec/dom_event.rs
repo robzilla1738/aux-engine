@@ -886,23 +886,17 @@ impl<'gc> Interp<'gc> {
         if passive {
             flags |= LISTENER_PASSIVE;
         }
-        let registry = self.dom_listener_registry()?;
+        let existing = self.dom_listener_snapshot(key, &type_name)?;
         // WHATWG DOM §2.7: adding an event listener with the same type,
         // callback, and capture flag as an existing non-removed listener is a
         // no-op. An IDL handler has its own wrapper identity, even when its
         // current value is the same function as an ordinary listener.
-        let length = self.dom_listener_count(registry)?;
-        for index in 0..length {
-            let record = self.get_str(registry, &index.to_string())?;
+        for record in existing {
             if record.cell.is_none() {
                 continue;
             }
-            let record_handle = self.dom_record_string(record, 0)?;
-            let record_type = self.dom_record_string(record, 1)?;
             let record_flags = self.dom_record_flags(record)?;
-            if record_handle != key
-                || record_type != type_name
-                || u32::from(record_flags & LISTENER_CAPTURE != 0) != u32::from(capture)
+            if u32::from(record_flags & LISTENER_CAPTURE != 0) != u32::from(capture)
                 || record_flags & (LISTENER_REMOVED | LISTENER_IDL_HANDLER) != 0
             {
                 continue;
@@ -912,27 +906,30 @@ impl<'gc> Interp<'gc> {
                 return Ok(Val::undef());
             }
         }
-        let record = self.new_array()?;
-        let handle_text = self.new_string(key)?;
-        let type_value = self.new_string(&type_name)?;
-        self.set_str(record, "0", handle_text, true)?;
-        self.set_str(record, "1", type_value, true)?;
-        self.set_str(record, "2", callback, true)?;
-        self.set_str(
-            record,
-            RECORD_FLAGS_SLOT,
-            Val::number(f64::from(flags)),
-            true,
-        )?;
-        self.set_str(
-            record,
-            RECORD_SIGNAL_SLOT,
-            options.signal.unwrap_or_else(Val::undef),
-            true,
-        )?;
-        let index = self.dom_listener_count(registry)?;
-        self.set_str(registry, &index.to_string(), record, true)?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let cb_root = vm.root_native(callback);
+            let sig_root = vm.root_native(options.signal.unwrap_or_else(Val::undef));
+            let registry = vm.dom_listener_registry()?;
+            let reg_root = vm.root_native(registry);
+            let record = vm.new_array()?;
+            let rec_root = vm.root_native(record);
+            let handle_text = vm.new_string(key)?;
+            vm.set_str(rec_root.get(vm), "0", handle_text, true)?;
+            let type_value = vm.new_string(&type_name)?;
+            vm.set_str(rec_root.get(vm), "1", type_value, true)?;
+            vm.set_str(rec_root.get(vm), "2", cb_root.get(vm), true)?;
+            vm.set_str(
+                rec_root.get(vm),
+                RECORD_FLAGS_SLOT,
+                Val::number(f64::from(flags)),
+                true,
+            )?;
+            vm.set_str(rec_root.get(vm), RECORD_SIGNAL_SLOT, sig_root.get(vm), true)?;
+            let index = vm.dom_listener_count(reg_root.get(vm))?;
+            vm.set_str(reg_root.get(vm), &index.to_string(), rec_root.get(vm), true)?;
+            vm.dom_listener_bucket_push(reg_root.get(vm), key, &type_name, rec_root.get(vm))?;
+            Ok(Val::undef())
+        })
     }
 
     /// `EventTarget.removeEventListener(type, callback, options)`.
@@ -975,23 +972,16 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         };
         let capture = u32::from(capture);
-        let registry = self.dom_listener_registry()?;
-        let length = self.dom_listener_count(registry)?;
-        for index in 0..length {
-            let record = self.get_str(registry, &index.to_string())?;
+        let records = self.dom_listener_snapshot(key, &type_name)?;
+        for record in records {
             if record.cell.is_none() {
                 continue;
             }
-            let record_handle = self.dom_record_string(record, 0)?;
-            let record_type = self.dom_record_string(record, 1)?;
             let record_flags = self.dom_record_flags(record)?;
             if record_flags & (LISTENER_REMOVED | LISTENER_IDL_HANDLER) != 0 {
                 continue;
             }
-            if record_handle != key
-                || record_type != type_name
-                || u32::from(record_flags & LISTENER_CAPTURE != 0) != capture
-            {
+            if u32::from(record_flags & LISTENER_CAPTURE != 0) != capture {
                 continue;
             }
             let registered = self.get_str(record, "2")?;
@@ -2245,26 +2235,117 @@ impl<'gc> Interp<'gc> {
         Ok(usize::try_from(value::to_uint32(length)).unwrap_or(0))
     }
 
+    /// Hidden `(key, type)` bucket map stored on `DOM_LISTENERS_ROOT` so
+    /// listener lookups are O(1) instead of scanning every listener in the
+    /// realm. Backfills lazily when a snapshot predates the bucket map.
+    fn dom_listener_buckets(&mut self, registry: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let existing = self.get_str(registry, "\0buckets")?;
+        if existing.cell.is_some() {
+            return Ok(existing);
+        }
+        self.with_native_roots(|vm| {
+            let reg_root = vm.root_native(registry);
+            let buckets_cell = vm.alloc_with(|_| JsCell::blank(crate::cell::KIND_ORDINARY))?;
+            let buckets_root = vm.root_native(Val::from_cell(buckets_cell));
+            if let Some(reg_cell) = reg_root.get(vm).cell {
+                vm.def_val(
+                    reg_cell,
+                    &PKey::Str("\0buckets".to_owned()),
+                    buckets_root.get(vm),
+                    true,
+                    false,
+                    true,
+                )?;
+            }
+            let length = vm.dom_listener_count(reg_root.get(vm))?;
+            for index in 0..length {
+                let record = vm.get_str(reg_root.get(vm), &index.to_string())?;
+                if record.cell.is_none() {
+                    continue;
+                }
+                let rec_root = vm.root_native(record);
+                let rec_key = vm.dom_record_string(rec_root.get(vm), 0)?;
+                let rec_type = vm.dom_record_string(rec_root.get(vm), 1)?;
+                vm.dom_listener_bucket_append(
+                    buckets_root.get(vm),
+                    &rec_key,
+                    &rec_type,
+                    rec_root.get(vm),
+                )?;
+            }
+            Ok(buckets_root.get(vm))
+        })
+    }
+
+    fn dom_listener_bucket_append(
+        &mut self,
+        buckets: Val<'gc>,
+        key: &str,
+        type_name: &str,
+        record: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let buckets_root = vm.root_native(buckets);
+            let rec_root = vm.root_native(record);
+            let bucket_key = format!("{key}\0{type_name}");
+            let mut bucket = vm.get_str(buckets_root.get(vm), &bucket_key)?;
+            if bucket.cell.is_none() {
+                bucket = vm.new_array()?;
+                let b_root = vm.root_native(bucket);
+                if let Some(bc) = buckets_root.get(vm).cell {
+                    vm.def_val(
+                        bc,
+                        &PKey::Str(bucket_key),
+                        b_root.get(vm),
+                        true,
+                        false,
+                        true,
+                    )?;
+                }
+                bucket = b_root.get(vm);
+            }
+            let b_root = vm.root_native(bucket);
+            let len = vm.dom_listener_count(b_root.get(vm))?;
+            vm.create_data_str(b_root.get(vm), &len.to_string(), rec_root.get(vm))?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn dom_listener_bucket_push(
+        &mut self,
+        registry: Val<'gc>,
+        key: &str,
+        type_name: &str,
+        record: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let reg_root = vm.root_native(registry);
+            let rec_root = vm.root_native(record);
+            let buckets = vm.dom_listener_buckets(reg_root.get(vm))?;
+            vm.dom_listener_bucket_append(buckets, key, type_name, rec_root.get(vm))
+        })
+    }
+
     /// `[key, type, callback, flags, signal]` records for one target key and type.
-    fn dom_listener_snapshot(
+    pub(crate) fn dom_listener_snapshot(
         &mut self,
         key: &str,
         type_name: &str,
     ) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
         let registry = self.dom_listener_registry()?;
-        let length = self.dom_listener_count(registry)?;
-        let mut records = Vec::new();
+        let buckets = self.dom_listener_buckets(registry)?;
+        let bucket_key = format!("{key}\0{type_name}");
+        let bucket = self.get_str(buckets, &bucket_key)?;
+        if bucket.cell.is_none() {
+            return Ok(Vec::new());
+        }
+        let length = self.dom_listener_count(bucket)?;
+        let mut records = Vec::with_capacity(length);
         for index in 0..length {
-            let record = self.get_str(registry, &index.to_string())?;
-            if record.cell.is_none() {
-                continue;
+            let record = self.get_str(bucket, &index.to_string())?;
+            if record.cell.is_some() {
+                records.push(record);
             }
-            if self.dom_record_string(record, 0)? != key
-                || self.dom_record_string(record, 1)? != type_name
-            {
-                continue;
-            }
-            records.push(record);
         }
         Ok(records)
     }
@@ -3422,6 +3503,24 @@ impl<'gc> Interp<'gc> {
         elapsed_s: f64,
         pseudo_element: &str,
     ) -> Result<(), Fail<'gc>> {
+        let path = self.dom_event_dispatch_keys(&handle.to_string(), type_name)?;
+        let legacy = Self::legacy_webkit_event_type(type_name);
+        let mut any_listener = false;
+        for key in &path {
+            if self.dom_target_has_any_listener_or_attr(key, type_name)? {
+                any_listener = true;
+                break;
+            }
+            if let Some(legacy_type) = legacy
+                && self.dom_target_has_any_listener_or_attr(key, legacy_type)?
+            {
+                any_listener = true;
+                break;
+            }
+        }
+        if !any_listener {
+            return Ok(());
+        }
         let proto = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_ANIMATION_EVENT_PROTO_ROOT)
@@ -3436,21 +3535,34 @@ impl<'gc> Interp<'gc> {
             object
         })?;
         let event = Val::from_cell(cell);
-        self.dom_event_attach_own_is_trusted(event)?;
-        let anim_val = self.new_string(animation_name)?;
-        let pseudo_val = self.new_string(pseudo_element)?;
-        let elapsed = if elapsed_s.is_finite() {
-            elapsed_s
-        } else {
-            0.0
-        };
-        self.dom_ui_store(cell, "\0animName", anim_val)?;
-        self.dom_ui_store(cell, H_TRANS_ELAPSED, Val::number(elapsed))?;
-        self.dom_ui_store(cell, H_TRANS_PSEUDO, pseudo_val)?;
-        let path = self.dom_event_dispatch_keys(&handle.to_string(), type_name)?;
-        self.dom_dispatch_path_host_trusted(event, &path)?;
-        self.drain_microtasks()?;
-        Ok(())
+        self.with_native_roots(|this| {
+            let event_root = this.root_native(event);
+            this.dom_event_attach_own_is_trusted(event_root.get(this))?;
+            let anim_val = this.new_string(animation_name)?;
+            let anim_root = this.root_native(anim_val);
+            let pseudo_val = this.new_string(pseudo_element)?;
+            let pseudo_root = this.root_native(pseudo_val);
+            let elapsed = if elapsed_s.is_finite() {
+                elapsed_s
+            } else {
+                0.0
+            };
+            if let Some(event_cell) = event_root.get(this).cell() {
+                let anim = anim_root.get(this);
+                this.dom_ui_store(event_cell, "\0animName", anim)?;
+            }
+            if let Some(event_cell) = event_root.get(this).cell() {
+                this.dom_ui_store(event_cell, H_TRANS_ELAPSED, Val::number(elapsed))?;
+            }
+            if let Some(event_cell) = event_root.get(this).cell() {
+                let pseudo = pseudo_root.get(this);
+                this.dom_ui_store(event_cell, H_TRANS_PSEUDO, pseudo)?;
+            }
+            let event = event_root.get(this);
+            this.dom_dispatch_path_host_trusted(event, &path)?;
+            this.drain_microtasks()?;
+            Ok(())
+        })
     }
 
     pub(crate) fn flush_details_toggles_internal(&mut self) -> Result<usize, Fail<'gc>> {
@@ -4181,6 +4293,34 @@ impl crate::Realm {
                 pseudo_element,
             )
             .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Dispatches a batch of trusted CSS animation events in a single VM epoch.
+    ///
+    /// Spec: CSS Animations 1 §4.2.
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when dispatch fails.
+    pub fn fire_animation_events_batch(
+        &mut self,
+        events: &[(u64, &str, &str, f64, &str)],
+    ) -> Result<(), crate::VmError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.with_interp(|vm| {
+            for &(handle, type_name, animation_name, elapsed_s, pseudo_element) in events {
+                vm.fire_animation_event_internal(
+                    handle,
+                    type_name,
+                    animation_name,
+                    elapsed_s,
+                    pseudo_element,
+                )
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            }
+            Ok(())
         })
     }
 

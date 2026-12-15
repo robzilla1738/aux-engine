@@ -843,11 +843,13 @@ pub fn render_live_document_view(
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
     let mut caches = PageRenderCaches::default();
-    let (image, layout_root, diagnostics) =
+    let (image, layout_root, scrollable_height, diagnostics) =
         rasterize_document_image(document, &options, loader.as_page(), &frames, &mut caches)?;
-    // `layout_root` was translated by the scroll offset; its height is the
-    // scrollable extent and its origin is the negative scroll. Layout produced
-    // that origin from an `i32` scroll offset, so the narrowing cast is exact.
+    // `layout_root` was translated by the scroll offset; its origin is the
+    // negative scroll. Layout produced that origin from an `i32` scroll offset,
+    // so the narrowing cast is exact. `scrollable_height` carries the CSS
+    // Overflow 3 §2.2 scrollable overflow extent even when `html`/`body` has a
+    // viewport-clamped height (`height: 100%`).
     #[allow(clippy::cast_possible_truncation)]
     let scroll = (
         (-layout_root.x).round() as i32,
@@ -855,7 +857,7 @@ pub fn render_live_document_view(
     );
     Ok(LiveFrame {
         image,
-        content_height: layout_root.height,
+        content_height: scrollable_height,
         scroll,
         has_active_animations: diagnostics.active_animations > 0,
     })
@@ -1405,6 +1407,11 @@ fn run_dynamic_scripts(
     opened: &RefCell<OpenedLoader>,
     scripts: &mut ae_runtime::ClassicScriptReport,
 ) -> Result<(), RenderError> {
+    if let Some(document) = event_loop.window().document()
+        && let Some(loader) = opened.borrow_mut().as_page()
+    {
+        let _ = prefetch_scripts(&document, loader);
+    }
     let dynamic = event_loop
         .window()
         .run_pending_all_scripts_with(|src| {
@@ -1760,6 +1767,15 @@ fn run_scripts(
     opened: &RefCell<OpenedLoader>,
     early_errors: &mut Vec<String>,
 ) -> Result<ae_runtime::ClassicScriptReport, RenderError> {
+    // Spec: WHATWG HTML §13.2.5 (speculative resource prefetch) & §4.12.1 —
+    // prefetch external `<script src>` bodies in parallel into the loader cache
+    // so ordered execution reads from RAM instead of stalling sequentially on
+    // each network round-trip. Execution order remains strictly document order.
+    if let Some(document) = event_loop.window().document()
+        && let Some(loader) = opened.borrow_mut().as_page()
+    {
+        let _ = prefetch_scripts(&document, loader);
+    }
     let mut scripts = event_loop
         .window()
         .run_all_scripts_with(|src| {
@@ -1831,6 +1847,63 @@ fn load_classic_script(
 /// only known after the parent text arrives. Images and fonts are independent
 /// replacements; script sources are not collected because execution order is
 /// the load order.
+/// Prefetches external `<script src>` resources in parallel into `loader`'s
+/// cache before ordered script execution (WHATWG HTML §4.12.1 & §13.2.5).
+fn prefetch_scripts(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
+    let mut srcs = Vec::new();
+    document.visit_shadow_including_elements(|node, _| {
+        if document.element_local_name(node)? != "script"
+            || document.element_namespace_uri(node)? != Some(XHTML_NAMESPACE)
+        {
+            return Ok(());
+        }
+        let raw_type = document.attribute(node, "type")?.map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        });
+        let is_js_or_module = match raw_type.as_deref() {
+            None | Some("" | "module") => true,
+            Some(t) => matches!(
+                t,
+                "text/javascript"
+                    | "application/javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+                    | "application/x-javascript"
+                    | "text/javascript1.0"
+                    | "text/javascript1.1"
+                    | "text/javascript1.2"
+                    | "text/javascript1.3"
+                    | "text/javascript1.4"
+                    | "text/javascript1.5"
+                    | "text/jscript"
+                    | "text/livescript"
+                    | "text/x-ecmascript"
+                    | "text/x-javascript"
+            ),
+        };
+        if !is_js_or_module {
+            return Ok(());
+        }
+        if raw_type.as_deref() != Some("module") && document.attribute(node, "nomodule")?.is_some()
+        {
+            return Ok(());
+        }
+        if let Some(src) = document.attribute(node, "src")? {
+            let trimmed = src.trim();
+            if !trimmed.is_empty() {
+                srcs.push(trimmed.to_owned());
+            }
+        }
+        Ok(())
+    })?;
+    loader.prefetch(&srcs);
+    Ok(())
+}
+
 fn prefetch_sheets(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
     let mut hrefs = Vec::new();
     document.visit_shadow_including_elements(|node, _| {
@@ -2011,8 +2084,14 @@ fn layout_with_clamped_scroll(
         true,
     )?;
     let requested = base.scroll;
-    let clamped =
-        requested.map(|offset| clamp_scroll(offset, layout.laid.fragment_tree.root.rect, base));
+    // Spec: CSS Overflow 3 §2.2 — clamp against the document's scrollable
+    // overflow height rather than `root.rect.height` alone so pages with
+    // `html, body { height: 100% }` remain scrollable to their full content.
+    let scroll_bounds = PhysicalRect {
+        height: layout.laid.fragment_tree.scrollable_overflow_height(),
+        ..layout.laid.fragment_tree.root.rect
+    };
+    let clamped = requested.map(|offset| clamp_scroll(offset, scroll_bounds, base));
     if clamped == requested {
         return Ok((layout, clamped));
     }
@@ -2460,7 +2539,7 @@ fn rasterize_nested_frames(
             .try_borrow()
             .map_err(|_| RenderError::Html(DomError::InvalidState))?;
         let mut child_caches = PageRenderCaches::default();
-        let (image, _, _) = rasterize_document_image(
+        let (image, _, _, _) = rasterize_document_image(
             &child_doc,
             &child_options,
             child_loader.as_page(),
@@ -2478,7 +2557,7 @@ fn rasterize_document_image(
     loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
     caches: &mut PageRenderCaches,
-) -> Result<(ae_raster::Image, PhysicalRect, RenderDiagnostics), RenderError> {
+) -> Result<(ae_raster::Image, PhysicalRect, f64, RenderDiagnostics), RenderError> {
     let (layout, scroll) = layout_with_clamped_scroll(document, base, loader, frames, caches)?;
     let PageLayout {
         cascade,
@@ -2488,6 +2567,7 @@ fn rasterize_document_image(
         mut image_store,
         mut laid,
     } = layout;
+    let scrollable_height = laid.fragment_tree.scrollable_overflow_height();
     let Cascade {
         styles,
         sheet_count,
@@ -2577,7 +2657,7 @@ fn rasterize_document_image(
         resource_failures: 0,
         resource_timeouts: 0,
     };
-    Ok((image, layout_root, diagnostics))
+    Ok((image, layout_root, scrollable_height, diagnostics))
 }
 
 fn render_document_with_caches(
@@ -2587,7 +2667,7 @@ fn render_document_with_caches(
     frames: &HashMap<NodeSlot, LoadedFrame>,
     caches: &mut PageRenderCaches,
 ) -> Result<RenderedPage, RenderError> {
-    let (image, layout_root, mut diagnostics) = rasterize_document_image(
+    let (image, layout_root, _, mut diagnostics) = rasterize_document_image(
         document,
         base,
         loader
@@ -5021,6 +5101,28 @@ document.getElementById('t').style.backgroundColor = 'green';
             page.script_error_messages
         );
         assert!(page.diagnostics.glyph_runs > 0);
+        Ok(())
+    }
+
+    /// Spec: CSS Overflow 3 §2.2 — `html, body { height: 100% }` clamps the
+    /// root border box to the viewport, but overflowing descendants still
+    /// expand the document's scrollable overflow height and scroll clamp.
+    #[test]
+    fn live_document_scroll_uses_scrollable_overflow_height_when_body_is_viewport_tall()
+    -> TestResult {
+        let html = "<!doctype html><style>html, body { margin: 0; height: 100%; } .tall { height: 600px; }</style><body><div class=\"tall\"></div></body>";
+        let mut doc = ae_dom::Document::new()?;
+        doc.set_document_html(html)?;
+        let mut opts = options(200.0);
+        opts.viewport_height = 200.0;
+        doc.set_scroll_offset(0, 300);
+        let frame = super::render_live_document_view(&doc, &opts)?;
+        assert!(
+            frame.content_height >= 599.0,
+            "expected scrollable overflow height >= 600, got {}",
+            frame.content_height
+        );
+        assert_eq!(frame.scroll, (0, 300));
         Ok(())
     }
 }

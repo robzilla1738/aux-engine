@@ -1338,23 +1338,51 @@ impl<'gc> Interp<'gc> {
         apply_new_target(self, Val::from_cell(entry_cell), new_target)
     }
 
+    fn observer_deadline_elapsed(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.task_deadline.is_some_and(|deadline| now >= deadline)
+            || self.eval_deadline.is_some_and(|deadline| now >= deadline)
+    }
+
     /// Evaluates and delivers all pending `ResizeObserver` and
     /// `IntersectionObserver` observations.
+    ///
+    /// Spec: Resize Observer 1 §3.4 (gather active observations across all
+    /// observers before broadcasting), Intersection Observer §2.4 (update
+    /// intersection observations before notifying observers).
     pub(crate) fn deliver_layout_observers(&mut self) -> Result<(), Fail<'gc>> {
-        if self.dom_host.is_none() {
+        if self.dom_host.is_none() || self.observer_deadline_elapsed() {
             return Ok(());
         }
         let Ok(cache_cell) = self.scope.handle_from_named_root::<JsCell>(DOM_CACHE_ROOT) else {
             return Ok(());
         };
         let cache = Val::from_cell(cache_cell);
-        self.set_str(cache, KEY_OBSERVER_SCHEDULED, Val::bool(false), true)?;
-        self.set_str(cache, KEY_OBSERVER_DELIVERING, Val::bool(true), true)?;
-        let res = self
-            .deliver_resize_observers()
-            .and_then(|()| self.deliver_intersection_observers());
-        self.set_str(cache, KEY_OBSERVER_DELIVERING, Val::bool(false), true)?;
-        res
+        self.with_native_roots(|vm| {
+            let cache_root = vm.root_native(cache);
+            vm.set_str(
+                cache_root.get(vm),
+                KEY_OBSERVER_SCHEDULED,
+                Val::bool(false),
+                true,
+            )?;
+            vm.set_str(
+                cache_root.get(vm),
+                KEY_OBSERVER_DELIVERING,
+                Val::bool(true),
+                true,
+            )?;
+            let res = vm
+                .deliver_resize_observers()
+                .and_then(|()| vm.deliver_intersection_observers());
+            vm.set_str(
+                cache_root.get(vm),
+                KEY_OBSERVER_DELIVERING,
+                Val::bool(false),
+                true,
+            )?;
+            res
+        })
     }
 
     fn deliver_resize_observers(&mut self) -> Result<(), Fail<'gc>> {
@@ -1364,54 +1392,103 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         let count = self.length_of_array_like(list)? as usize;
+        if count == 0 {
+            return Ok(());
+        }
         let entry_proto = self.obs_proto(KEY_RESIZE_ENTRY_PROTO)?;
         self.with_native_roots(|vm| {
             let list_root = vm.root_native(list);
             let entry_proto_root = vm.root_cell(entry_proto);
+            let pending_obs = vm.new_array()?;
+            let pending_obs_root = vm.root_native(pending_obs);
+            let pending_entries = vm.new_array()?;
+            let pending_entries_root = vm.root_native(pending_entries);
+            let mut pending_len = 0usize;
+
+            // Phase 1 (Resize Observer 1 §3.4 "gather active observations"):
+            // sample every observer against one shared cached layout before
+            // invoking any user callbacks that could invalidate layout.
             for idx in 0..count {
-                let obs = vm.get_str(list_root.get(vm), &idx.to_string())?;
-                if obs.cell.is_none() {
-                    continue;
+                if vm.observer_deadline_elapsed() {
+                    break;
                 }
-                let obs_root = vm.root_native(obs);
-                let targets = vm.get_str(obs_root.get(vm), "\0targets")?;
-                let t_len = vm.length_of_array_like(targets)? as usize;
-                if t_len == 0 {
-                    continue;
-                }
-                let targets_root = vm.root_native(targets);
-                let entries = vm.new_array()?;
-                let entries_root = vm.root_native(entries);
-                let mut e_count = 0usize;
-                for ti in 0..t_len {
-                    let rec = vm.get_str(targets_root.get(vm), &ti.to_string())?;
-                    if rec.cell.is_none() {
-                        continue;
+                vm.with_native_roots(|vm| {
+                    let obs = vm.get_str(list_root.get(vm), &idx.to_string())?;
+                    if obs.cell.is_none() {
+                        return Ok(());
                     }
-                    if let Some(entry_val) =
-                        vm.sample_resize_target(rec, entry_proto_root.get(vm))?
-                    {
-                        vm.set_str(entries_root.get(vm), &e_count.to_string(), entry_val, true)?;
-                        e_count += 1;
+                    let obs_root = vm.root_native(obs);
+                    let targets = vm.get_str(obs_root.get(vm), "\0targets")?;
+                    let targets_root = vm.root_native(targets);
+                    let t_len = vm.length_of_array_like(targets_root.get(vm))? as usize;
+                    if t_len == 0 {
+                        return Ok(());
                     }
-                }
-                if e_count == 0 {
-                    continue;
-                }
-                let obs_val = obs_root.get(vm);
-                let cb = vm.get_str(obs_val, "\0cb")?;
-                if vm.is_callable(cb)? {
-                    match vm.call_value(
-                        cb,
-                        obs_val,
-                        &[entries_root.get(vm), obs_val],
-                        CallMode::Call,
-                    ) {
-                        Ok(_) => {}
-                        Err(Fail::Throw(err)) => vm.record_observer_throw(err)?,
-                        Err(fail) => return Err(fail),
+                    let entries = vm.new_array()?;
+                    let entries_root = vm.root_native(entries);
+                    let mut e_count = 0usize;
+                    for ti in 0..t_len {
+                        let rec = vm.get_str(targets_root.get(vm), &ti.to_string())?;
+                        if rec.cell.is_none() {
+                            continue;
+                        }
+                        if let Some(entry_val) =
+                            vm.sample_resize_target(rec, entry_proto_root.get(vm))?
+                        {
+                            vm.set_str(
+                                entries_root.get(vm),
+                                &e_count.to_string(),
+                                entry_val,
+                                true,
+                            )?;
+                            e_count += 1;
+                        }
                     }
+                    if e_count > 0 {
+                        let p_key = pending_len.to_string();
+                        vm.set_str(pending_obs_root.get(vm), &p_key, obs_root.get(vm), true)?;
+                        vm.set_str(
+                            pending_entries_root.get(vm),
+                            &p_key,
+                            entries_root.get(vm),
+                            true,
+                        )?;
+                        pending_len += 1;
+                    }
+                    Ok(())
+                })?;
+            }
+
+            // Phase 2 (Resize Observer 1 §3.4 "broadcast active observations"):
+            // invoke callbacks after all observations have been gathered.
+            for pi in 0..pending_len {
+                if vm.observer_deadline_elapsed() {
+                    break;
                 }
+                vm.with_native_roots(|vm| {
+                    let p_key = pi.to_string();
+                    let obs_val = vm.get_str(pending_obs_root.get(vm), &p_key)?;
+                    let obs_root = vm.root_native(obs_val);
+                    let entries_val = vm.get_str(pending_entries_root.get(vm), &p_key)?;
+                    let entries_root = vm.root_native(entries_val);
+                    let cb = vm.get_str(obs_root.get(vm), "\0cb")?;
+                    let cb_root = vm.root_native(cb);
+                    if vm.is_callable(cb_root.get(vm))? {
+                        let obs_now = obs_root.get(vm);
+                        let entries_now = entries_root.get(vm);
+                        match vm.call_value(
+                            cb_root.get(vm),
+                            obs_now,
+                            &[entries_now, obs_now],
+                            CallMode::Call,
+                        ) {
+                            Ok(_) => {}
+                            Err(Fail::Throw(err)) => vm.record_observer_throw(err)?,
+                            Err(fail) => return Err(fail),
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
         })
@@ -1422,114 +1499,133 @@ impl<'gc> Interp<'gc> {
         rec: Val<'gc>,
         entry_proto: Gc<'gc, JsCell>,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        let h_val = self.get_str(rec, "handle")?;
-        let Some(handle) = self
-            .primitive_string(h_val)?
-            .and_then(|s| s.parse::<u64>().ok())
-        else {
-            return Ok(None);
-        };
-        let connected = self.is_connected_to_document(handle)?;
-        let metrics = if connected {
-            self.dom_host_call_raw(|host| host.layout_box_metrics(handle))
-                .unwrap_or(crate::LayoutBoxMetrics::EMPTY)
-        } else {
-            crate::LayoutBoxMetrics::EMPTY
-        };
-        let (c_rect, b_inline, b_block, c_inline, c_block) =
-            if !connected || !metrics.has_box || (metrics.is_inline && !metrics.is_svg) {
-                (ClientRect::EMPTY, 0.0, 0.0, 0.0, 0.0)
-            } else if metrics.is_svg && metrics.is_inline {
-                let w = metrics.border_box.width;
-                let h = metrics.border_box.height;
-                (
-                    ClientRect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: w,
-                        height: h,
-                    },
-                    w,
-                    h,
-                    w,
-                    h,
-                )
-            } else {
-                let cw = (metrics.border_box.width
-                    - metrics.border_left
-                    - metrics.border_right
-                    - metrics.padding_left
-                    - metrics.padding_right)
-                    .max(0.0);
-                let ch = (metrics.border_box.height
-                    - metrics.border_top
-                    - metrics.border_bottom
-                    - metrics.padding_top
-                    - metrics.padding_bottom)
-                    .max(0.0);
-                let bw = metrics.border_box.width.max(0.0);
-                let bh = metrics.border_box.height.max(0.0);
-                let (bi, bb, ci, cb) = if metrics.vertical_writing_mode {
-                    (bh, bw, ch, cw)
-                } else {
-                    (bw, bh, cw, ch)
-                };
-                (
-                    ClientRect {
-                        x: metrics.padding_left,
-                        y: metrics.padding_top,
-                        width: cw,
-                        height: ch,
-                    },
-                    bi,
-                    bb,
-                    ci,
-                    cb,
-                )
-            };
-        let dp_inline = c_inline.round() + 0.0;
-        let dp_block = c_block.round() + 0.0;
-        let box_val = self.get_str(rec, "box")?;
-        let box_opt = self
-            .primitive_string(box_val)?
-            .unwrap_or_else(|| "content-box".to_owned());
-        let (obs_inline, obs_block) = match box_opt.as_str() {
-            "border-box" => (b_inline, b_block),
-            "device-pixel-content-box" => (dp_inline, dp_block),
-            _ => (c_inline, c_block),
-        };
-        let notified_val = self.get_str(rec, "notified")?;
-        if self.as_bool(notified_val) == Some(true) {
-            let prev_w = self.number_property(rec, "lastW")?;
-            let prev_h = self.number_property(rec, "lastH")?;
-            if (prev_w - obs_inline).abs() <= 1e-6 && (prev_h - obs_block).abs() <= 1e-6 {
+        self.with_native_roots(|vm| {
+            let rec_root = vm.root_native(rec);
+            let entry_proto_root = vm.root_cell(entry_proto);
+            let h_val = vm.get_str(rec_root.get(vm), "handle")?;
+            let Some(handle) = vm
+                .primitive_string(h_val)?
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
                 return Ok(None);
+            };
+            let connected = vm.is_connected_to_document(handle)?;
+            let metrics = if connected {
+                vm.dom_host_call_raw(|host| host.layout_box_metrics(handle))
+                    .unwrap_or(crate::LayoutBoxMetrics::EMPTY)
+            } else {
+                crate::LayoutBoxMetrics::EMPTY
+            };
+            let (c_rect, b_inline, b_block, c_inline, c_block) =
+                if !connected || !metrics.has_box || (metrics.is_inline && !metrics.is_svg) {
+                    (ClientRect::EMPTY, 0.0, 0.0, 0.0, 0.0)
+                } else if metrics.is_svg && metrics.is_inline {
+                    let w = metrics.border_box.width;
+                    let h = metrics.border_box.height;
+                    (
+                        ClientRect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: w,
+                            height: h,
+                        },
+                        w,
+                        h,
+                        w,
+                        h,
+                    )
+                } else {
+                    let cw = (metrics.border_box.width
+                        - metrics.border_left
+                        - metrics.border_right
+                        - metrics.padding_left
+                        - metrics.padding_right)
+                        .max(0.0);
+                    let ch = (metrics.border_box.height
+                        - metrics.border_top
+                        - metrics.border_bottom
+                        - metrics.padding_top
+                        - metrics.padding_bottom)
+                        .max(0.0);
+                    let bw = metrics.border_box.width.max(0.0);
+                    let bh = metrics.border_box.height.max(0.0);
+                    let (bi, bb, ci, cb) = if metrics.vertical_writing_mode {
+                        (bh, bw, ch, cw)
+                    } else {
+                        (bw, bh, cw, ch)
+                    };
+                    (
+                        ClientRect {
+                            x: metrics.padding_left,
+                            y: metrics.padding_top,
+                            width: cw,
+                            height: ch,
+                        },
+                        bi,
+                        bb,
+                        ci,
+                        cb,
+                    )
+                };
+            let dp_inline = c_inline.round() + 0.0;
+            let dp_block = c_block.round() + 0.0;
+            let box_val = vm.get_str(rec_root.get(vm), "box")?;
+            let box_opt = vm
+                .primitive_string(box_val)?
+                .unwrap_or_else(|| "content-box".to_owned());
+            let (obs_inline, obs_block) = match box_opt.as_str() {
+                "border-box" => (b_inline, b_block),
+                "device-pixel-content-box" => (dp_inline, dp_block),
+                _ => (c_inline, c_block),
+            };
+            let notified_val = vm.get_str(rec_root.get(vm), "notified")?;
+            if vm.as_bool(notified_val) == Some(true) {
+                let prev_w = vm.number_property(rec_root.get(vm), "lastW")?;
+                let prev_h = vm.number_property(rec_root.get(vm), "lastH")?;
+                if (prev_w - obs_inline).abs() <= 1e-6 && (prev_h - obs_block).abs() <= 1e-6 {
+                    return Ok(None);
+                }
             }
-        }
-        self.set_str(rec, "notified", Val::bool(true), true)?;
-        self.set_str(rec, "lastW", Val::number(obs_inline), true)?;
-        self.set_str(rec, "lastH", Val::number(obs_block), true)?;
+            vm.set_str(rec_root.get(vm), "notified", Val::bool(true), true)?;
+            vm.set_str(rec_root.get(vm), "lastW", Val::number(obs_inline), true)?;
+            vm.set_str(rec_root.get(vm), "lastH", Val::number(obs_block), true)?;
 
-        let target_obj = self.get_str(rec, "target")?;
-        let content_rect = self.alloc_dom_rect(c_rect, false)?;
-        let border_box = self.make_resize_size_array(b_inline, b_block)?;
-        let content_box = self.make_resize_size_array(c_inline, c_block)?;
-        let dp_box = self.make_resize_size_array(dp_inline, dp_block)?;
-        let entry_cell = self.alloc_with(|token| {
-            let mut c = JsCell::blank(KIND_ORDINARY);
-            c.proto = token.field(entry_proto);
-            c
-        })?;
-        for (k, v) in [
-            ("target", target_obj),
-            ("contentRect", content_rect),
-            ("borderBoxSize", border_box),
-            ("contentBoxSize", content_box),
-            ("devicePixelContentBoxSize", dp_box),
-        ] {
-            self.def_val(entry_cell, &PKey::Str(k.to_owned()), v, false, true, true)?;
-        }
-        Ok(Some(Val::from_cell(entry_cell)))
+            let target_obj = vm.get_str(rec_root.get(vm), "target")?;
+            let target_root = vm.root_native(target_obj);
+            let content_rect = vm.alloc_dom_rect(c_rect, false)?;
+            let content_rect_root = vm.root_native(content_rect);
+            let border_box = vm.make_resize_size_array(b_inline, b_block)?;
+            let border_box_root = vm.root_native(border_box);
+            let content_box = vm.make_resize_size_array(c_inline, c_block)?;
+            let content_box_root = vm.root_native(content_box);
+            let dp_box = vm.make_resize_size_array(dp_inline, dp_block)?;
+            let dp_box_root = vm.root_native(dp_box);
+            let proto_now = entry_proto_root.get(vm);
+            let entry_cell = vm.alloc_with(|token| {
+                let mut c = JsCell::blank(KIND_ORDINARY);
+                c.proto = token.field(proto_now);
+                c
+            })?;
+            let entry_root = vm.root_cell(entry_cell);
+            for (k, val_root) in [
+                ("target", target_root),
+                ("contentRect", content_rect_root),
+                ("borderBoxSize", border_box_root),
+                ("contentBoxSize", content_box_root),
+                ("devicePixelContentBoxSize", dp_box_root),
+            ] {
+                let val = val_root.get(vm);
+                vm.def_val(
+                    entry_root.get(vm),
+                    &PKey::Str(k.to_owned()),
+                    val,
+                    false,
+                    true,
+                    true,
+                )?;
+            }
+            Ok(Some(Val::from_cell(entry_root.get(vm))))
+        })
     }
 
     pub(crate) fn is_connected_to_document(&mut self, handle: u64) -> Result<bool, Fail<'gc>> {
@@ -1636,158 +1732,195 @@ impl<'gc> Interp<'gc> {
         };
         let margin_text = self.scope.get(obs_cell).map_err(fail_gc)?.text.clone();
         let margins = parse_root_margin(&margin_text).unwrap_or([MarginValue::Px(0.0); 4]);
-        let root_h_val = self.get_str(obs, "\0rootHandle")?;
-        let root_handle = self
-            .primitive_string(root_h_val)?
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<u64>().ok());
+        self.with_native_roots(|vm| {
+            let obs_root = vm.root_native(obs);
+            let root_h_val = vm.get_str(obs_root.get(vm), "\0rootHandle")?;
+            let root_handle = vm
+                .primitive_string(root_h_val)?
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok());
 
-        let (root_ok, full_root_bounds) =
-            self.resolve_intersection_root_rect(root_handle, &margins)?;
+            let (root_ok, full_root_bounds) =
+                vm.resolve_intersection_root_rect(root_handle, &margins)?;
 
-        let th_arr = self.get_str(obs, "\0thresholds")?;
-        let th_len = self.length_of_array_like(th_arr)? as usize;
-        let mut thresholds = Vec::with_capacity(th_len);
-        for i in 0..th_len {
-            thresholds.push(self.number_property(th_arr, &i.to_string())?);
-        }
-
-        let targets = self.get_str(obs, "\0targets")?;
-        let t_len = self.length_of_array_like(targets)? as usize;
-        let records = self.get_str(obs, "\0records")?;
-        let mut r_len = self.length_of_array_like(records)? as usize;
-        let entry_proto = self.obs_proto(KEY_INTERSECT_ENTRY_PROTO)?;
-        let time_ms = self.performance.now_ms();
-
-        for ti in 0..t_len {
-            let rec = self.get_str(targets, &ti.to_string())?;
-            if rec.cell.is_none() {
-                continue;
+            let th_arr = vm.get_str(obs_root.get(vm), "\0thresholds")?;
+            let th_arr_root = vm.root_native(th_arr);
+            let th_len = vm.length_of_array_like(th_arr_root.get(vm))? as usize;
+            let mut thresholds = Vec::with_capacity(th_len);
+            for i in 0..th_len {
+                thresholds.push(vm.number_property(th_arr_root.get(vm), &i.to_string())?);
             }
-            let h_val = self.get_str(rec, "handle")?;
-            let Some(handle) = self
-                .primitive_string(h_val)?
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            let connected = self.is_connected_to_document(handle)?;
-            let target_metrics = if connected {
-                self.dom_host_call_raw(|h| h.layout_box_metrics(handle))
-                    .unwrap_or(crate::LayoutBoxMetrics::EMPTY)
-            } else {
-                crate::LayoutBoxMetrics::EMPTY
-            };
-            let valid_boxes = connected && target_metrics.has_box && root_ok;
-            let root_bounds = if valid_boxes {
-                full_root_bounds
-            } else {
-                ClientRect::EMPTY
-            };
-            let target_rect = if valid_boxes {
-                self.dom_host_call_raw(|h| h.bounding_client_rect(handle))
-                    .unwrap_or(ClientRect::EMPTY)
-            } else {
-                ClientRect::EMPTY
-            };
-            let clip_opt = if valid_boxes {
-                self.dom_host_call_raw(|h| h.intersection_clip_rect(root_handle, handle))
-                    .unwrap_or(None)
-            } else {
-                None
-            };
 
-            let (is_intersecting, intersection_rect) = if let Some(inter_clip) = clip_opt {
-                let cx0 = root_bounds.x.max(inter_clip.x);
-                let cy0 = root_bounds.y.max(inter_clip.y);
-                let cx1 = (root_bounds.x + root_bounds.width).min(inter_clip.x + inter_clip.width);
-                let cy1 =
-                    (root_bounds.y + root_bounds.height).min(inter_clip.y + inter_clip.height);
-                let ix0 = target_rect.x.max(cx0);
-                let iy0 = target_rect.y.max(cy0);
-                let ix1 = (target_rect.x + target_rect.width).min(cx1);
-                let iy1 = (target_rect.y + target_rect.height).min(cy1);
-                let inter = cx1 >= cx0
-                    && cy1 >= cy0
-                    && ix1 >= ix0
-                    && iy1 >= iy0
-                    && (root_bounds.width > 0.0
-                        || root_bounds.height > 0.0
-                        || (target_rect.width == 0.0
-                            && target_rect.height == 0.0
-                            && ix1 == ix0
-                            && iy1 == iy0));
-                if inter {
-                    (
-                        true,
-                        ClientRect {
-                            x: ix0,
-                            y: iy0,
-                            width: (ix1 - ix0).max(0.0),
-                            height: (iy1 - iy0).max(0.0),
-                        },
-                    )
-                } else {
-                    (false, ClientRect::EMPTY)
-                }
-            } else {
-                (false, ClientRect::EMPTY)
-            };
-            let target_area = target_rect.width * target_rect.height;
-            let ratio = if !is_intersecting {
-                0.0
-            } else if target_area > 0.0 {
-                ((intersection_rect.width * intersection_rect.height) / target_area).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+            let targets = vm.get_str(obs_root.get(vm), "\0targets")?;
+            let targets_root = vm.root_native(targets);
+            let t_len = vm.length_of_array_like(targets_root.get(vm))? as usize;
+            let records = vm.get_str(obs_root.get(vm), "\0records")?;
+            let records_root = vm.root_native(records);
+            let mut r_len = vm.length_of_array_like(records_root.get(vm))? as usize;
+            let entry_proto = vm.obs_proto(KEY_INTERSECT_ENTRY_PROTO)?;
+            let entry_proto_root = vm.root_cell(entry_proto);
+            let time_ms = vm.performance.now_ms();
 
-            let mut threshold_idx: i32 = 0;
-            if is_intersecting {
-                for (i, &t) in thresholds.iter().enumerate() {
-                    if ratio >= t || (t == 0.0 && is_intersecting) {
-                        threshold_idx = (i as i32) + 1;
+            for ti in 0..t_len {
+                vm.with_native_roots(|vm| {
+                    let rec = vm.get_str(targets_root.get(vm), &ti.to_string())?;
+                    if rec.cell.is_none() {
+                        return Ok(());
                     }
-                }
-            }
+                    let rec_root = vm.root_native(rec);
+                    let h_val = vm.get_str(rec_root.get(vm), "handle")?;
+                    let Some(handle) = vm
+                        .primitive_string(h_val)?
+                        .and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        return Ok(());
+                    };
+                    let connected = vm.is_connected_to_document(handle)?;
+                    let target_metrics = if connected {
+                        vm.dom_host_call_raw(|h| h.layout_box_metrics(handle))
+                            .unwrap_or(crate::LayoutBoxMetrics::EMPTY)
+                    } else {
+                        crate::LayoutBoxMetrics::EMPTY
+                    };
+                    let valid_boxes = connected && target_metrics.has_box && root_ok;
+                    let root_bounds = if valid_boxes {
+                        full_root_bounds
+                    } else {
+                        ClientRect::EMPTY
+                    };
+                    let target_rect = if valid_boxes {
+                        vm.dom_host_call_raw(|h| h.bounding_client_rect(handle))
+                            .unwrap_or(ClientRect::EMPTY)
+                    } else {
+                        ClientRect::EMPTY
+                    };
+                    let clip_opt = if valid_boxes {
+                        vm.dom_host_call_raw(|h| h.intersection_clip_rect(root_handle, handle))
+                            .unwrap_or(None)
+                    } else {
+                        None
+                    };
 
-            let prev_idx = self.number_property(rec, "lastIdx")? as i32;
-            let value = self.get_str(rec, "lastIntersecting")?;
-            let prev_inter = self.as_bool(value) == Some(true);
-            if prev_idx == -1 || threshold_idx != prev_idx || is_intersecting != prev_inter {
-                self.set_str(rec, "lastIdx", Val::number(f64::from(threshold_idx)), true)?;
-                self.set_str(rec, "lastIntersecting", Val::bool(is_intersecting), true)?;
+                    let (is_intersecting, intersection_rect) = if let Some(inter_clip) = clip_opt {
+                        let cx0 = root_bounds.x.max(inter_clip.x);
+                        let cy0 = root_bounds.y.max(inter_clip.y);
+                        let cx1 = (root_bounds.x + root_bounds.width)
+                            .min(inter_clip.x + inter_clip.width);
+                        let cy1 = (root_bounds.y + root_bounds.height)
+                            .min(inter_clip.y + inter_clip.height);
+                        let ix0 = target_rect.x.max(cx0);
+                        let iy0 = target_rect.y.max(cy0);
+                        let ix1 = (target_rect.x + target_rect.width).min(cx1);
+                        let iy1 = (target_rect.y + target_rect.height).min(cy1);
+                        let inter = cx1 >= cx0
+                            && cy1 >= cy0
+                            && ix1 >= ix0
+                            && iy1 >= iy0
+                            && (root_bounds.width > 0.0
+                                || root_bounds.height > 0.0
+                                || (target_rect.width == 0.0
+                                    && target_rect.height == 0.0
+                                    && ix1 == ix0
+                                    && iy1 == iy0));
+                        if inter {
+                            (
+                                true,
+                                ClientRect {
+                                    x: ix0,
+                                    y: iy0,
+                                    width: (ix1 - ix0).max(0.0),
+                                    height: (iy1 - iy0).max(0.0),
+                                },
+                            )
+                        } else {
+                            (false, ClientRect::EMPTY)
+                        }
+                    } else {
+                        (false, ClientRect::EMPTY)
+                    };
+                    let target_area = target_rect.width * target_rect.height;
+                    let ratio = if !is_intersecting {
+                        0.0
+                    } else if target_area > 0.0 {
+                        ((intersection_rect.width * intersection_rect.height) / target_area)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
 
-                let target_obj = self.get_str(rec, "target")?;
-                let bcr_obj = self.alloc_dom_rect(target_rect, false)?;
-                let rb_obj = self.alloc_dom_rect(root_bounds, false)?;
-                let ir_obj = self.alloc_dom_rect(intersection_rect, false)?;
-                let entry_cell = self.alloc_with(|token| {
-                    let mut c = JsCell::blank(KIND_ORDINARY);
-                    c.proto = token.field(entry_proto);
-                    c
+                    let mut threshold_idx: i32 = 0;
+                    if is_intersecting {
+                        for (i, &t) in thresholds.iter().enumerate() {
+                            if ratio >= t || (t == 0.0 && is_intersecting) {
+                                threshold_idx = (i as i32) + 1;
+                            }
+                        }
+                    }
+
+                    let prev_idx = vm.number_property(rec_root.get(vm), "lastIdx")? as i32;
+                    let value = vm.get_str(rec_root.get(vm), "lastIntersecting")?;
+                    let prev_inter = vm.as_bool(value) == Some(true);
+                    if prev_idx == -1 || threshold_idx != prev_idx || is_intersecting != prev_inter
+                    {
+                        vm.set_str(
+                            rec_root.get(vm),
+                            "lastIdx",
+                            Val::number(f64::from(threshold_idx)),
+                            true,
+                        )?;
+                        vm.set_str(
+                            rec_root.get(vm),
+                            "lastIntersecting",
+                            Val::bool(is_intersecting),
+                            true,
+                        )?;
+
+                        let target_obj = vm.get_str(rec_root.get(vm), "target")?;
+                        let target_root = vm.root_native(target_obj);
+                        let bcr_obj = vm.alloc_dom_rect(target_rect, false)?;
+                        let bcr_root = vm.root_native(bcr_obj);
+                        let rb_obj = vm.alloc_dom_rect(root_bounds, false)?;
+                        let rb_root = vm.root_native(rb_obj);
+                        let ir_obj = vm.alloc_dom_rect(intersection_rect, false)?;
+                        let ir_root = vm.root_native(ir_obj);
+                        let proto_now = entry_proto_root.get(vm);
+                        let entry_cell = vm.alloc_with(|token| {
+                            let mut c = JsCell::blank(KIND_ORDINARY);
+                            c.proto = token.field(proto_now);
+                            c
+                        })?;
+                        let entry_root = vm.root_cell(entry_cell);
+                        for (k, v) in [
+                            ("time", Val::number(time_ms)),
+                            ("rootBounds", rb_root.get(vm)),
+                            ("boundingClientRect", bcr_root.get(vm)),
+                            ("intersectionRect", ir_root.get(vm)),
+                            ("isIntersecting", Val::bool(is_intersecting)),
+                            ("intersectionRatio", Val::number(ratio)),
+                            ("target", target_root.get(vm)),
+                        ] {
+                            vm.def_val(
+                                entry_root.get(vm),
+                                &PKey::Str(k.to_owned()),
+                                v,
+                                false,
+                                true,
+                                true,
+                            )?;
+                        }
+                        vm.set_str(
+                            records_root.get(vm),
+                            &r_len.to_string(),
+                            Val::from_cell(entry_root.get(vm)),
+                            true,
+                        )?;
+                        r_len += 1;
+                    }
+                    Ok(())
                 })?;
-                for (k, v) in [
-                    ("time", Val::number(time_ms)),
-                    ("rootBounds", rb_obj),
-                    ("boundingClientRect", bcr_obj),
-                    ("intersectionRect", ir_obj),
-                    ("isIntersecting", Val::bool(is_intersecting)),
-                    ("intersectionRatio", Val::number(ratio)),
-                    ("target", target_obj),
-                ] {
-                    self.def_val(entry_cell, &PKey::Str(k.to_owned()), v, false, true, true)?;
-                }
-                self.set_str(
-                    records,
-                    &r_len.to_string(),
-                    Val::from_cell(entry_cell),
-                    true,
-                )?;
-                r_len += 1;
             }
-        }
-        Ok(r_len)
+            Ok(r_len)
+        })
     }
 
     fn deliver_intersection_observers(&mut self) -> Result<(), Fail<'gc>> {
@@ -1797,38 +1930,79 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         let count = self.length_of_array_like(list)? as usize;
+        if count == 0 {
+            return Ok(());
+        }
         self.with_native_roots(|vm| {
             let list_root = vm.root_native(list);
+            let pending_obs = vm.new_array()?;
+            let pending_obs_root = vm.root_native(pending_obs);
+            let mut pending_len = 0usize;
+
+            // Phase 1 (Intersection Observer §2.4 "update intersection
+            // observations"): sample all observers on one shared layout
+            // snapshot before invoking any user callbacks.
             for idx in 0..count {
-                let obs = vm.get_str(list_root.get(vm), &idx.to_string())?;
-                if obs.cell.is_none() {
-                    continue;
+                if vm.observer_deadline_elapsed() {
+                    break;
                 }
-                let obs_root = vm.root_native(obs);
-                let queued = vm.sample_intersection_observer(obs_root.get(vm))?;
-                if queued == 0 {
-                    continue;
-                }
-                let obs_val = obs_root.get(vm);
-                let records = vm.get_str(obs_val, "\0records")?;
-                let records_root = vm.root_native(records);
-                let fresh = vm.new_array()?;
-                let obs_val = obs_root.get(vm);
-                vm.set_str(obs_val, "\0records", fresh, true)?;
-                let obs_val = obs_root.get(vm);
-                let cb = vm.get_str(obs_val, "\0cb")?;
-                if vm.is_callable(cb)? {
-                    match vm.call_value(
-                        cb,
-                        obs_val,
-                        &[records_root.get(vm), obs_val],
-                        CallMode::Call,
-                    ) {
-                        Ok(_) => {}
-                        Err(Fail::Throw(err)) => vm.record_observer_throw(err)?,
-                        Err(fail) => return Err(fail),
+                vm.with_native_roots(|vm| {
+                    let obs = vm.get_str(list_root.get(vm), &idx.to_string())?;
+                    if obs.cell.is_none() {
+                        return Ok(());
                     }
+                    let obs_root = vm.root_native(obs);
+                    let queued = vm.sample_intersection_observer(obs_root.get(vm))?;
+                    if queued > 0 {
+                        vm.set_str(
+                            pending_obs_root.get(vm),
+                            &pending_len.to_string(),
+                            obs_root.get(vm),
+                            true,
+                        )?;
+                        pending_len += 1;
+                    }
+                    Ok(())
+                })?;
+            }
+
+            // Phase 2 (Intersection Observer §2.4 "notify intersection
+            // observers"): drain queued records and invoke callbacks.
+            for pi in 0..pending_len {
+                if vm.observer_deadline_elapsed() {
+                    break;
                 }
+                vm.with_native_roots(|vm| {
+                    let obs = vm.get_str(pending_obs_root.get(vm), &pi.to_string())?;
+                    if obs.cell.is_none() {
+                        return Ok(());
+                    }
+                    let obs_root = vm.root_native(obs);
+                    let records = vm.get_str(obs_root.get(vm), "\0records")?;
+                    let records_root = vm.root_native(records);
+                    if vm.length_of_array_like(records_root.get(vm))? as usize == 0 {
+                        return Ok(());
+                    }
+                    let fresh = vm.new_array()?;
+                    vm.set_str(obs_root.get(vm), "\0records", fresh, true)?;
+                    let cb = vm.get_str(obs_root.get(vm), "\0cb")?;
+                    let cb_root = vm.root_native(cb);
+                    if vm.is_callable(cb_root.get(vm))? {
+                        let obs_now = obs_root.get(vm);
+                        let records_now = records_root.get(vm);
+                        match vm.call_value(
+                            cb_root.get(vm),
+                            obs_now,
+                            &[records_now, obs_now],
+                            CallMode::Call,
+                        ) {
+                            Ok(_) => {}
+                            Err(Fail::Throw(err)) => vm.record_observer_throw(err)?,
+                            Err(fail) => return Err(fail),
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
         })

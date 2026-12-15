@@ -972,6 +972,13 @@ impl WindowProxy {
         self.realm.set_task_deadline(deadline);
     }
 
+    /// [`Realm::set_eval_deadline`]'s embedder hook for hard wall-clock bounds
+    /// during interactive probes. `None` (the default) keeps execution strictly
+    /// deterministic.
+    pub fn set_eval_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.realm.set_eval_deadline(deadline);
+    }
+
     /// Sets the document base URL relative `new URL(input)` / `URL.parse`
     /// calls resolve against (WHATWG URL §6.1.1).
     ///

@@ -169,6 +169,9 @@ pub struct Realm {
     /// Optional cooperative wall-clock deadline checked between independent
     /// macrotasks and animation-frame callbacks (`None` in deterministic runs).
     task_deadline: Option<std::time::Instant>,
+    /// Optional hard wall-clock deadline checked periodically during bytecode
+    /// execution (`None` in deterministic runs).
+    eval_deadline: Option<std::time::Instant>,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
@@ -201,6 +204,14 @@ impl Realm {
     /// `None` (the default) keeps execution strictly deterministic.
     pub fn set_task_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.task_deadline = deadline;
+    }
+
+    /// Sets an optional hard wall-clock deadline checked periodically inside
+    /// bytecode execution (`charge_step`) so a single runaway handler yields
+    /// with a host error instead of stalling an interactive probe.
+    /// `None` (the default) keeps execution strictly deterministic.
+    pub fn set_eval_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.eval_deadline = deadline;
     }
 
     /// Installs the loop-OSR body compiler used by later evaluations.
@@ -318,6 +329,7 @@ impl Realm {
             import_map: crate::import_map::ImportMap::default(),
             instruction_fuel: u64::MAX,
             task_deadline: None,
+            eval_deadline: None,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
@@ -1021,6 +1033,7 @@ impl Realm {
         };
         let instruction_fuel = self.instruction_fuel;
         let task_deadline = self.task_deadline;
+        let eval_deadline = self.eval_deadline;
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut jit = Some(std::mem::take(&mut self.jit));
@@ -1046,6 +1059,7 @@ impl Realm {
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
             vm.task_deadline = task_deadline;
+            vm.eval_deadline = eval_deadline;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
@@ -2309,6 +2323,8 @@ pub(crate) struct Interp<'gc> {
     /// Optional cooperative wall-clock deadline checked between independent
     /// macrotasks and animation-frame callbacks.
     pub(crate) task_deadline: Option<std::time::Instant>,
+    /// Optional hard wall-clock deadline checked periodically in `charge_step`.
+    pub(crate) eval_deadline: Option<std::time::Instant>,
     /// Current timer nesting level (WHATWG HTML §8.6.1 step 10). Zero outside
     /// timer callbacks; incremented for timers scheduled inside a callback so
     /// nesting > 5 clamps delays < 4 ms to 4 ms (step 11).

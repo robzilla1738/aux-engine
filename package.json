@@ -5,7 +5,7 @@
   "type": "module",
   "packageManager": "pnpm@11.28.12",
   "scripts": {
-    "lint": "oxlint",
+    "lint": "oxlint --ignore-pattern 'crates/ae-runtime/tests/fixtures/**'",
     "compat": "cargo build -p ae-shell-headless && node tools/compat/run-compat-suite.ts",
     "check:wpt-exclusions": "node tools/ci/check-wpt-exclusions.ts"
   },

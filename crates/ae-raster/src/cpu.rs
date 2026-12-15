@@ -21,6 +21,383 @@ pub const REFERENCE_FLATTEN_TOLERANCE: f32 = 0.0625;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpuRasterizer;
 
+#[derive(Debug, Clone, Copy)]
+struct PixelBounds {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl PixelBounds {
+    fn new(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<Self> {
+        (x1 > x0 && y1 > y0).then_some(Self { x0, y0, x1, y1 })
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        Self::new(
+            self.x0.max(other.x0),
+            self.y0.max(other.y0),
+            self.x1.min(other.x1),
+            self.y1.min(other.y1),
+        )
+    }
+
+    fn expand(self, pad: u32, width: u32, height: u32) -> Self {
+        Self {
+            x0: self.x0.saturating_sub(pad),
+            y0: self.y0.saturating_sub(pad),
+            x1: self.x1.saturating_add(pad).min(width),
+            y1: self.y1.saturating_add(pad).min(height),
+        }
+    }
+}
+
+struct LayerSurface {
+    ox: u32,
+    oy: u32,
+    width: u32,
+    height: u32,
+    pixels: Vec<PremulLinearColor>,
+}
+
+impl LayerSurface {
+    fn empty() -> Self {
+        Self {
+            ox: 0,
+            oy: 0,
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        }
+    }
+
+    fn new(bounds: Option<PixelBounds>, fill: PremulLinearColor) -> Result<Self, RasterError> {
+        let Some(bounds) = bounds else {
+            return Ok(Self::empty());
+        };
+        let width = bounds.x1 - bounds.x0;
+        let height = bounds.y1 - bounds.y0;
+        let pixel_count = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok()?.checked_mul(w))
+            .ok_or_else(|| RasterError::Validation("layer pixel count overflows usize".into()))?;
+        Ok(Self {
+            ox: bounds.x0,
+            oy: bounds.y0,
+            width,
+            height,
+            pixels: vec![fill; pixel_count],
+        })
+    }
+
+    fn bounds(&self) -> Option<PixelBounds> {
+        PixelBounds::new(
+            self.ox,
+            self.oy,
+            self.ox.saturating_add(self.width),
+            self.oy.saturating_add(self.height),
+        )
+    }
+
+    fn clamp_region(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> Option<(u32, u32, u32, u32)> {
+        let bounds = self
+            .bounds()?
+            .intersection(PixelBounds { x0, y0, x1, y1 })?;
+        Some((bounds.x0, bounds.y0, bounds.x1, bounds.y1))
+    }
+
+    fn index(&self, x: u32, y: u32) -> Option<usize> {
+        let lx = x.checked_sub(self.ox)?;
+        let ly = y.checked_sub(self.oy)?;
+        if lx >= self.width || ly >= self.height {
+            return None;
+        }
+        Some((ly as usize) * (self.width as usize) + (lx as usize))
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> Option<PremulLinearColor> {
+        let idx = self.index(x, y)?;
+        self.pixels.get(idx).copied()
+    }
+
+    fn set_pixel(&mut self, x: u32, y: u32, color: PremulLinearColor) {
+        if let Some(idx) = self.index(x, y) {
+            self.pixels[idx] = color;
+        }
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: PremulLinearColor) {
+        if let Some(idx) = self.index(x, y) {
+            self.pixels[idx] = composite_srgb(color, self.pixels[idx]);
+        }
+    }
+}
+
+fn union_bounds(slot: &mut Option<PixelBounds>, add: Option<PixelBounds>) {
+    if let Some(add) = add {
+        *slot = Some(match *slot {
+            Some(existing) => existing.union(add),
+            None => add,
+        });
+    }
+}
+
+fn effective_rect_bounds(
+    rect: Rect,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<PixelBounds> {
+    if rect.is_empty() {
+        return None;
+    }
+    let effective = if let Some(clip) = clip {
+        rect.intersection(clip)?
+    } else {
+        rect
+    };
+    let (x0, y0, x1, y1) = effective.pixel_bounds(width, height)?;
+    PixelBounds::new(x0, y0, x1, y1)
+}
+
+fn path_pixel_bounds(
+    path: &Path,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<PixelBounds> {
+    let bounds = path.control_bounds()?;
+    // Guard against 1-ULP De Casteljau subdivision rounding at bounds edges.
+    let padded = Rect {
+        x0: bounds.x0 - 1.0,
+        y0: bounds.y0 - 1.0,
+        x1: bounds.x1 + 1.0,
+        y1: bounds.y1 + 1.0,
+    };
+    let effective = if let Some(clip) = clip {
+        padded.intersection(clip)?
+    } else {
+        padded
+    };
+    let (x0, y0, x1, y1) = effective.pixel_bounds(width, height)?;
+    PixelBounds::new(x0, y0, x1, y1)
+}
+
+fn backdrop_bounds(
+    rect: Rect,
+    filters: &[crate::scene::LayerFilter],
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Option<(PixelBounds, PixelBounds)> {
+    if rect.is_empty() || filters.is_empty() {
+        return None;
+    }
+    let dst = effective_rect_bounds(rect, clip, width, height)?;
+    let max_blur = filters
+        .iter()
+        .filter_map(|f| match f {
+            crate::scene::LayerFilter::Blur { radius } => Some(*radius),
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pad = if max_blur >= 0.5 {
+        (max_blur * 1.5).ceil().min(96.0) as u32
+    } else {
+        0
+    };
+    Some((dst, dst.expand(pad, width, height)))
+}
+
+fn command_pixel_bounds(
+    command: &DisplayCommand,
+    width: u32,
+    height: u32,
+) -> Result<(Option<PixelBounds>, bool), RasterError> {
+    match command {
+        DisplayCommand::SolidRect { rect, color, clip } => {
+            let bounds = (color.a > 0.0)
+                .then(|| effective_rect_bounds(*rect, *clip, width, height))
+                .flatten();
+            Ok((bounds, false))
+        }
+        DisplayCommand::LinearGradientRect { rect, clip, .. } => {
+            Ok((effective_rect_bounds(*rect, *clip, width, height), false))
+        }
+        DisplayCommand::FillPath {
+            path, color, clip, ..
+        } => {
+            let bounds = (color.a > 0.0)
+                .then(|| path_pixel_bounds(path, *clip, width, height))
+                .flatten();
+            Ok((bounds, false))
+        }
+        DisplayCommand::FillGradient { path, clip, .. } => {
+            Ok((path_pixel_bounds(path, *clip, width, height), false))
+        }
+        DisplayCommand::GlyphRun {
+            glyphs,
+            color,
+            clip,
+        } => {
+            if color.a <= 0.0 {
+                return Ok((None, false));
+            }
+            let mut placed = Vec::new();
+            for glyph in glyphs {
+                if let Some(span) = place_glyph(glyph, *clip, width, height)? {
+                    placed.push(span);
+                }
+            }
+            let bounds =
+                union_span(&placed).and_then(|(x0, y0, x1, y1)| PixelBounds::new(x0, y0, x1, y1));
+            Ok((bounds, false))
+        }
+        DisplayCommand::Image {
+            rect,
+            opacity,
+            clip,
+            ..
+        }
+        | DisplayCommand::RepeatedImage {
+            rect,
+            opacity,
+            clip,
+            ..
+        } => {
+            let bounds = (*opacity > 0.0)
+                .then(|| effective_rect_bounds(*rect, *clip, width, height))
+                .flatten();
+            Ok((bounds, false))
+        }
+        DisplayCommand::BackdropFilter {
+            rect,
+            filters,
+            clip,
+            ..
+        } => {
+            let read_bounds =
+                backdrop_bounds(*rect, filters, *clip, width, height).map(|(_, src)| src);
+            Ok((read_bounds, true))
+        }
+        DisplayCommand::BeginLayer
+        | DisplayCommand::EndLayer { .. }
+        | DisplayCommand::BeginClipLayer
+        | DisplayCommand::EndClipLayer { .. } => Ok((None, false)),
+    }
+}
+
+/// Computes the minimal document-space pixel bounds for each offscreen layer
+/// so offscreen allocation and box blurs scale with each layer's content
+/// rather than the full viewport canvas.
+fn compute_layer_bounds(
+    commands: &[DisplayCommand],
+    width: u32,
+    height: u32,
+) -> Result<Vec<Option<PixelBounds>>, RasterError> {
+    struct PendingLayer {
+        begin_idx: usize,
+        is_clip: bool,
+        drawn: Option<PixelBounds>,
+        has_backdrop: bool,
+    }
+
+    let mut result = vec![None; commands.len()];
+    let mut stack: Vec<PendingLayer> = Vec::new();
+    for (idx, command) in commands.iter().enumerate() {
+        match command {
+            DisplayCommand::BeginLayer => {
+                stack.push(PendingLayer {
+                    begin_idx: idx,
+                    is_clip: false,
+                    drawn: None,
+                    has_backdrop: false,
+                });
+            }
+            DisplayCommand::BeginClipLayer => {
+                stack.push(PendingLayer {
+                    begin_idx: idx,
+                    is_clip: true,
+                    drawn: None,
+                    has_backdrop: false,
+                });
+            }
+            DisplayCommand::EndLayer { opacity, filter } => {
+                let Some(top) = stack.pop() else {
+                    return Err(RasterError::Validation(
+                        "opacity layer ended before it began".into(),
+                    ));
+                };
+                if top.is_clip {
+                    return Err(RasterError::Validation(
+                        "opacity layer ended a clip layer".into(),
+                    ));
+                }
+                let pad = match *filter {
+                    crate::scene::LayerFilter::Blur { radius } => {
+                        let box_radius = blur_box_radius(radius)?;
+                        u32::try_from(box_radius.saturating_mul(3)).unwrap_or(u32::MAX)
+                    }
+                    _ => 0,
+                };
+                let effective = if *opacity <= 0.0 {
+                    None
+                } else {
+                    top.drawn.map(|b| b.expand(pad, width, height))
+                };
+                result[top.begin_idx] = effective;
+                if let Some(parent) = stack.last_mut() {
+                    union_bounds(&mut parent.drawn, effective);
+                }
+            }
+            DisplayCommand::EndClipLayer { path, clip, .. } => {
+                let Some(top) = stack.pop() else {
+                    return Err(RasterError::Validation(
+                        "clip layer ended before it began".into(),
+                    ));
+                };
+                if !top.is_clip {
+                    return Err(RasterError::Validation(
+                        "clip layer ended an opacity layer".into(),
+                    ));
+                }
+                let clip_bounds = path_pixel_bounds(path, *clip, width, height);
+                let clipped = top
+                    .drawn
+                    .and_then(|d| clip_bounds.and_then(|c| d.intersection(c)));
+                result[top.begin_idx] = if top.has_backdrop { top.drawn } else { clipped };
+                if let Some(parent) = stack.last_mut() {
+                    union_bounds(&mut parent.drawn, clipped);
+                }
+            }
+            drawn_cmd => {
+                if let Some(top) = stack.last_mut() {
+                    let (bounds, is_backdrop) = command_pixel_bounds(drawn_cmd, width, height)?;
+                    union_bounds(&mut top.drawn, bounds);
+                    top.has_backdrop |= is_backdrop;
+                }
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return Err(RasterError::Validation(
+            "opacity layer was not closed".into(),
+        ));
+    }
+    Ok(result)
+}
+
 impl CpuRasterizer {
     /// Creates a reference rasterizer.
     #[must_use]
@@ -41,23 +418,23 @@ impl CpuRasterizer {
         let pixel_count = width
             .checked_mul(height)
             .ok_or_else(|| RasterError::Validation("scene pixel count overflows usize".into()))?;
-        let mut stack = vec![vec![
-            PremulLinearColor::from_straight(scene.background);
-            pixel_count
-        ]];
+        let layer_bounds = compute_layer_bounds(&scene.commands, scene.width, scene.height)?;
+        let root_bounds = PixelBounds::new(0, 0, scene.width, scene.height);
+        let mut stack = vec![LayerSurface::new(
+            root_bounds,
+            PremulLinearColor::from_straight(scene.background),
+        )?];
 
-        for command in &scene.commands {
+        for (idx, command) in scene.commands.iter().enumerate() {
             match command {
                 DisplayCommand::BeginLayer | DisplayCommand::BeginClipLayer => {
-                    stack.push(vec![
-                        PremulLinearColor::from_straight(
-                            LinearColor::TRANSPARENT
-                        );
-                        pixel_count
-                    ]);
+                    stack.push(LayerSurface::new(
+                        layer_bounds[idx],
+                        PremulLinearColor::from_straight(LinearColor::TRANSPARENT),
+                    )?);
                 }
                 DisplayCommand::EndLayer { opacity, filter } => {
-                    composite_top_layer(&mut stack, *opacity, *filter, scene.width, scene.height)?;
+                    composite_top_layer(&mut stack, *opacity, *filter)?;
                 }
                 DisplayCommand::EndClipLayer {
                     path,
@@ -89,24 +466,21 @@ impl CpuRasterizer {
             .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))?;
 
         let mut pixels = Vec::with_capacity(pixel_count.saturating_mul(4));
-        for color in framebuffer {
+        for color in framebuffer.pixels {
             pixels.extend_from_slice(&color.to_straight().to_rgba8_srgb());
         }
         Image::new(scene.width, scene.height, pixels)
     }
 }
 
-fn current_frame(
-    stack: &mut [Vec<PremulLinearColor>],
-) -> Result<&mut [PremulLinearColor], RasterError> {
+fn current_frame(stack: &mut [LayerSurface]) -> Result<&mut LayerSurface, RasterError> {
     stack
         .last_mut()
-        .map(Vec::as_mut_slice)
         .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))
 }
 
 fn composite_clip_layer(
-    stack: &mut Vec<Vec<PremulLinearColor>>,
+    stack: &mut Vec<LayerSurface>,
     path: &crate::path::Path,
     fill_rule: FillRule,
     clip: Option<Rect>,
@@ -128,25 +502,24 @@ fn composite_clip_layer(
             "clip layer ended before it began".into(),
         ));
     };
-    if parent.len() != layer.len() {
-        return Err(RasterError::Validation(
-            "clip layer size does not match its parent".into(),
-        ));
-    }
+    let Some(region) = layer
+        .bounds()
+        .and_then(|lb| lb.intersection(parent.bounds()?))
+    else {
+        return Ok(());
+    };
     let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
-    let width_usize = usize::try_from(width)
-        .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;
     visit_path_coverage(
         &segments,
         fill_rule,
         clip,
         width,
         height,
+        Some(region),
         |x, y, coverage| {
-            let idx = (y as usize) * width_usize + (x as usize);
-            let src = layer[idx];
+            let src = layer.pixel(x, y).unwrap_or_else(transparent);
             if src.a > 0.0 {
-                parent[idx] = composite_srgb(src.scaled_coverage(coverage), parent[idx]);
+                parent.blend_pixel(x, y, src.scaled_coverage(coverage));
             }
             Ok(())
         },
@@ -154,18 +527,16 @@ fn composite_clip_layer(
 }
 
 fn composite_top_layer(
-    stack: &mut Vec<Vec<PremulLinearColor>>,
+    stack: &mut Vec<LayerSurface>,
     opacity: f32,
     filter: crate::scene::LayerFilter,
-    width: u32,
-    height: u32,
 ) -> Result<(), RasterError> {
     if stack.len() < 2 {
         return Err(RasterError::Validation(
             "opacity layer ended before it began".into(),
         ));
     }
-    let Some(layer) = stack.pop() else {
+    let Some(mut layer) = stack.pop() else {
         return Err(RasterError::Validation(
             "opacity layer ended before it began".into(),
         ));
@@ -175,35 +546,42 @@ fn composite_top_layer(
             "opacity layer ended before it began".into(),
         ));
     };
-    if parent.len() != layer.len() {
-        return Err(RasterError::Validation(
-            "opacity layer size does not match its parent".into(),
-        ));
+    if opacity <= 0.0 {
+        return Ok(());
     }
+    let Some(region) = layer
+        .bounds()
+        .and_then(|lb| lb.intersection(parent.bounds()?))
+    else {
+        return Ok(());
+    };
     // A blur reads the whole composited layer, so it runs once over the layer
     // buffer before the per-pixel composite (Filter Effects 1 §8.3).
-    let mut layer = layer;
     let per_pixel_filter = match filter {
         crate::scene::LayerFilter::Blur { radius } => {
-            blur_layer(&mut layer, width, height, radius)?;
+            blur_layer(&mut layer.pixels, layer.width, layer.height, radius)?;
             crate::scene::LayerFilter::None
         }
         other => other,
     };
-    for (dst, src) in parent.iter_mut().zip(layer) {
-        let filtered = apply_layer_filter(src, per_pixel_filter);
-        if filtered.a <= 0.0 || opacity <= 0.0 {
-            continue;
+    for y in region.y0..region.y1 {
+        for x in region.x0..region.x1 {
+            let src = layer.pixel(x, y).unwrap_or_else(transparent);
+            let filtered = apply_layer_filter(src, per_pixel_filter);
+            if filtered.a <= 0.0 {
+                continue;
+            }
+            parent.blend_pixel(
+                x,
+                y,
+                PremulLinearColor {
+                    r: filtered.r * opacity,
+                    g: filtered.g * opacity,
+                    b: filtered.b * opacity,
+                    a: filtered.a * opacity,
+                },
+            );
         }
-        *dst = composite_srgb(
-            PremulLinearColor {
-                r: filtered.r * opacity,
-                g: filtered.g * opacity,
-                b: filtered.b * opacity,
-                a: filtered.a * opacity,
-            },
-            *dst,
-        );
     }
     Ok(())
 }
@@ -235,6 +613,25 @@ fn blur_layer(
     blur_layer_with_edge(layer, width, height, radius, false)
 }
 
+fn blur_box_radius(radius: f32) -> Result<usize, RasterError> {
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(RasterError::Validation(format!(
+            "blur radius must be finite and non-negative, got {radius}"
+        )));
+    }
+    if radius < 0.5 {
+        return Ok(0);
+    }
+    // Standard deviation to an odd box width for a three-pass approximation.
+    let ideal = (12.0 * radius * radius / 3.0 + 1.0).sqrt();
+    #[allow(clippy::cast_possible_truncation)] // ideal is finite and bounded by layer size
+    let mut box_width = (ideal.round() as i64) | 1;
+    if box_width < 1 {
+        box_width = 1;
+    }
+    Ok(usize::try_from((box_width - 1) / 2).unwrap_or(0))
+}
+
 fn blur_layer_with_edge(
     layer: &mut [PremulLinearColor],
     width: u32,
@@ -242,12 +639,8 @@ fn blur_layer_with_edge(
     radius: f32,
     edge_clamp: bool,
 ) -> Result<(), RasterError> {
-    if !radius.is_finite() || radius < 0.0 {
-        return Err(RasterError::Validation(format!(
-            "blur radius must be finite and non-negative, got {radius}"
-        )));
-    }
-    if radius < 0.5 {
+    let box_radius = blur_box_radius(radius)?;
+    if box_radius == 0 {
         return Ok(());
     }
     let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
@@ -257,17 +650,6 @@ fn blur_layer_with_edge(
         return Err(RasterError::Validation(
             "blur layer size does not match its bounds".into(),
         ));
-    }
-    // Standard deviation to an odd box width for a three-pass approximation.
-    let ideal = (12.0 * radius * radius / 3.0 + 1.0).sqrt();
-    #[allow(clippy::cast_possible_truncation)] // ideal is finite and bounded by layer size
-    let mut box_width = (ideal.round() as i64) | 1;
-    if box_width < 1 {
-        box_width = 1;
-    }
-    let box_radius = usize::try_from((box_width - 1) / 2).unwrap_or(0);
-    if box_radius == 0 {
-        return Ok(());
     }
     let mut scratch = vec![transparent(); layer.len()];
     for _ in 0..3 {
@@ -464,26 +846,29 @@ fn apply_layer_filter(
 }
 
 fn rasterize_rect(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     rect: Rect,
     clip: Option<Rect>,
     color_at: impl Fn(f32, f32) -> LinearColor,
-) -> Result<(), RasterError> {
+) {
     if rect.is_empty() {
-        return Ok(());
+        return;
     }
     let effective = if let Some(clip) = clip {
         let Some(intersection) = rect.intersection(clip) else {
-            return Ok(());
+            return;
         };
         intersection
     } else {
         rect
     };
     let Some((x0, y0, x1, y1)) = effective.pixel_bounds(width, height) else {
-        return Ok(());
+        return;
+    };
+    let Some((x0, y0, x1, y1)) = framebuffer.clamp_region(x0, y0, x1, y1) else {
+        return;
     };
     for y in y0..y1 {
         for x in x0..x1 {
@@ -495,14 +880,13 @@ fn rasterize_rect(
             }
             let color = PremulLinearColor::from_straight(color_at(center_x, center_y))
                 .scaled_coverage(coverage);
-            blend_pixel(framebuffer, width, x, y, color)?;
+            framebuffer.blend_pixel(x, y, color);
         }
     }
-    Ok(())
 }
 
 fn rasterize_path(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     segments: &[LineSegment],
@@ -510,6 +894,10 @@ fn rasterize_path(
     color: LinearColor,
     clip: Option<Rect>,
 ) -> Result<(), RasterError> {
+    let region = framebuffer.bounds();
+    if region.is_none() {
+        return Ok(());
+    }
     let premul = PremulLinearColor::from_straight(color);
     visit_path_coverage(
         segments,
@@ -517,7 +905,11 @@ fn rasterize_path(
         clip,
         width,
         height,
-        |x, y, coverage| blend_pixel(framebuffer, width, x, y, premul.scaled_coverage(coverage)),
+        region,
+        |x, y, coverage| {
+            framebuffer.blend_pixel(x, y, premul.scaled_coverage(coverage));
+            Ok(())
+        },
     )
 }
 
@@ -527,6 +919,7 @@ fn visit_path_coverage(
     clip: Option<Rect>,
     width: u32,
     height: u32,
+    region: Option<PixelBounds>,
     mut on_pixel: impl FnMut(u32, u32, f32) -> Result<(), RasterError>,
 ) -> Result<(), RasterError> {
     if segments.is_empty() {
@@ -554,9 +947,18 @@ fn visit_path_coverage(
         };
         bounds = intersection;
     }
-    let Some((x0, y0, x1, y1)) = bounds.pixel_bounds(width, height) else {
+    let Some((mut x0, mut y0, mut x1, mut y1)) = bounds.pixel_bounds(width, height) else {
         return Ok(());
     };
+    if let Some(region) = region {
+        let Some(clamped) = region.intersection(PixelBounds { x0, y0, x1, y1 }) else {
+            return Ok(());
+        };
+        x0 = clamped.x0;
+        y0 = clamped.y0;
+        x1 = clamped.x1;
+        y1 = clamped.y1;
+    }
 
     // Per-scanline edge filtering: a segment can only contribute to pixels on
     // the sub-scanlines it crosses, so each sub-scanline evaluates the winding
@@ -652,7 +1054,7 @@ struct PlacedGlyph<'a> {
 /// Spec: Compositing and Blending Level 1 §5.1 (`source-over`); CSS Color 3 §3.2
 /// (opacity applies to the element as one group).
 fn rasterize_glyph_run(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     glyphs: &[GlyphPlacement],
@@ -666,6 +1068,9 @@ fn rasterize_glyph_run(
         }
     }
     let Some((x0, y0, x1, y1)) = union_span(&placed) else {
+        return Ok(());
+    };
+    let Some((cx0, cy0, cx1, cy1)) = framebuffer.clamp_region(x0, y0, x1, y1) else {
         return Ok(());
     };
     let premultiplied = PremulLinearColor::from_straight(color);
@@ -688,19 +1093,13 @@ fn rasterize_glyph_run(
     for glyph in &placed {
         accumulate_glyph_coverage(&mut coverage, &span, glyph, clip)?;
     }
-    for y in y0..y1 {
-        for x in x0..x1 {
+    for y in cy0..cy1 {
+        for x in cx0..cx1 {
             let sample = coverage_at(&coverage, x - x0, y - y0, span_w)?;
             if sample == 0.0 {
                 continue;
             }
-            blend_pixel(
-                framebuffer,
-                width,
-                x,
-                y,
-                premultiplied.scaled_coverage(sample),
-            )?;
+            framebuffer.blend_pixel(x, y, premultiplied.scaled_coverage(sample));
         }
     }
     Ok(())
@@ -867,7 +1266,7 @@ fn image_sample(center: f32, origin: f32, span: f32, pixels: f32, repeat: bool) 
 /// the destination); Compositing and Blending Level 1 §5.1 (`source-over`).
 #[allow(clippy::too_many_arguments)]
 fn rasterize_image(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     rect: Rect,
@@ -887,6 +1286,9 @@ fn rasterize_image(
         bounds = intersection;
     }
     let Some((x0, y0, x1, y1)) = bounds.pixel_bounds(width, height) else {
+        return Ok(());
+    };
+    let Some((x0, y0, x1, y1)) = framebuffer.clamp_region(x0, y0, x1, y1) else {
         return Ok(());
     };
     let repeat = tile.is_some();
@@ -925,13 +1327,11 @@ fn rasterize_image(
                 f32::from(pixel[3]) / 255.0 * opacity,
             )
             .map_err(|_| RasterError::Validation("image pixel is not representable".into()))?;
-            blend_pixel(
-                framebuffer,
-                width,
+            framebuffer.blend_pixel(
                 x,
                 y,
                 PremulLinearColor::from_straight(color.to_linear_srgb()),
-            )?;
+            );
         }
     }
     Ok(())
@@ -942,14 +1342,14 @@ fn rasterize_image(
 /// Split from [`CpuRasterizer::rasterize`] so the top-level loop stays a
 /// readable dispatch instead of one long function.
 fn draw_command(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     command: &DisplayCommand,
 ) -> Result<(), RasterError> {
     match command {
         DisplayCommand::SolidRect { rect, color, clip } => {
-            rasterize_rect(framebuffer, width, height, *rect, *clip, |_, _| *color)?;
+            rasterize_rect(framebuffer, width, height, *rect, *clip, |_, _| *color);
         }
         DisplayCommand::LinearGradientRect {
             rect,
@@ -1034,7 +1434,7 @@ fn draw_command(
 }
 
 fn draw_image_command(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     command: &DisplayCommand,
@@ -1076,7 +1476,7 @@ fn draw_image_command(
 }
 
 fn draw_linear_gradient_rect(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     rect: Rect,
@@ -1098,11 +1498,44 @@ fn draw_linear_gradient_rect(
             x,
             y,
         )
-    })
+    });
+    Ok(())
+}
+
+fn copy_backdrop_region(
+    framebuffer: &LayerSurface,
+    src: PixelBounds,
+) -> Result<(Vec<PremulLinearColor>, usize), RasterError> {
+    let sw = src.x1 - src.x0;
+    let sh = src.y1 - src.y0;
+    let buf_width = usize::try_from(sw)
+        .map_err(|_| RasterError::Validation("backdrop width does not fit usize".into()))?;
+    let buf_height = usize::try_from(sh)
+        .map_err(|_| RasterError::Validation("backdrop height does not fit usize".into()))?;
+    let mut buf = Vec::with_capacity(buf_width.saturating_mul(buf_height));
+    if src.x0 >= framebuffer.ox
+        && src.x1 <= framebuffer.ox + framebuffer.width
+        && src.y0 >= framebuffer.oy
+        && src.y1 <= framebuffer.oy + framebuffer.height
+    {
+        let fb_w = framebuffer.width as usize;
+        let local_x0 = (src.x0 - framebuffer.ox) as usize;
+        for py in src.y0..src.y1 {
+            let row_start = ((py - framebuffer.oy) as usize) * fb_w + local_x0;
+            buf.extend_from_slice(&framebuffer.pixels[row_start..row_start + buf_width]);
+        }
+    } else {
+        for py in src.y0..src.y1 {
+            for px in src.x0..src.x1 {
+                buf.push(framebuffer.pixel(px, py).unwrap_or_else(transparent));
+            }
+        }
+    }
+    Ok((buf, buf_width))
 }
 
 fn rasterize_backdrop_filter(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     rect: Rect,
@@ -1110,9 +1543,12 @@ fn rasterize_backdrop_filter(
     filters: &[crate::scene::LayerFilter],
     clip: Option<Rect>,
 ) -> Result<(), RasterError> {
-    if rect.is_empty() || filters.is_empty() {
+    let Some((dst, src)) = backdrop_bounds(rect, filters, clip, width, height) else {
         return Ok(());
-    }
+    };
+    let Some(dst_clamped) = framebuffer.bounds().and_then(|fb| fb.intersection(dst)) else {
+        return Ok(());
+    };
     let effective = if let Some(clip) = clip {
         let Some(intersection) = rect.intersection(clip) else {
             return Ok(());
@@ -1121,43 +1557,8 @@ fn rasterize_backdrop_filter(
     } else {
         rect
     };
-    let Some((dx0, dy0, dx1, dy1)) = effective.pixel_bounds(width, height) else {
-        return Ok(());
-    };
-    let max_blur = filters
-        .iter()
-        .filter_map(|f| match f {
-            crate::scene::LayerFilter::Blur { radius } => Some(*radius),
-            _ => None,
-        })
-        .fold(0.0_f32, f32::max);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pad = if max_blur >= 0.5 {
-        (max_blur * 1.5).ceil().min(96.0) as u32
-    } else {
-        0
-    };
-    let sx0 = dx0.saturating_sub(pad);
-    let sy0 = dy0.saturating_sub(pad);
-    let sx1 = dx1.saturating_add(pad).min(width);
-    let sy1 = dy1.saturating_add(pad).min(height);
-    let sw = sx1.saturating_sub(sx0);
-    let sh = sy1.saturating_sub(sy0);
-    if sw == 0 || sh == 0 {
-        return Ok(());
-    }
-    let fb_w = usize::try_from(width)
-        .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;
-    let buf_width = usize::try_from(sw)
-        .map_err(|_| RasterError::Validation("backdrop width does not fit usize".into()))?;
-    let buf_height = usize::try_from(sh)
-        .map_err(|_| RasterError::Validation("backdrop height does not fit usize".into()))?;
-    let mut buf = Vec::with_capacity(buf_width.saturating_mul(buf_height));
-    for py in sy0..sy1 {
-        let row_start = (py as usize) * fb_w + (sx0 as usize);
-        let row_end = row_start + buf_width;
-        buf.extend_from_slice(&framebuffer[row_start..row_end]);
-    }
+    let (sx0, sy0, sw, sh) = (src.x0, src.y0, src.x1 - src.x0, src.y1 - src.y0);
+    let (mut buf, buf_width) = copy_backdrop_region(framebuffer, src)?;
     for &filter in filters {
         match filter {
             crate::scene::LayerFilter::Blur { radius } => {
@@ -1170,21 +1571,26 @@ fn rasterize_backdrop_filter(
             }
         }
     }
-    let write_back = |fb: &mut [PremulLinearColor], x: u32, y: u32, cov: f32| {
+    let write_back = |fb: &mut LayerSurface, x: u32, y: u32, cov: f32| {
         if cov <= 0.0 {
             return;
         }
-        let fb_idx = (y as usize) * fb_w + (x as usize);
+        let Some(orig) = fb.pixel(x, y) else {
+            return;
+        };
         let buf_idx = ((y - sy0) as usize) * buf_width + ((x - sx0) as usize);
         let filtered = buf[buf_idx];
-        let orig = fb[fb_idx];
         let inv = 1.0 - cov;
-        fb[fb_idx] = PremulLinearColor {
-            r: orig.r * inv + filtered.r * cov,
-            g: orig.g * inv + filtered.g * cov,
-            b: orig.b * inv + filtered.b * cov,
-            a: orig.a * inv + filtered.a * cov,
-        };
+        fb.set_pixel(
+            x,
+            y,
+            PremulLinearColor {
+                r: orig.r * inv + filtered.r * cov,
+                g: orig.g * inv + filtered.g * cov,
+                b: orig.b * inv + filtered.b * cov,
+                a: orig.a * inv + filtered.a * cov,
+            },
+        );
     };
     if let Some(path) = mask {
         let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
@@ -1194,14 +1600,15 @@ fn rasterize_backdrop_filter(
             Some(effective),
             width,
             height,
+            Some(dst_clamped),
             |x, y, cov| {
                 write_back(framebuffer, x, y, cov);
                 Ok(())
             },
         )?;
     } else {
-        for y in dy0..dy1 {
-            for x in dx0..dx1 {
+        for y in dst_clamped.y0..dst_clamped.y1 {
+            for x in dst_clamped.x0..dst_clamped.x1 {
                 let cx = exact_u32_to_f32(x) + 0.5;
                 let cy = exact_u32_to_f32(y) + 0.5;
                 let cov = rect_coverage(effective, cx, cy);
@@ -1214,7 +1621,7 @@ fn rasterize_backdrop_filter(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_fill_gradient(
-    framebuffer: &mut [PremulLinearColor],
+    framebuffer: &mut LayerSurface,
     width: u32,
     height: u32,
     path: &Path,
@@ -1225,6 +1632,10 @@ fn draw_fill_gradient(
     space: crate::scene::GradientSpace,
     clip: Option<Rect>,
 ) -> Result<(), RasterError> {
+    let region = framebuffer.bounds();
+    if region.is_none() {
+        return Ok(());
+    }
     let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
     visit_path_coverage(
         &segments,
@@ -1232,17 +1643,17 @@ fn draw_fill_gradient(
         clip,
         width,
         height,
+        region,
         |x, y, coverage| {
             let cx = exact_u32_to_f32(x) + 0.5;
             let cy = exact_u32_to_f32(y) + 0.5;
             let color = sample_multi_gradient(kind, stops, repeating, space, cx, cy);
-            blend_pixel(
-                framebuffer,
-                width,
+            framebuffer.blend_pixel(
                 x,
                 y,
                 PremulLinearColor::from_straight(color).scaled_coverage(coverage),
-            )
+            );
+            Ok(())
         },
     )
 }
@@ -1408,37 +1819,6 @@ fn oklab_to_linear_srgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
         -1.268_438 * lv + 2.609_757_4 * mv - 0.341_319_38 * sv,
         -0.004_196_086 * lv - 0.703_418_6 * mv + 1.707_614_7 * sv,
     )
-}
-
-fn blend_pixel(
-    framebuffer: &mut [PremulLinearColor],
-    width: u32,
-    x: u32,
-    y: u32,
-    color: PremulLinearColor,
-) -> Result<(), RasterError> {
-    let width_usize = usize::try_from(width)
-        .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;
-    let x = usize::try_from(x)
-        .map_err(|_| RasterError::Validation("pixel x does not fit usize".into()))?;
-    let y = usize::try_from(y)
-        .map_err(|_| RasterError::Validation("pixel y does not fit usize".into()))?;
-    let index = y
-        .checked_mul(width_usize)
-        .and_then(|row| row.checked_add(x))
-        .ok_or_else(|| RasterError::Validation("pixel index overflows usize".into()))?;
-    let Some(dst) = framebuffer.get(index).copied() else {
-        return Err(RasterError::Validation(
-            "pixel index outside framebuffer".into(),
-        ));
-    };
-    let Some(slot) = framebuffer.get_mut(index) else {
-        return Err(RasterError::Validation(
-            "pixel index outside framebuffer".into(),
-        ));
-    };
-    *slot = composite_srgb(color, dst);
-    Ok(())
 }
 
 /// Porter-Duff source-over performed in sRGB-encoded space.
@@ -2287,6 +2667,62 @@ mod tests {
         let img = CpuRasterizer::new().rasterize(&scene)?;
         assert_eq!(img.pixel(0, 0), Some([255, 255, 255, 255]));
         assert_eq!(img.pixel(10, 10), Some([0, 0, 255, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn tight_offscreen_blur_and_nested_clip_preserve_full_spread() -> Result<(), RasterError> {
+        let mut clip_builder = Path::builder();
+        clip_builder.move_to(14.0, 14.0)?;
+        clip_builder.line_to(18.0, 14.0)?;
+        clip_builder.line_to(18.0, 18.0)?;
+        clip_builder.line_to(14.0, 18.0)?;
+        clip_builder.close();
+        let clip_path = clip_builder.finish();
+
+        // A solid bar outside `[14, 18)` blurs inward into `[14, 18)` before the
+        // outer ClipLayer trims `[14, 18)`. Tight bounds must keep the inner blur
+        // layer unclipped by the outer ClipLayer until EndLayer composites.
+        let scene = DisplayScene::new(
+            32,
+            32,
+            LinearColor::WHITE,
+            vec![
+                DisplayCommand::BeginClipLayer,
+                DisplayCommand::BeginLayer,
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(10.0, 14.0, 13.0, 18.0)?,
+                    color: LinearColor::BLACK,
+                    clip: None,
+                },
+                DisplayCommand::EndLayer {
+                    opacity: 1.0,
+                    filter: crate::scene::LayerFilter::Blur { radius: 2.0 },
+                },
+                DisplayCommand::EndClipLayer {
+                    path: clip_path,
+                    fill_rule: FillRule::NonZero,
+                    clip: None,
+                },
+            ],
+        )?;
+        let img = CpuRasterizer::new().rasterize(&scene)?;
+        // Left edge inside clip receives blurred black halo from [10, 13); far outside stays white.
+        let inner = img
+            .pixel(14, 15)
+            .ok_or_else(|| RasterError::Validation("inner pixel out of bounds".into()))?;
+        let outside = img
+            .pixel(12, 15)
+            .ok_or_else(|| RasterError::Validation("outside pixel out of bounds".into()))?;
+        assert!(
+            inner[0] < 255,
+            "blur spread should enter clip region: {inner:?}"
+        );
+        assert_eq!(outside, [255, 255, 255, 255]);
+
+        let bounds = compute_layer_bounds(&scene.commands, 32, 32)?;
+        assert!(bounds[0].is_some());
+        assert!(bounds[1].is_some());
         Ok(())
     }
 }

@@ -91,6 +91,10 @@ pub(crate) fn inline_intrinsic(
         return block::flow_content_intrinsic(element, fonts, inherited);
     }
     let used = resolve(element.style, inherited)?;
+    // Spec: CSS Conditional 5 §2.1 & CSS Containment 3 §3.2 (`inline-size` / `size`).
+    if used.container.is_some() {
+        return Ok((0.0, 0.0));
+    }
     let font = used.font_size;
     let root = used.root_font_size;
     let col_gap = used::gap_px(element.style, "column-gap", font, root, None)?;
@@ -131,15 +135,7 @@ pub(crate) fn inline_intrinsic(
         let (min, max) = match &item.source {
             GridSource::Element(child) => {
                 let child_used = resolve(child.style, &child_inherited)?;
-                let (cmin, cmax) =
-                    if let Some(content) = block::definite_content_width(&child_used, None) {
-                        (content, content)
-                    } else {
-                        crate::flex::inline_intrinsic(child, fonts, &child_inherited)?
-                    };
-                let cmin = clamp_inline(cmin, &child_used);
-                let cmax = clamp_inline(cmax, &child_used).max(cmin);
-                outer_inline(&child_used, cmin, cmax)
+                grid_item_inline_contribution(child, &child_used, fonts, &child_inherited)?
             }
             GridSource::Text(text) => {
                 let (tmin, tmax) = crate::inline::measure_text(text, &used, fonts)?;
@@ -1481,8 +1477,13 @@ fn span_extra(
 }
 
 fn add_flex_base(limits: &mut [TrackLimit], start: usize, end: usize, gap: f64, contribution: f64) {
+    // Spec: CSS Grid 1 §11.5.2 — only flexible tracks whose minimum track
+    // sizing function is intrinsic (`auto`/`min-content`/`max-content`, not
+    // fixed e.g. `minmax(0, 1fr)`) absorb an item's minimum contribution.
     let targets: Vec<usize> = (start..end)
-        .filter(|index| limits[*index].share > flow::EPS)
+        .filter(|index| {
+            limits[*index].share > flow::EPS && !matches!(limits[*index].min, TrackSizing::Fixed(_))
+        })
         .collect();
     let extra = span_extra(limits, start, end, gap, contribution, false);
     if extra <= flow::EPS || targets.is_empty() {
@@ -1686,14 +1687,29 @@ fn element_contribution(
     ctx: &GridCtx<'_>,
 ) -> Result<(f64, f64), LayoutError> {
     let used = resolve(element.style, inherited)?;
-    let (min, max) = if let Some(content) = block::definite_content_width(&used, None) {
+    grid_item_inline_contribution(element, &used, ctx.env.ctx.fonts, inherited)
+}
+
+/// Computes `(min, max)` outer inline-axis contribution of a grid item.
+///
+/// Spec: CSS Grid 1 §6.6 & §11.5 — a scroll container (`overflow` `hidden`/`scroll`/`auto`)
+/// with `min-width: auto` has automatic minimum contribution 0 instead of content min.
+fn grid_item_inline_contribution(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &ae_text::FontSet,
+    inherited: &crate::used::Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    let (raw_min, raw_max) = if let Some(content) = block::definite_content_width(used, None) {
         (content, content)
     } else {
-        crate::flex::inline_intrinsic(element, ctx.env.ctx.fonts, inherited)?
+        crate::flex::inline_intrinsic(element, fonts, inherited)?
     };
-    let min = clamp_inline(min, &used);
-    let max = clamp_inline(max, &used).max(min);
-    Ok(outer_inline(&used, min, max))
+    let scroll_zero = matches!(used.min_width, used::Specified::Auto)
+        && crate::flex::establishes_scroll_container(element.style);
+    let min = clamp_inline(if scroll_zero { 0.0 } else { raw_min }, used);
+    let max = clamp_inline(raw_max, used).max(min);
+    Ok(outer_inline(used, min, max))
 }
 
 fn subgrid_column_spans(

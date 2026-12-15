@@ -2640,17 +2640,20 @@ pub(crate) fn measure_text_in_context(
     }
     let shaped = shape_text_with_settings(&prepared, &style.font, fonts, &style.features)?;
     let preserve = preserves_spaces(style.white_space);
+    let allow_wrap = wraps(style.white_space);
     let letter_spacing = style.letter_spacing;
     let word_spacing = style.word_spacing;
     let mut max_content = 0.0_f64;
     let mut piece = 0.0_f64;
+    let mut piece_trailing_space = 0.0_f64;
     let mut min_content = 0.0_f64;
     let mut trailing_space = 0.0_f64;
     let mut prev_had_glyphs = false;
     for cluster in &shaped.clusters {
         if cluster.is_newline {
-            min_content = min_content.max(piece);
+            min_content = min_content.max((piece - piece_trailing_space).max(0.0));
             piece = 0.0;
+            piece_trailing_space = 0.0;
             trailing_space = 0.0;
             prev_had_glyphs = false;
             continue;
@@ -2664,17 +2667,30 @@ pub(crate) fn measure_text_in_context(
         if !cluster.glyphs.is_empty() {
             prev_had_glyphs = true;
         }
+        let cluster_advance = cluster.advance + cluster_gap + space_extra;
+        max_content += cluster_advance;
+        if cluster.is_space && !preserve {
+            trailing_space += cluster_advance;
+        } else {
+            trailing_space = 0.0;
+        }
+        // Spec: CSS Text 3 §4.1 & §5 — `nowrap` and `pre` suppress soft wrap
+        // opportunities, so non-trailing spaces stay inside the unbreakable
+        // min-content run.
+        if !allow_wrap {
+            piece += cluster_advance;
+            if cluster.is_space && !preserve {
+                piece_trailing_space += cluster_advance;
+            } else {
+                piece_trailing_space = 0.0;
+            }
+            continue;
+        }
         let advance = if cluster.is_space {
             0.0
         } else {
             cluster.advance + cluster_gap
         };
-        max_content += cluster.advance + cluster_gap + space_extra;
-        if cluster.is_space && !preserve {
-            trailing_space += cluster.advance + cluster_gap + space_extra;
-        } else {
-            trailing_space = 0.0;
-        }
         let breakable = match style.word_break {
             WordBreak::BreakAll => true,
             WordBreak::KeepAll => cluster.is_space,
@@ -2689,7 +2705,7 @@ pub(crate) fn measure_text_in_context(
             piece += advance;
         }
     }
-    min_content = min_content.max(piece);
+    min_content = min_content.max((piece - piece_trailing_space).max(0.0));
     Ok(TextMeasure {
         min_content,
         max_content,

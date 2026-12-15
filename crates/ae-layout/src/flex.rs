@@ -72,8 +72,8 @@ pub(crate) fn layout(
 /// Records the hypothetical static position of each out-of-flow child of a flex container.
 ///
 /// Spec: CSS Flexbox Level 1 §4.1 (Absolutely-Positioned Flex Children). The static position
-/// is determined as if the child were the sole flex item in the container, sized 0x0, aligned
-/// by the container's `justify-content` and the child's `align-self`/`align-items`.
+/// aligns the child as if it were the sole flex item in the container, sized to its used
+/// border-box dimensions, positioned by `justify-content` and `align-self`/`align-items`.
 fn record_out_of_flow_static_positions(
     element: &ElementNode<'_>,
     ctx: &FlexCtx<'_>,
@@ -87,8 +87,12 @@ fn record_out_of_flow_static_positions(
     } else {
         (block_size, ctx.env.metrics.solved.content)
     };
-    let (main_logical, _) = ctx.justify.distribute(main_extent, 1);
-    let main_at = ctx.main_axis.physical(main_extent, main_logical, 0.0);
+    let eval_main = |child_main: f64| {
+        let (logical, _) = ctx.justify.distribute(main_extent - child_main, 1);
+        ctx.main_axis.physical(main_extent, logical, child_main)
+    };
+    let main_at = eval_main(0.0);
+    let main_align = main_at - eval_main(1.0);
     let ltr = ctx.env.style.direction == BaseDirection::Ltr;
     for (index, child) in element.children.iter().enumerate() {
         let crate::tree::Node::Element(node) = child else {
@@ -99,18 +103,34 @@ fn record_out_of_flow_static_positions(
             continue;
         }
         let align = self_align(node.style, ctx.align)?.in_direction(ctx.direction.row);
-        let cross_logical = match align {
-            Align::Start | Align::Stretch | Align::FirstBaseline => 0.0,
-            Align::End | Align::LastBaseline => cross_extent,
-            Align::Center => cross_extent / 2.0,
+        let eval_cross = |child_cross: f64| {
+            let free = cross_extent - child_cross;
+            let logical = match align {
+                Align::Start | Align::Stretch | Align::FirstBaseline => 0.0,
+                Align::End | Align::LastBaseline => free,
+                Align::Center => free / 2.0,
+            };
+            ctx.cross_axis.physical(cross_extent, logical, child_cross)
         };
-        let cross_at = ctx.cross_axis.physical(cross_extent, cross_logical, 0.0);
-        let (x, y) = if ctx.direction.row {
-            (origin_x + main_at, origin_y + cross_at)
+        let cross_at = eval_cross(0.0);
+        let cross_align = cross_at - eval_cross(1.0);
+        let (x, y, align_x, align_y) = if ctx.direction.row {
+            (
+                origin_x + main_at,
+                origin_y + cross_at,
+                main_align,
+                cross_align,
+            )
         } else {
-            (origin_x + cross_at, origin_y + main_at)
+            (
+                origin_x + cross_at,
+                origin_y + main_at,
+                cross_align,
+                main_align,
+            )
         };
-        state.record_static_anchor(vec![index], x, y, ltr);
+        let inline_align = if ltr { align_x } else { 1.0 - align_x };
+        state.record_aligned_static_anchor(vec![index], x, y, ltr, inline_align, align_y);
     }
     Ok(())
 }
@@ -604,12 +624,18 @@ fn flex_item<'a>(
     let cross_extra = axis_padding_border(used, ctx, !row);
     let (margin_main_start, margin_main_end) = axis_margins(used, ctx, ctx.main_axis);
     let (margin_cross_start, margin_cross_end) = axis_margins(used, ctx, ctx.cross_axis);
+    let definite_main = definite_content(&main_spec, used, main_extra, main_basis);
+    let mut measured_block_height = None;
     let base = match intrinsic {
         Some(kind) => intrinsic_main(element, used, kind, ctx, row, cross_extra, &cross_spec)?,
-        None => match definite_content(&main_spec, used, main_extra, main_basis) {
+        None => match definite_main {
             Some(value) => value,
             None if row => content_inline_intrinsic(element, ctx)?.1,
-            None => measure_block_main(element, used, ctx, cross_extra, &cross_spec)?,
+            None => {
+                let h = measure_block_main(element, used, ctx, cross_extra, &cross_spec)?;
+                measured_block_height = Some(h);
+                h
+            }
         },
     };
     let minimum = if row {
@@ -622,12 +648,31 @@ fn flex_item<'a>(
     } else {
         &used.max_height
     };
+    let max = definite_content(maximum, used, main_extra, main_basis);
+    // Spec: CSS Flexbox Level 1 §4.5 (Automatic Minimum Size of Flex Items).
+    // A scroll container has automatic minimum size 0; otherwise an `auto`
+    // minimum size resolves along the main axis (inline for row, block height
+    // for column), capped by the item's specified main size and max size.
     let min = match definite_content(minimum, used, main_extra, main_basis) {
         Some(value) => value,
-        None if row => content_inline_intrinsic(element, ctx)?.0,
-        None => block::content_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?.0,
+        None if establishes_scroll_container(element.style) => 0.0,
+        None => {
+            let content_min = if row {
+                content_inline_intrinsic(element, ctx)?.0
+            } else if let Some(h) = measured_block_height {
+                h
+            } else {
+                measure_block_main(element, used, ctx, cross_extra, &cross_spec)?
+            };
+            let size_spec = if row { &used.width } else { &used.height };
+            let specified_cap = definite_content(size_spec, used, main_extra, main_basis);
+            let mut auto_min = specified_cap.map_or(content_min, |s| content_min.min(s));
+            if let Some(max_cap) = max {
+                auto_min = auto_min.min(max_cap);
+            }
+            auto_min
+        }
     };
-    let max = definite_content(maximum, used, main_extra, main_basis);
     Ok(FlexItem {
         index,
         order: used::integer_of(element.style, "order", 0)?,
@@ -647,6 +692,19 @@ fn flex_item<'a>(
         cross_content: definite_content(&cross_spec, used, cross_extra, cross_basis),
         content: ItemContent::Element(element),
     })
+}
+
+pub(crate) fn establishes_scroll_container(style: &ComputedStyle) -> bool {
+    // Spec: CSS Flexbox Level 1 §4.5 & CSS Overflow 3 §2.1 (`hidden`/`scroll`/`auto`
+    // form a scroll container whose automatic minimum size defaults to 0).
+    for prop in ["overflow-x", "overflow-y"] {
+        if let Some(PropertyValue::Keyword(kw)) = style.get(prop)
+            && matches!(kw.as_str(), "hidden" | "scroll" | "auto")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn measure_block_main(
@@ -821,6 +879,10 @@ pub(crate) fn inline_intrinsic(
     inherited: &Inherited,
 ) -> Result<(f64, f64), LayoutError> {
     let used = resolve(element.style, inherited)?;
+    // Spec: CSS Conditional 5 §2.1 & CSS Containment 3 §3.2 (`inline-size` / `size`).
+    if used.container.is_some() {
+        return Ok((0.0, 0.0));
+    }
     if matches!(used.display, Display::Grid | Display::InlineGrid) {
         return crate::grid::inline_intrinsic(element, fonts, inherited);
     }
@@ -851,8 +913,16 @@ pub(crate) fn inline_intrinsic(
                 if child_used.display == Display::None || child_used.position.is_out_of_flow() {
                     continue;
                 }
-                // Spec: CSS Flexbox 1 §4 — a flex item's `float` has no effect.
-                block::margin_box_intrinsic(child, &child_used, fonts, &next)?
+                // Spec: CSS Flexbox 1 §4 & §4.5 — a flex item's `float` has no effect,
+                // and a scroll container with `min-width: auto` has content min size 0.
+                let (mut min, max) = block::margin_box_intrinsic(child, &child_used, fonts, &next)?;
+                if row
+                    && matches!(child_used.min_width, Specified::Auto)
+                    && establishes_scroll_container(child.style)
+                {
+                    min = block::horizontal_margin_box_extra(&child_used);
+                }
+                (min, max)
             }
         };
         largest_min = largest_min.max(min);

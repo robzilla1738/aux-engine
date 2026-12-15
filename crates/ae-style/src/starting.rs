@@ -28,8 +28,8 @@ use crate::cascade::{
     CascadeInput, CascadeOrigin, cascade_property_key, deferred_shorthand, expand_shorthands,
 };
 use crate::computed::{
-    ComputedStyle, PropertyValue, compute_value, initial_value, is_inherited_property,
-    substitute_var,
+    ComputedStyle, CustomProperties, PropertyValue, compute_value, initial_value,
+    is_inherited_property, substitute_var,
 };
 use crate::properties::validate_declaration_value;
 use crate::resolver::compute_custom_properties;
@@ -329,7 +329,7 @@ struct CustomResolution {
 fn resolve_custom_winners(
     entries: &[TaggedInput],
     parent: Option<&ComputedStyle>,
-    after_custom: &CustomMap,
+    after_custom: &CustomProperties,
 ) -> CustomResolution {
     let mut resolution = CustomResolution {
         overrides: HashMap::new(),
@@ -365,7 +365,7 @@ fn resolve_custom(
     winner: &CascadeInput,
     entries: &[TaggedInput],
     parent: Option<&ComputedStyle>,
-    after_custom: &CustomMap,
+    after_custom: &CustomProperties,
 ) -> CustomValue {
     let mut current = TaggedInput {
         input: winner.clone(),
@@ -433,8 +433,8 @@ fn resolve_standard(
     entries: &[TaggedInput],
     parent: Option<&ComputedStyle>,
     after_change: &ComputedStyle,
-    after_custom: &CustomMap,
-    starting_custom: &CustomMap,
+    after_custom: &CustomProperties,
+    starting_custom: &CustomProperties,
     had_invalid_var: &mut bool,
 ) -> ValueOutcome {
     let mut current = TaggedInput {
@@ -534,8 +534,8 @@ fn resolve_currentcolor(value: PropertyValue, current: Rgba) -> PropertyValue {
 /// only then split, so a `var()` cannot leak onto individual longhands.
 fn expand_deferred_shorthands(
     entries: Vec<TaggedInput>,
-    after_custom: &CustomMap,
-    starting_custom: &CustomMap,
+    after_custom: &CustomProperties,
+    starting_custom: &CustomProperties,
     had_invalid_var: &mut bool,
 ) -> Vec<TaggedInput> {
     let mut out = Vec::with_capacity(entries.len());
@@ -585,7 +585,7 @@ fn expand_deferred_shorthands(
 }
 
 /// Substitutes a pending shorthand's whole value against the relevant custom map.
-fn substitute_shorthand(input: &CascadeInput, custom: &CustomMap) -> Option<RawDeclaration> {
+fn substitute_shorthand(input: &CascadeInput, custom: &CustomProperties) -> Option<RawDeclaration> {
     let value = if css_wide_keyword(&input.declaration.value).is_some() {
         input.declaration.value.clone()
     } else {

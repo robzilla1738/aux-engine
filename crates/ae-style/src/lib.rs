@@ -35,7 +35,8 @@ pub use anchor::{
 pub use bloom::StyleBloom;
 pub use cascade::{CascadeOrigin, Importance, cascade_declarations, expand_shorthands};
 pub use computed::{
-    ComputedStyle, PropertyValue, is_inherited_property, style_query_matches, substitute_var,
+    ComputedStyle, CustomProperties, CustomPropertyLookup, PropertyValue, is_inherited_property,
+    style_query_matches, substitute_var,
 };
 pub use container::{
     ContainerBox, ContainerCapabilities, ElementQueryContainers, QueryContainerProvider,

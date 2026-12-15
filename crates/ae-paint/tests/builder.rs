@@ -32,7 +32,6 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
     }
     ComputedStyle {
         properties,
-        custom_properties: HashMap::new(),
         had_invalid_var: false,
         ..ComputedStyle::default()
     }
@@ -732,5 +731,47 @@ fn solid_column_rule_paints_in_the_gap() -> TestResult {
     assert!((rule.rect.width - 10.0).abs() <= 0.01);
     assert_eq!(builder.diagnostics().column_rule_items, 1);
     assert_eq!(builder.diagnostics().unresolved_column_rules, 0);
+    Ok(())
+}
+
+#[test]
+fn static_flex_item_with_z_index_paints_above_later_auto_absolute() -> TestResult {
+    let flex_style = styles(&[("display", "flex"), ("width", "200px"), ("height", "100px")]);
+    let static_z_style = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "40px"),
+        ("z-index", "3"),
+    ]);
+    let abs_auto_style = styles(&[
+        ("position", "absolute"),
+        ("left", "0px"),
+        ("top", "0px"),
+        ("width", "80px"),
+        ("height", "40px"),
+    ]);
+    let tree = layout_document(
+        &flex_style,
+        vec![
+            Node::Element(element(&static_z_style, Vec::new())),
+            Node::Element(element(&abs_auto_style, Vec::new())),
+        ],
+    )?;
+    let all = fragments(&tree);
+    let red_slot = fragment_slot(1);
+    let blue_slot = fragment_slot(2);
+    let map = style_map(&all, |index, _| match index {
+        1 => Some(styles(&[("background-color", "red"), ("z-index", "3")])),
+        2 => Some(styles(&[
+            ("position", "absolute"),
+            ("background-color", "blue"),
+        ])),
+        _ => None,
+    })?;
+    let list = build_display_list(&tree, &map);
+    assert_eq!(list.items.len(), 2);
+    // Step 8 (`position: absolute; z-index: auto`) paints before Step 9 (`z-index: 3`).
+    assert_eq!(list.items[0].node, blue_slot);
+    assert_eq!(list.items[1].node, red_slot);
     Ok(())
 }

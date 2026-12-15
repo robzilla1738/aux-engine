@@ -284,6 +284,7 @@ impl<'a> DisplayListBuilder<'a> {
             effects::PropertyContext::root(),
             false,
             false,
+            false,
             None,
         );
         let ordered_items = recorder.flatten_stacking_contexts();
@@ -460,6 +461,7 @@ impl Recorder<'_> {
         mut context: effects::PropertyContext,
         suppressed: bool,
         in_math: bool,
+        is_flex_or_grid_item: bool,
         grid: Option<&box_decoration::SharedGridLines>,
     ) {
         // The box was parented under an opacity or filter ancestor. Its
@@ -531,6 +533,7 @@ impl Recorder<'_> {
                     fragment.node,
                     slot,
                     created_effect,
+                    is_flex_or_grid_item,
                 );
                 if let Some(key) = cache_key
                     && (created_effect || installed.suppress_children)
@@ -582,6 +585,7 @@ impl Recorder<'_> {
                 fragment.node,
                 slot,
                 creates_effect_sc,
+                is_flex_or_grid_item,
             );
             self.record_box(
                 fragment,
@@ -611,12 +615,15 @@ impl Recorder<'_> {
             FragmentKind::TableRow => grid,
             _ => None,
         };
+        let child_is_flex_or_grid_item =
+            matches!(fragment.kind, FragmentKind::Flex | FragmentKind::Grid);
         for child in &fragment.children {
             self.walk(
                 child,
                 children_context,
                 children_suppressed,
                 child_in_math,
+                child_is_flex_or_grid_item,
                 child_grid,
             );
         }
@@ -636,6 +643,7 @@ impl Recorder<'_> {
         node: Option<NodeSlot>,
         slot: NodeSlot,
         creates_effect_sc: bool,
+        is_flex_or_grid_item: bool,
     ) -> (usize, bool) {
         if slot == fragment_slot(0) {
             return (0, true);
@@ -644,7 +652,9 @@ impl Recorder<'_> {
             return (self.active_sc, false);
         };
         let position = position_kind(style);
-        let z_index = if position.is_some() {
+        // Spec: CSS Flexbox 1 §4, CSS Grid 1 §5.4 — flex/grid items establish
+        // stacking contexts when `z-index` is non-auto even if `position: static`.
+        let z_index = if position.is_some() || is_flex_or_grid_item {
             parsed_z_index(style)
         } else {
             None

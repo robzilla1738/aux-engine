@@ -819,6 +819,8 @@ struct StaticAnchor {
     x: f64,
     y: Option<f64>,
     ltr: bool,
+    inline_align: f64,
+    block_align: f64,
 }
 
 impl FlowState {
@@ -849,9 +851,25 @@ impl FlowState {
         self.row_bounds.insert(path, rect);
     }
 
-    pub(crate) fn record_static_anchor(&mut self, path: Vec<usize>, x: f64, y: f64, ltr: bool) {
-        self.static_anchors
-            .insert(path, StaticAnchor { x, y: Some(y), ltr });
+    pub(crate) fn record_aligned_static_anchor(
+        &mut self,
+        path: Vec<usize>,
+        x: f64,
+        y: f64,
+        ltr: bool,
+        inline_align: f64,
+        block_align: f64,
+    ) {
+        self.static_anchors.insert(
+            path,
+            StaticAnchor {
+                x,
+                y: Some(y),
+                ltr,
+                inline_align,
+                block_align,
+            },
+        );
     }
 
     /// Adopts a laid-out child's out-of-flow records under `prefix`.
@@ -1268,6 +1286,8 @@ fn layout_run(
                     x,
                     y: None,
                     ltr: true,
+                    inline_align: 0.0,
+                    block_align: 0.0,
                 },
             );
         }
@@ -3381,6 +3401,8 @@ fn place_out_of_flow(
                 }),
                 block: anchor.y.map(|y| y - walk.origin.1),
                 ltr: anchor.ltr,
+                inline_align: anchor.inline_align,
+                block_align: anchor.block_align,
             })
     };
     let mut laid = layout_absolute(element, inherited, cb, origin, walk.ctx, static_pos)?;
@@ -3706,6 +3728,8 @@ fn note_nested_inline_static_absolutes(
                         },
                         y: None,
                         ltr,
+                        inline_align: 0.0,
+                        block_align: 0.0,
                     },
                 );
             }
@@ -3867,6 +3891,8 @@ fn static_anchor(
             },
             y: Some(static_top(used, ctx, style, metrics, flow)),
             ltr,
+            inline_align: 0.0,
+            block_align: 0.0,
         },
     )
 }
@@ -4840,6 +4866,11 @@ pub(crate) fn flow_content_intrinsic(
         return Ok((0.0, 0.0));
     }
     let used = resolve(element.style, inherited)?;
+    // Spec: CSS Conditional 5 §2.1 & CSS Containment 3 §3.2 (`inline-size` / `size`
+    // containment treats inner intrinsic inline sizes as zero).
+    if used.container.is_some() {
+        return Ok((0.0, 0.0));
+    }
     let mut acc = InlineIntrinsicAcc::new();
     collect_inline_intrinsic(element, &used, fonts, inherited, &mut acc)?;
     Ok(acc.finish())
@@ -4879,7 +4910,7 @@ pub(crate) fn definite_content_width(used: &UsedStyle, basis: Option<f64>) -> Op
     content_width_spec(spec, used.box_sizing, extra)
 }
 
-fn horizontal_margin_box_extra(used: &UsedStyle) -> f64 {
+pub(crate) fn horizontal_margin_box_extra(used: &UsedStyle) -> f64 {
     let font = used.font_size;
     let root = used.root_font_size;
     used.border.horizontal()

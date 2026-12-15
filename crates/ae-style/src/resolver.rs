@@ -26,8 +26,8 @@ use crate::cascade::{
     cascade_property_key, deferred_shorthand, expand_shorthands,
 };
 use crate::computed::{
-    ComputedStyle, compute_value, cyclic_custom_properties, initial_value, is_inherited_property,
-    substitute_var,
+    ComputedStyle, CustomProperties, CustomPropertyLookup, compute_value, cyclic_custom_properties,
+    initial_value, is_inherited_property, substitute_var, tokens_contain_tree_counting,
 };
 use crate::container::ResolvedContainers;
 use crate::element::Element;
@@ -1392,11 +1392,9 @@ impl StyleResolver {
         }
 
         let has_tree_counting = inputs_contain_tree_counting(&inputs)
-            || parent_style.as_ref().is_some_and(|p| {
-                p.custom_properties
-                    .values()
-                    .any(|v| tokens_contain_tree_counting(v))
-            });
+            || parent_style
+                .as_ref()
+                .is_some_and(|p| p.custom_properties.has_tree_counting());
         let tree_counts = has_tree_counting.then(|| element_sibling_counts(element));
         if let Some((si, sc)) = tree_counts {
             profile_parts.extend_from_slice(&si.to_le_bytes());
@@ -1527,8 +1525,9 @@ impl StyleResolver {
         // custom property map.
         let mut own_custom: HashMap<String, Vec<ComponentValue>> = HashMap::new();
         let mut invalidated_custom: Vec<String> = Vec::new();
-        let inherited_custom: HashMap<String, Vec<ComponentValue>> =
-            parent_style.map_or_else(HashMap::new, |parent| parent.custom_properties.clone());
+        let empty_custom = CustomProperties::new();
+        let inherited_custom: &CustomProperties =
+            parent_style.map_or(&empty_custom, |parent| &parent.custom_properties);
         for winner in winners {
             let name = &winner.input.declaration.name;
             if !name.starts_with("--") {
@@ -1538,7 +1537,7 @@ impl StyleResolver {
                 &winner.input,
                 inputs,
                 name,
-                &inherited_custom,
+                inherited_custom,
                 registry,
             ) {
                 CustomPropertyOutcome::Value(tokens) => {
@@ -1550,7 +1549,7 @@ impl StyleResolver {
             }
         }
         let custom = compute_custom_properties_registered(
-            &inherited_custom,
+            inherited_custom,
             &own_custom,
             &invalidated_custom,
             registry,
@@ -2091,18 +2090,6 @@ impl StyleResolver {
     }
 }
 
-fn tokens_contain_tree_counting(values: &[ComponentValue]) -> bool {
-    values.iter().any(|cv| match cv {
-        ComponentValue::Function { name, value } => {
-            name.eq_ignore_ascii_case("sibling-index")
-                || name.eq_ignore_ascii_case("sibling-count")
-                || tokens_contain_tree_counting(value)
-        }
-        ComponentValue::SimpleBlock { value, .. } => tokens_contain_tree_counting(value),
-        ComponentValue::PreservedToken(_) => false,
-    })
-}
-
 fn inputs_contain_tree_counting(inputs: &[CascadeInput]) -> bool {
     inputs
         .iter()
@@ -2479,7 +2466,7 @@ fn append_expanded_inputs(
 /// with the shorthand's cascade metadata, so an earlier longhand is not revived.
 fn overlay_deferred_shorthands(
     winners: &mut Vec<CascadedProperty>,
-    custom: &HashMap<String, Vec<ComponentValue>>,
+    custom: &CustomProperties,
     had_invalid_var: &mut bool,
 ) {
     let pending: Vec<CascadeInput> = winners
@@ -2518,7 +2505,7 @@ fn overlay_deferred_shorthands(
 
 fn substituted_shorthand(
     input: &CascadeInput,
-    custom: &HashMap<String, Vec<ComponentValue>>,
+    custom: &CustomProperties,
 ) -> Option<RawDeclaration> {
     let value = if trim_keyword(&input.declaration.value).is_some() {
         input.declaration.value.clone()
@@ -3303,7 +3290,7 @@ enum CustomPropertyOutcome {
 /// guaranteed-invalid if none.
 fn resolve_custom_unset(
     name: &str,
-    inherited_custom: &HashMap<String, Vec<ComponentValue>>,
+    inherited_custom: &CustomProperties,
     registry: &HashMap<String, RegisteredProperty>,
 ) -> CustomPropertyOutcome {
     if registered_inherits_of(registry, name)
@@ -3328,7 +3315,7 @@ fn resolve_custom_property_with_rollback(
     winner: &CascadeInput,
     all_inputs: &[CascadeInput],
     name: &str,
-    inherited_custom: &HashMap<String, Vec<ComponentValue>>,
+    inherited_custom: &CustomProperties,
     registry: &HashMap<String, RegisteredProperty>,
 ) -> CustomPropertyOutcome {
     let mut current = winner.clone();
@@ -3420,78 +3407,103 @@ fn resolve_custom_property_with_rollback(
 /// computed-value time. Registered `@property` values are validated against their registered
 /// syntax after substitution; invalid values fall back to `unset` (inherited if `inherits:
 /// true` and parent has a valid value, else `initial-value`).
+struct OverlayLookup<'a> {
+    base: &'a CustomProperties,
+    changes: &'a HashMap<String, Option<Vec<ComponentValue>>>,
+}
+
+impl CustomPropertyLookup for OverlayLookup<'_> {
+    fn get_custom_property(&self, name: &str) -> Option<&Vec<ComponentValue>> {
+        if let Some(entry) = self.changes.get(name) {
+            entry.as_ref()
+        } else {
+            self.base.get(name)
+        }
+    }
+}
+
+fn registered_fallback<'a>(
+    name: &str,
+    inherited: &'a CustomProperties,
+    reg: Option<&'a RegisteredProperty>,
+) -> Option<&'a Vec<ComponentValue>> {
+    let r = reg?;
+    if r.inherits {
+        inherited.get(name).or(r.initial_value.as_ref())
+    } else {
+        r.initial_value.as_ref()
+    }
+}
+
+/// Computes the substituted custom-property map for one element without cloning
+/// unchanged inherited entries.
 fn compute_custom_properties_registered(
-    inherited: &HashMap<String, Vec<ComponentValue>>,
+    inherited: &CustomProperties,
     own: &HashMap<String, Vec<ComponentValue>>,
     invalidated: &[String],
     registry: &HashMap<String, RegisteredProperty>,
-) -> HashMap<String, Vec<ComponentValue>> {
-    // Inheritance filtered by registration: inherits:false registrations never inherit.
-    let filtered_inherited: HashMap<String, Vec<ComponentValue>> = inherited
-        .iter()
-        .filter(|(name, _)| registry.get(*name).is_none_or(|reg| reg.inherits))
-        .map(|(name, tokens)| (name.clone(), tokens.clone()))
-        .collect();
-    // Registered initial values seed first; inherited values override them; own cascaded
-    // values override both (applied inside the substitution pass below).
-    let mut seeded = filtered_inherited;
+) -> CustomProperties {
+    let mut base_changes: HashMap<String, Option<Vec<ComponentValue>>> = HashMap::new();
     for (name, reg) in registry {
-        if let Some(initial) = &reg.initial_value {
-            seeded
-                .entry(name.clone())
-                .or_insert_with(|| initial.clone());
+        if !reg.inherits {
+            if let Some(initial) = &reg.initial_value {
+                base_changes.insert(name.clone(), Some(initial.clone()));
+            } else if inherited.contains_key(name) {
+                base_changes.insert(name.clone(), None);
+            }
+        } else if !inherited.contains_key(name)
+            && let Some(initial) = &reg.initial_value
+        {
+            base_changes.insert(name.clone(), Some(initial.clone()));
         }
     }
-    compute_custom_properties_impl(&seeded, own, invalidated, Some(registry))
+    compute_custom_properties_overlay(inherited, base_changes, own, invalidated, Some(registry))
 }
 
 #[must_use]
-pub fn compute_custom_properties<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
-    inherited: &HashMap<String, Vec<ComponentValue>, S1>,
+pub fn compute_custom_properties<S2: std::hash::BuildHasher>(
+    inherited: &CustomProperties,
     own: &HashMap<String, Vec<ComponentValue>, S2>,
-) -> HashMap<String, Vec<ComponentValue>> {
-    let inherited_owned: HashMap<String, Vec<ComponentValue>> = inherited
-        .iter()
-        .map(|(name, tokens)| (name.clone(), tokens.clone()))
-        .collect();
+) -> CustomProperties {
     let own_owned: HashMap<String, Vec<ComponentValue>> = own
         .iter()
         .map(|(name, tokens)| (name.clone(), tokens.clone()))
         .collect();
-    compute_custom_properties_impl(&inherited_owned, &own_owned, &[], None)
+    compute_custom_properties_overlay(inherited, HashMap::new(), &own_owned, &[], None)
 }
 
-fn compute_custom_properties_impl(
-    seeded: &HashMap<String, Vec<ComponentValue>>,
+fn compute_custom_properties_overlay(
+    inherited: &CustomProperties,
+    mut result_changes: HashMap<String, Option<Vec<ComponentValue>>>,
     own: &HashMap<String, Vec<ComponentValue>>,
     invalidated: &[String],
     registry: Option<&HashMap<String, RegisteredProperty>>,
-) -> HashMap<String, Vec<ComponentValue>> {
-    let mut result: HashMap<String, Vec<ComponentValue>> = seeded.clone();
+) -> CustomProperties {
     // Properties whose cascaded value was a CSS-wide keyword resolving to guaranteed-invalid
     // shadow the inherited value while contributing nothing themselves — exactly the
     // invalid-at-computed-value-time shadowing behavior of CSS Custom Properties 1 §3.1.
     for name in invalidated {
-        result.remove(name);
+        result_changes.insert(name.clone(), None);
     }
     if own.is_empty() {
-        return result;
+        return CustomProperties::from_overlay(inherited, result_changes);
     }
     // Cycles are removed before any substitution. A fallback inside the cycle must not
     // become the computed value on a later pass (CSS Custom Properties 1 §2.3).
     let cyclic = cyclic_custom_properties(own);
     for name in &cyclic {
-        result.remove(name);
+        result_changes.insert(name.clone(), None);
     }
-    let mut lookup = result.clone();
+    let mut lookup_changes = result_changes.clone();
     for (name, tokens) in own {
         if !cyclic.contains(name) {
-            lookup.insert(name.clone(), tokens.clone());
+            lookup_changes.insert(name.clone(), Some(tokens.clone()));
         }
     }
     // Substitute non-cyclic own properties, then validate registered `@property` syntax.
-    // A registered property that fails falls back to `unset` (inherited or `initial-value`
-    // from `seeded`). Cyclic names stay absent for the whole substitution.
+    // A registered property that fails falls back to `unset` (inherited when
+    // `inherits: true`, otherwise `initial-value`). Cyclic names stay absent for the whole
+    // substitution.
     let max_passes = own.len().saturating_add(1);
     for _ in 0..max_passes {
         let mut changed = false;
@@ -3500,27 +3512,42 @@ fn compute_custom_properties_impl(
                 continue;
             }
             let reg = registry.and_then(|r| r.get(name));
-            let valid_value = substitute_var(tokens, &lookup).ok().filter(|substituted| {
-                reg.is_none_or(|r| validate_registered_syntax(&r.syntax, substituted))
-            });
+            let valid_value = {
+                let lookup = OverlayLookup {
+                    base: inherited,
+                    changes: &lookup_changes,
+                };
+                substitute_var(tokens, &lookup).ok().filter(|substituted| {
+                    reg.is_none_or(|r| validate_registered_syntax(&r.syntax, substituted))
+                })
+            };
             match valid_value {
                 Some(substituted) => {
-                    result.insert(name.clone(), substituted);
+                    result_changes.insert(name.clone(), Some(substituted));
                 }
                 None => {
-                    // Registered properties fall back to `unset` (inherited when
-                    // `inherits: true`, otherwise `initial-value`), already present in
-                    // `seeded`. Unregistered properties and registered properties with no
-                    // fallback become guaranteed-invalid and shadow any inherited value.
-                    if let Some(fallback) = reg.and_then(|_| seeded.get(name)) {
-                        if lookup.get(name) != Some(fallback) {
-                            lookup.insert(name.clone(), fallback.clone());
+                    if let Some(fallback) = registered_fallback(name, inherited, reg) {
+                        let cur_lookup = OverlayLookup {
+                            base: inherited,
+                            changes: &lookup_changes,
+                        };
+                        let cur = cur_lookup.get_custom_property(name);
+                        if cur != Some(fallback) {
+                            lookup_changes.insert(name.clone(), Some(fallback.clone()));
                             changed = true;
                         }
-                        result.insert(name.clone(), fallback.clone());
+                        result_changes.insert(name.clone(), Some(fallback.clone()));
                     } else {
-                        changed |= lookup.remove(name).is_some();
-                        result.remove(name);
+                        let cur_lookup = OverlayLookup {
+                            base: inherited,
+                            changes: &lookup_changes,
+                        };
+                        let was_present = cur_lookup.get_custom_property(name).is_some();
+                        if was_present {
+                            lookup_changes.insert(name.clone(), None);
+                            changed = true;
+                        }
+                        result_changes.insert(name.clone(), None);
                     }
                 }
             }
@@ -3529,7 +3556,7 @@ fn compute_custom_properties_impl(
             break;
         }
     }
-    result
+    CustomProperties::from_overlay(inherited, result_changes)
 }
 
 #[cfg(test)]

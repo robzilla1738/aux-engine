@@ -342,7 +342,10 @@ impl Viewport<'_> {
             }
             PaintRequest::Unsupported => return Ok(None),
         };
-        let opacity = self.opacity(node, "fill-opacity")?;
+        // Spec: SVG 2 §13.3 (`fill-opacity`) and §13.5 (`opacity`) — element
+        // opacity multiplies into the painted fill alpha alongside `fill-opacity`.
+        let opacity =
+            (self.opacity(node, "fill-opacity")? * self.opacity(node, "opacity")?).clamp(0.0, 1.0);
         match &mut paint {
             SvgPaint::Solid(color) => color.a *= opacity,
             SvgPaint::Linear(gradient) => {

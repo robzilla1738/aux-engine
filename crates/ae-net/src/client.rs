@@ -1058,14 +1058,17 @@ impl HttpClient {
                 "resolve {address}: no address"
             )));
         }
+        let resolved = interleave_socket_addrs(resolved);
         let count = resolved.len();
         let mut last_error = None;
         for (idx, candidate) in resolved.into_iter().enumerate() {
             let remaining = count.saturating_sub(idx);
             let mut budget = stage_budget(self.timeouts.connect, deadline)?;
             if remaining > 1 {
+                // Spec: RFC 8305 §4–§5 — bound each non-final address-family
+                // attempt so an unreachable IPv6/IPv4 address fails over promptly.
                 let per_addr = budget / u32::try_from(remaining).unwrap_or(1);
-                budget = budget.min(Duration::from_secs(3).max(per_addr));
+                budget = per_addr.min(Duration::from_secs(3));
             }
             match TcpStream::connect_timeout(&candidate, budget) {
                 Ok(stream) => return Ok(stream),
@@ -2317,4 +2320,58 @@ mod fetch_client_tests {
             .map_err(|e| format!("server error: {e}"))?;
         Ok(())
     }
+
+    #[test]
+    fn interleave_socket_addrs_alternates_ipv6_and_ipv4() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let v6a = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let v6b = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)),
+            443,
+        );
+        let v4a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        let v4b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443);
+        assert_eq!(
+            super::interleave_socket_addrs(vec![v6a, v6b, v4a, v4b]),
+            vec![v6a, v4a, v6b, v4b]
+        );
+        assert_eq!(
+            super::interleave_socket_addrs(vec![v4a, v4b, v6a]),
+            vec![v4a, v6a, v4b]
+        );
+    }
+}
+
+/// Interleaves address families starting with the first resolved family
+/// (RFC 8305 §4 — Happy Eyeballs v2) so an unreachable IPv6 or IPv4 prefix
+/// does not block fallback to the alternate family.
+fn interleave_socket_addrs(resolved: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    if resolved.len() <= 1 {
+        return resolved;
+    }
+    let first_is_v6 = resolved[0].is_ipv6();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for addr in resolved {
+        if addr.is_ipv6() == first_is_v6 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    loop {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
 }

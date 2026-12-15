@@ -14381,13 +14381,15 @@ fn def_constructible_interface<'gc>(
 /// The interface object is not constructible. `getContext("2d")` is the only
 /// constructor. The returned prototype is stashed on the DOM cache so each
 /// context object can share it.
+type CanvasProtos<'gc> = (Gc<'gc, JsCell>, Gc<'gc, JsCell>, Gc<'gc, JsCell>);
+
 fn install_canvas_context<'gc>(
     scope: &mut GcScope<'gc>,
     global: Gc<'gc, JsCell>,
     object_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
-) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
+) -> Result<CanvasProtos<'gc>, GcError> {
     use crate::exec::canvas2d::*;
     let proto = ordinary(scope)?;
     set_proto(scope, proto, object_proto)?;
@@ -14677,7 +14679,84 @@ fn install_canvas_context<'gc>(
         false,
         true,
     )?;
-    Ok((proto, image_data_proto))
+    let path2d_proto = ordinary(scope)?;
+    set_proto(scope, path2d_proto, object_proto)?;
+    def_brand(scope, path2d_proto, string_proto, "Path2D")?;
+    install(
+        scope,
+        path2d_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "addPath",
+                id: N_PATH2D_ADD_PATH,
+                length: 1,
+            },
+            Method {
+                name: "closePath",
+                id: N_CANVAS_CLOSE_PATH,
+                length: 0,
+            },
+            Method {
+                name: "moveTo",
+                id: N_CANVAS_MOVE_TO,
+                length: 2,
+            },
+            Method {
+                name: "lineTo",
+                id: N_CANVAS_LINE_TO,
+                length: 2,
+            },
+            Method {
+                name: "quadraticCurveTo",
+                id: N_CANVAS_QUAD_TO,
+                length: 4,
+            },
+            Method {
+                name: "bezierCurveTo",
+                id: N_CANVAS_BEZIER_TO,
+                length: 6,
+            },
+            Method {
+                name: "arc",
+                id: N_CANVAS_ARC,
+                length: 5,
+            },
+            Method {
+                name: "arcTo",
+                id: N_CANVAS_ARC_TO,
+                length: 5,
+            },
+            Method {
+                name: "ellipse",
+                id: N_CANVAS_ELLIPSE,
+                length: 7,
+            },
+            Method {
+                name: "rect",
+                id: N_CANVAS_RECT,
+                length: 4,
+            },
+            Method {
+                name: "roundRect",
+                id: N_CANVAS_ROUND_RECT,
+                length: 4,
+            },
+        ],
+    )?;
+    let path2d_ctor = def_constructible_interface(
+        scope,
+        "Path2D",
+        0,
+        N_PATH2D_CTOR,
+        path2d_proto,
+        function_proto,
+        None,
+    )?;
+    def_gc(scope, global, "Path2D", path2d_ctor, true, false, true)?;
+    Ok((proto, image_data_proto, path2d_proto))
 }
 
 /// Installs `CSSStyleDeclaration` (CSSOM §2.1).
@@ -18503,7 +18582,7 @@ pub(crate) fn install_dom(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
-    if let Some((proto, image_data_proto)) = canvas_context_proto {
+    if let Some((proto, image_data_proto, path2d_proto)) = canvas_context_proto {
         def_gc(
             scope,
             cache,
@@ -18518,6 +18597,15 @@ pub(crate) fn install_dom(
             cache,
             crate::exec::canvas2d::IMAGE_DATA_PROTO_KEY,
             image_data_proto,
+            false,
+            false,
+            false,
+        )?;
+        def_gc(
+            scope,
+            cache,
+            crate::exec::canvas2d::PATH2D_PROTO_KEY,
+            path2d_proto,
             false,
             false,
             false,

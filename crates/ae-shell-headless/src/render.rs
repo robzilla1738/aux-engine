@@ -5681,4 +5681,63 @@ document.getElementById('t').style.backgroundColor = 'green';
         assert_eq!(probe.form_controls_updated, 1);
         Ok(())
     }
+
+    /// Spec: WHATWG HTML §4.12.5.1.12 (`Path2D`) & SVG 2 §9.3 (path data) —
+    /// `new Path2D(svgPath)` builds a reusable local-space path and `ctx.fill(path)`
+    /// applies the context's current transformation matrix.
+    #[test]
+    fn path2d_svg_path_fills_canvas_with_context_transform() -> TestResult {
+        let html = r#"<!doctype html><body style="margin:0;background:white">
+          <canvas id="c" width="80" height="80" style="display:block;width:80px;height:80px"></canvas>
+          <script>
+            var ctx = document.getElementById('c').getContext('2d');
+            var p = new Path2D('M 0 0 L 20 0 L 20 20 L 0 20 Z');
+            ctx.translate(20, 20);
+            ctx.scale(2, 2);
+            ctx.fillStyle = 'rgb(200, 40, 120)';
+            ctx.fill(p);
+          </script>
+        </body>"#;
+        let page = render_html(html, &options(80.0))?;
+        assert_eq!(
+            page.diagnostics.script_errors, 0,
+            "{:?}",
+            page.script_error_messages
+        );
+        let img = ae_codec::decode_png(&page.png)?;
+        let w = usize::try_from(img.width())?;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w + x) * 4;
+            [
+                img.rgba()[i],
+                img.rgba()[i + 1],
+                img.rgba()[i + 2],
+                img.rgba()[i + 3],
+            ]
+        };
+        assert_eq!(px(5, 5), [255, 255, 255, 255]);
+        assert_eq!(px(40, 40), [200, 40, 120, 255]);
+        Ok(())
+    }
+
+    /// Spec: SVG 2 §13.5 (`opacity`) & §13.3 (`fill-opacity`) — element `opacity`
+    /// scales the painted fill alpha on inline SVG `<rect>` elements.
+    #[test]
+    fn svg_rect_opacity_scales_fill_alpha() -> TestResult {
+        let html = r#"<!doctype html><body style="margin:0;background:rgb(255,255,255)">
+          <svg width="40" height="40" style="display:block">
+            <rect width="40" height="40" fill="rgb(0,0,0)" opacity="0.10"/>
+          </svg>
+        </body>"#;
+        let page = render_html(html, &options(40.0))?;
+        let img = ae_codec::decode_png(&page.png)?;
+        let w = usize::try_from(img.width())?;
+        let i = (20 * w + 20) * 4;
+        let r = img.rgba()[i];
+        assert!(
+            (215..=245).contains(&r),
+            "expected translucent 10% black over white (~230), got {r}"
+        );
+        Ok(())
+    }
 }

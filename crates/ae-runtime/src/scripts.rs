@@ -116,6 +116,52 @@ const JAVASCRIPT_MIME_TYPES: [&str; 16] = [
     "text/x-javascript",
 ];
 
+/// Installs `HTMLScriptElement.prototype` attribute reflections (`src`, `type`,
+/// `defer`, `async`, `text`) per WHATWG HTML §4.12.1.
+///
+/// Idempotent: existing own descriptors on `HTMLScriptElement.prototype` are preserved.
+pub const SCRIPT_ELEMENT_REFLECTION: &str = "\
+(function () {\
+  if (typeof HTMLScriptElement === 'function' && HTMLScriptElement.prototype) {\
+    var proto = HTMLScriptElement.prototype;\
+    var reflect = function (name) {\
+      if (Object.getOwnPropertyDescriptor(proto, name)) { return; }\
+      Object.defineProperty(proto, name, {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () {\
+          var value = this.getAttribute(name);\
+          return value === null ? '' : value;\
+        },\
+        set: function (value) { this.setAttribute(name, String(value)); }\
+      });\
+    };\
+    var reflectBoolean = function (name) {\
+      if (Object.getOwnPropertyDescriptor(proto, name)) { return; }\
+      Object.defineProperty(proto, name, {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.hasAttribute(name); },\
+        set: function (value) {\
+          if (value) { this.setAttribute(name, ''); } else { this.removeAttribute(name); }\
+        }\
+      });\
+    };\
+    reflect('src');\
+    reflect('type');\
+    reflectBoolean('defer');\
+    reflectBoolean('async');\
+    if (!Object.getOwnPropertyDescriptor(proto, 'text')) {\
+      Object.defineProperty(proto, 'text', {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.textContent; },\
+        set: function (value) { this.textContent = String(value); }\
+      });\
+    }\
+  }\
+})()";
+
 /// Installs the script-element members and the `document.currentScript`
 /// accessor this runtime tier's host does not provide.
 ///

@@ -4043,45 +4043,70 @@ impl<'gc> Interp<'gc> {
     /// Fires a non-bubbling, non-cancelable `load` event on the DOM element at `handle`
     /// (WHATWG HTML §4.8.5 and §4.8.7).
     pub(crate) fn fire_element_load(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
-        let proto = self
-            .scope
-            .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
-            .map_err(fail_gc)?;
-        let time_stamp = self.dom_event_next_time_stamp()?;
-        let cell = self.alloc_with(|token| {
-            let mut object = JsCell::blank(KIND_DOM_EVENT);
-            object.proto = token.field(proto);
-            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
-            "load".clone_into(&mut object.text);
-            object.number = time_stamp;
-            object
-        })?;
-        let event = Val::from_cell(cell);
-        self.dom_event_attach_own_is_trusted(event)?;
-        // The IDL `onload` slot runs here unless the element carries an `onload`
-        // content attribute: that attribute is compiled and invoked by the
-        // dispatch's AT_TARGET bubble step below, and a body/frameset attribute
-        // forwards to the same window slot, so running both would invoke one
-        // handler twice.
-        if !self.dom_event_handler_attribute_present(handle, "onload")?
-            && !self.dom_has_active_idl_handler(&handle.to_string(), "load")?
-        {
-            let target = self.dom_wrap(handle)?;
-            let onload = self.get_str(target, "onload")?;
-            if self.is_callable(onload)? {
-                self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
-                self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
-                self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
-                let call_res = self.call_value(onload, target, &[event], CallMode::Call);
-                self.dom_event_set_target_key(cell, 1, None)?;
-                self.dom_event_set_phase(cell, 0)?;
-                call_res?;
+        self.fire_element_simple_event(handle, "load")
+    }
+
+    /// Fires a non-bubbling, non-cancelable `error` event on the DOM element at `handle`
+    /// (WHATWG HTML §4.12.1).
+    pub(crate) fn fire_element_error(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
+        self.fire_element_simple_event(handle, "error")
+    }
+
+    fn fire_element_simple_event(&mut self, handle: u64, type_name: &str) -> Result<(), Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let proto = vm
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
+                .map_err(fail_gc)?;
+            let time_stamp = vm.dom_event_next_time_stamp()?;
+            let cell = vm.alloc_with(|token| {
+                let mut object = JsCell::blank(KIND_DOM_EVENT);
+                object.proto = token.field(proto);
+                object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
+                type_name.clone_into(&mut object.text);
+                object.number = time_stamp;
+                object
+            })?;
+            let event_root = vm.root_native(Val::from_cell(cell));
+            vm.dom_event_attach_own_is_trusted(event_root.get(vm))?;
+            // The IDL `on<type>` slot runs here unless the element carries an
+            // `on<type>` content attribute: that attribute is compiled and invoked
+            // by the dispatch's AT_TARGET bubble step below, and a body/frameset
+            // attribute forwards to the same window slot, so running both would
+            // invoke one handler twice.
+            let handler_attr = format!("on{type_name}");
+            let handle_key = handle.to_string();
+            if !vm.dom_event_handler_attribute_present(handle, &handler_attr)?
+                && !vm.dom_has_active_idl_handler(&handle_key, type_name)?
+            {
+                let target = vm.dom_wrap(handle)?;
+                let target_root = vm.root_native(target);
+                let on_handler = vm.get_str(target_root.get(vm), &handler_attr)?;
+                let on_handler_root = vm.root_native(on_handler);
+                if vm.is_callable(on_handler_root.get(vm))? {
+                    if let Some(ev_cell) = event_root.get(vm).cell() {
+                        vm.dom_event_set_target_key(ev_cell, 0, Some(&handle_key))?;
+                        vm.dom_event_set_target_key(ev_cell, 1, Some(&handle_key))?;
+                        vm.dom_event_set_phase(ev_cell, PHASE_AT_TARGET)?;
+                    }
+                    let call_res = vm.call_value(
+                        on_handler_root.get(vm),
+                        target_root.get(vm),
+                        &[event_root.get(vm)],
+                        CallMode::Call,
+                    );
+                    if let Some(ev_cell) = event_root.get(vm).cell() {
+                        vm.dom_event_set_target_key(ev_cell, 1, None)?;
+                        vm.dom_event_set_phase(ev_cell, 0)?;
+                    }
+                    call_res?;
+                }
             }
-        }
-        let path = vec![handle.to_string()];
-        self.dom_dispatch_path_host_trusted(event, &path)?;
-        self.drain_microtasks()?;
-        Ok(())
+            let path = vec![handle_key];
+            vm.dom_dispatch_path_host_trusted(event_root.get(vm), &path)?;
+            vm.drain_microtasks()?;
+            Ok(())
+        })
     }
 
     /// Fires a trusted `transitionend` event at the DOM node identified by
@@ -4243,6 +4268,45 @@ impl crate::Realm {
         self.with_interp(|vm| {
             vm.fire_element_load(handle)
                 .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Fires an `error` event at the DOM node identified by `handle` (WHATWG HTML §4.12.1).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the callback throws or the interpreter fails.
+    pub fn fire_dom_error(&mut self, handle: u64) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_element_error(handle)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
+
+    /// Sets `document.currentScript` to the DOM wrapper for `handle`, or `null`
+    /// when `None` (WHATWG HTML §4.12.1).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the realm cannot update the document object.
+    pub fn set_current_script(&mut self, handle: Option<u64>) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.with_native_roots(|vm| {
+                let doc = vm.get_str(Val::from_cell(vm.global), "document")?;
+                if doc.cell().is_none() {
+                    return Ok(());
+                }
+                let doc_root = vm.root_native(doc);
+                let value = match handle {
+                    Some(id) => vm.dom_wrap(id)?,
+                    None => Val::null(),
+                };
+                let value_root = vm.root_native(value);
+                let Some(doc_cell) = doc_root.get(vm).cell() else {
+                    return Ok(());
+                };
+                let key = PKey::Str("currentScript".to_owned());
+                vm.def_val(doc_cell, &key, value_root.get(vm), true, true, true)
+            })
+            .map_err(|fail| vm.fail_to_vm(fail))
         })
     }
 

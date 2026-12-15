@@ -37,6 +37,8 @@ const METHOD_NOT_FOUND: i64 = -32_601;
 const INVALID_PARAMS: i64 = -32_602;
 /// CDP server error, used when the runtime document cannot be read.
 const SERVER_ERROR: i64 = -32_000;
+/// Initial live-cell threshold before triggering opportunistic major GC between scripts.
+const MAJOR_GC_INITIAL_CELLS: usize = 16_384;
 
 /// One devtools session. `JavaScript` state survives across evaluations.
 pub struct Session {
@@ -44,6 +46,7 @@ pub struct Session {
     realm: Realm,
     document: Option<Box<dyn DocumentBridge>>,
     events: Vec<Json>,
+    next_major_gc_cells: usize,
 }
 
 /// One runtime node as CDP `DOM.getDocument` needs it.
@@ -139,6 +142,7 @@ impl fmt::Debug for Session {
             .field("realm", &self.realm)
             .field("document_attached", &self.document.is_some())
             .field("events", &self.events.len())
+            .field("next_major_gc_cells", &self.next_major_gc_cells)
             .finish()
     }
 }
@@ -180,6 +184,7 @@ impl Session {
             realm,
             document: None,
             events: Vec::new(),
+            next_major_gc_cells: MAJOR_GC_INITIAL_CELLS,
         })
     }
 
@@ -283,6 +288,59 @@ impl Session {
     /// Sets the per-evaluation bytecode instruction fuel cap (`u64::MAX` disables).
     pub fn set_instruction_fuel(&mut self, fuel: u64) {
         self.realm.set_instruction_fuel(fuel);
+    }
+
+    /// Sets `document.currentScript` during classic script execution (WHATWG HTML §4.12.1).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm cannot update the document state.
+    pub fn set_current_script(&mut self, handle: Option<u64>) -> Result<(), SessionError> {
+        self.realm
+            .set_current_script(handle)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Dispatches a trusted non-bubbling `load` event at `handle` (WHATWG HTML §4.12.1).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_element_load(&mut self, handle: u64) -> Result<(), SessionError> {
+        self.realm
+            .fire_dom_load(handle)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Dispatches a trusted non-bubbling `error` event at `handle` (WHATWG HTML §4.12.1).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_element_error(&mut self, handle: u64) -> Result<(), SessionError> {
+        self.realm
+            .fire_dom_error(handle)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Fires trusted `DOMContentLoaded` on `document` and trusted `load` on `window`
+    /// (WHATWG HTML §13.2.7).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_dom_content_loaded_and_window_load(&mut self) -> Result<(), SessionError> {
+        self.realm
+            .fire_dom_content_loaded_and_window_load()
+            .map_err(SessionError::Realm)
+    }
+
+    /// Triggers an opportunistic major GC pass when heap pressure crosses threshold.
+    pub fn maybe_collect_major(&mut self) {
+        let stats = self.realm.heap_stats();
+        if stats.live_cells < self.next_major_gc_cells {
+            return;
+        }
+        if self.realm.collect_major().is_ok() {
+            let after = self.realm.heap_stats().live_cells;
+            self.next_major_gc_cells = after.saturating_mul(2).max(MAJOR_GC_INITIAL_CELLS);
+        }
     }
 
     /// Runs due timers and animation-frame callbacks at `now_ms`, returning

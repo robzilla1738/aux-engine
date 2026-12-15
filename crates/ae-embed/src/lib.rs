@@ -245,22 +245,96 @@ impl Embed {
         resolve_external: &mut dyn FnMut(&str) -> Option<String>,
     ) -> Result<ScriptRunReport, EmbedError> {
         const EMBED_SCRIPT_FUEL: u64 = 10_000_000;
-        let mut pending = Vec::new();
-        {
-            let Some(document) = self.document.as_ref() else {
-                return Err(EmbedError::Response("embed has no document".to_owned()));
-            };
-            let document = document
-                .try_borrow()
-                .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
-            collect_pending_scripts(&document, &mut pending)?;
-        }
+        const MAX_DYNAMIC_ROUNDS: usize = 128;
         let mut report = ScriptRunReport::default();
+        let mut prepared = std::collections::HashSet::new();
         let mut module_index = 0usize;
         let base_str = self
             .url_base
             .clone()
             .unwrap_or_else(|| "about:blank".to_owned());
+
+        // Install HTMLScriptElement IDL attribute reflection (WHATWG HTML §4.12.1)
+        // and publish named elements before scripts run (WHATWG HTML §7.3.3).
+        if let Err(error) = self
+            .session
+            .run_script(ae_runtime::SCRIPT_ELEMENT_REFLECTION)
+        {
+            report.errors.push(error.to_string());
+        }
+        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_NAMED_ELEMENTS) {
+            report.errors.push(error.to_string());
+        }
+
+        // Spec: WHATWG HTML §4.12.1 — run initial scripts in document order
+        // (with deferred external & module scripts after immediate scripts),
+        // then drain dynamically inserted scripts up to MAX_DYNAMIC_ROUNDS.
+        for _ in 0..MAX_DYNAMIC_ROUNDS {
+            let pending = self.collect_unprepared_scripts(&mut prepared)?;
+            if pending.is_empty() {
+                break;
+            }
+            self.execute_pending_scripts(
+                pending,
+                EMBED_SCRIPT_FUEL,
+                &base_str,
+                &mut module_index,
+                resolve_external,
+                &mut report,
+            );
+        }
+
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        // Named access precedes `DOMContentLoaded` and `load` handlers (WHATWG HTML §7.3.3).
+        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_NAMED_ELEMENTS) {
+            report.errors.push(error.to_string());
+        }
+        if let Err(error) = self.session.fire_dom_content_loaded_and_window_load() {
+            report.errors.push(error.to_string());
+        }
+        // Drain any dynamic scripts appended by `DOMContentLoaded` or `load` handlers.
+        for _ in 0..MAX_DYNAMIC_ROUNDS {
+            let pending = self.collect_unprepared_scripts(&mut prepared)?;
+            if pending.is_empty() {
+                break;
+            }
+            self.execute_pending_scripts(
+                pending,
+                EMBED_SCRIPT_FUEL,
+                &base_str,
+                &mut module_index,
+                resolve_external,
+                &mut report,
+            );
+        }
+        self.session.set_instruction_fuel(u64::MAX);
+        Ok(report)
+    }
+
+    fn collect_unprepared_scripts(
+        &self,
+        prepared: &mut std::collections::HashSet<NodeSlot>,
+    ) -> Result<Vec<PendingScript>, EmbedError> {
+        let Some(document) = self.document.as_ref() else {
+            return Err(EmbedError::Response("embed has no document".to_owned()));
+        };
+        let document = document
+            .try_borrow()
+            .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+        let mut pending = Vec::new();
+        collect_pending_scripts(&document, prepared, &mut pending)?;
+        Ok(pending)
+    }
+
+    fn execute_pending_scripts(
+        &mut self,
+        pending: Vec<PendingScript>,
+        fuel: u64,
+        base_str: &str,
+        module_index: &mut usize,
+        resolve_external: &mut dyn FnMut(&str) -> Option<String>,
+        report: &mut ScriptRunReport,
+    ) {
         for script in pending {
             match script {
                 PendingScript::Skipped => {
@@ -273,64 +347,78 @@ impl Embed {
                             .push("importmap script cannot have src attribute".to_owned());
                         continue;
                     }
-                    if let Err(error) = self.session.register_import_map(&text, &base_str) {
+                    if let Err(error) = self.session.register_import_map(&text, base_str) {
                         report.errors.push(error.to_string());
                     }
                 }
-                PendingScript::Inline(text) => {
-                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                PendingScript::Inline { slot, text } => {
+                    let handle = node_handle(slot);
+                    self.session.set_instruction_fuel(fuel);
+                    let _ = self.session.set_current_script(Some(handle));
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.run_script(&text) {
                         report.errors.push(error.to_string());
                     }
+                    let _ = self.session.set_current_script(None);
+                    self.session.maybe_collect_major();
                 }
-                PendingScript::External(src) => {
+                PendingScript::External { slot, src } => {
+                    let handle = node_handle(slot);
                     let Some(text) = resolve_external(&src) else {
                         report.errors.push(format!("cannot load script {src}"));
+                        self.session.set_instruction_fuel(fuel);
+                        if let Err(error) = self.session.fire_element_error(handle) {
+                            report.errors.push(error.to_string());
+                        }
                         continue;
                     };
-                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                    self.session.set_instruction_fuel(fuel);
+                    let _ = self.session.set_current_script(Some(handle));
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.run_script(&text) {
                         report.errors.push(error.to_string());
                     }
+                    let _ = self.session.set_current_script(None);
+                    if let Err(error) = self.session.fire_element_load(handle) {
+                        report.errors.push(error.to_string());
+                    }
+                    self.session.maybe_collect_major();
                 }
-                PendingScript::ModuleInline(text) => {
-                    module_index += 1;
-                    let entry = format!("{base_str}#inline-module-{module_index}");
-                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                PendingScript::ModuleInline { slot, text } => {
+                    *module_index += 1;
+                    let entry = format!("{base_str}#inline-module-{}", *module_index);
+                    self.session.set_instruction_fuel(fuel);
+                    let _ = self.session.set_current_script(None);
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self.session.eval_page_module(&entry, Some(&text)) {
                         report.errors.push(error.to_string());
                     }
+                    let _ = self.session.fire_element_load(node_handle(slot));
+                    self.session.maybe_collect_major();
                 }
-                PendingScript::ModuleExternal(src) => {
-                    let resolved = ae_url::Url::parse(&base_str)
+                PendingScript::ModuleExternal { slot, src } => {
+                    let handle = node_handle(slot);
+                    let resolved = ae_url::Url::parse(base_str)
                         .ok()
                         .and_then(|base| ae_url::Url::parse_with_base(&src, Some(&base)).ok())
                         .map_or_else(|| src.clone(), |u| u.href());
                     let preloaded = resolve_external(&src).or_else(|| resolve_external(&resolved));
-                    self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+                    self.session.set_instruction_fuel(fuel);
+                    let _ = self.session.set_current_script(None);
                     report.executed = report.executed.saturating_add(1);
                     if let Err(error) = self
                         .session
                         .eval_page_module(&resolved, preloaded.as_deref())
                     {
                         report.errors.push(error.to_string());
+                        let _ = self.session.fire_element_error(handle);
+                    } else if let Err(error) = self.session.fire_element_load(handle) {
+                        report.errors.push(error.to_string());
                     }
+                    self.session.maybe_collect_major();
                 }
             }
         }
-        self.session.set_instruction_fuel(u64::MAX);
-        // Named access precedes the load handlers so a handler that reads a
-        // bare id sees the element (WHATWG HTML §7.3.3).
-        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_NAMED_ELEMENTS) {
-            report.errors.push(error.to_string());
-        }
-        if let Err(error) = self.session.run_script(ae_runtime::WINDOW_LOAD_SCRIPT) {
-            report.errors.push(error.to_string());
-        }
-        Ok(report)
     }
 
     /// Runs due timers and animation-frame callbacks at `now_ms`, returning
@@ -461,15 +549,15 @@ pub struct ScriptRunReport {
 /// One script element found in the document, in tree order.
 enum PendingScript {
     /// Inline classic source text.
-    Inline(String),
+    Inline { slot: NodeSlot, text: String },
     /// External classic `src`, resolved by the caller's loader.
-    External(String),
+    External { slot: NodeSlot, src: String },
     /// `<script type="importmap">` JSON block (WHATWG HTML §8.1.6.5).
     ImportMap { external: bool, text: String },
     /// Inline `<script type="module">` source text.
-    ModuleInline(String),
+    ModuleInline { slot: NodeSlot, text: String },
     /// External `<script type="module" src="...">`.
-    ModuleExternal(String),
+    ModuleExternal { slot: NodeSlot, src: String },
     /// A script this tier skips (`nomodule` or non-JS data block).
     Skipped,
 }
@@ -739,6 +827,7 @@ fn is_javascript_mime(value: &str) -> bool {
 /// reported as skipped rather than executed.
 fn collect_pending_scripts(
     document: &Document,
+    prepared: &mut std::collections::HashSet<NodeSlot>,
     out: &mut Vec<PendingScript>,
 ) -> Result<(), EmbedError> {
     let mut deferred = Vec::new();
@@ -753,6 +842,9 @@ fn collect_pending_scripts(
                 continue;
             }
             if name == "script" {
+                if !prepared.insert(slot) {
+                    continue;
+                }
                 let raw_type = document
                     .attribute(slot, "type")
                     .map_err(EmbedError::Document)?
@@ -792,10 +884,10 @@ fn collect_pending_scripts(
                         // Spec: WHATWG HTML §4.12.1.1 — non-async module scripts
                         // are deferred until after parser-inserted classic scripts.
                         let item = if let Some(src) = src {
-                            PendingScript::ModuleExternal(src)
+                            PendingScript::ModuleExternal { slot, src }
                         } else {
                             let text = document.text_content(slot).map_err(EmbedError::Document)?;
-                            PendingScript::ModuleInline(text)
+                            PendingScript::ModuleInline { slot, text }
                         };
                         if has_async {
                             out.push(item);
@@ -851,13 +943,13 @@ fn push_classic_script(
         out.push(PendingScript::Skipped);
     } else if let Some(src) = src {
         if has_defer && !has_async {
-            deferred.push(PendingScript::External(src));
+            deferred.push(PendingScript::External { slot, src });
         } else {
-            out.push(PendingScript::External(src));
+            out.push(PendingScript::External { slot, src });
         }
     } else {
         let text = document.text_content(slot).map_err(EmbedError::Document)?;
-        out.push(PendingScript::Inline(text));
+        out.push(PendingScript::Inline { slot, text });
     }
     Ok(())
 }
@@ -1295,6 +1387,45 @@ mod tests {
             doc.element_local_name(slot).map_err(|e| e.to_string())?,
             "html"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_document_scripts_sets_current_script_drains_dynamic_and_fires_dcl() -> Result<(), String>
+    {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html(
+                r#"<!doctype html><html><body>
+                  <div id="log"></div>
+                  <script id="s1">
+                    window.__seq = [];
+                    window.__seq.push('cur:' + (document.currentScript && document.currentScript.id));
+                    document.addEventListener('DOMContentLoaded', function () {
+                      window.__seq.push('dcl');
+                    });
+                    window.addEventListener('load', function () {
+                      window.__seq.push('load');
+                    });
+                    var dyn = document.createElement('script');
+                    dyn.src = 'dyn.js';
+                    dyn.onload = function () { window.__seq.push('dyn-load'); };
+                    document.body.appendChild(dyn);
+                  </script>
+                </body></html>"#,
+            )
+            .map_err(|e| e.to_string())?;
+        let report = embed
+            .run_document_scripts(&mut |src| {
+                (src == "dyn.js").then(|| "window.__seq.push('dyn-exec');".to_owned())
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.executed, 2);
+        let seq = embed
+            .eval_js("window.__seq.join(',')")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(seq, "cur:s1,dyn-exec,dyn-load,dcl,load");
         Ok(())
     }
 }

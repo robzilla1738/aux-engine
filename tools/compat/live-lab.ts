@@ -1,0 +1,358 @@
+// Reproducible Real-World Compatibility Laboratory runner.
+// Captures Aux Engine vs Chrome for Testing at desktop (1280x800) and narrow (390x844),
+// computes honest multi-metric scores, writes dated evidence JSON + local HTML dashboard.
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+import { resolveAuxHeadlessBinary, runAuxRender } from "./aux-runner.ts";
+import { ChromeOracle, resolveChromeForTestingBinary } from "./cdp-oracle.ts";
+import { generateDashboardHtml } from "./dashboard.ts";
+import {
+  asArray,
+  asBoolean,
+  asNumber,
+  asObject,
+  asString,
+  parseJsonValue,
+} from "./json-schema.ts";
+import { compareImages, decodePng, type PixelComparison } from "./png-codec.ts";
+import {
+  buildRootCauseClusters,
+  evaluateSite,
+  evaluateViewport,
+  summarizeCorpus,
+  type CorpusSite,
+  type SiteEvaluation,
+  type ViewportEvaluation,
+  type ViewportSpec,
+} from "./scoring.ts";
+
+interface LoadedCorpus {
+  version: string;
+  viewports: ViewportSpec[];
+  sites: CorpusSite[];
+}
+
+interface CliOptions {
+  corpusPath: string;
+  priorityOnly: boolean;
+  siteFilter: Set<string> | null;
+  outDir: string;
+  saveEvidencePath: string;
+  timeoutMs: number;
+  concurrency: number;
+  runLabel: string;
+}
+
+function loadCorpus(path: string): LoadedCorpus {
+  const root = asObject(parseJsonValue(readFileSync(path, "utf8"), "corpus"), "corpus");
+  const version = asString(root.version, "corpus.version");
+  const rawViewports = asArray(root.viewports, "corpus.viewports");
+  const viewports: ViewportSpec[] = rawViewports.map((entry) => {
+    const obj = asObject(entry, "viewport");
+    return {
+      name: asString(obj.name, "viewport.name"),
+      width: asNumber(obj.width, "viewport.width"),
+      height: asNumber(obj.height, "viewport.height"),
+      dpr: asNumber(obj.dpr, "viewport.dpr"),
+    };
+  });
+  const rawSites = asArray(root.sites, "corpus.sites");
+  const sites: CorpusSite[] = rawSites.map((entry) => {
+    const obj = asObject(entry, "site");
+    return {
+      rank: asNumber(obj.rank, "site.rank"),
+      id: asString(obj.id, "site.id"),
+      url: asString(obj.url, "site.url"),
+      priority: asBoolean(obj.priority, "site.priority"),
+      category: asString(obj.category, "site.category"),
+      tags: asArray(obj.tags, "site.tags").map((t) => asString(t, "site.tag")),
+      interactiveProbe: asString(obj.interactiveProbe, "site.interactiveProbe"),
+    };
+  });
+  return { version, viewports, sites };
+}
+
+function parseCli(repoRoot: string): CliOptions {
+  const args = process.argv.slice(2);
+  let corpusPath = join(repoRoot, "evidence/compat-lab/corpus-100.json");
+  let priorityOnly = false;
+  let siteFilter: Set<string> | null = null;
+  let runLabel = `run-${new Date().toISOString().replaceAll(":", "-").slice(0, 19)}`;
+  let outDir = "";
+  let saveEvidencePath = "";
+  let timeoutMs = 35_000;
+  let concurrency = 3;
+
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--corpus" && i + 1 < args.length) {
+      corpusPath = resolve(args[++i]);
+    } else if (flag === "--priority-only") {
+      priorityOnly = true;
+    } else if (flag === "--sites" && i + 1 < args.length) {
+      siteFilter = new Set(args[++i].split(",").map((s) => s.trim()).filter(Boolean));
+    } else if (flag === "--out-dir" && i + 1 < args.length) {
+      outDir = resolve(args[++i]);
+    } else if (flag === "--save-evidence" && i + 1 < args.length) {
+      saveEvidencePath = resolve(args[++i]);
+    } else if (flag === "--timeout-ms" && i + 1 < args.length) {
+      timeoutMs = Number(args[++i]);
+    } else if (flag === "--concurrency" && i + 1 < args.length) {
+      concurrency = Math.max(1, Math.min(8, Number(args[++i])));
+    } else if (flag === "--label" && i + 1 < args.length) {
+      runLabel = args[++i];
+    } else {
+      throw new Error(`Unknown or incomplete option: ${flag}`);
+    }
+  }
+
+  if (!outDir) {
+    const baseTarget = process.env.CARGO_TARGET_DIR
+      ? resolve(repoRoot, process.env.CARGO_TARGET_DIR)
+      : join(repoRoot, "target-compat-lab");
+    outDir = join(baseTarget, "runs", runLabel);
+  }
+  return {
+    corpusPath,
+    priorityOnly,
+    siteFilter,
+    outDir,
+    saveEvidencePath,
+    timeoutMs,
+    concurrency,
+    runLabel,
+  };
+}
+
+async function runViewportPair(
+  oracle: ChromeOracle,
+  auxBin: string,
+  site: CorpusSite,
+  vp: ViewportSpec,
+  siteDir: string,
+  timeoutMs: number,
+): Promise<ViewportEvaluation> {
+  const prefix = join(siteDir, vp.name);
+  const chromePng = `${prefix}.chrome.png`;
+  const auxPng = `${prefix}.aux.png`;
+  const auxReport = `${prefix}.aux.json`;
+  const heatmapPng = `${prefix}.diff.png`;
+
+  const [chrome, aux] = await Promise.all([
+    oracle.capturePage(site.url, vp.width, vp.height, chromePng, Math.min(25_000, timeoutMs)),
+    runAuxRender(auxBin, site.url, vp.width, vp.height, auxPng, auxReport, timeoutMs),
+  ]);
+
+  let comparison: PixelComparison | null = null;
+  let savedHeatmapPath = "";
+  if (chrome.ok && aux.ok && existsSync(chromePng) && existsSync(auxPng)) {
+    try {
+      const refImg = decodePng(readFileSync(chromePng));
+      const actImg = decodePng(readFileSync(auxPng));
+      comparison = compareImages(actImg, refImg, true);
+      if (comparison.heatmapPng) {
+        writeFileSync(heatmapPng, comparison.heatmapPng);
+        savedHeatmapPath = heatmapPng;
+      }
+    } catch {
+      comparison = null;
+    }
+  }
+
+  return evaluateViewport(vp, chrome, aux, comparison, savedHeatmapPath);
+}
+
+function buildCompactEvidence(
+  runLabel: string,
+  generatedAt: string,
+  corpusVersion: string,
+  chromeVersion: string,
+  results: SiteEvaluation[],
+) {
+  const metrics = summarizeCorpus(results);
+  const clusters = buildRootCauseClusters(results);
+
+  const compactSites = results.map((r) => ({
+    rank: r.site.rank,
+    id: r.site.id,
+    url: r.site.url,
+    priority: r.site.priority,
+    category: r.site.category,
+    overallStatus: r.overallStatus,
+    primaryRootCauseBucket: r.primaryRootCauseBucket,
+    primaryRootCauseDetail: r.primaryRootCauseDetail,
+    combinedVisualFidelity: r.combinedVisualFidelity,
+    desktop: {
+      networkAvailable: r.desktop.networkAvailable,
+      botChallengeOrAuthWall: r.desktop.botChallengeOrAuthWall,
+      auxPngProduced: r.desktop.auxPngProduced,
+      meaningfulRender: r.desktop.meaningfulRender,
+      meaningfulRejectReason: r.desktop.meaningfulRejectReason,
+      recognizablyCorrect: r.desktop.recognizablyCorrect,
+      visualFidelityScore: r.desktop.visualFidelityScore,
+      interactiveUsability: r.desktop.interactiveUsability,
+      chromeHttpStatus: r.desktop.chrome.httpStatus,
+      chromeFinalUrl: r.desktop.chrome.finalUrl,
+      chromeWordCount: r.desktop.chrome.wordCount,
+      chromeJsExceptions: r.desktop.chrome.jsExceptions.length,
+      chromeFailedResources: r.desktop.chrome.failedResources.length,
+      chromeElapsedMs: r.desktop.chrome.elapsedMs,
+      auxOk: r.desktop.aux.ok,
+      auxElapsedMs: r.desktop.aux.elapsedMs,
+      auxFailureCategory: r.desktop.aux.failureCategory,
+      auxFailureSignature: r.desktop.aux.failureSignature,
+      auxTelemetry: r.desktop.aux.telemetry,
+      ssim: r.desktop.comparison ? Number(r.desktop.comparison.ssim.toFixed(4)) : null,
+      edgeSimilarity: r.desktop.comparison ? Number(r.desktop.comparison.edgeSimilarity.toFixed(4)) : null,
+      quadrantCoverageRatio: r.desktop.comparison
+        ? Number(r.desktop.comparison.quadrantCoverageRatio.toFixed(4))
+        : null,
+      nonBgRatioAux: r.desktop.comparison
+        ? Number(r.desktop.comparison.actualStats.nonBgRatio.toFixed(4))
+        : null,
+      nonBgRatioChrome: r.desktop.comparison
+        ? Number(r.desktop.comparison.referenceStats.nonBgRatio.toFixed(4))
+        : null,
+    },
+    narrow: {
+      auxPngProduced: r.narrow.auxPngProduced,
+      meaningfulRender: r.narrow.meaningfulRender,
+      meaningfulRejectReason: r.narrow.meaningfulRejectReason,
+      recognizablyCorrect: r.narrow.recognizablyCorrect,
+      visualFidelityScore: r.narrow.visualFidelityScore,
+      auxFailureCategory: r.narrow.aux.failureCategory,
+      auxFailureSignature: r.narrow.aux.failureSignature,
+      ssim: r.narrow.comparison ? Number(r.narrow.comparison.ssim.toFixed(4)) : null,
+    },
+  }));
+
+  return {
+    schema: "aux-engine/compat-lab-report@1",
+    runLabel,
+    generatedAt,
+    corpusVersion,
+    chromeVersion,
+    metrics,
+    rootCauseClusters: clusters,
+    sites: compactSites,
+  };
+}
+
+async function main(): Promise<void> {
+  const repoRoot = resolve(import.meta.dirname, "../..");
+  const opts = parseCli(repoRoot);
+  const corpus = loadCorpus(opts.corpusPath);
+  const desktopVp = corpus.viewports.find((v) => v.name === "desktop");
+  const narrowVp = corpus.viewports.find((v) => v.name === "narrow");
+  if (!desktopVp || !narrowVp) {
+    throw new Error("Corpus must define 'desktop' and 'narrow' viewports");
+  }
+
+  let selectedSites = corpus.sites;
+  if (opts.priorityOnly) {
+    selectedSites = selectedSites.filter((s) => s.priority);
+  }
+  if (opts.siteFilter) {
+    selectedSites = selectedSites.filter((s) => opts.siteFilter?.has(s.id) || opts.siteFilter?.has(s.url));
+  }
+  if (selectedSites.length === 0) {
+    throw new Error("No corpus sites matched selection");
+  }
+
+  const auxBin = resolveAuxHeadlessBinary(repoRoot);
+  const chromeInfo = resolveChromeForTestingBinary(repoRoot);
+  const profileDir = join(opts.outDir, ".chrome-profile");
+  const artifactsDir = join(opts.outDir, "sites");
+  mkdirSync(artifactsDir, { recursive: true });
+
+  console.log(
+    `live-lab: ${selectedSites.length} sites (concurrency=${opts.concurrency}, timeout=${opts.timeoutMs}ms) | ` +
+      `Chrome ${chromeInfo.version} | Aux ${auxBin}`,
+  );
+  const oracle = new ChromeOracle(chromeInfo.binaryPath, profileDir);
+  await oracle.start();
+
+  const orderedResults = Array.from<SiteEvaluation | null>({ length: selectedSites.length }).fill(null);
+  let nextIndex = 0;
+  let completed = 0;
+
+  const workerLoop = async (): Promise<void> => {
+    const idx = nextIndex++;
+    if (idx >= selectedSites.length) return;
+    const site = selectedSites[idx];
+    const siteDir = join(artifactsDir, `${String(site.rank).padStart(3, "0")}-${site.id}`);
+    mkdirSync(siteDir, { recursive: true });
+
+    const [desktop, narrow] = await Promise.all([
+      runViewportPair(oracle, auxBin, site, desktopVp, siteDir, opts.timeoutMs),
+      runViewportPair(oracle, auxBin, site, narrowVp, siteDir, opts.timeoutMs),
+    ]);
+    const evaluation = evaluateSite(site, desktop, narrow);
+    orderedResults[idx] = evaluation;
+    completed++;
+
+    console.log(
+      `[${completed}/${selectedSites.length}] #${site.rank} ${site.id} -> ${evaluation.overallStatus} ` +
+        `(meaningful=${desktop.meaningfulRender}/${narrow.meaningfulRender}, ` +
+        `fidelity=${evaluation.combinedVisualFidelity.toFixed(1)}, cause=${evaluation.primaryRootCauseBucket})`,
+    );
+    await workerLoop();
+  };
+
+  try {
+    const workers = Array.from(
+      { length: Math.min(opts.concurrency, selectedSites.length) },
+      () => workerLoop(),
+    );
+    await Promise.all(workers);
+  } finally {
+    await oracle.stop();
+  }
+
+  const results: SiteEvaluation[] = orderedResults.flatMap((r) => (r ? [r] : []));
+
+  const generatedAt = new Date().toISOString();
+  const metrics = summarizeCorpus(results);
+  const clusters = buildRootCauseClusters(results);
+
+  const evidenceDir = join(repoRoot, "evidence/compat-lab");
+  const fullRunSummaryPath = join(opts.outDir, "summary.json");
+  const compact = buildCompactEvidence(
+    opts.runLabel,
+    generatedAt,
+    corpus.version,
+    chromeInfo.version,
+    results,
+  );
+  writeFileSync(fullRunSummaryPath, `${JSON.stringify(compact, null, 2)}\n`);
+
+  if (opts.saveEvidencePath) {
+    mkdirSync(dirname(opts.saveEvidencePath), { recursive: true });
+    writeFileSync(opts.saveEvidencePath, `${JSON.stringify(compact, null, 2)}\n`);
+  }
+
+  const dashboardPath = generateDashboardHtml(
+    opts.outDir,
+    evidenceDir,
+    opts.runLabel,
+    generatedAt,
+    chromeInfo.version,
+    metrics,
+    clusters,
+    results,
+  );
+
+  console.log(`--- SUMMARY (${opts.runLabel}) ---`);
+  console.log(`Meaningful Desktop: ${metrics.meaningfulRendersDesktop}/${metrics.totalSites}`);
+  console.log(`Recognizably Correct Desktop: ${metrics.recognizablyCorrectDesktop}/${metrics.totalSites}`);
+  console.log(
+    `Priority Sites: ${metrics.priorityMeaningfulDesktop}/${metrics.prioritySites} meaningful, ` +
+      `${metrics.priorityRecognizableDesktop}/${metrics.prioritySites} recognizably correct`,
+  );
+  console.log(`Dashboard: ${dashboardPath}`);
+  console.log(`Summary JSON: ${fullRunSummaryPath}`);
+}
+
+await main();

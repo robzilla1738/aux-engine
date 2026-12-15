@@ -1749,18 +1749,18 @@
           if (target.matches(":disabled")) {
             return undefined;
           }
-        } catch (_err) {}
+        } catch {}
       }
       if (typeof target.dispatchEvent === "function") {
         var pointerInit = { bubbles: true, cancelable: true, composed: true, view: window, detail: 1 };
         try {
           target.dispatchEvent(new MouseEvent("pointerup", pointerInit));
-        } catch (_err) {
+        } catch {
           target.dispatchEvent(new Event("pointerup", { bubbles: true, cancelable: true, composed: true }));
         }
         try {
           target.dispatchEvent(new MouseEvent("click", pointerInit));
-        } catch (_err) {
+        } catch {
           target.dispatchEvent(new Event("click", { bubbles: true, cancelable: true, composed: true }));
         }
         return undefined;
@@ -1861,7 +1861,7 @@
                 if (typeof hitUp.matches === "function") {
                   try {
                     disabled = hitUp.matches(":disabled");
-                  } catch (_err2) {}
+                  } catch {}
                 }
                 if (!disabled) {
                   hitUp.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, clientX: lastX, clientY: lastY, button: 0, detail: 1 }));
@@ -1994,7 +1994,7 @@
     while (index < state.completionCallbacks.length) {
       try {
         state.completionCallbacks[index](state.results, { status: 0 });
-      } catch (_ignore) {}
+      } catch {}
       index += 1;
     }
     state.completionCallbacks = [];
@@ -2006,7 +2006,7 @@
   // (reftests/crashtests executed without `--testharness-only`) keep `__wpt` for
   // reporting without shadowing named element globals such as `<div id="test">`.
   window.__wpt = state;
-  if (window.__wpt_install_globals !== false) {
+  if (window.wptInstallGlobals !== false) {
     window.add_cleanup = add_cleanup;
     window.add_completion_callback = add_completion_callback;
     window.test = test;

@@ -1426,7 +1426,7 @@ fn install_harness(
     install_globals: bool,
 ) -> bool {
     if !install_globals
-        && let Err(message) = evaluate(window, "window.__wpt_install_globals = false;")
+        && let Err(message) = evaluate(window, "window.wptInstallGlobals = false;")
     {
         result.subtests.push(harness_row(
             "<harness>",

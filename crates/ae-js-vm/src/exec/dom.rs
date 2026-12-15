@@ -3816,6 +3816,25 @@ impl<'gc> Interp<'gc> {
         Ok(Val::null())
     }
 
+    /// `get Document.prototype.cookie` (WHATWG HTML §3.1.3).
+    pub(crate) fn dom_document_cookie(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let cookie = self.dom_host_call(|host| host.document_cookie(document))?;
+        self.new_string(&cookie)
+    }
+
+    /// `set Document.prototype.cookie` (WHATWG HTML §3.1.3).
+    pub(crate) fn dom_document_set_cookie(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let text = self.to_string(value)?;
+        self.dom_host_call(|host| host.document_set_cookie(document, &text))?;
+        Ok(Val::undef())
+    }
+
     /// `Element.hasAttributes()` (WHATWG DOM §4.6).
     pub(crate) fn dom_has_attributes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;

@@ -16,11 +16,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ae_embed::Embed;
-use ae_shell_headless::render::{RenderOptions, RenderedPage, render_html, render_url};
+use ae_shell_headless::render::{
+    InteractionProbe, RenderOptions, RenderedPage, render_html, render_url,
+};
 use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
-                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--builtin-fonts] | \
+                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--builtin-fonts] [--probe-interactions] | \
                      ae-shell-headless serve";
 
 fn main() -> ExitCode {
@@ -70,6 +72,7 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     let mut height = None;
     let mut report = None;
     let mut system_fonts = true;
+    let mut probe_interactions = false;
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
         let text = raw
@@ -99,6 +102,8 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
             }
         } else if text == "--builtin-fonts" {
             system_fonts = false;
+        } else if text == "--probe-interactions" {
+            probe_interactions = true;
         } else if text.starts_with("--") {
             return Err(format!("unknown render option {text}\n{USAGE}"));
         } else if input.is_none() {
@@ -118,6 +123,7 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
         animation_pump_budget: Some(std::time::Duration::from_secs(2)),
         // Golden comparisons opt into host-independent generic font faces.
         system_fonts,
+        probe_interactions,
         ..RenderOptions::default()
     };
     if let Some(width) = width {
@@ -195,6 +201,10 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
         .map(|failure| format!("{}: {:?}", failure.reference, failure.reason))
         .collect();
     let resource_error_messages = json_string_array(&resource_error_messages);
+    let interaction_probe = page
+        .interaction_probe
+        .as_ref()
+        .map_or_else(|| "null".to_owned(), format_interaction_probe);
     format!(
         r#"{{
   "schema":1,"elapsed_us":{elapsed_us},"width":{},"height":{},"png_bytes":{},
@@ -202,7 +212,8 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
   "resource_failures":{},"resource_timeouts":{},"resource_error_messages":{resource_error_messages},
   "stylesheets":{},"inert_stylesheets":{},"resolved_elements":{},
   "fragments":{},"dropped_out_of_flow":{},"missing_element_styles":{},
-  "display_items":{},"glyph_runs":{},"scene_commands":{},"unsupported_svg_elements":{}
+  "display_items":{},"glyph_runs":{},"scene_commands":{},"unsupported_svg_elements":{},
+  "interaction_probe":{interaction_probe}
 }}"#,
         page.width,
         page.height,
@@ -222,6 +233,24 @@ fn render_report(result: Result<&RenderedPage, &String>, elapsed_us: u128) -> St
         d.glyph_runs,
         d.scene_commands,
         d.unsupported_svg_elements
+    )
+}
+
+fn format_interaction_probe(p: &InteractionProbe) -> String {
+    let errors = json_string_array(&p.probe_error_messages);
+    format!(
+        r#"{{"scroll_start_y":{},"scroll_after_y":{},"focusable_count":{},"focused_count":{},"clickable_count":{},"clicked_count":{},"link_count":{},"valid_link_hrefs":{},"form_controls_probed":{},"form_controls_updated":{},"post_interaction_errors":{},"probe_error_messages":{errors}}}"#,
+        p.scroll_start_y,
+        p.scroll_after_y,
+        p.focusable_count,
+        p.focused_count,
+        p.clickable_count,
+        p.clicked_count,
+        p.link_count,
+        p.valid_link_hrefs,
+        p.form_controls_probed,
+        p.form_controls_updated,
+        p.post_interaction_errors,
     )
 }
 

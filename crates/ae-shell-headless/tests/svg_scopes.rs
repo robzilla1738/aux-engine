@@ -76,6 +76,18 @@ fn viewport_crops_rounded_rectangles_without_moving_their_corners() -> TestResul
 }
 
 #[test]
+fn supported_svg_transforms_position_and_scale_shapes() -> TestResult {
+    compare(
+        r#"<svg style="display:block" width="80" height="20">
+        <g transform="translate(20)"><rect width="20" height="20" fill="green"/></g>
+        <rect transform="scale(2)" x="20" width="10" height="10" fill="blue"/></svg>
+        <svg style="display:block" width="80" height="20" transform="translate(10)">
+        <rect width="20" height="20" fill="green"/></svg>"#,
+        "<div style='height:20px'><div style='display:inline-block;margin-left:20px;width:20px;height:20px;background:green'></div><div style='display:inline-block;width:20px;height:20px;background:blue'></div></div><div style='margin-left:10px;width:20px;height:20px;background:green'></div>",
+    )
+}
+
+#[test]
 fn unsupported_transforms_are_counted_without_painting_misplaced_shapes() -> TestResult {
     let render = |body: &str| {
         render_html(
@@ -85,19 +97,17 @@ fn unsupported_transforms_are_counted_without_painting_misplaced_shapes() -> Tes
     };
     let actual = render(
         r#"<svg style="display:block" width="80" height="20">
-        <g transform="translate(20)"><rect width="80" height="20" fill="red"/></g>
-        <rect transform="scale(2)" width="40" height="20" fill="red"/>
         <rect style="transform:translateX(5px)" width="30" height="20" fill="red"/>
         <clipPath id="cut"><rect transform="scale(2)" width="10" height="10"/></clipPath>
         <rect width="80" height="20" fill="red" clip-path="url(#cut)"/>
         <rect x="60" width="20" height="20" fill="green"/></svg>
-        <svg style="display:block" width="80" height="20" transform="translate(10)">
+        <svg style="display:block" width="80" height="20" transform="bogus(10)">
         <rect width="80" height="20" fill="red"/></svg>"#,
     )?;
     let reference = render(
         "<div style='margin-left:60px;width:20px;height:20px;background:green'></div><div style='height:20px'></div>",
     )?;
-    assert_eq!(actual.diagnostics.unsupported_svg_elements, 5);
+    assert_eq!(actual.diagnostics.unsupported_svg_elements, 3);
     assert_eq!(actual.png, reference.png);
     Ok(())
 }

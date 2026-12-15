@@ -823,10 +823,25 @@ impl Document {
         Err(DomError::InvalidNode)
     }
 
-    fn selected_options(&self, select: NodeSlot) -> Result<Vec<NodeSlot>, DomError> {
+    /// Options currently selected in a `<select>` control.
+    ///
+    /// Spec: WHATWG HTML §4.10.7.10 (concept-select-option-list / selectedness).
+    ///
+    /// # Errors
+    /// Returns [`DomError`] when `select` or a descendant option cannot be inspected.
+    pub fn selected_options(&self, select: NodeSlot) -> Result<Vec<NodeSlot>, DomError> {
+        if !self.is_html(select, "select")? {
+            return Err(DomError::TypeMismatch);
+        }
         let enabled = self.enabled_options(select)?;
-        if let Some(chosen) = self.select_ref(select)?.chosen.clone() {
-            let picked: HashSet<NodeSlot> = chosen.into_iter().collect();
+        if let Some(chosen) = self
+            .controls
+            .entries
+            .get(&select)
+            .and_then(|entry| entry.select.as_ref())
+            .and_then(|state| state.chosen.as_ref())
+        {
+            let picked: HashSet<NodeSlot> = chosen.iter().copied().collect();
             return Ok(enabled
                 .into_iter()
                 .filter(|slot| picked.contains(slot))

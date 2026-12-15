@@ -102,7 +102,7 @@ fn failed_subresources_are_recorded_and_not_painted() -> Result<(), TestError> {
     let mut files = HashMap::new();
     files.insert(
         "/bad.html".to_owned(),
-        reply(200, "text/html", b"<style>html,body{margin:0}#ok{width:8px;height:8px;background:#00ff00}</style><link rel=stylesheet href=\"missing.css\"><div id=ok style=\"background-image:url(gone.png)\"></div><script src=\"data:text/javascript,1\"></script>"),
+        reply(200, "text/html", b"<style>html,body{margin:0}#ok{width:8px;height:8px;background:#00ff00}</style><link rel=stylesheet href=\"missing.css\"><div id=ok style=\"background-image:url(gone.png)\"></div><script src=\"ftp://example.com/script.js\"></script>"),
     );
     files.insert("/gone.png".to_owned(), reply(404, "text/plain", b"missing"));
     let site = Site::start(files)?;

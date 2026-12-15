@@ -1315,6 +1315,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ),
         (native::URL_BASE_ROOT, &boot.url_base),
         (native::PERF_OBJECT_ROOT, &boot.performance),
+        (native::PERF_TIMING_ROOT, &boot.performance_timing),
         (native::PERF_LAST_ERROR_ROOT, &boot.performance_last_error),
         (native::CONSOLE_COUNTERS_ROOT, &boot.console_counters),
         (native::CONSOLE_TIMERS_ROOT, &boot.console_timers),
@@ -2102,6 +2103,7 @@ mod exec_run;
 pub(crate) mod fetch_api;
 mod forms_api;
 pub(crate) mod hit_test;
+pub(crate) mod messaging;
 mod mutation_observer;
 pub(crate) mod navigation;
 pub(crate) mod observers;

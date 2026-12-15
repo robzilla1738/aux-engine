@@ -309,6 +309,8 @@ pub struct Document {
     pub(crate) manual_slot_assignments: std::collections::HashMap<NodeSlot, Vec<NodeSlot>>,
     /// Deepest element under the pointer for CSS `:hover` matching.
     hovered_element: Option<NodeSlot>,
+    /// Document cookie store (`document.cookie`, HTML §3.1.3 / RFC 6265).
+    cookies: Vec<(String, String)>,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
@@ -662,6 +664,7 @@ impl Document {
             canvas_bitmaps: std::collections::HashMap::new(),
             manual_slot_assignments: std::collections::HashMap::new(),
             hovered_element: None,
+            cookies: Vec::new(),
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };
@@ -714,6 +717,73 @@ impl Document {
     /// Sets the deepest hovered element for CSS `:hover` evaluation.
     pub fn set_hovered_element(&mut self, slot: Option<NodeSlot>) {
         self.hovered_element = slot;
+    }
+
+    /// Serialized non-`HttpOnly` document cookies separated by `"; "`.
+    ///
+    /// Spec: WHATWG HTML §3.1.3 (`document.cookie` getter) and RFC 6265 §5.4.
+    #[must_use]
+    pub fn cookie_string(&self) -> String {
+        let mut out = String::new();
+        for (index, (name, value)) in self.cookies.iter().enumerate() {
+            if index > 0 {
+                out.push_str("; ");
+            }
+            if name.is_empty() {
+                out.push_str(value);
+            } else {
+                out.push_str(name);
+                out.push('=');
+                out.push_str(value);
+            }
+        }
+        out
+    }
+
+    /// Parses and applies one `document.cookie = ...` assignment.
+    ///
+    /// Spec: WHATWG HTML §3.1.3 (`document.cookie` setter) and RFC 6265 §5.2.
+    pub fn set_cookie(&mut self, raw: &str) {
+        let mut parts = raw.split(';');
+        let Some(name_value) = parts.next() else {
+            return;
+        };
+        let (name, value) = match name_value.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => ("", name_value.trim()),
+        };
+        if name.is_empty() && value.is_empty() {
+            return;
+        }
+        let mut remove = false;
+        for attr in parts {
+            let trimmed = attr.trim();
+            if trimmed.eq_ignore_ascii_case("httponly") {
+                return;
+            }
+            if let Some((attr_name, attr_val)) = trimmed.split_once('=')
+                && attr_name.trim().eq_ignore_ascii_case("max-age")
+                && let Ok(secs) = attr_val.trim().parse::<i64>()
+                && secs <= 0
+            {
+                remove = true;
+            }
+        }
+        if remove {
+            self.cookies.retain(|(existing, _)| existing != name);
+            return;
+        }
+        if let Some(entry) = self
+            .cookies
+            .iter_mut()
+            .find(|(existing, _)| existing == name)
+        {
+            value.clone_into(&mut entry.1);
+            return;
+        }
+        if self.cookies.len() < 256 {
+            self.cookies.push((name.to_owned(), value.to_owned()));
+        }
     }
 
     /// Creates an HTML element. The local name is ASCII-lowercased.

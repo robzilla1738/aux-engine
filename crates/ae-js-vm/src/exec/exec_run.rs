@@ -701,25 +701,38 @@ impl<'gc> Interp<'gc> {
             Err(fail) => return Err(self.fail_to_vm(fail)),
         };
         let script_result = self.run_loop();
+        let mut preserved = self.returned.take().unwrap_or_else(Val::undef);
         // ECMA-262 §27.2 jobs are checkpointed after the outermost script, even
         // when that script completed abruptly. Promise reaction jobs catch script
         // exceptions into their derived promise; a drain error here is therefore
         // a host failure or an abrupt custom capability call. An async module
         // suspends on `await using` disposal and resumes from those jobs.
-        let drain_result = self.drain_microtasks();
+        // Pin the script's completion value (and async promise) so microtask
+        // execution neither clobbers `self.returned` nor collects it.
+        let mut async_val = async_promise.map(Val::from_cell);
+        let drain_result = self.with_native_roots(|vm| {
+            let ret_pin = vm.root_native(preserved);
+            let async_pin = async_val.map(|v| vm.root_native(v));
+            let res = vm.drain_microtasks();
+            preserved = ret_pin.get(vm);
+            if let Some(pin) = async_pin {
+                async_val = Some(pin.get(vm));
+            }
+            res
+        });
         if let Err(fail) = drain_result {
             return Err(self.fail_to_vm(fail));
         }
         if let Err(fail) = script_result {
             return Err(self.fail_to_vm(fail));
         }
-        let value = if let Some(promise) = async_promise {
+        let value = if let Some(promise) = async_val.and_then(|v| v.cell) {
             match self.async_evaluation_value(promise) {
                 Ok(value) => value,
                 Err(fail) => return Err(self.fail_to_vm(fail)),
             }
         } else {
-            self.returned.unwrap_or_else(Val::undef)
+            preserved
         };
         let type_of = self
             .type_name(value)

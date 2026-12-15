@@ -57,7 +57,7 @@ const FLAG_STOP: u32 = 1 << 3;
 /// `stopImmediatePropagation` was called.
 const FLAG_STOP_IMMEDIATE: u32 = 1 << 4;
 /// `Event.isTrusted`. Script-created events never set this bit.
-const FLAG_TRUSTED: u32 = 1 << 5;
+pub(super) const FLAG_TRUSTED: u32 = 1 << 5;
 /// The event is currently inside `dispatchEvent`.
 const FLAG_DISPATCHING: u32 = 1 << 6;
 /// `EventInit.composed`. Retained even though this tier has no shadow trees.
@@ -67,7 +67,7 @@ const FLAG_COMPOSED: u32 = 1 << 7;
 const PHASE_SHIFT: u32 = 8;
 const PHASE_MASK: u32 = 3 << PHASE_SHIFT;
 /// The event's initialized flag (`new Event` and `initEvent` set it).
-const FLAG_INITIALIZED: u32 = 1 << 10;
+pub(super) const FLAG_INITIALIZED: u32 = 1 << 10;
 /// The in-passive-listener flag: the running listener is passive, so
 /// `preventDefault`/`returnValue` cannot set the canceled flag.
 const FLAG_IN_PASSIVE: u32 = 1 << 11;
@@ -347,7 +347,7 @@ impl<'gc> Interp<'gc> {
     /// millisecond counter: every constructed event gets a strictly larger
     /// `timeStamp`, which is what `Event-constructors` requires while staying
     /// reproducible across runs.
-    fn dom_event_next_time_stamp(&mut self) -> Result<f64, Fail<'gc>> {
+    pub(super) fn dom_event_next_time_stamp(&mut self) -> Result<f64, Fail<'gc>> {
         Ok((self.performance.now_ms() * 200.0).floor() / 200.0)
     }
 

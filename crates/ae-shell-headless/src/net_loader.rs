@@ -431,6 +431,22 @@ impl NetLoader {
                 return Err(failure);
             }
         };
+        if key.starts_with("data:") {
+            let (mime, body) =
+                ae_runtime::dom::replaced::parse_data_url_bytes(&key).map_err(|msg| {
+                    let failure = ResourceFailure::new(
+                        href,
+                        Some(key.clone()),
+                        ResourceFailureReason::Unresolvable(msg.to_owned()),
+                    );
+                    self.record(failure.clone());
+                    failure
+                })?;
+            return Ok(ReadyBody {
+                content_type: Some(mime),
+                body,
+            });
+        }
         if let Some(hit) = self.cached(&key) {
             // A prefetched failure is recorded when, and only when, the use
             // site asks for it, so the record keeps the authored reference.
@@ -557,7 +573,8 @@ impl NetLoader {
             let Ok(key) = resolve_reference(&self.base, href) else {
                 continue;
             };
-            if cache.contains_key(&key)
+            if key.starts_with("data:")
+                || cache.contains_key(&key)
                 || self
                     .shared_cache
                     .as_ref()
@@ -957,6 +974,10 @@ pub(crate) fn resolve_reference(base: &Url, href: &str) -> Result<String, Resour
             ));
         }
     };
+    if matches!(url.scheme(), "data") {
+        let serialized = url.serialize(true);
+        return Ok(serialized);
+    }
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ResourceFailure::new(
             href,
@@ -1208,17 +1229,41 @@ mod tests {
     #[test]
     fn rejects_non_http_references() -> TestResult {
         let base = base()?;
-        let Err(data) = resolve_reference(&base, "data:text/plain,hi") else {
-            return Err("data URL was accepted".into());
+        let Err(ftp) = resolve_reference(&base, "ftp://example.com/a.css") else {
+            return Err("ftp URL was accepted".into());
         };
         assert!(matches!(
-            data.reason,
+            ftp.reason,
             ResourceFailureReason::UnsupportedScheme(_)
         ));
+        assert_eq!(
+            must_resolve(&base, "data:text/plain,hi")?,
+            "data:text/plain,hi"
+        );
         let Err(empty) = resolve_reference(&base, "  ") else {
             return Err("empty reference was accepted".into());
         };
         assert_eq!(empty.reason, ResourceFailureReason::Empty);
+        Ok(())
+    }
+
+    #[test]
+    fn data_urls_decode_css_script_and_svg_without_network() -> TestResult {
+        let loader = super::NetLoader::open("https://example.com/", NetworkPolicy::default())?;
+        assert_eq!(
+            super::PageLoader::read_text(&loader, "data:text/css,body%7Bmargin%3A0%7D").as_deref(),
+            Some("body{margin:0}")
+        );
+        assert_eq!(
+            super::PageLoader::read_script(&loader, "data:text/javascript,window.x%3D1").as_deref(),
+            Some("window.x=1")
+        );
+        let bytes = super::PageLoader::read_bytes(
+            &loader,
+            "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='4'%20height='4'%2F%3E",
+        )
+        .ok_or("svg data url failed")?;
+        assert!(String::from_utf8_lossy(&bytes).contains("<svg"));
         Ok(())
     }
 

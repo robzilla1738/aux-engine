@@ -6,7 +6,9 @@
 //! to `ae-appkit`. Off macOS (or in unit tests), falls back cleanly or uses
 //! an in-memory double.
 
+#[cfg(target_os = "macos")]
 use std::io::Write as _;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 
 /// Maximum clipboard text payload read or written (4 MiB).

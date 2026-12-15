@@ -276,6 +276,8 @@ impl ChromeTab {
 pub struct FindBarState {
     /// Whether the find bar is visible.
     pub open: bool,
+    /// Whether the find input currently holds keyboard focus.
+    pub focused: bool,
     /// Current query text.
     pub query: String,
     /// 1-based active match index (`0` if none).
@@ -1296,46 +1298,85 @@ fn render_address_content(
     escape_html(&truncated)
 }
 
+fn hover_pill_html(
+    hovered: Option<ChromeHit>,
+    target: ChromeHit,
+    rect: RectF,
+    radius: f64,
+    dpr: f64,
+    bg: &str,
+) -> String {
+    if hovered == Some(target) {
+        format!(
+            "<div style=\"position:absolute;left:{l}px;top:{t}px;width:{w}px;height:{h}px;\
+             border-radius:{r}px;background:{bg}\"></div>",
+            l = px(rect.0, dpr),
+            t = px(rect.1, dpr),
+            w = px(rect.2, dpr),
+            h = px(rect.3, dpr),
+            r = px(radius, dpr),
+        )
+    } else {
+        String::new()
+    }
+}
+
 fn render_nav_hovers_html(state: &ChromeState, dpr: f64, pal: &Palette) -> String {
-    let hover_pill = |hit: ChromeHit, rect: RectF| -> String {
-        if state.hovered == Some(hit) {
-            format!(
-                "<div style=\"position:absolute;left:{l}px;top:{t}px;width:{w}px;height:{h}px;\
-                 border-radius:{r}px;background:{bg}\"></div>",
-                l = px(rect.0, dpr),
-                t = px(rect.1, dpr),
-                w = px(rect.2, dpr),
-                h = px(rect.3, dpr),
-                r = px(7.0, dpr),
-                bg = pal.btn_hover_bg,
-            )
-        } else {
-            String::new()
-        }
+    let security_hover = if state.editing {
+        String::new()
+    } else {
+        hover_pill_html(
+            state.hovered,
+            ChromeHit::SecurityBadge,
+            security_badge_rect(state.width),
+            6.0,
+            dpr,
+            pal.btn_hover_bg,
+        )
     };
     format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         if state.can_go_back {
-            hover_pill(
+            hover_pill_html(
+                state.hovered,
                 ChromeHit::Back,
                 (BACK_LEFT, NAV_BTN_TOP, NAV_BTN_SIZE, NAV_BTN_SIZE),
+                7.0,
+                dpr,
+                pal.btn_hover_bg,
             )
         } else {
             String::new()
         },
         if state.can_go_forward {
-            hover_pill(
+            hover_pill_html(
+                state.hovered,
                 ChromeHit::Forward,
                 (FORWARD_LEFT, NAV_BTN_TOP, NAV_BTN_SIZE, NAV_BTN_SIZE),
+                7.0,
+                dpr,
+                pal.btn_hover_bg,
             )
         } else {
             String::new()
         },
-        hover_pill(
+        hover_pill_html(
+            state.hovered,
             ChromeHit::Reload,
             (RELOAD_LEFT, NAV_BTN_TOP, NAV_BTN_SIZE, NAV_BTN_SIZE),
+            7.0,
+            dpr,
+            pal.btn_hover_bg,
         ),
-        hover_pill(ChromeHit::About, about_button_rect(state.width)),
+        hover_pill_html(
+            state.hovered,
+            ChromeHit::About,
+            about_button_rect(state.width),
+            7.0,
+            dpr,
+            pal.btn_hover_bg,
+        ),
+        security_hover,
     )
 }
 
@@ -1352,27 +1393,67 @@ fn render_find_bar_html(state: &ChromeState, dpr: f64, pal: &Palette) -> String 
     } else {
         format!("{}/{}", state.find.active_match, state.find.total_matches)
     };
-    let query_html = if state.find.query.is_empty() {
+    let caret_html = if state.find.focused {
         format!(
-            "<span style=\"color:{}\">Find in page</span>",
-            pal.text_muted
-        )
-    } else {
-        format!(
-            "{}<span style=\"display:inline-block;width:{cw}px;height:{ch}px;\
+            "<span style=\"display:inline-block;width:{cw}px;height:{ch}px;\
              background:{brand};vertical-align:text-bottom\"></span>",
-            escape_html(&truncate(&state.find.query, 28)),
             cw = (1.5 * dpr).max(1.5),
             ch = px(14.0, dpr),
             brand = pal.brand,
         )
+    } else {
+        String::new()
     };
+    let query_html = if state.find.query.is_empty() {
+        format!(
+            "{caret_html}<span style=\"color:{}\">Find in page</span>",
+            pal.text_muted
+        )
+    } else {
+        format!(
+            "{}{caret_html}",
+            escape_html(&truncate(&state.find.query, 28)),
+        )
+    };
+    let input_border = if state.find.focused {
+        format!("{:.1}px solid {}", (1.6 * dpr).max(1.5), pal.brand)
+    } else {
+        format!("{:.1}px solid {}", (1.0 * dpr).max(1.0), pal.hairline)
+    };
+    let btn_hovers = format!(
+        "{}{}{}",
+        hover_pill_html(
+            state.hovered,
+            ChromeHit::FindPrev,
+            rects.prev,
+            6.0,
+            dpr,
+            pal.btn_hover_bg
+        ),
+        hover_pill_html(
+            state.hovered,
+            ChromeHit::FindNext,
+            rects.next,
+            6.0,
+            dpr,
+            pal.btn_hover_bg
+        ),
+        hover_pill_html(
+            state.hovered,
+            ChromeHit::FindClose,
+            rects.close,
+            6.0,
+            dpr,
+            pal.btn_hover_bg
+        ),
+    );
     format!(
         "<div style=\"position:absolute;left:0;top:{ftop}px;width:{fw}px;height:{fh}px;\
          background:{fbg};border-top:1px solid {hl};border-bottom:1px solid {hl}\">\
+         {btn_hovers}\
          <div style=\"position:absolute;left:{il}px;top:{it}px;width:{iw}px;height:{ih}px;\
-         background:{obg};border:1px solid {brand};border-radius:{ir}px;\
-         padding-left:{ip}px;line-height:{ih}px;font-size:{ifs}px;color:{fg};\
+         background:{obg};border:{input_border};border-radius:{ir}px;\
+         padding-left:{ip}px;line-height:{ih_inner}px;font-size:{ifs}px;color:{fg};\
          white-space:nowrap\">{query_html}</div>\
          <div style=\"position:absolute;left:{cl}px;top:{it}px;width:{cw}px;height:{ih}px;\
          line-height:{ih}px;font-size:{cfs}px;color:{sec};text-align:right\">\
@@ -1386,8 +1467,8 @@ fn render_find_bar_html(state: &ChromeState, dpr: f64, pal: &Palette) -> String 
         it = px(5.0, dpr),
         iw = px(fi.2, dpr),
         ih = px(fi.3, dpr),
+        ih_inner = px(fi.3 - if state.find.focused { 3.0 } else { 2.0 }, dpr),
         obg = pal.omnibox_bg,
-        brand = pal.brand,
         ir = px(7.0, dpr),
         ip = px(26.0, dpr),
         ifs = px(12.5, dpr),
@@ -1507,18 +1588,32 @@ pub fn chrome_html_scaled(state: &ChromeState, dpr: f64) -> String {
         tabs_html.push_str(&tab_html(state, &layout, idx, &state.tabs[idx], dpr, &pal));
     }
     let (nl, nt, nw, nh) = new_tab_rect_in(&layout, state.width);
-    if matches!(state.hovered, Some(ChromeHit::NewTab)) {
-        let _ = write!(
-            tabs_html,
-            "<div style=\"position:absolute;left:{l}px;top:{t}px;width:{w}px;height:{h}px;\
-             border-radius:{r}px;background:{bg}\"></div>",
-            l = px(nl, dpr),
-            t = px(nt, dpr),
-            w = px(nw, dpr),
-            h = px(nh, dpr),
-            r = px(7.0, dpr),
-            bg = pal.tab_hover_bg,
-        );
+    tabs_html.push_str(&hover_pill_html(
+        state.hovered,
+        ChromeHit::NewTab,
+        (nl, nt, nw, nh),
+        7.0,
+        dpr,
+        pal.tab_hover_bg,
+    ));
+    if layout.has_overflow {
+        let (lb, rb) = tab_overflow_rects(&layout, state.width);
+        tabs_html.push_str(&hover_pill_html(
+            state.hovered,
+            ChromeHit::TabScrollLeft,
+            lb,
+            6.0,
+            dpr,
+            pal.tab_hover_bg,
+        ));
+        tabs_html.push_str(&hover_pill_html(
+            state.hovered,
+            ChromeHit::TabScrollRight,
+            rb,
+            6.0,
+            dpr,
+            pal.tab_hover_bg,
+        ));
     }
 
     let toolbar_html = render_toolbar_html(state, dpr, &pal);

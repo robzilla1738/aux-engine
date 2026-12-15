@@ -181,6 +181,7 @@ mod platform_impl {
             app,
             required_selector(c"finishLaunching", "finishLaunching")?,
         );
+        install_main_menu(app)?;
         // `activate` (macOS 14+) is the supported replacement for the
         // deprecated `activateIgnoringOtherApps:`-style activation, which
         // no longer brings the app forward on modern macOS.
@@ -254,6 +255,168 @@ mod platform_impl {
             units.push(ffi::send_u16_1_usize(ns_string, at_index, index));
         }
         Ok(String::from_utf16_lossy(&units))
+    }
+
+    fn new_menu(title: &str) -> Result<Id, AppKitError> {
+        let menu_class = required_class(c"NSMenu")?;
+        let alloc = ffi::send_id0(menu_class, required_selector(c"alloc", "alloc")?);
+        if alloc.is_null() {
+            return Err(AppKitError::NullReturn("NSMenu alloc"));
+        }
+        let menu = ffi::send_id0(alloc, required_selector(c"init", "init")?);
+        if menu.is_null() {
+            ffi::release_object(alloc);
+            return Err(AppKitError::NullReturn("NSMenu init"));
+        }
+        let ns_title = make_nsstring(title)?;
+        ffi::send_void1_id(
+            menu,
+            required_selector(c"setTitle:", "setTitle:")?,
+            ns_title,
+        );
+        ffi::release_object(ns_title);
+        Ok(menu)
+    }
+
+    fn add_menu_item(
+        menu: Id,
+        title: &str,
+        action: Option<&'static CStr>,
+        target: Id,
+    ) -> Result<Id, AppKitError> {
+        let item_class = required_class(c"NSMenuItem")?;
+        let alloc = ffi::send_id0(item_class, required_selector(c"alloc", "alloc")?);
+        if alloc.is_null() {
+            return Err(AppKitError::NullReturn("NSMenuItem alloc"));
+        }
+        let item = ffi::send_id0(alloc, required_selector(c"init", "init")?);
+        if item.is_null() {
+            ffi::release_object(alloc);
+            return Err(AppKitError::NullReturn("NSMenuItem init"));
+        }
+        let ns_title = make_nsstring(title)?;
+        ffi::send_void1_id(
+            item,
+            required_selector(c"setTitle:", "setTitle:")?,
+            ns_title,
+        );
+        ffi::release_object(ns_title);
+        if let Some(action_name) = action {
+            let sel = required_selector(action_name, "menu action")?;
+            ffi::send_void1_sel(item, required_selector(c"setAction:", "setAction:")?, sel);
+            ffi::send_void1_id(
+                item,
+                required_selector(c"setTarget:", "setTarget:")?,
+                target,
+            );
+        }
+        ffi::send_void1_id(menu, required_selector(c"addItem:", "addItem:")?, item);
+        ffi::release_object(item);
+        Ok(item)
+    }
+
+    fn add_separator(menu: Id) -> Result<(), AppKitError> {
+        let item_class = required_class(c"NSMenuItem")?;
+        let sep = ffi::send_id0(
+            item_class,
+            required_selector(c"separatorItem", "separatorItem")?,
+        );
+        if !sep.is_null() {
+            ffi::send_void1_id(menu, required_selector(c"addItem:", "addItem:")?, sep);
+        }
+        Ok(())
+    }
+
+    fn attach_submenu(menubar: Id, title: &str, submenu: Id) -> Result<(), AppKitError> {
+        let item_class = required_class(c"NSMenuItem")?;
+        let alloc = ffi::send_id0(item_class, required_selector(c"alloc", "alloc")?);
+        if alloc.is_null() {
+            return Err(AppKitError::NullReturn("NSMenuItem alloc"));
+        }
+        let holder = ffi::send_id0(alloc, required_selector(c"init", "init")?);
+        if holder.is_null() {
+            ffi::release_object(alloc);
+            return Err(AppKitError::NullReturn("NSMenuItem init"));
+        }
+        let ns_title = make_nsstring(title)?;
+        ffi::send_void1_id(
+            holder,
+            required_selector(c"setTitle:", "setTitle:")?,
+            ns_title,
+        );
+        ffi::release_object(ns_title);
+        ffi::send_void1_id(
+            holder,
+            required_selector(c"setSubmenu:", "setSubmenu:")?,
+            submenu,
+        );
+        ffi::send_void1_id(menubar, required_selector(c"addItem:", "addItem:")?, holder);
+        ffi::release_object(holder);
+        Ok(())
+    }
+
+    fn install_main_menu(app: Id) -> Result<(), AppKitError> {
+        let existing = ffi::send_id0(app, required_selector(c"mainMenu", "mainMenu")?);
+        if !existing.is_null() {
+            return Ok(());
+        }
+        let menubar = new_menu("")?;
+        let app_menu = new_menu("Aux Engine Preview")?;
+        let _ = add_menu_item(
+            app_menu,
+            "About Aux Engine Preview",
+            Some(c"orderFrontStandardAboutPanel:"),
+            app,
+        )?;
+        add_separator(app_menu)?;
+        let _ = add_menu_item(app_menu, "Hide Aux Engine Preview", Some(c"hide:"), app)?;
+        let _ = add_menu_item(
+            app_menu,
+            "Hide Others",
+            Some(c"hideOtherApplications:"),
+            app,
+        )?;
+        let _ = add_menu_item(app_menu, "Show All", Some(c"unhideAllApplications:"), app)?;
+        add_separator(app_menu)?;
+        let _ = add_menu_item(
+            app_menu,
+            "Quit Aux Engine Preview",
+            Some(c"terminate:"),
+            app,
+        )?;
+        attach_submenu(menubar, "Aux Engine Preview", app_menu)?;
+        ffi::release_object(app_menu);
+
+        let window_menu = new_menu("Window")?;
+        let _ = add_menu_item(
+            window_menu,
+            "Minimize",
+            Some(c"performMiniaturize:"),
+            ptr::null_mut(),
+        )?;
+        let _ = add_menu_item(window_menu, "Zoom", Some(c"performZoom:"), ptr::null_mut())?;
+        add_separator(window_menu)?;
+        let _ = add_menu_item(
+            window_menu,
+            "Close Window",
+            Some(c"performClose:"),
+            ptr::null_mut(),
+        )?;
+        attach_submenu(menubar, "Window", window_menu)?;
+        ffi::send_void1_id(
+            app,
+            required_selector(c"setWindowsMenu:", "setWindowsMenu:")?,
+            window_menu,
+        );
+        ffi::release_object(window_menu);
+
+        ffi::send_void1_id(
+            app,
+            required_selector(c"setMainMenu:", "setMainMenu:")?,
+            menubar,
+        );
+        ffi::release_object(menubar);
+        Ok(())
     }
 
     /// Finishes configuring an owned (+1) window: keeps it alive after close

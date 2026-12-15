@@ -25,7 +25,8 @@ mod transform;
 pub use bidi::{BaseDirection, BidiParams, UnicodeBidi, resolved_levels};
 pub use builtin::builtin_mono_font;
 pub use discovery::{
-    SystemFont, candidate_order, discover_system_fonts, load_matching_face, normalize_fonts,
+    SystemFont, candidate_order, discover_system_fonts, load_matching_face,
+    load_standard_system_faces, normalize_fonts,
 };
 pub use error::TextError;
 pub use face::{

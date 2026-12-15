@@ -216,6 +216,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "text-decoration-style"
             | "text-decoration-thickness"
             | "text-emphasis-color"
+            | "-webkit-text-fill-color"
             | "text-indent"
             | "text-justify"
             | "text-shadow"
@@ -300,6 +301,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         | "border-left-color"
         | "outline-color"
         | "text-emphasis-color"
+        | "-webkit-text-fill-color"
         | "caret-color"
         | "column-rule-color" => {
             return Some(PropertyValue::Keyword("currentcolor".to_owned()));
@@ -1520,6 +1522,7 @@ pub(crate) fn is_color_property(name: &str) -> bool {
             | "outline-color"
             | "text-decoration-color"
             | "text-emphasis-color"
+            | "-webkit-text-fill-color"
             | "caret-color"
             | "fill"
             | "stroke"

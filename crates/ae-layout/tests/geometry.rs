@@ -15382,3 +15382,31 @@ fn grid_item_max_width_and_min_width_clamp_used_size() -> Result<(), String> {
     )?;
     Ok(())
 }
+
+#[test]
+fn percentage_height_against_indefinite_container_uses_aspect_ratio() -> Result<(), String> {
+    // Spec: CSS 2.2 §10.5 & CSS Sizing 4 §5.1 — a percentage height against an
+    // indefinite containing block behaves as `auto`, so `aspect-ratio` transfers
+    // from the definite width (e.g. `<svg width="100%" height="100%" viewBox="...">`
+    // styled with `width: 112px` inside a `flex-direction: column` container).
+    let flex_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("align-items", "center"),
+    ]);
+    let svg_style = styles(&[
+        ("width", "112px"),
+        ("height", "100%"),
+        ("aspect-ratio", "21 / 18.9"),
+    ]);
+    let root = element(
+        &flex_style,
+        vec![Node::Element(element(&svg_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1280.0))
+        .map_err(|err| err.to_string())?;
+    let svg = &laid.fragment_tree.root.children[0];
+    near("svg width", svg.rect.width, 112.0)?;
+    near("svg height via aspect-ratio", svg.rect.height, 100.8)?;
+    Ok(())
+}

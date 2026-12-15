@@ -31,6 +31,7 @@ interface FixtureResult {
   auxGlyphRuns: number;
   auxFidelityScore: number;
   auxSsim: number;
+  auxProbePassed: boolean;
   auxInteractionReplayStatus: string;
 }
 
@@ -154,6 +155,24 @@ async function main(): Promise<void> {
         ) / 10;
     }
 
+    let auxProbePassed = false;
+    let auxProbeDetail = "awaiting --probe-interactions";
+    const probe = auxRun.telemetry?.interactionProbe ?? null;
+    if (probe !== null) {
+      if (spec.id === "forms") {
+        auxProbePassed = probe.formControlsUpdated > 0 && probe.clickedCount > 0 && probe.postInteractionErrors === 0;
+      } else if (spec.id === "links") {
+        auxProbePassed = probe.validLinkHrefs > 0 && probe.focusedCount > 0 && probe.postInteractionErrors === 0;
+      } else if (spec.id === "focus") {
+        auxProbePassed = probe.focusedCount > 0 && probe.postInteractionErrors === 0;
+      } else if (spec.id === "scroll") {
+        auxProbePassed = probe.scrollAfterY > probe.scrollStartY && probe.postInteractionErrors === 0;
+      } else {
+        auxProbePassed = probe.clickedCount > 0 && probe.postInteractionErrors === 0;
+      }
+      auxProbeDetail = `scroll=${probe.scrollAfterY}, focus=${probe.focusedCount}/${probe.focusableCount}, click=${probe.clickedCount}/${probe.clickableCount}, links=${probe.validLinkHrefs}/${probe.linkCount}, forms=${probe.formControlsUpdated}/${probe.formControlsProbed}, postErr=${probe.postInteractionErrors}`;
+    }
+
     const passed = journey.ok && journey.value === spec.expectedMarker;
     results.push({
       id: spec.id,
@@ -169,10 +188,13 @@ async function main(): Promise<void> {
       auxGlyphRuns: auxRun.telemetry?.glyphRuns ?? 0,
       auxFidelityScore: fidelity,
       auxSsim: ssim,
+      auxProbePassed: auxProbePassed,
       auxInteractionReplayStatus:
-        auxRun.ok && (auxRun.telemetry?.scriptErrors ?? 1) === 0
-          ? "initial-dom-ready-awaiting-probe-flag"
-          : "blocked",
+        probe !== null
+          ? `${auxProbePassed ? "probe-passed" : "probe-failed"} (${auxProbeDetail})`
+          : auxRun.ok && (auxRun.telemetry?.scriptErrors ?? 1) === 0
+            ? "initial-dom-ready-awaiting-probe-flag"
+            : "blocked",
     });
     console.log(
       `[fixture ${idx + 1}/${FIXTURES.length}] ${spec.id}: chromeJourney=${passed} (${journey.value}) | auxOk=${auxRun.ok}, fidelity=${fidelity}, ssim=${ssim}`,
@@ -186,10 +208,16 @@ async function main(): Promise<void> {
     await oracle.stop();
   }
 
-  const evidencePath = join(
+  let evidencePath = join(
     repoRoot,
     "evidence/compat-lab/interaction-fixtures-baseline-2026-12-15.json",
   );
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--out" && i + 1 < args.length) {
+      evidencePath = resolve(args[++i]);
+    }
+  }
   const report = {
     schema: "aux-engine/interaction-fixtures-report@1",
     generatedAt: new Date().toISOString(),
@@ -199,6 +227,7 @@ async function main(): Promise<void> {
       chromeJourneysPassed: results.filter((r) => r.chromeJourneyPassed).length,
       auxInitialRenderOk: results.filter((r) => r.auxRenderOk).length,
       auxZeroScriptErrors: results.filter((r) => r.auxRenderOk && r.auxScriptErrors === 0).length,
+      auxProbesPassed: results.filter((r) => r.auxProbePassed).length,
     },
     fixtures: results,
   };

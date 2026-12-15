@@ -261,8 +261,15 @@ export function evaluateViewport(
 
   let interactiveUsability: InteractiveUsability = "blocked";
   if (meaningfulRender && tel && !aux.crashed && !aux.timedOut && !botChallengeOrAuthWall) {
-    if (tel.scriptErrors > 0) {
+    const probe = tel.interactionProbe;
+    if (tel.scriptErrors > 0 || (probe !== null && probe.postInteractionErrors > 0)) {
       interactiveUsability = "blocked";
+    } else if (probe !== null) {
+      const scrollOk = !chrome.chromeScrollWorked || probe.scrollAfterY > probe.scrollStartY;
+      const totalInteractive = probe.focusableCount + probe.clickableCount + probe.formControlsProbed;
+      const totalResponded = probe.focusedCount + probe.clickedCount + probe.formControlsUpdated;
+      const controlsOk = totalInteractive === 0 || totalResponded > 0 || probe.validLinkHrefs > 0;
+      interactiveUsability = scrollOk && controlsOk ? "headlessly-ready" : "partial-static";
     } else if (tel.resourceFailures === 0 && (tel.scriptsExecuted > 0 || chrome.jsExceptions.length === 0)) {
       interactiveUsability = "headlessly-ready";
     } else {

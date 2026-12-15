@@ -213,6 +213,7 @@ function buildCompactEvidence(
       auxFailureCategory: r.desktop.aux.failureCategory,
       auxFailureSignature: r.desktop.aux.failureSignature,
       auxTelemetry: r.desktop.aux.telemetry,
+      auxInteractionProbe: r.desktop.aux.telemetry?.interactionProbe ?? null,
       ssim: r.desktop.comparison ? Number(r.desktop.comparison.ssim.toFixed(4)) : null,
       edgeSimilarity: r.desktop.comparison ? Number(r.desktop.comparison.edgeSimilarity.toFixed(4)) : null,
       quadrantCoverageRatio: r.desktop.comparison

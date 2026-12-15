@@ -68,6 +68,10 @@ export interface ChromePageCapture {
   interactiveLinksCount: number;
   interactiveControlsCount: number;
   scrollableY: boolean;
+  chromeScrollTested: boolean;
+  chromeScrollWorked: boolean;
+  chromeFocusTested: boolean;
+  chromeFocusWorked: boolean;
   jsExceptions: string[];
   consoleErrors: string[];
   failedResources: FailedSubresource[];
@@ -247,8 +251,8 @@ const DOM_INSPECT_SCRIPT = `(() => {
     lowerBody.includes("access to this page has been denied");
   let challengeKind = "";
   if (hasTurnstile || lowerTitle.includes("just a moment")) challengeKind = "cloudflare-challenge";
-  else if (hasCaptcha) challengeKind = "captcha";
-  else if (challengeText) challengeKind = "anti-bot-challenge";
+  else if (hasCaptcha && words < 150) challengeKind = "captcha";
+  else if (challengeText && words < 180) challengeKind = "anti-bot-challenge";
 
   const authWallDetected =
     (lowerTitle.includes("sign in") || lowerTitle.includes("log in")) &&
@@ -314,6 +318,30 @@ const DOM_INSPECT_SCRIPT = `(() => {
     interactiveControlsCount,
     scrollableY: scrollHeight > window.innerHeight + 10,
     landmarks
+  };
+})()`;
+
+const INTERACTION_PROBE_SCRIPT = `(() => {
+  const prevY = window.scrollY;
+  const maxScroll = Math.max(0, (document.documentElement ? document.documentElement.scrollHeight : 0) - window.innerHeight);
+  let scrollWorked = false;
+  if (maxScroll > 20) {
+    window.scrollTo(0, Math.min(400, maxScroll));
+    scrollWorked = window.scrollY > prevY;
+  }
+  let focusTested = false;
+  let focusWorked = false;
+  const target = document.querySelector("input:not([type='hidden']), textarea, select, button, a[href]");
+  if (target && typeof target.focus === "function") {
+    focusTested = true;
+    target.focus();
+    focusWorked = document.activeElement === target;
+  }
+  return {
+    scrollTested: maxScroll > 20,
+    scrollWorked,
+    focusTested,
+    focusWorked
   };
 })()`;
 
@@ -446,6 +474,10 @@ export class ChromeOracle {
       interactiveLinksCount: 0,
       interactiveControlsCount: 0,
       scrollableY: false,
+      chromeScrollTested: false,
+      chromeScrollWorked: false,
+      chromeFocusTested: false,
+      chromeFocusWorked: false,
       jsExceptions: [],
       consoleErrors: [],
       failedResources: [],
@@ -483,6 +515,9 @@ export class ChromeOracle {
         height,
         deviceScaleFactor: 1,
         mobile: width < 500,
+      });
+      await pageSession.call("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-color-scheme", value: "light" }],
       });
       await pageSession.call("Network.enable", {});
       await pageSession.call("Page.enable", {});
@@ -657,6 +692,21 @@ export class ChromeOracle {
         );
         const b64 = asString(shotRes.data, "screenshot.data");
         writeFileSync(screenshotPath, Buffer.from(b64, "base64"));
+
+        // Run safe read-only scroll + focus interaction probe AFTER clean screenshot.
+        const probeRes = await pageSession.call(
+          "Runtime.evaluate",
+          { expression: INTERACTION_PROBE_SCRIPT, returnByValue: true, awaitPromise: false },
+          4000,
+        );
+        const probeVal = probeRes.result ? asObject(probeRes.result, "probe.result") : {};
+        if (probeVal.value !== undefined && probeVal.value !== null) {
+          const probe = asObject(probeVal.value, "probeInfo");
+          baseResult.chromeScrollTested = probe.scrollTested === true;
+          baseResult.chromeScrollWorked = probe.scrollWorked === true;
+          baseResult.chromeFocusTested = probe.focusTested === true;
+          baseResult.chromeFocusWorked = probe.focusWorked === true;
+        }
         baseResult.ok = true;
       }
 

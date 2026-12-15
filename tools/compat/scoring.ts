@@ -75,6 +75,7 @@ export interface CorpusSummaryMetrics {
   recognizablyCorrectDesktop: number;
   recognizablyCorrectNarrow: number;
   recognizablyCorrectBoth: number;
+  interactionReadyDesktop: number;
   meanVisualFidelityDesktop: number;
   meanVisualFidelityNarrow: number;
   priorityMeaningfulDesktop: number;
@@ -114,6 +115,12 @@ function classifyViewportRootCause(
   botChallengeOrAuthWall: boolean,
 ): RootCauseLabel {
   if (botChallengeOrAuthWall) {
+    if (!chrome.challengeDetected && !chrome.authWallDetected && aux.failureCategory === "bot-or-http-blocked") {
+      return {
+        bucket: "aux-http-blocked-chrome-ok",
+        detail: `Aux blocked (${aux.failureSignature}) while Chrome got HTTP ${chrome.httpStatus}`,
+      };
+    }
     const why = chrome.challengeKind || (chrome.httpStatus > 0 ? `HTTP ${chrome.httpStatus}` : aux.failureSignature);
     return {
       bucket: "bot-challenge-or-auth-wall",
@@ -342,6 +349,7 @@ export function summarizeCorpus(results: SiteEvaluation[]): CorpusSummaryMetrics
     recognizablyCorrectDesktop: results.filter((r) => r.desktop.recognizablyCorrect).length,
     recognizablyCorrectNarrow: results.filter((r) => r.narrow.recognizablyCorrect).length,
     recognizablyCorrectBoth: results.filter((r) => r.desktop.recognizablyCorrect && r.narrow.recognizablyCorrect).length,
+    interactionReadyDesktop: results.filter((r) => r.desktop.interactiveUsability === "headlessly-ready").length,
     meanVisualFidelityDesktop: mean(results.map((r) => r.desktop.visualFidelityScore)),
     meanVisualFidelityNarrow: mean(results.map((r) => r.narrow.visualFidelityScore)),
     priorityMeaningfulDesktop: priority.filter((r) => r.desktop.meaningfulRender).length,

@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 
 import { resolveAuxHeadlessBinary, runAuxRender } from "./aux-runner.ts";
 import { ChromeOracle, resolveChromeForTestingBinary } from "./cdp-oracle.ts";
-import { generateDashboardHtml } from "./dashboard.ts";
+import { generateDashboardHtml, loadBaselineComparison } from "./dashboard.ts";
 import {
   asArray,
   asBoolean,
@@ -40,6 +40,7 @@ interface CliOptions {
   siteFilter: Set<string> | null;
   outDir: string;
   saveEvidencePath: string;
+  comparePath: string;
   timeoutMs: number;
   concurrency: number;
   runLabel: string;
@@ -82,6 +83,7 @@ function parseCli(repoRoot: string): CliOptions {
   let runLabel = `run-${new Date().toISOString().replaceAll(":", "-").slice(0, 19)}`;
   let outDir = "";
   let saveEvidencePath = "";
+  let comparePath = "";
   let timeoutMs = 35_000;
   let concurrency = 3;
 
@@ -97,6 +99,8 @@ function parseCli(repoRoot: string): CliOptions {
       outDir = resolve(args[++i]);
     } else if (flag === "--save-evidence" && i + 1 < args.length) {
       saveEvidencePath = resolve(args[++i]);
+    } else if (flag === "--compare" && i + 1 < args.length) {
+      comparePath = resolve(args[++i]);
     } else if (flag === "--timeout-ms" && i + 1 < args.length) {
       timeoutMs = Number(args[++i]);
     } else if (flag === "--concurrency" && i + 1 < args.length) {
@@ -120,6 +124,7 @@ function parseCli(repoRoot: string): CliOptions {
     siteFilter,
     outDir,
     saveEvidencePath,
+    comparePath,
     timeoutMs,
     concurrency,
     runLabel,
@@ -199,6 +204,10 @@ function buildCompactEvidence(
       chromeJsExceptions: r.desktop.chrome.jsExceptions.length,
       chromeFailedResources: r.desktop.chrome.failedResources.length,
       chromeElapsedMs: r.desktop.chrome.elapsedMs,
+      chromeLinksCount: r.desktop.chrome.interactiveLinksCount,
+      chromeControlsCount: r.desktop.chrome.interactiveControlsCount,
+      chromeScrollWorked: r.desktop.chrome.chromeScrollWorked,
+      chromeFocusWorked: r.desktop.chrome.chromeFocusWorked,
       auxOk: r.desktop.aux.ok,
       auxElapsedMs: r.desktop.aux.elapsedMs,
       auxFailureCategory: r.desktop.aux.failureCategory,
@@ -333,6 +342,10 @@ async function main(): Promise<void> {
     writeFileSync(opts.saveEvidencePath, `${JSON.stringify(compact, null, 2)}\n`);
   }
 
+  const defaultBaseline = join(evidenceDir, "baseline-100-2026-12-15.json");
+  const compareTarget = opts.comparePath || (opts.runLabel !== "baseline-100-2026-12-15" ? defaultBaseline : "");
+  const baseline = loadBaselineComparison(compareTarget);
+
   const dashboardPath = generateDashboardHtml(
     opts.outDir,
     evidenceDir,
@@ -342,6 +355,7 @@ async function main(): Promise<void> {
     metrics,
     clusters,
     results,
+    baseline,
   );
 
   console.log(`--- SUMMARY (${opts.runLabel}) ---`);

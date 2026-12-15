@@ -4,9 +4,11 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
 import {
+  asArray,
   asNumber,
   asObject,
   asString,
+  optionalNumber,
   parseJsonValue,
 } from "./json-schema.ts";
 import type {
@@ -23,6 +25,56 @@ interface TrendPoint {
   recognizableDesktop: number;
   totalSites: number;
   meanFidelityDesktop: number;
+}
+
+export interface BaselineSiteSnapshot {
+  id: string;
+  overallStatus: string;
+  combinedVisualFidelity: number;
+  meaningfulDesktop: boolean;
+  recognizableDesktop: boolean;
+}
+
+export interface BaselineComparison {
+  label: string;
+  meaningfulDesktop: number;
+  recognizableDesktop: number;
+  meanFidelityDesktop: number;
+  timeouts: number;
+  sitesById: Map<string, BaselineSiteSnapshot>;
+}
+
+export function loadBaselineComparison(path: string): BaselineComparison | null {
+  if (!path || !existsSync(path)) return null;
+  try {
+    const parsed = asObject(parseJsonValue(readFileSync(path, "utf8"), path), path);
+    const label = asString(parsed.runLabel, "runLabel");
+    const metrics = asObject(parsed.metrics, "metrics");
+    const rawSites = asArray(parsed.sites, "sites");
+    const sitesById = new Map<string, BaselineSiteSnapshot>();
+    for (const item of rawSites) {
+      const s = asObject(item, "baseline.site");
+      const desk = asObject(s.desktop, "baseline.site.desktop");
+      const id = asString(s.id, "baseline.site.id");
+      sitesById.set(id, {
+        id,
+        overallStatus: asString(s.overallStatus, "baseline.site.overallStatus"),
+        combinedVisualFidelity: asNumber(s.combinedVisualFidelity, "baseline.site.combinedVisualFidelity"),
+        meaningfulDesktop: desk.meaningfulRender === true,
+        recognizableDesktop: desk.recognizablyCorrect === true,
+      });
+    }
+    return {
+      label,
+      meaningfulDesktop: optionalNumber(metrics, "meaningfulRendersDesktop", 0),
+      recognizableDesktop: optionalNumber(metrics, "recognizablyCorrectDesktop", 0),
+      meanFidelityDesktop: optionalNumber(metrics, "meanVisualFidelityDesktop", 0),
+      timeouts: optionalNumber(metrics, "timeouts", 0),
+      sitesById,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function escapeHtml(raw: string): string {
@@ -121,7 +173,7 @@ function renderViewportCard(
       </div>
       <div class="vp-meta">
         <span><b>Meaningful:</b> ${vp.meaningfulRender ? "YES" : `NO (${escapeHtml(vp.meaningfulRejectReason)})`}</span>
-        <span><b>Interactive:</b> ${escapeHtml(vp.interactiveUsability)}</span>
+        <span><b>Interactive:</b> ${escapeHtml(vp.interactiveUsability)} (Chrome: ${vp.chrome.interactiveLinksCount} links, ${vp.chrome.interactiveControlsCount} controls, scroll=${vp.chrome.chromeScrollWorked ? "ok" : vp.chrome.chromeScrollTested ? "fail" : "n/a"}, focus=${vp.chrome.chromeFocusWorked ? "ok" : vp.chrome.chromeFocusTested ? "fail" : "n/a"})</span>
         <span><b>Chrome words:</b> ${vp.chrome.wordCount} · <b>Chrome JS err:</b> ${vp.chrome.jsExceptions.length} · <b>Chrome failed res:</b> ${vp.chrome.failedResources.length}</span>
         ${tel ? `<span><b>Aux:</b> sheets=${tel.stylesheets} (inert=${tel.inertStylesheets}), scripts=${tel.scriptsExecuted} (err=${tel.scriptErrors}), glyphRuns=${tel.glyphRuns}, displayItems=${tel.displayItems}, resFail=${tel.resourceFailures}, svgSkip=${tel.unsupportedSvgElements}, droppedOOF=${tel.droppedOutOfFlow}</span>` : ""}
       </div>
@@ -134,6 +186,19 @@ function pct(n: number, d: number): string {
   return d > 0 ? `${((n / d) * 100).toFixed(1)}%` : "0.0%";
 }
 
+function formatSignedDelta(delta: number, digits = 0): string {
+  const fixed = delta.toFixed(digits);
+  return delta > 0 ? `+${fixed}` : fixed;
+}
+
+function statusRank(status: string): number {
+  if (status === "recognizably-correct") return 4;
+  if (status === "meaningful-degraded") return 3;
+  if (status === "non-meaningful-png") return 2;
+  if (status === "challenge-blocked") return 1;
+  return 0;
+}
+
 export function generateDashboardHtml(
   outDir: string,
   evidenceDir: string,
@@ -143,6 +208,7 @@ export function generateDashboardHtml(
   metrics: CorpusSummaryMetrics,
   clusters: RootCauseCluster[],
   results: SiteEvaluation[],
+  baseline: BaselineComparison | null = null,
 ): string {
   const trends = loadHistoryTrends(evidenceDir);
 
@@ -176,10 +242,30 @@ export function generateDashboardHtml(
     )
     .join("\n");
 
+  let improvedCount = 0;
+  let regressedCount = 0;
   const siteCards = results
-    .map(
-      (r) => `
-      <details class="site-card" data-priority="${r.site.priority ? "1" : "0"}" data-status="${escapeHtml(r.overallStatus)}" data-category="${escapeHtml(r.site.category)}" ${r.site.rank <= 5 ? "open" : ""}>
+    .map((r) => {
+      const prev = baseline?.sitesById.get(r.site.id) ?? null;
+      const deltaFidelity = prev ? r.combinedVisualFidelity - prev.combinedVisualFidelity : 0;
+      const statusDelta = prev ? statusRank(r.overallStatus) - statusRank(prev.overallStatus) : 0;
+      let transition = "unchanged";
+      let transitionBadge = "";
+      if (prev) {
+        if (statusDelta > 0 || (statusDelta === 0 && deltaFidelity >= 5)) {
+          transition = "improved";
+          improvedCount++;
+          transitionBadge = `<span class="badge badge-pass">Improved (${formatSignedDelta(deltaFidelity, 1)})</span>`;
+        } else if (statusDelta < 0 || (statusDelta === 0 && deltaFidelity <= -5)) {
+          transition = "regressed";
+          regressedCount++;
+          transitionBadge = `<span class="badge badge-fail">Regressed (${formatSignedDelta(deltaFidelity, 1)})</span>`;
+        } else {
+          transitionBadge = `<span class="cat-tag">Δ ${formatSignedDelta(deltaFidelity, 1)}</span>`;
+        }
+      }
+      return `
+      <details class="site-card" data-priority="${r.site.priority ? "1" : "0"}" data-status="${escapeHtml(r.overallStatus)}" data-category="${escapeHtml(r.site.category)}" data-transition="${transition}" ${r.site.rank <= 5 ? "open" : ""}>
         <summary>
           <span class="rank">#${r.site.rank}</span>
           ${r.site.priority ? '<span class="prio-tag">PRIORITY</span>' : ""}
@@ -187,6 +273,7 @@ export function generateDashboardHtml(
           <span class="cat-tag">${escapeHtml(r.site.category)}</span>
           ${statusBadge(r.overallStatus)}
           <span class="fidelity-pill">Fidelity ${r.combinedVisualFidelity.toFixed(1)}</span>
+          ${transitionBadge}
           <span class="root-pill">${escapeHtml(r.primaryRootCauseBucket)}</span>
         </summary>
         <div class="site-body">
@@ -199,8 +286,8 @@ export function generateDashboardHtml(
           ${renderViewportCard(outDir, "Narrow", r.narrow)}
         </div>
       </details>
-    `,
-    )
+    `;
+    })
     .join("\n");
 
   const html = `<!doctype html>
@@ -346,6 +433,20 @@ export function generateDashboardHtml(
       <div class="kpi-val">${metrics.crashes} / ${metrics.timeouts}</div>
       <div class="kpi-sub">Process crashes / hard timeouts</div>
     </div>
+    <div class="kpi">
+      <div class="kpi-label">Headlessly Interactive</div>
+      <div class="kpi-val">${metrics.interactionReadyDesktop} / ${metrics.totalSites}</div>
+      <div class="kpi-sub">Zero script/resource errors on meaningful renders</div>
+    </div>
+    ${
+      baseline
+        ? `<div class="kpi">
+      <div class="kpi-label">Delta vs ${escapeHtml(baseline.label)}</div>
+      <div class="kpi-val">${formatSignedDelta(metrics.meaningfulRendersDesktop - baseline.meaningfulDesktop)} / ${formatSignedDelta(metrics.recognizablyCorrectDesktop - baseline.recognizableDesktop)}</div>
+      <div class="kpi-sub">Meaningful / Correct · Fidelity ${formatSignedDelta(metrics.meanVisualFidelityDesktop - baseline.meanFidelityDesktop, 1)} · Improved ${improvedCount}, Regressed ${regressedCount}</div>
+    </div>`
+        : ""
+    }
   </div>
 
   <h2>Ranked Root-Cause Failure Clusters</h2>
@@ -385,6 +486,8 @@ export function generateDashboardHtml(
     <button onclick="filterSites('meaningful', this)">Meaningful (${metrics.meaningfulRendersDesktop})</button>
     <button onclick="filterSites('failed', this)">Non-Meaningful / Failed</button>
     <button onclick="filterSites('gate', this)">Bot / Auth Gated</button>
+    ${baseline ? `<button onclick="filterSites('improved', this)">Improved (${improvedCount})</button>` : ""}
+    ${baseline ? `<button onclick="filterSites('regressed', this)">Regressed (${regressedCount})</button>` : ""}
   </div>
   <div id="site-list">
     ${siteCards}
@@ -397,11 +500,14 @@ export function generateDashboardHtml(
       for (const card of document.querySelectorAll('.site-card')) {
         const prio = card.dataset.priority === '1';
         const status = card.dataset.status;
+        const transition = card.dataset.transition;
         let show = true;
         if (mode === 'priority') show = prio;
         else if (mode === 'meaningful') show = status === 'recognizably-correct' || status === 'meaningful-degraded';
         else if (mode === 'failed') show = status === 'non-meaningful-png' || status === 'failed';
         else if (mode === 'gate') show = status === 'challenge-blocked';
+        else if (mode === 'improved') show = transition === 'improved';
+        else if (mode === 'regressed') show = transition === 'regressed';
         card.style.display = show ? 'block' : 'none';
       }
     }

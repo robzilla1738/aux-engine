@@ -16038,3 +16038,37 @@ fn grid_out_of_flow_static_position_honors_alignment() -> Result<(), String> {
     near("end box y", end_box.rect.y, 210.0)?;
     Ok(())
 }
+
+#[test]
+fn flex_and_grid_pseudo_anonymous_text_preserves_box_pseudo() -> Result<(), String> {
+    // Spec: CSS Generated Content 3 §2.1 & CSS Flexbox 1 §4 — anonymous text items
+    // inside `display: flex`/`display: grid` pseudo-elements keep `box_pseudo` so
+    // paint resolves the pseudo-element's text color instead of the originating element's.
+    let root_style = styles(&[("display", "block")]);
+    for disp in ["flex", "grid"] {
+        let mut pseudo_style = styles(&[("display", disp), ("width", "120px"), ("height", "32px")]);
+        pseudo_style.box_pseudo = Some(ae_style::computed::BoxPseudo::After);
+        let root = element(
+            &root_style,
+            vec![Node::Element(element(
+                &pseudo_style,
+                vec![Node::Text("Get Started")],
+            ))],
+        );
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        let text_frags = kinds(&laid.fragment_tree.root, &FragmentKind::Text);
+        if text_frags.is_empty() {
+            return Err(format!("expected text fragment inside {disp} pseudo"));
+        }
+        for frag in text_frags {
+            if frag.box_pseudo != Some(ae_style::computed::BoxPseudo::After) {
+                return Err(format!(
+                    "expected BoxPseudo::After on {disp} anonymous text fragment, got {:?}",
+                    frag.box_pseudo
+                ));
+            }
+        }
+    }
+    Ok(())
+}

@@ -1945,6 +1945,22 @@ fn emit_background_image_inner(
                     diagnostics.unresolved_images += 1;
                     continue;
                 }
+                if let Some(mask_url) = mask_image_url(computed) {
+                    if !emit_masked_gradient_layer(
+                        grad_box,
+                        corners,
+                        computed,
+                        resolved,
+                        &mask_url,
+                        slot,
+                        images,
+                        diagnostics,
+                        items,
+                    ) {
+                        diagnostics.unresolved_images += 1;
+                    }
+                    continue;
+                }
                 emit_gradient_layers(corners, grad_box, vec![resolved], slot, diagnostics, items);
             }
         }
@@ -3226,6 +3242,280 @@ fn emit_masked_background(
         scroll: crate::properties::ScrollNodeId::ROOT,
     });
     true
+}
+
+const MAX_MASKED_GRAD_DIM: f64 = 1024.0;
+
+/// Paints a CSS gradient background modulated by a `mask-image: url(...)`
+/// (honoring `mask-size`, `mask-position`, `mask-repeat`, and `mask-mode`).
+///
+/// Spec: CSS Masking Module Level 1 §§5, 7.4–7.9.
+#[allow(clippy::too_many_arguments)]
+fn emit_masked_gradient_layer(
+    grad_box: BoxRect,
+    corners: Corners,
+    computed: &ComputedStyle,
+    resolved: gradient::ResolvedGradient,
+    mask_url: &str,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) -> bool {
+    let Some(store) = images else {
+        return false;
+    };
+    let Some(resolve) = store.resolve_url.as_ref() else {
+        return false;
+    };
+    let Some(key) = resolve(mask_url) else {
+        return false;
+    };
+    let Some(mask) = store.by_url.get(&key) else {
+        return false;
+    };
+    if mask.width == 0 || mask.height == 0 {
+        return false;
+    }
+    let Some(area) = grad_box.raster() else {
+        diagnostics.invalid_rects += 1;
+        return true;
+    };
+    let grad_w = grad_box.x1 - grad_box.x0;
+    let grad_h = grad_box.y1 - grad_box.y0;
+    if !(grad_w.is_finite() && grad_h.is_finite() && grad_w > 0.0 && grad_h > 0.0) {
+        return true;
+    }
+    let scale = (MAX_MASKED_GRAD_DIM / grad_w.max(grad_h)).min(1.0);
+    let rw = (grad_w * scale).round().clamp(1.0, MAX_MASKED_GRAD_DIM) as u32;
+    let rh = (grad_h * scale).round().clamp(1.0, MAX_MASKED_GRAD_DIM) as u32;
+    let sx = f64::from(rw) / grad_w;
+    let sy = f64::from(rh) / grad_h;
+    let Some(cmd) = local_gradient_command(grad_box, corners, resolved, rw, rh, sx, sy) else {
+        return false;
+    };
+    let Ok(scene) = ae_raster::DisplayScene::new(rw, rh, LinearColor::TRANSPARENT, vec![cmd])
+    else {
+        return false;
+    };
+    let Ok(rasterized) = ae_raster::CpuRasterizer::new().rasterize(&scene) else {
+        return false;
+    };
+    let placement = resolve_mask_placement(
+        computed,
+        grad_box,
+        f64::from(mask.width),
+        f64::from(mask.height),
+    );
+    let luminance_mode = matches!(
+        computed.get("mask-mode"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("luminance")
+    );
+    let mut pixels = rasterized.pixels;
+    let mask_w = mask.width as usize;
+    let mask_h = mask.height as usize;
+    for py in 0..rh as usize {
+        let by = (py as f64 + 0.5) / sy;
+        for px in 0..rw as usize {
+            let bx = (px as f64 + 0.5) / sx;
+            let factor = sample_mask_factor(
+                &mask.pixels,
+                mask_w,
+                mask_h,
+                bx,
+                by,
+                grad_w,
+                grad_h,
+                placement,
+                luminance_mode,
+            );
+            let idx = (py * rw as usize + px) * 4;
+            if let Some(alpha) = pixels.get_mut(idx + 3) {
+                *alpha = (f64::from(*alpha) * factor).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    let Ok(image) = ae_raster::Image::new(rw, rh, pixels) else {
+        return false;
+    };
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::Image(crate::display::ImageTile {
+            rect: area,
+            image: std::sync::Arc::new(image),
+        }),
+        transform: crate::properties::TransformNodeId::ROOT,
+        clip: None,
+        effect: crate::properties::EffectNodeId::ROOT,
+        scroll: crate::properties::ScrollNodeId::ROOT,
+    });
+    true
+}
+
+fn local_gradient_command(
+    grad_box: BoxRect,
+    corners: Corners,
+    resolved: gradient::ResolvedGradient,
+    rw: u32,
+    rh: u32,
+    sx: f64,
+    sy: f64,
+) -> Option<ae_raster::DisplayCommand> {
+    let local_box = BoxRect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: f64::from(rw),
+        y1: f64::from(rh),
+    };
+    let scaled_corners = Corners {
+        top_left: Radius {
+            x: corners.top_left.x * sx,
+            y: corners.top_left.y * sy,
+        },
+        top_right: Radius {
+            x: corners.top_right.x * sx,
+            y: corners.top_right.y * sy,
+        },
+        bottom_right: Radius {
+            x: corners.bottom_right.x * sx,
+            y: corners.bottom_right.y * sy,
+        },
+        bottom_left: Radius {
+            x: corners.bottom_left.x * sx,
+            y: corners.bottom_left.y * sy,
+        },
+    };
+    let mut builder = PathBuilder::new();
+    if scaled_corners.is_zero() {
+        builder.move_to(0.0, 0.0).ok()?;
+        builder.line_to(rw as f32, 0.0).ok()?;
+        builder.line_to(rw as f32, rh as f32).ok()?;
+        builder.line_to(0.0, rh as f32).ok()?;
+        builder.close();
+    } else {
+        rounded_rect_path(&mut builder, local_box, scaled_corners, true).ok()?;
+    }
+    let path = builder.finish();
+    let (raw_kind, stops, repeating, space) = match resolved {
+        gradient::ResolvedGradient::TwoStopLinear(linear) => (
+            ae_raster::GradientKind::Linear {
+                x0: linear.x0,
+                y0: linear.y0,
+                x1: linear.x1,
+                y1: linear.y1,
+            },
+            vec![
+                ae_raster::GradientStop {
+                    offset: linear.start_pos,
+                    color: linear.start_color,
+                },
+                ae_raster::GradientStop {
+                    offset: linear.end_pos,
+                    color: linear.end_color,
+                },
+            ],
+            false,
+            match linear.interpolation {
+                ae_raster::ColorSpace::Srgb => ae_raster::GradientSpace::Srgb,
+                ae_raster::ColorSpace::LinearSrgb | ae_raster::ColorSpace::DisplayP3 => {
+                    ae_raster::GradientSpace::LinearSrgb
+                }
+            },
+        ),
+        gradient::ResolvedGradient::Multi {
+            kind,
+            stops,
+            repeating,
+            space,
+        } => (kind, stops, repeating, space),
+    };
+    let map_x = |x: f32| ((f64::from(x) - grad_box.x0) * sx) as f32;
+    let map_y = |y: f32| ((f64::from(y) - grad_box.y0) * sy) as f32;
+    let kind = match raw_kind {
+        ae_raster::GradientKind::Linear { x0, y0, x1, y1 } => ae_raster::GradientKind::Linear {
+            x0: map_x(x0),
+            y0: map_y(y0),
+            x1: map_x(x1),
+            y1: map_y(y1),
+        },
+        ae_raster::GradientKind::Radial { cx, cy, rx, ry } => ae_raster::GradientKind::Radial {
+            cx: map_x(cx),
+            cy: map_y(cy),
+            rx: (f64::from(rx) * sx) as f32,
+            ry: (f64::from(ry) * sy) as f32,
+        },
+        ae_raster::GradientKind::Conic { cx, cy, angle_rad } => ae_raster::GradientKind::Conic {
+            cx: map_x(cx),
+            cy: map_y(cy),
+            angle_rad,
+        },
+    };
+    Some(ae_raster::DisplayCommand::FillGradient {
+        path,
+        fill_rule: FillRule::NonZero,
+        kind,
+        stops,
+        repeating,
+        space,
+        clip: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_mask_factor(
+    pixels: &[u8],
+    mask_w: usize,
+    mask_h: usize,
+    bx: f64,
+    by: f64,
+    grad_w: f64,
+    grad_h: f64,
+    placement: Option<(f64, f64, f64, f64, bool, bool)>,
+    luminance_mode: bool,
+) -> f64 {
+    let (u, v) = if let Some((tile_w, tile_h, pos_x, pos_y, repeat_x, repeat_y)) = placement {
+        if !(tile_w.is_finite() && tile_h.is_finite() && tile_w > 0.0 && tile_h > 0.0) {
+            return 0.0;
+        }
+        let tx = bx - pos_x;
+        let ty = by - pos_y;
+        let u = if repeat_x {
+            tx.rem_euclid(tile_w) / tile_w
+        } else if tx < 0.0 || tx >= tile_w {
+            return 0.0;
+        } else {
+            tx / tile_w
+        };
+        let v = if repeat_y {
+            ty.rem_euclid(tile_h) / tile_h
+        } else if ty < 0.0 || ty >= tile_h {
+            return 0.0;
+        } else {
+            ty / tile_h
+        };
+        (u, v)
+    } else {
+        (bx / grad_w, by / grad_h)
+    };
+    if !(u.is_finite() && v.is_finite()) {
+        return 0.0;
+    }
+    let mx = (u * mask_w as f64).floor().clamp(0.0, (mask_w - 1) as f64) as usize;
+    let my = (v * mask_h as f64).floor().clamp(0.0, (mask_h - 1) as f64) as usize;
+    let offset = (my * mask_w + mx) * 4;
+    let Some(px) = pixels.get(offset..offset + 4) else {
+        return 0.0;
+    };
+    if luminance_mode {
+        let a = f64::from(px[3]) / 255.0;
+        let luma =
+            (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+                / 255.0;
+        (luma * a).clamp(0.0, 1.0)
+    } else {
+        (f64::from(px[3]) / 255.0).clamp(0.0, 1.0)
+    }
 }
 
 /// First URL in a token stream (`url(...)` or `url("...")`).

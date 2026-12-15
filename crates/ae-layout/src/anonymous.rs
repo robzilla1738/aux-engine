@@ -109,6 +109,11 @@ pub(crate) struct TextLayout<'a> {
     pub height: Option<f64>,
     /// Container slot, recorded on the text fragment the way inline text is.
     pub node: Option<NodeSlot>,
+    /// Owning pseudo-element identity when the flex/grid container is a generated
+    /// pseudo-element (`::before`/`::after`), preserved on anonymous text items so
+    /// paint resolves the pseudo-element's text style rather than the originating
+    /// element's style (CSS Generated Content 3 §2.1, CSS Flexbox 1 §4).
+    pub box_pseudo: Option<ae_style::computed::BoxPseudo>,
     /// Shared pass-local cache, when available.
     pub cache: Option<Rc<LayoutCache>>,
 }
@@ -128,6 +133,7 @@ pub(crate) fn layout_text(layout: &TextLayout<'_>) -> Result<Fragment, LayoutErr
             text: layout.text,
             used: layout.used,
             node: layout.node,
+            box_pseudo: layout.box_pseudo,
         },
     );
     let lines = LineContext {

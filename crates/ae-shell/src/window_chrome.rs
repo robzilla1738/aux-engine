@@ -114,6 +114,16 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// User motion preference (`prefers-reduced-motion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotionPreference {
+    /// Standard animated chrome indicators.
+    #[default]
+    Full,
+    /// Calm static indicators respecting macOS Reduce Motion.
+    Reduced,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Palette {
     strip_bg: &'static str,
@@ -599,6 +609,8 @@ pub struct ChromeState {
     pub zoom_percent: u32,
     /// Active system theme.
     pub theme: ThemeMode,
+    /// User motion preference (`prefers-reduced-motion`).
+    pub motion: MotionPreference,
     /// Find-in-page bar state.
     pub find: FindBarState,
 }
@@ -623,7 +635,188 @@ impl Default for ChromeState {
             spinner_phase: 0.0,
             zoom_percent: 100,
             theme: ThemeMode::Light,
+            motion: MotionPreference::Full,
             find: FindBarState::default(),
+        }
+    }
+}
+
+/// One action offered by the native page context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    /// Navigate back in session history.
+    Back,
+    /// Navigate forward in session history.
+    Forward,
+    /// Reload the active page, or stop if currently loading.
+    ReloadOrStop,
+    /// Open the right-clicked link in a new tab.
+    OpenLinkInNewTab(String),
+    /// Copy the right-clicked link URL to the OS clipboard.
+    CopyLinkAddress(String),
+    /// Copy selected page text (or focused control value) to the OS clipboard.
+    CopySelection,
+}
+
+/// One row in a [`ContextMenuState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    /// Visible macOS-style menu label.
+    pub label: String,
+    /// Action executed when clicked while enabled.
+    pub action: ContextMenuAction,
+    /// Accurate enabled state (disabled rows render muted and ignore clicks).
+    pub enabled: bool,
+}
+
+/// Native page context menu overlay state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextMenuState {
+    /// Requested anchor X in window CSS points.
+    pub x: f64,
+    /// Requested anchor Y in window CSS points.
+    pub y: f64,
+    /// Ordered menu items (zero decorative or non-functional entries).
+    pub items: Vec<ContextMenuItem>,
+    /// Currently hovered item index, if any.
+    pub hovered: Option<usize>,
+}
+
+const CONTEXT_MENU_WIDTH: f64 = 196.0;
+const CONTEXT_MENU_ROW_H: f64 = 28.0;
+const CONTEXT_MENU_PAD_Y: f64 = 6.0;
+
+impl ContextMenuState {
+    /// Menu rectangle clamped within `(viewport_w, viewport_h)` in window CSS points.
+    #[must_use]
+    pub fn clamped_rect(&self, viewport_w: f64, viewport_h: f64) -> RectF {
+        let h = CONTEXT_MENU_PAD_Y * 2.0 + usize_to_f64(self.items.len()) * CONTEXT_MENU_ROW_H;
+        let max_x = (viewport_w - CONTEXT_MENU_WIDTH - 8.0).max(8.0);
+        let max_y = (viewport_h - h - 8.0).max(CHROME_HEIGHT + 4.0);
+        let left = self.x.clamp(8.0, max_x);
+        let top = self.y.clamp(CHROME_HEIGHT + 4.0, max_y);
+        (left, top, CONTEXT_MENU_WIDTH, h)
+    }
+
+    /// Returns the item index at window CSS point `(x, y)`, or `None` if outside.
+    #[must_use]
+    pub fn hit_test(&self, x: f64, y: f64, viewport_w: f64, viewport_h: f64) -> Option<usize> {
+        let (left, top, w, h) = self.clamped_rect(viewport_w, viewport_h);
+        if !point_in_rect(x, y, (left, top, w, h)) {
+            return None;
+        }
+        let rel_y = y - top - CONTEXT_MENU_PAD_Y;
+        if rel_y < 0.0 {
+            return None;
+        }
+        let idx = f64_to_usize_clamped((rel_y / CONTEXT_MENU_ROW_H).floor(), 0, self.items.len());
+        (idx < self.items.len()).then_some(idx)
+    }
+}
+
+/// Builds HTML for a [`ContextMenuState`] scaled by `dpr`, returning its clamped
+/// logical rectangle and HTML document.
+#[must_use]
+pub fn context_menu_html_scaled(
+    menu: &ContextMenuState,
+    viewport_w: f64,
+    viewport_h: f64,
+    dpr: f64,
+    theme: ThemeMode,
+) -> (RectF, String) {
+    let dpr = if dpr.is_finite() && dpr >= 1.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let pal = palette(theme);
+    let rect = menu.clamped_rect(viewport_w, viewport_h);
+    let w_px = px(rect.2, dpr);
+    let h_px = px(rect.3, dpr);
+    let pad_y = px(CONTEXT_MENU_PAD_Y, dpr);
+    let row_h = px(CONTEXT_MENU_ROW_H, dpr);
+    let radius = px(10.0, dpr);
+    let item_radius = px(6.0, dpr);
+    let fs = px(12.5, dpr);
+    let mut rows = String::new();
+    for (idx, item) in menu.items.iter().enumerate() {
+        let is_hovered = item.enabled && menu.hovered == Some(idx);
+        let row_bg = if is_hovered { pal.brand } else { "transparent" };
+        let fg = if is_hovered {
+            "#ffffff"
+        } else if item.enabled {
+            pal.text
+        } else {
+            pal.text_muted
+        };
+        let top = pad_y + usize_to_f64(idx) * row_h;
+        let _ = write!(
+            rows,
+            "<div style=\"position:absolute;left:{ml}px;top:{top}px;width:{iw}px;height:{row_h}px;\
+             padding-left:{pl}px;line-height:{row_h}px;border-radius:{item_radius}px;\
+             background:{row_bg};color:{fg};font-size:{fs}px;font-weight:400;white-space:nowrap\">{}</div>",
+            escape_html(&item.label),
+            ml = px(6.0, dpr),
+            iw = px(rect.2 - 12.0, dpr),
+            pl = px(10.0, dpr),
+        );
+    }
+    let html = format!(
+        "<!doctype html><html><head><style>\
+         *{{box-sizing:border-box}}\
+         html,body{{margin:0;width:{w_px}px;height:{h_px}px;background:transparent;\
+         font-family:-apple-system,'SF Pro Text',system-ui,sans-serif;overflow:hidden}}\
+         </style></head><body>\
+         <div style=\"position:absolute;left:0;top:0;width:{w_px}px;height:{h_px}px;\
+         background:{bg};border:{bw:.1}px solid {hl};border-radius:{radius}px\">{rows}</div>\
+         </body></html>",
+        bg = pal.toolbar_bg,
+        bw = (1.0 * dpr).max(1.0),
+        hl = pal.strong_hairline,
+    );
+    (rect, html)
+}
+
+/// Alpha-composites `overlay` onto `frame` at pixel coordinates `(dst_x, dst_y)`.
+pub fn composite_overlay(frame: &mut Image, overlay: &Image, dst_x: u32, dst_y: u32) {
+    let fw = usize::try_from(frame.width).unwrap_or(0);
+    let fh = usize::try_from(frame.height).unwrap_or(0);
+    let ow = usize::try_from(overlay.width).unwrap_or(0);
+    let oh = usize::try_from(overlay.height).unwrap_or(0);
+    let dx0 = usize::try_from(dst_x).unwrap_or(0);
+    let dy0 = usize::try_from(dst_y).unwrap_or(0);
+    for oy in 0..oh {
+        let fy = dy0.saturating_add(oy);
+        if fy >= fh {
+            break;
+        }
+        for ox in 0..ow {
+            let fx = dx0.saturating_add(ox);
+            if fx >= fw {
+                break;
+            }
+            let src_off = (oy * ow + ox) * 4;
+            let dst_off = (fy * fw + fx) * 4;
+            if src_off + 4 > overlay.pixels.len() || dst_off + 4 > frame.pixels.len() {
+                continue;
+            }
+            let sa = u32::from(overlay.pixels[src_off + 3]);
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                frame.pixels[dst_off..dst_off + 4]
+                    .copy_from_slice(&overlay.pixels[src_off..src_off + 4]);
+                continue;
+            }
+            let inv = 255 - sa;
+            for ch in 0..3 {
+                let s = u32::from(overlay.pixels[src_off + ch]);
+                let d = u32::from(frame.pixels[dst_off + ch]);
+                let out = (s * sa + d * inv + 127) / 255;
+                frame.pixels[dst_off + ch] = u8::try_from(out).unwrap_or(255);
+            }
+            frame.pixels[dst_off + 3] = 255;
         }
     }
 }
@@ -1265,6 +1458,30 @@ pub fn badge_char_for_url(url: &str) -> Option<char> {
         .map(|ch| ch.to_ascii_uppercase())
 }
 
+fn badge_tint(ch: char, theme: ThemeMode) -> (&'static str, &'static str) {
+    const LIGHT_TINTS: [(&str, &str); 6] = [
+        ("#e8f0fe", "#1d4ed8"),
+        ("#ecfdf5", "#047857"),
+        ("#fef3c7", "#b45309"),
+        ("#f3e8ff", "#6d28d9"),
+        ("#fce7f3", "#be185d"),
+        ("#e0f2fe", "#0369a1"),
+    ];
+    const DARK_TINTS: [(&str, &str); 6] = [
+        ("rgba(96, 165, 250, 0.18)", "#93c5fd"),
+        ("rgba(52, 211, 153, 0.18)", "#6ee7b7"),
+        ("rgba(251, 191, 36, 0.18)", "#fcd34d"),
+        ("rgba(192, 132, 252, 0.18)", "#d8b4fe"),
+        ("rgba(244, 114, 182, 0.18)", "#f9a8d4"),
+        ("rgba(56, 189, 248, 0.18)", "#7dd3fc"),
+    ];
+    let idx = (ch as usize) % 6;
+    match theme {
+        ThemeMode::Light => LIGHT_TINTS[idx],
+        ThemeMode::Dark => DARK_TINTS[idx],
+    }
+}
+
 fn px(v: f64, dpr: f64) -> f64 {
     (v * dpr).round()
 }
@@ -1328,6 +1545,7 @@ fn tab_html(
         && !tab.crashed
         && let Some(ch) = tab.badge_char
     {
+        let (fill, ink) = badge_tint(ch, state.theme);
         let _ = write!(
             html,
             "<div style=\"position:absolute;left:{bl}px;top:{bt}px;width:{bs}px;height:{bs}px;\
@@ -1337,8 +1555,8 @@ fn tab_html(
             bt = px(6.0, dpr),
             bs = px(16.0, dpr),
             br = px(4.0, dpr),
-            bg = pal.badge_bg,
-            fg = pal.text_secondary,
+            bg = fill,
+            fg = ink,
             fs = px(10.0, dpr),
         );
     }
@@ -1855,6 +2073,7 @@ fn paint_tab_overlays(
         };
         let tab = &state.tabs[idx];
         if tab.loading {
+            let reduced = state.motion == MotionPreference::Reduced;
             draw_spinner_arc(
                 chrome,
                 SpinnerArc {
@@ -1862,8 +2081,12 @@ fn paint_tab_overlays(
                     cy: (f64_to_f32(tt) + f64_to_f32(th) * 0.5) * dpr,
                     radius: 5.5 * dpr,
                     thickness: 1.6 * dpr,
-                    start_rad: state.spinner_phase,
-                    sweep_rad: 4.2,
+                    start_rad: if reduced {
+                        -std::f32::consts::FRAC_PI_2
+                    } else {
+                        state.spinner_phase
+                    },
+                    sweep_rad: if reduced { 5.4 } else { 4.2 },
                     color: pal.icon_brand,
                 },
             );
@@ -1910,6 +2133,16 @@ fn paint_tab_overlays(
         }
     }
 
+    paint_tab_strip_controls(chrome, state, layout, dpr, pal);
+}
+
+fn paint_tab_strip_controls(
+    chrome: &mut Image,
+    state: &ChromeState,
+    layout: &TabStripLayout,
+    dpr: f32,
+    pal: &Palette,
+) {
     if layout.has_overflow {
         let (lb, rb) = tab_overflow_rects(layout, state.width);
         let can_left = layout.first_visible > 0;
@@ -2655,5 +2888,61 @@ mod tests {
         assert!(err.contains("max-width:560px"));
         let crash = super::crash_page_html("https://bad.test", "signal", ThemeMode::Dark);
         assert!(crash.contains("max-width:560px"));
+    }
+
+    #[test]
+    fn context_menu_clamps_hit_tests_and_renders_both_themes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let menu = super::ContextMenuState {
+            x: 1100.0,
+            y: 740.0,
+            items: vec![
+                super::ContextMenuItem {
+                    label: "Back".to_owned(),
+                    action: super::ContextMenuAction::Back,
+                    enabled: false,
+                },
+                super::ContextMenuItem {
+                    label: "Reload".to_owned(),
+                    action: super::ContextMenuAction::ReloadOrStop,
+                    enabled: true,
+                },
+                super::ContextMenuItem {
+                    label: "Open Link in New Tab".to_owned(),
+                    action: super::ContextMenuAction::OpenLinkInNewTab(
+                        "https://withaux.com/".to_owned(),
+                    ),
+                    enabled: true,
+                },
+            ],
+            hovered: Some(1),
+        };
+        let (left, top, w, h) = menu.clamped_rect(1120.0, 760.0);
+        assert!(left + w <= 1120.0 - 7.9);
+        assert!(top + h <= 760.0 - 7.9);
+        assert!(top >= CHROME_HEIGHT + 3.9);
+        assert_eq!(
+            menu.hit_test(left + 20.0, top + 12.0, 1120.0, 760.0),
+            Some(0)
+        );
+        assert_eq!(
+            menu.hit_test(left + 20.0, top + 40.0, 1120.0, 760.0),
+            Some(1)
+        );
+        assert_eq!(menu.hit_test(left - 2.0, top + 12.0, 1120.0, 760.0), None);
+
+        let (_, light_html) =
+            super::context_menu_html_scaled(&menu, 1120.0, 760.0, 2.0, ThemeMode::Light);
+        let (_, dark_html) =
+            super::context_menu_html_scaled(&menu, 1120.0, 760.0, 2.0, ThemeMode::Dark);
+        assert!(light_html.contains("Open Link in New Tab"));
+        assert!(dark_html.contains("#26262a"));
+
+        let mut frame = ae_raster::Image::new(20, 20, vec![10; 20 * 20 * 4])?;
+        let overlay = ae_raster::Image::new(4, 4, [200, 100, 50, 255].repeat(16))?;
+        super::composite_overlay(&mut frame, &overlay, 3, 5);
+        assert_eq!(frame.pixel(3, 5), Some([200, 100, 50, 255]));
+        assert_eq!(frame.pixel(0, 0), Some([10, 10, 10, 10]));
+        Ok(())
     }
 }

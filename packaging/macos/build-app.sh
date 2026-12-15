@@ -42,7 +42,7 @@ chmod 0755 "${MACOS_DIR}/Aux Engine Preview" "${MACOS_DIR}/ae-renderer"
 
 ICON_PNG="${OUT_DIR}/AuxEnginePreview-1024.png"
 ICON_ICNS="${RESOURCES_DIR}/AuxEnginePreview.icns"
-python3 "${SCRIPT_DIR}/generate_icon.py" --out-png "${ICON_PNG}" --out-icns "${ICON_ICNS}"
+python3 -B "${SCRIPT_DIR}/generate_icon.py" --out-png "${ICON_PNG}" --out-icns "${ICON_ICNS}"
 
 sed -e "s/@VERSION@/${VERSION}/g" \
     -e "s/@BUILD_NUMBER@/${BUILD_NUMBER}/g" \

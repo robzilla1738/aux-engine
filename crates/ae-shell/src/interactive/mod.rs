@@ -608,6 +608,41 @@ impl InteractiveBrowser {
         })
     }
 
+    /// Returns the resolved link URL at `(root_x, root_y)` if the hit element
+    /// is inside an `<a>` or `<area>` with a navigable `href` (for context menu
+    /// actions such as "Open Link in New Tab" and "Copy Link Address").
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing or DOM inspection fails.
+    pub fn link_at_point(
+        &self,
+        root_x: f32,
+        root_y: f32,
+    ) -> Result<Option<String>, InteractionError> {
+        let hit = self.hit_test_point(root_x, root_y)?;
+        let Some(element) = hit.element else {
+            return Ok(None);
+        };
+        let frame = self.frame_ref(hit.frame_id)?;
+        let document =
+            frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("frame has no live document".into())
+            })?;
+        let Some((href, _)) = link_target_at(&document, element)? else {
+            return Ok(None);
+        };
+        let resolved = match resolve_click_navigation(&frame.url, &href, None) {
+            Some(
+                ClickNavigation::Load(url)
+                | ClickNavigation::Fragment(url)
+                | ClickNavigation::NewTab(url)
+                | ClickNavigation::Post { url, .. },
+            ) => Some(url),
+            None => None,
+        };
+        Ok(resolved)
+    }
+
     /// Clicks at `(root_x, root_y)` in viewport coordinates: dispatches trusted
     /// `mousedown`, `mouseup`, and `click` events at the hit element, focuses
     /// it on the mouse-down default action, and runs the click activation
@@ -2284,13 +2319,21 @@ fn is_element_tab_focusable(document: &Document, element: NodeSlot) -> Result<bo
     Ok(document.attribute(element, "tabindex")?.is_some())
 }
 
-/// Runs one view's classic scripts, resolving external sources against the
-/// document URL (or the shell's document directory for a non-URL base).
+/// Runs one view's classic scripts, import maps, and ES modules, resolving
+/// external sources against the document URL (or the shell's document directory
+/// for a non-URL base).
 fn run_view_scripts(
     view: &mut WebView,
     document_url: &str,
     base_dir: Option<&std::path::Path>,
 ) -> Result<ae_embed::ScriptRunReport, InteractionError> {
+    let _ = view.embed_mut().set_url_base(document_url);
+    let doc_url = document_url.to_owned();
+    let dir = base_dir.map(std::path::Path::to_path_buf);
+    view.embed_mut().set_module_loader(move |spec| {
+        load_script_source(spec, &doc_url, dir.as_deref())
+            .ok_or_else(|| format!("module load refused: {spec}"))
+    });
     let mut load = |src: &str| load_script_source(src, document_url, base_dir);
     let report = view.run_page_scripts(&mut load)?;
     Ok(report)

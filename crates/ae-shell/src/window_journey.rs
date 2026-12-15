@@ -28,6 +28,7 @@ pub(crate) enum JourneyStep {
     ScrollDown(f64),
     ScrollUp(f64),
     ClickLink(String),
+    RightClickLink(String),
     ClickSameOriginLink(Vec<String>),
     FocusTextInput,
     WaitIdle {
@@ -103,6 +104,7 @@ pub(crate) fn parse_script(input: &str) -> Result<Vec<JourneyStep>, String> {
             "scroll_down" => JourneyStep::ScrollDown(parse_positive_f64(line_no, cmd, rest)?),
             "scroll_up" => JourneyStep::ScrollUp(parse_positive_f64(line_no, cmd, rest)?),
             "click_link" => JourneyStep::ClickLink(rest.to_owned()),
+            "right_click_link" => JourneyStep::RightClickLink(rest.to_owned()),
             "click_same_origin_link" => JourneyStep::ClickSameOriginLink(parse_csv_list(rest)),
             "focus_text_input" => JourneyStep::FocusTextInput,
             "wait_idle" => JourneyStep::WaitIdle {

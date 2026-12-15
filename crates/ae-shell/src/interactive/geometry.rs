@@ -367,9 +367,9 @@ pub(super) fn hit_test_element(
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, InteractionError> {
-    let mut hit = None;
-    visit_hit(&laid.tree.root, x, y, &laid.styles, &mut hit);
-    hit.map(|slot| document.retarget(slot, document.root()))
+    let mut best: Option<(i32, NodeSlot)> = None;
+    visit_hit(&laid.tree.root, x, y, &laid.styles, 0, &mut best);
+    best.map(|(_, slot)| document.retarget(slot, document.root()))
         .transpose()
         .map_err(InteractionError::Dom)
 }
@@ -607,16 +607,57 @@ fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result
     Ok(start_parent == Some(owner) || end_parent == Some(owner))
 }
 
-fn visit_hit(fragment: &Fragment, x: f64, y: f64, styles: &StyleMap, hit: &mut Option<NodeSlot>) {
+/// Walks fragments in CSS 2.2 Appendix E stacking-order approximation:
+/// skips `pointer-events: none` and `visibility: hidden`/`collapse` nodes, and
+/// tracks effective `z-index` so higher-layer fixed/sticky headers win over
+/// later normal-flow content (CSS 2.2 §9.9.1, §11.2, CSSOM View §10).
+fn visit_hit(
+    fragment: &Fragment,
+    x: f64,
+    y: f64,
+    styles: &StyleMap,
+    inherited_z: i32,
+    best: &mut Option<(i32, NodeSlot)>,
+) {
+    let effective_z = fragment
+        .node
+        .and_then(|node| explicit_z_index(styles, node))
+        .unwrap_or(inherited_z);
     if let Some(node) = hit_target_node(fragment)
         && rect_contains(fragment.rect, x, y)
         && !is_pointer_events_none(styles, node)
+        && !is_visibility_hidden(styles, node)
+        && best.is_none_or(|(cur_z, _)| effective_z >= cur_z)
     {
-        *hit = Some(node);
+        *best = Some((effective_z, node));
     }
     for child in &fragment.children {
-        visit_hit(child, x, y, styles, hit);
+        visit_hit(child, x, y, styles, effective_z, best);
     }
+}
+
+fn explicit_z_index(styles: &StyleMap, node: NodeSlot) -> Option<i32> {
+    let style = styles.style(node)?;
+    match style.get("z-index")? {
+        #[allow(clippy::cast_possible_truncation)]
+        PropertyValue::Number(n) if n.is_finite() => {
+            Some(n.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+        }
+        _ => None,
+    }
+}
+
+fn is_visibility_hidden(styles: &StyleMap, node: NodeSlot) -> bool {
+    styles
+        .style(node)
+        .and_then(|style| style.get("visibility"))
+        .is_some_and(|val| {
+            matches!(
+                val,
+                PropertyValue::Keyword(kw)
+                    if kw.eq_ignore_ascii_case("hidden") || kw.eq_ignore_ascii_case("collapse")
+            )
+        })
 }
 
 /// Returns the DOM element that owns `fragment` for pointer hit-testing.
@@ -918,28 +959,56 @@ fn clickable_slot_point(
     let (sx, sy) = scroll;
     let mut rects = Vec::new();
     collect_border_boxes(&laid.tree.root, slot, &mut rects);
-    if rects.is_empty() {
-        collect_inline_descendant_boxes(&laid.tree.root, document, slot, &mut rects)?;
+    if !rects.iter().any(|r| r.width >= 2.0 && r.height >= 2.0) {
+        collect_descendant_boxes(&laid.tree.root, document, slot, &mut rects)?;
     }
     for rect in rects {
-        if rect.width < 2.0 || rect.height < 2.0 {
+        let left = rect.x.max(sx + 2.0);
+        let top = rect.y.max(sy + 2.0);
+        let right = (rect.x + rect.width).min(sx + vw - 2.0);
+        let bottom = (rect.y + rect.height).min(sy + vh - 2.0);
+        let vis_w = right - left;
+        let vis_h = bottom - top;
+        if vis_w < 2.0 || vis_h < 2.0 {
             continue;
         }
-        let cx = rect.x + rect.width * 0.5;
-        let cy = rect.y + rect.height * 0.5;
-        let vx = cx - sx;
-        let vy = cy - sy;
-        if vx < 1.0 || vy < 1.0 || vx >= vw - 1.0 || vy >= vh - 1.0 {
-            continue;
-        }
-        if let Some(hit_slot) = hit_test_element(laid, document, cx, cy)?
-            && is_ancestor_or_self(document, slot, hit_slot)?
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            return Ok(Some((vx as f32, vy as f32)));
+        let probes = [
+            (left + vis_w * 0.5, top + vis_h * 0.5),
+            (left + vis_w * 0.25, top + vis_h * 0.5),
+            (
+                left + 4.0_f64.min(vis_w * 0.5),
+                top + 4.0_f64.min(vis_h * 0.5),
+            ),
+        ];
+        for (cx, cy) in probes {
+            if let Some(hit_slot) = hit_test_element(laid, document, cx, cy)?
+                && is_ancestor_or_self(document, slot, hit_slot)?
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                return Ok(Some(((cx - sx) as f32, (cy - sy) as f32)));
+            }
         }
     }
     Ok(None)
+}
+
+fn collect_descendant_boxes(
+    fragment: &Fragment,
+    document: &Document,
+    ancestor: NodeSlot,
+    out: &mut Vec<PhysicalRect>,
+) -> Result<(), DomError> {
+    if let Some(slot) = hit_target_node(fragment)
+        && is_ancestor_or_self(document, ancestor, slot)?
+        && fragment.rect.width >= 2.0
+        && fragment.rect.height >= 2.0
+    {
+        out.push(fragment.rect);
+    }
+    for child in &fragment.children {
+        collect_descendant_boxes(child, document, ancestor, out)?;
+    }
+    Ok(())
 }
 
 fn push_children_reversed(

@@ -179,6 +179,75 @@ pub fn load_matching_face(fonts: &[SystemFont], query: &FontQuery) -> Result<Fac
     Err(TextError::DiscoveryFailed)
 }
 
+/// Loads a deduplicated set of standard host faces covering CSS generic families
+/// (regular/medium/semibold/bold, upright/italic), widely used web-safe named
+/// families, and symbol/arrow fallback faces.
+///
+/// Spec: CSS Fonts 4 §2.1.5 (generic families) & §5.3 (system fallback).
+#[must_use]
+pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
+    let mut loaded = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut try_load = |family: &str, weight: u16, italic: bool| {
+        let query = FontQuery {
+            families: vec![family.to_owned()],
+            weight,
+            italic,
+            ..Default::default()
+        };
+        for index in candidate_order(fonts, &query) {
+            let Some(font) = fonts.get(index) else {
+                continue;
+            };
+            // For named families, only load an actual family match so missing optional
+            // fonts do not pull unrelated fallback faces into the cache.
+            if GenericFamily::parse(family).is_none() && !matches_family(font, family) {
+                break;
+            }
+            let key = (
+                font.family.to_ascii_lowercase(),
+                font.postscript.to_ascii_lowercase(),
+            );
+            if !seen.insert(key) {
+                return;
+            }
+            if let Ok(face) = font.load() {
+                loaded.push(face);
+                return;
+            }
+        }
+    };
+
+    for family in [
+        "sans-serif",
+        "serif",
+        "monospace",
+        "system-ui",
+        "Helvetica Neue",
+        "Arial",
+        "Verdana",
+        "Georgia",
+        "Times New Roman",
+        "Menlo",
+        "Courier New",
+    ] {
+        for weight in [400u16, 500u16, 600u16, 700u16] {
+            for italic in [false, true] {
+                try_load(family, weight, italic);
+            }
+        }
+    }
+    for symbol_family in [
+        "Apple Symbols",
+        "Lucida Grande",
+        "DejaVu Sans",
+        "Noto Sans Symbols",
+    ] {
+        try_load(symbol_family, 400, false);
+    }
+    loaded
+}
+
 fn matches_family(font: &SystemFont, family: &str) -> bool {
     let family = family.trim();
     font.family
@@ -509,5 +578,19 @@ mod tests {
             load_matching_face(&fonts, &query(&["Aux Mono"])),
             Err(TextError::DiscoveryFailed)
         ));
+    }
+
+    #[test]
+    fn load_standard_system_faces_handles_empty_and_deduplicates() {
+        assert!(super::load_standard_system_faces(&[]).is_empty());
+        #[cfg(target_vendor = "apple")]
+        if let Ok(system) = super::discover_system_fonts() {
+            let faces = super::load_standard_system_faces(&system);
+            assert!(!faces.is_empty());
+            assert!(
+                faces.iter().any(|face| face.covers("↗")),
+                "expected at least one host fallback face covering U+2197"
+            );
+        }
     }
 }

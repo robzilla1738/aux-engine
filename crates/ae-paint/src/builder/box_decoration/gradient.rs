@@ -219,13 +219,15 @@ pub(super) fn resolve_single_layer(
 pub(super) fn gradient_value_context(computed: &ComputedStyle) -> ValueContext {
     let font_size = computed.font_size_px().unwrap_or(16.0);
     let root_font_size = computed.root_font_size_px.unwrap_or(16.0);
-    ValueContext {
-        font_size,
-        root_font_size,
-        line_height: font_size * 1.2,
-        root_line_height: root_font_size * 1.2,
-        ..ValueContext::default()
-    }
+    let mut ctx = match (computed.viewport_width, computed.viewport_height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => ValueContext::with_viewport(w, h),
+        _ => ValueContext::default(),
+    };
+    ctx.font_size = font_size;
+    ctx.root_font_size = root_font_size;
+    ctx.line_height = font_size * 1.2;
+    ctx.root_line_height = root_font_size * 1.2;
+    ctx
 }
 
 pub(super) fn layer_has_url(layer: &[ComponentValue]) -> bool {

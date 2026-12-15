@@ -1010,13 +1010,16 @@ fn resolve_intrinsic_spec(
 
 fn transferred_width_from_height(
     style: &UsedStyle,
+    width_spec: SpecifiedPx,
     content_height: Option<f64>,
     min_height: f64,
     max_height: Option<f64>,
     extra: f64,
     vertical_extra: f64,
 ) -> Option<f64> {
-    if !matches!(style.width, Specified::Auto) {
+    // Spec: CSS Sizing 4 §5.1 — aspect-ratio transfers when the inline size is automatic
+    // (including a percentage resolving as `auto` against an indefinite basis).
+    if !matches!(width_spec, SpecifiedPx::Auto) {
         return None;
     }
     let ratio = style.aspect_ratio?;
@@ -1031,13 +1034,17 @@ fn transferred_width_from_height(
 
 fn apply_ratio_height(
     style: &UsedStyle,
+    height_spec: SpecifiedPx,
     element: &ElementNode<'_>,
     solved: &SolvedInline,
     vertical_extra: f64,
     content_height: &mut Option<f64>,
     min_height: &mut f64,
 ) {
-    if content_height.is_some() || !matches!(style.height, Specified::Auto) {
+    // Spec: CSS 2.2 §10.5 & CSS Sizing 4 §5.1 — a percentage height against an indefinite
+    // containing block behaves as `auto`, so preferred `aspect-ratio` still transfers
+    // from the definite inline size (e.g. `<svg width="100%" height="100%" viewBox="...">`).
+    if content_height.is_some() || !matches!(height_spec, SpecifiedPx::Auto) {
         return;
     }
     let Some(ratio) = style.aspect_ratio else {
@@ -1067,6 +1074,17 @@ fn percentage_block_basis(ctx: &BlockContext<'_>, element: &ElementNode<'_>) -> 
     })
 }
 
+fn resolve_padding_edges(style: &UsedStyle, basis: f64) -> Edges<f64> {
+    let font = style.font_size;
+    let root = style.root_font_size;
+    Edges {
+        top: padding_px(&style.padding.top, font, root, basis),
+        right: padding_px(&style.padding.right, font, root, basis),
+        bottom: padding_px(&style.padding.bottom, font, root, basis),
+        left: padding_px(&style.padding.left, font, root, basis),
+    }
+}
+
 fn solve_box(
     style: &UsedStyle,
     ctx: &BlockContext<'_>,
@@ -1075,12 +1093,7 @@ fn solve_box(
     let basis = ctx.constraint.percentage_inline_basis;
     let font = style.font_size;
     let root = style.root_font_size;
-    let padding = Edges {
-        top: padding_px(&style.padding.top, font, root, basis),
-        right: padding_px(&style.padding.right, font, root, basis),
-        bottom: padding_px(&style.padding.bottom, font, root, basis),
-        left: padding_px(&style.padding.left, font, root, basis),
-    };
+    let padding = resolve_padding_edges(style, basis);
     let extra = style.border.horizontal() + padding.horizontal();
     let vertical_extra = style.border.vertical() + padding.vertical();
     let block_basis = percentage_block_basis(ctx, element);
@@ -1100,6 +1113,7 @@ fn solve_box(
     let mut width = content_width_spec(specified, style.box_sizing, extra).or_else(|| {
         transferred_width_from_height(
             style,
+            specified,
             content_height,
             min_height,
             max_height,
@@ -1153,12 +1167,12 @@ fn solve_box(
         ltr: style.direction == ae_text::BaseDirection::Ltr,
     });
     if let Some(content) = ctx.forced_content_width {
-        let content = content.max(0.0);
-        solved.content = content;
-        solved.border_box = content + extra;
+        solved.content = content.max(0.0);
+        solved.border_box = solved.content + extra;
     }
     apply_ratio_height(
         style,
+        height_spec,
         element,
         &solved,
         vertical_extra,

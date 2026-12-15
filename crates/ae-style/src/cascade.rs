@@ -117,6 +117,10 @@ pub enum DeferredShorthand {
     Flex,
     /// `flex-flow`, expanded into `flex-direction` and `flex-wrap`.
     FlexFlow,
+    /// `container`, expanded into `container-name` and `container-type`.
+    ///
+    /// Spec: CSS Conditional Rules Level 5 §5.1.2.
+    Container,
 }
 
 /// Longhands written by a supported `background` expansion, in reset order.
@@ -228,6 +232,7 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "transition" => Some(DeferredShorthand::Transition),
         "flex" => Some(DeferredShorthand::Flex),
         "flex-flow" => Some(DeferredShorthand::FlexFlow),
+        "container" => Some(DeferredShorthand::Container),
         _ => None,
     }
 }
@@ -247,6 +252,7 @@ impl DeferredShorthand {
             Self::Transition => TRANSITION_LONGHANDS.to_vec(),
             Self::Flex => FLEX_LONGHANDS.to_vec(),
             Self::FlexFlow => FLEX_FLOW_LONGHANDS.to_vec(),
+            Self::Container => CONTAINER_LONGHANDS.to_vec(),
         }
     }
 }
@@ -556,7 +562,76 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Transition => expand_transition(declaration, out),
         DeferredShorthand::Flex => expand_flex(declaration, out),
         DeferredShorthand::FlexFlow => expand_flex_flow(declaration, out),
+        DeferredShorthand::Container => expand_container(declaration, out),
     }
+}
+
+/// Longhands written by `container`, in reset order (CSS Conditional Rules 5 §5.1.2).
+const CONTAINER_LONGHANDS: [&str; 2] = ["container-name", "container-type"];
+
+/// Expands `container: <'container-name'> [ / <'container-type'> ]?`.
+///
+/// Spec: CSS Conditional Rules Level 5 §5.1.2 — an omitted `<'container-type'>`
+/// resets `container-type` to its initial value `normal`.
+fn expand_container(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in CONTAINER_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let mut slash_pos = None;
+    for (idx, item) in trimmed.iter().enumerate() {
+        if matches!(item, ComponentValue::PreservedToken(Token::Delim('/'))) {
+            if slash_pos.is_some() {
+                return;
+            }
+            slash_pos = Some(idx);
+        }
+    }
+    let (name_slice, type_slice) = match slash_pos {
+        Some(pos) => (
+            ae_css::parser::trim_whitespace_slice(&trimmed[..pos]),
+            Some(ae_css::parser::trim_whitespace_slice(&trimmed[pos + 1..])),
+        ),
+        None => (trimmed, None),
+    };
+    if name_slice.is_empty()
+        || !crate::properties::validate_declaration_value("container-name", name_slice)
+    {
+        return;
+    }
+    let type_tokens = match type_slice {
+        Some(tokens) => {
+            if tokens.is_empty()
+                || !crate::properties::validate_declaration_value("container-type", tokens)
+            {
+                return;
+            }
+            tokens.to_vec()
+        }
+        None => vec![ComponentValue::PreservedToken(Token::Ident(
+            "normal".to_owned(),
+        ))],
+    };
+    out.push(RawDeclaration {
+        name: "container-name".to_owned(),
+        value: name_slice.to_vec(),
+        important: declaration.important,
+    });
+    out.push(RawDeclaration {
+        name: "container-type".to_owned(),
+        value: type_tokens,
+        important: declaration.important,
+    });
 }
 
 /// Longhands written by `flex`, in reset order (CSS Flexbox Level 1 §7.1).
@@ -2227,5 +2302,40 @@ mod tests {
             .find(|d| d.name == "background-color")
             .map(|d| &d.value);
         assert_eq!(grad_color, Some(&parse_component_values_str("transparent")));
+    }
+
+    #[test]
+    fn container_shorthand_expands_name_and_type() {
+        // Spec: CSS Conditional Rules Level 5 §5.1.2 — `container: <name> [ / <type> ]?`.
+        let both = expand_shorthands(&[decl("container", "ci-hero / inline-size", false)]);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].name, "container-name");
+        assert_eq!(both[0].value, parse_component_values_str("ci-hero"));
+        assert_eq!(both[1].name, "container-type");
+        assert_eq!(both[1].value, parse_component_values_str("inline-size"));
+
+        // Omitted type resets `container-type` to initial `normal`.
+        let name_only = expand_shorthands(&[decl("container", "sidebar card", true)]);
+        assert_eq!(name_only.len(), 2);
+        assert_eq!(name_only[0].name, "container-name");
+        assert!(name_only[0].important);
+        assert_eq!(name_only[1].name, "container-type");
+        assert_eq!(name_only[1].value, parse_component_values_str("normal"));
+        assert!(name_only[1].important);
+
+        // Invalid container-type drops the entire shorthand.
+        assert_eq!(
+            expand_shorthands(&[decl("container", "sidebar / bogus", false)]).len(),
+            0
+        );
+        assert_eq!(
+            expand_shorthands(&[decl("container", "a / size / inline-size", false)]).len(),
+            0
+        );
+
+        // Variable reference defers expansion.
+        let deferred = expand_shorthands(&[decl("container", "var(--c)", false)]);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].name, "container");
     }
 }

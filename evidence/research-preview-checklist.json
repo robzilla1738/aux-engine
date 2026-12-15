@@ -86,14 +86,36 @@
       }
     },
     "real_world_compatibility": {
+      "priority_20_baseline": {
+        "status": "measured_unmerged",
+        "source_branch": "preview/compat-lab",
+        "report": "evidence/compat-lab/baseline-priority-20-2026-12-15.json",
+        "chrome_version": "160.0.8195.7",
+        "total_sites": 20,
+        "chrome_network_available": 19,
+        "challenge_or_auth_walls": 1,
+        "aux_png_produced_desktop": 18,
+        "aux_png_produced_narrow": 19,
+        "meaningful_renders_desktop": 14,
+        "meaningful_renders_narrow": 13,
+        "meaningful_renders_both": 13,
+        "recognizably_correct_desktop": 1,
+        "recognizably_correct_narrow": 5,
+        "recognizably_correct_both": 1,
+        "strong_priority_website_results": 0,
+        "mean_visual_fidelity_desktop": 35.7,
+        "mean_visual_fidelity_narrow": 37.1,
+        "crashes": 0,
+        "timeouts": 2
+      },
       "pinned_corpus_100": {
         "status": "pending",
         "meaningful_renders": null,
         "recognizably_correct_layouts": null,
-        "priority_websites_reviewed": null,
-        "strong_priority_website_results": null,
+        "priority_websites_reviewed": 20,
+        "strong_priority_website_results": 0,
         "browser_crashes": null,
-        "note": "Pending preview/compat-lab verification and merge"
+        "note": "Full 100-site baseline pending compat-lab completion, verification, and merge"
       },
       "framework_integration_bundles": {
         "status": "pending",

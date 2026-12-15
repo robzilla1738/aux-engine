@@ -122,6 +122,10 @@ pub enum ClickNavigation {
     /// Load this URL: a followed link, or a form `GET` whose query the
     /// submission already wrote into the URL.
     Load(String),
+    /// Same-document `#fragment` navigation (scroll without full document reload).
+    Fragment(String),
+    /// Open this URL in a new browsing context (`target="_blank"`).
+    NewTab(String),
     /// Submit a form entity body: a form `POST`.
     Post {
         /// Resolved action URL, with any query it already had.
@@ -817,8 +821,14 @@ pub(super) fn find_visible_same_origin_link_point(
         if document.node_type(slot)? == 1
             && document.element_local_name(slot)? == "a"
             && let Some(raw_href) = document.attribute(slot, "href")?
-            && let Some(resolved) = super::resolve_link(frame_url, raw_href)
+            && let Some(nav) = super::resolve_click_navigation(frame_url, raw_href, None)
         {
+            let resolved = match nav {
+                ClickNavigation::Load(url)
+                | ClickNavigation::Fragment(url)
+                | ClickNavigation::NewTab(url)
+                | ClickNavigation::Post { url, .. } => url,
+            };
             let target_no_hash = resolved.split('#').next().unwrap_or(&resolved);
             let target_lower = resolved.to_ascii_lowercase();
             let origin_ok = url_origin(&resolved).is_some_and(|origin| {
@@ -976,8 +986,14 @@ pub(super) fn find_visible_link_point(
         if document.node_type(slot)? == 1
             && document.element_local_name(slot)? == "a"
             && let Some(raw_href) = document.attribute(slot, "href")?
-            && let Some(resolved) = super::resolve_link(frame_url, raw_href)
+            && let Some(nav) = super::resolve_click_navigation(frame_url, raw_href, None)
         {
+            let resolved = match nav {
+                ClickNavigation::Load(url)
+                | ClickNavigation::Fragment(url)
+                | ClickNavigation::NewTab(url)
+                | ClickNavigation::Post { url, .. } => url,
+            };
             let text = document.text_content(slot).unwrap_or_default();
             let text_trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let matches = needle.is_empty()

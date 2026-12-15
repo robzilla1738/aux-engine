@@ -681,6 +681,115 @@ fn visible_same_origin_link_and_text_input_targeting() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn same_document_fragment_navigation_scrolls_and_traverses_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    let html = r##"<!doctype html>
+<html><body style="margin:0;padding:16px">
+  <p><a id="jump" href="#section-two">Jump to Section Two</a></p>
+  <div style="height:900px">Spacer</div>
+  <h2 id="section-two">Section Two</h2>
+  <p style="height:600px">Content</p>
+</body></html>"##;
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://docs.example/guide",
+        html,
+    )?;
+    let root = browser.root_frame();
+    let (vx, vy, _, _) = browser
+        .visible_link_center("Jump")?
+        .ok_or_else(|| failure("jump link should be visible"))?;
+    let click = browser.click_at(vx, vy)?;
+    let Some(ClickNavigation::Fragment(target)) = click.navigation else {
+        return Err(failure(format!(
+            "expected Fragment navigation, got {:?}",
+            click.navigation
+        )));
+    };
+    assert_eq!(target, "https://docs.example/guide#section-two");
+
+    // Mutate DOM state before fragment navigation to prove no document reload occurs.
+    let _ = browser.evaluate_in_frame(root, "document.title = 'preserved-state'")?;
+    let _ = browser.navigate_fragment(&target)?;
+    assert_eq!(
+        browser.current_url(),
+        "https://docs.example/guide#section-two"
+    );
+    let (_, sy_after) = browser.frame_scroll(root)?;
+    assert!(
+        sy_after > 300,
+        "fragment navigation should scroll #section-two into view, got {sy_after}"
+    );
+    assert_eq!(
+        browser.evaluate_in_frame(root, "document.title")?,
+        "preserved-state",
+        "same-document fragment navigation must not reload the document"
+    );
+    assert!(browser.history().can_go_back());
+
+    let _ = browser.go_back()?;
+    assert_eq!(browser.current_url(), "https://docs.example/guide");
+    let (_, sy_back) = browser.frame_scroll(root)?;
+    assert_eq!(
+        sy_back, 0,
+        "going back from #fragment should restore top scroll"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn target_blank_link_requests_new_tab_and_non_text_input_refuses_typing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let html = r#"<!doctype html>
+<html><body style="margin:0;padding:16px">
+  <p><a href="/opened" target="_blank">Open External Tab</a></p>
+  <p><a href="about:crash" target="_blank">Blocked About Blank</a></p>
+  <p><input type="checkbox" id="cb" value="yes"></p>
+</body></html>"#;
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://site.example/index",
+        html,
+    )?;
+    let (vx, vy, _, _) = browser
+        .visible_link_center("Open External Tab")?
+        .ok_or_else(|| failure("target=_blank link should be visible"))?;
+    let click = browser.click_at(vx, vy)?;
+    assert_eq!(
+        click.navigation,
+        Some(ClickNavigation::NewTab(
+            "https://site.example/opened".to_owned()
+        ))
+    );
+
+    // Clicking a web-origin `<a href="about:crash" target="_blank">` must refuse navigation.
+    let blocked = browser.click_at(40.0, 56.0)?;
+    assert_eq!(blocked.navigation, None);
+
+    // Focus the checkbox and confirm text typing is refused (so Space can scroll).
+    let cb_hit = browser.visible_text_input_center()?;
+    assert!(cb_hit.is_none(), "checkbox is not a text input");
+    let _ = browser.tab_next()?; // link 1
+    let _ = browser.tab_next()?; // link 2
+    let _ = browser.tab_next()?; // checkbox
+    assert!(
+        browser.type_into_focused(" ").is_err(),
+        "typing space into a checkbox must be refused so Space scrolls the page"
+    );
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

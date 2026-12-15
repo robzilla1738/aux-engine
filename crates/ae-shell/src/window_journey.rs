@@ -6,7 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use ae_appkit::{KeyCode, MODIFIER_FLAG_COMMAND, MODIFIER_FLAG_SHIFT, Modifiers};
+use ae_appkit::{
+    KeyCode, MODIFIER_FLAG_COMMAND, MODIFIER_FLAG_CONTROL, MODIFIER_FLAG_OPTION,
+    MODIFIER_FLAG_SHIFT, Modifiers,
+};
 
 /// One scripted native-input or verification step.
 #[derive(Debug, Clone, PartialEq)]
@@ -243,6 +246,13 @@ fn parse_key_spec(spec: &str) -> Result<JourneyStep, String> {
             flags |= MODIFIER_FLAG_COMMAND;
         } else if part.eq_ignore_ascii_case("shift") {
             flags |= MODIFIER_FLAG_SHIFT;
+        } else if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") {
+            flags |= MODIFIER_FLAG_CONTROL;
+        } else if part.eq_ignore_ascii_case("opt")
+            || part.eq_ignore_ascii_case("option")
+            || part.eq_ignore_ascii_case("alt")
+        {
+            flags |= MODIFIER_FLAG_OPTION;
         } else {
             main = part;
         }

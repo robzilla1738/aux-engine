@@ -666,7 +666,7 @@ fn cli_renders_every_fixture() -> TestResult {
         let output =
             std::env::temp_dir().join(format!("ae-golden-pages-{}-{stem}.png", std::process::id()));
         let result = Command::new(binary)
-            .arg("render")
+            .args(["render", "--builtin-fonts"])
             .arg(fixture_path(stem))
             .arg(&output)
             .arg("--width")
@@ -699,7 +699,7 @@ fn cli_renders_every_fixture() -> TestResult {
             std::process::id()
         ));
         let default_result = Command::new(binary)
-            .arg("render")
+            .args(["render", "--builtin-fonts"])
             .arg(fixture_path(stem))
             .arg(&default_output)
             .output()?;

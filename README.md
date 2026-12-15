@@ -21,9 +21,12 @@ toolchain to the current shell with `set -gx PATH (dirname (rustup which cargo))
 
 ```fish
 cargo run -p ae-shell-headless -- '6 * 7'
-cargo run -p ae-shell-headless -- render crates/ae-shell-headless/tests/pages/block.html target/block.png
+cargo run -p ae-shell-headless -- render --builtin-fonts crates/ae-shell-headless/tests/pages/block.html target/block.png
 cmp target/block.png crates/ae-shell-headless/tests/golden/block.png
 ```
+
+The render command uses system fonts by default. Add `--builtin-fonts`
+for reproducible pixel comparisons across hosts.
 
 The expression prints `42`. A successful `cmp` prints nothing. The
 [fixture guide](crates/ae-shell-headless/tests/pages/README.md) explains

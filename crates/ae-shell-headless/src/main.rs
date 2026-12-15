@@ -20,7 +20,7 @@ use ae_shell_headless::render::{RenderOptions, RenderedPage, render_html, render
 use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
-                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] | \
+                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--builtin-fonts] | \
                      ae-shell-headless serve";
 
 fn main() -> ExitCode {
@@ -59,7 +59,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>]`.
+/// `render <file.html|http-url> <out.png> [--width <css-px>] [--height <css-px>] [--report <path.json>] [--builtin-fonts]`.
 ///
 /// An `http` or `https` input is fetched. Anything else is a filesystem path.
 /// Exits non-zero with the typed pipeline error when any stage rejects the document.
@@ -69,6 +69,7 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     let mut width = None;
     let mut height = None;
     let mut report = None;
+    let mut system_fonts = true;
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
         let text = raw
@@ -96,6 +97,8 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
             } else {
                 height = Some(size);
             }
+        } else if text == "--builtin-fonts" {
+            system_fonts = false;
         } else if text.starts_with("--") {
             return Err(format!("unknown render option {text}\n{USAGE}"));
         } else if input.is_none() {
@@ -113,10 +116,8 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     // expensive; conformance renders keep the deterministic full pump.
     let mut options = RenderOptions {
         animation_pump_budget: Some(std::time::Duration::from_secs(2)),
-        // A CLI snapshot is a user-facing render, not a conformance run: use
-        // the host's real faces so text looks like a browser. Reftests and
-        // goldens keep the deterministic builtin faces (the default).
-        system_fonts: true,
+        // Golden comparisons opt into host-independent generic font faces.
+        system_fonts,
         ..RenderOptions::default()
     };
     if let Some(width) = width {

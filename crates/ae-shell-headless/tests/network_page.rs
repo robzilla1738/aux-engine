@@ -191,7 +191,14 @@ fn render_cli(url: &str) -> Result<Vec<u8>, TestError> {
     let output = std::env::temp_dir().join(format!("ae-net-page-{}.png", std::process::id()));
     let binary = env!("CARGO_BIN_EXE_ae-shell-headless");
     let status = Command::new(binary)
-        .args(["render", url, &output.to_string_lossy(), "--width", "40"])
+        .args([
+            "render",
+            "--builtin-fonts",
+            url,
+            &output.to_string_lossy(),
+            "--width",
+            "40",
+        ])
         .status()?;
     assert!(status.success(), "render command failed: {status}");
     let bytes = std::fs::read(&output)?;

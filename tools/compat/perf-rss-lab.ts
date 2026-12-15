@@ -490,7 +490,13 @@ async function main(): Promise<void> {
     stability500OpStress: stress,
   };
 
-  const evidencePath = join(repoRoot, "evidence/compat-lab/perf-rss-baseline-2026-12-15.json");
+  let evidencePath = join(repoRoot, "evidence/compat-lab/perf-rss-baseline-2026-12-15.json");
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--out" && i + 1 < args.length) {
+      evidencePath = resolve(args[++i]);
+    }
+  }
   writeFileSync(evidencePath, `${JSON.stringify(report, null, 2)}\n`);
   console.log(`Saved ${evidencePath}`);
   for (const b of benchmarks) {

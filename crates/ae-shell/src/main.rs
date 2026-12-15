@@ -46,7 +46,7 @@ mod window_ui;
 
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
-                     window <html-file>... [--timeout-ms N] | \
+                     window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] [--json]]";
 
 fn main() -> ExitCode {
@@ -64,21 +64,52 @@ fn main() -> ExitCode {
     }
 }
 
+fn is_app_bundle_exe(exe: &std::path::Path) -> bool {
+    let mut comps = exe.components().rev();
+    let _bin = comps.next();
+    let Some(macos_dir) = comps.next() else {
+        return false;
+    };
+    let Some(contents_dir) = comps.next() else {
+        return false;
+    };
+    let Some(bundle_dir) = comps.next() else {
+        return false;
+    };
+    macos_dir.as_os_str() == "MacOS"
+        && contents_dir.as_os_str() == "Contents"
+        && bundle_dir.as_os_str().to_str().is_some_and(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+}
+
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
-    let mut args = args.into_iter();
-    let Some(raw) = args.next() else {
+    let collected: Vec<std::ffi::OsString> = args.into_iter().collect();
+    if std::env::current_exe().is_ok_and(|exe| is_app_bundle_exe(&exe)) {
+        let first = collected.first().and_then(|s| s.to_str());
+        if !matches!(
+            first,
+            Some("open" | "demo-tabs" | "eval" | "snapshot" | "window" | "replay")
+        ) {
+            return command_window(collected);
+        }
+    }
+    let mut iter = collected.into_iter();
+    let Some(raw) = iter.next() else {
         return report();
     };
     let command = raw
         .into_string()
         .map_err(|_| "command is not utf-8".to_owned())?;
     match command.as_str() {
-        "open" => command_open(args),
-        "demo-tabs" => command_demo_tabs(args),
-        "eval" => command_eval(args),
-        "snapshot" => command_snapshot(args),
-        "window" => command_window(args),
-        "replay" => command_replay(args),
+        "open" => command_open(iter),
+        "demo-tabs" => command_demo_tabs(iter),
+        "eval" => command_eval(iter),
+        "snapshot" => command_snapshot(iter),
+        "window" => command_window(iter),
+        "replay" => command_replay(iter),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
 }
@@ -404,49 +435,114 @@ fn command_snapshot(args: impl IntoIterator<Item = std::ffi::OsString>) -> Resul
     Ok(visible_names(tabs.active_view()).join("\n"))
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum WindowThemeArg {
+    Light,
+    Dark,
+}
+
 /// Parsed `window` arguments.
 #[derive(Debug, PartialEq, Eq)]
 struct WindowArgs {
-    /// HTML file positional arguments, as given; one tab each.
+    /// HTML file or URL positional arguments, as given; one tab each (empty = New Tab Page).
     files: Vec<String>,
     /// Optional run bound in milliseconds; absent means run until closed.
     timeout_ms: Option<u64>,
+    /// Optional initial window width in CSS points.
+    width: Option<u32>,
+    /// Optional initial window height in CSS points.
+    height: Option<u32>,
+    /// Optional forced light/dark appearance.
+    theme: Option<WindowThemeArg>,
 }
 
-/// Parses `window <html-file>... [--timeout-ms N]` arguments.
+fn take_flag_value(
+    flag: &str,
+    iter: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<String, String> {
+    iter.next()
+        .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?
+        .into_string()
+        .map_err(|_| format!("{flag} value is not utf-8"))
+}
+
+fn parse_window_dim(flag: &str, value: &str) -> Result<u32, String> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n >= 200)
+        .ok_or_else(|| format!("{flag} needs an integer >= 200, got {value:?}\n{USAGE}"))
+}
+
+fn parse_window_theme(value: &str) -> Result<WindowThemeArg, String> {
+    if value.eq_ignore_ascii_case("light") {
+        Ok(WindowThemeArg::Light)
+    } else if value.eq_ignore_ascii_case("dark") {
+        Ok(WindowThemeArg::Dark)
+    } else {
+        Err(format!(
+            "--theme needs light or dark, got {value:?}\n{USAGE}"
+        ))
+    }
+}
+
+/// Parses `window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark]` arguments.
 ///
 /// # Errors
-/// No file argument, an unknown flag, or a `--timeout-ms` value that is
-/// missing or not a non-negative integer.
+/// An unknown flag, or a flag value that is missing or malformed.
 fn parse_window_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<WindowArgs, String> {
     let mut files: Vec<String> = Vec::new();
     let mut timeout_ms: Option<u64> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut theme: Option<WindowThemeArg> = None;
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
         let text = raw
             .into_string()
             .map_err(|_| "argument is not utf-8".to_owned())?;
         if text == "--timeout-ms" {
-            let value = iter
-                .next()
-                .ok_or_else(|| format!("--timeout-ms needs a value\n{USAGE}"))?
-                .into_string()
-                .map_err(|_| "--timeout-ms value is not utf-8".to_owned())?;
-            timeout_ms = Some(parse_timeout_ms(&value)?);
+            timeout_ms = Some(parse_timeout_ms(&take_flag_value(
+                "--timeout-ms",
+                &mut iter,
+            )?)?);
         } else if let Some(value) = text.strip_prefix("--timeout-ms=") {
             timeout_ms = Some(parse_timeout_ms(value)?);
+        } else if text == "--width" {
+            width = Some(parse_window_dim(
+                "--width",
+                &take_flag_value("--width", &mut iter)?,
+            )?);
+        } else if let Some(value) = text.strip_prefix("--width=") {
+            width = Some(parse_window_dim("--width", value)?);
+        } else if text == "--height" {
+            height = Some(parse_window_dim(
+                "--height",
+                &take_flag_value("--height", &mut iter)?,
+            )?);
+        } else if let Some(value) = text.strip_prefix("--height=") {
+            height = Some(parse_window_dim("--height", value)?);
+        } else if text == "--theme" {
+            theme = Some(parse_window_theme(&take_flag_value("--theme", &mut iter)?)?);
+        } else if let Some(value) = text.strip_prefix("--theme=") {
+            theme = Some(parse_window_theme(value)?);
+        } else if text.starts_with("-psn_") {
+            // Ignore macOS LaunchServices process serial number when launched as an app.
         } else if text.starts_with('-') {
             return Err(format!("unexpected window argument {text:?}\n{USAGE}"));
         } else {
             files.push(text);
         }
     }
-    if files.is_empty() {
-        return Err(format!("window needs an .html file\n{USAGE}"));
-    }
-    Ok(WindowArgs { files, timeout_ms })
+    Ok(WindowArgs {
+        files,
+        timeout_ms,
+        width,
+        height,
+        theme,
+    })
 }
 
 /// Parses one `--timeout-ms` value.
@@ -459,15 +555,33 @@ fn parse_timeout_ms(value: &str) -> Result<u64, String> {
         .map_err(|_| format!("--timeout-ms needs a non-negative integer, got {value:?}\n{USAGE}"))
 }
 
-/// `window <file.html>... [--timeout-ms N]`: open each file as a tab in a
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn parse_window_target(input: &str) -> Result<window_ui::LaunchTarget, String> {
+    let lower = input.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed =
+            ae_url::Url::parse(input).map_err(|error| format!("invalid URL {input:?}: {error}"))?;
+        return Ok(window_ui::LaunchTarget::Url(parsed.href()));
+    }
+    let Address::File(path) = parse_address(input)?;
+    Ok(window_ui::LaunchTarget::File(path))
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn parse_window_target(input: &str) -> Result<(), String> {
+    let lower = input.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let _ =
+            ae_url::Url::parse(input).map_err(|error| format!("invalid URL {input:?}: {error}"))?;
+        return Ok(());
+    }
+    let _ = parse_address(input)?;
+    Ok(())
+}
+
+/// `window [<file.html|url>...] [--timeout-ms N]`: open each target as a tab in a
 /// live interactive browser session and present it in a real native window,
 /// re-rendering after handled input.
-///
-/// The window draws its own chrome (tab strip, back/forward, reload, editable
-/// address bar) above the page; see [`window_ui`] for the layout and input
-/// routing. Input limits, stated plainly: there is no IME, no caret movement,
-/// no selection-aware delete, and no form submission; a navigation blocks the
-/// pump while it fetches.
 ///
 /// Spec: Aux Engine SPEC §21 (`ae-shell` headed reference browser).
 ///
@@ -477,18 +591,35 @@ fn parse_timeout_ms(value: &str) -> Result<u64, String> {
 /// pretends a text-only run presented a window.
 fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let parsed = parse_window_args(args)?;
-    let mut paths = Vec::with_capacity(parsed.files.len());
+    let mut targets = Vec::with_capacity(parsed.files.len());
     for file in &parsed.files {
-        let Address::File(path) = parse_address(file)?;
-        paths.push(path);
+        targets.push(parse_window_target(file)?);
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        window_ui::run(&paths, parsed.timeout_ms)
+        use ae_shell::window_chrome::ThemeMode;
+        let theme = parsed.theme.map(|t| match t {
+            WindowThemeArg::Light => ThemeMode::Light,
+            WindowThemeArg::Dark => ThemeMode::Dark,
+        });
+        let config = window_ui::WindowLaunchConfig {
+            targets,
+            timeout_ms: parsed.timeout_ms,
+            width: parsed.width,
+            height: parsed.height,
+            theme,
+        };
+        window_ui::run(&config)
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = &paths;
+        let _ = (
+            &targets,
+            parsed.timeout_ms,
+            parsed.width,
+            parsed.height,
+            parsed.theme,
+        );
         Err("native window unsupported here; use replay/headless".to_owned())
     }
 }
@@ -784,7 +915,27 @@ mod tests {
         let two = parse_window_args([OsString::from("page.html"), OsString::from("other.html")])?;
         assert_eq!(two.files.len(), 2);
         assert!(parse_window_args([OsString::from("--bogus")]).is_err());
-        assert!(parse_window_args([] as [OsString; 0]).is_err());
+        let empty = parse_window_args([] as [OsString; 0])?;
+        assert_eq!(empty.files, Vec::<String>::new());
+        assert_eq!(empty.timeout_ms, None);
+        let themed = parse_window_args([
+            OsString::from("--width=420"),
+            OsString::from("--height"),
+            OsString::from("760"),
+            OsString::from("--theme=light"),
+            OsString::from("-psn_0_12345"),
+        ])?;
+        assert_eq!(themed.width, Some(420));
+        assert_eq!(themed.height, Some(760));
+        assert_eq!(themed.theme, Some(super::WindowThemeArg::Light));
+        assert!(parse_window_args([OsString::from("--theme=sepia")]).is_err());
+        assert!(parse_window_args([OsString::from("--width=50")]).is_err());
+        assert!(super::is_app_bundle_exe(std::path::Path::new(
+            "/Applications/Aux Engine Preview.app/Contents/MacOS/ae-shell"
+        )));
+        assert!(!super::is_app_bundle_exe(std::path::Path::new(
+            "/Volumes/1TB/aux-engine/target-shell-ui/release/ae-shell"
+        )));
         Ok(())
     }
 

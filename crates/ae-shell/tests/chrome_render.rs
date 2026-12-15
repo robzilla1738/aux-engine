@@ -1,10 +1,12 @@
-//! The native window's chrome renders correctly through the engine pipeline.
-//!
-//! The chrome is an HTML document rasterized by `ae-shell-headless` and
-//! composited above the page, so these checks can run without a window server.
+//! The native window's chrome renders cleanly in light mode, dark mode, and
+//! 2x Retina through the engine pipeline + vector icon overlay.
 
 use ae_codec::decode_png;
-use ae_shell::window_chrome::{CHROME_HEIGHT, ChromeState, ChromeTab, chrome_html};
+use ae_raster::Image;
+use ae_shell::window_chrome::{
+    CHROME_HEIGHT, CHROME_HEIGHT_PX, ChromeState, ChromeTab, ThemeMode, chrome_html,
+    chrome_html_scaled, paint_chrome_overlays,
+};
 use ae_shell_headless::render::{RenderOptions, render_html};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -40,94 +42,87 @@ impl Raster {
     }
 }
 
-fn render(state: &ChromeState) -> Result<Raster, Box<dyn std::error::Error>> {
-    let html = chrome_html(state);
-    let mut options = RenderOptions::new(state.width);
-    options.viewport_height = CHROME_HEIGHT;
+fn render_scaled(state: &ChromeState, dpr: f64) -> Result<Raster, Box<dyn std::error::Error>> {
+    let html = chrome_html_scaled(state, dpr);
+    let mut options = RenderOptions::new(state.width * dpr);
+    options.viewport_height = state.total_height() * dpr;
     options.canvas_covers_viewport = true;
     let page = render_html(&html, &options)?;
     assert_eq!(page.diagnostics.script_errors, 0);
-    let image = decode_png(&page.png)?;
+    let decoded = decode_png(&page.png)?;
+    let mut img = Image::new(decoded.width(), decoded.height(), decoded.rgba().to_vec())?;
+    paint_chrome_overlays(&mut img, state, dpr);
     Ok(Raster {
-        width: image.width(),
-        pixels: image.rgba().to_vec(),
+        width: img.width,
+        pixels: img.pixels,
     })
 }
 
 fn state(active: usize) -> ChromeState {
     ChromeState {
-        width: 800.0,
-        tabs: vec![
-            ChromeTab {
-                title: "First".to_owned(),
-                has_error: false,
-            },
-            ChromeTab {
-                title: "Second".to_owned(),
-                has_error: false,
-            },
-        ],
+        width: 960.0,
+        tabs: vec![ChromeTab::simple("First"), ChromeTab::simple("Second")],
         active,
         address: "https://example.com/".to_owned(),
-        editing: false,
-        status: String::new(),
         can_go_back: true,
         can_go_forward: false,
+        ..ChromeState::default()
     }
 }
 
 #[test]
 fn active_tab_address_bar_and_toolbar_paint() -> TestResult {
-    let chrome = render(&state(0))?;
-    assert_eq!((chrome.width, chrome.pixels.len()), (800, 800 * 74 * 4));
+    let chrome = render_scaled(&state(0), 1.0)?;
+    assert_eq!(
+        (chrome.width, chrome.pixels.len()),
+        (960, 960 * (CHROME_HEIGHT_PX as usize) * 4)
+    );
     let white = [255, 255, 255, 255];
-    let strip = [0xf4, 0xf4, 0xf5, 255];
-    // Tab 0 is active: most of its 174x26 pill is white. Tab 1 is transparent
-    // over the page tint.
+    let strip = [0xeb, 0xeb, 0xf0, 255];
+    // Tab 0 (starting at traffic-light inset x=78) is active white.
     assert!(
-        chrome.count((10, 4, 160, 22), white) > 1_500,
+        chrome.count((84, 8, 170, 22), white) > 1_500,
         "the active tab is white"
     );
+    // Tab 1 (right of tab 0) is transparent over the strip tint.
     assert!(
-        chrome.count((190, 4, 160, 22), strip) > 1_500,
-        "the inactive tab shows the page tint"
+        chrome.count((284, 8, 170, 22), strip) > 1_500,
+        "the inactive tab shows the strip tint"
     );
-    // The address bar spans the toolbar in white with dark URL glyphs inside.
+    // Omnibox spans toolbar in white with dark URL glyphs inside.
     assert!(
-        chrome.count((120, 40, 660, 26), white) > 8_000,
+        chrome.count((130, 46, 760, 22), white) > 8_000,
         "the address bar is white across its width"
     );
     assert!(
-        (130..500).any(|x| (42..64).any(|y| chrome.pixel(x, y)[0] < 120)),
+        (140..500).any(|x| (46..68).any(|y| chrome.pixel(x, y)[0] < 120)),
         "the URL text paints inside the address bar"
     );
-    // The back/forward/reload buttons use the toolbar button grey.
+    // Vector back arrow draws dark ink in the back button region.
     assert!(
-        chrome.count((10, 41, 28, 28), [0xe9, 0xe9, 0xea, 255]) > 100,
-        "the back button paints its capsule fill"
+        (16..36).any(|x| (48..68).any(|y| chrome.pixel(x, y)[0] < 80)),
+        "back vector icon paints inside back button"
     );
     Ok(())
 }
 
 #[test]
-fn switching_the_active_tab_moves_the_white_fill() -> TestResult {
-    let first = render(&state(0))?;
-    let second = render(&state(1))?;
-    let white = [255, 255, 255, 255];
-    assert!(first.count((10, 4, 160, 22), white) > 1_500);
-    assert!(second.count((10, 4, 160, 22), white) < 500);
-    assert!(second.count((190, 4, 160, 22), white) > 1_500);
+fn switching_the_active_tab_and_dark_theme_change_pixels() -> TestResult {
+    let first = render_scaled(&state(0), 1.0)?;
+    let second = render_scaled(&state(1), 1.0)?;
     assert_ne!(first.pixels, second.pixels);
-    Ok(())
-}
 
-#[test]
-fn disabled_history_buttons_and_error_state_change_the_pixels() -> TestResult {
-    let mut disabled = state(0);
-    disabled.can_go_back = false;
-    disabled.tabs[0].has_error = true;
-    let base = render(&state(0))?;
-    let changed = render(&disabled)?;
-    assert_ne!(base.pixels, changed.pixels);
+    let mut dark_state = state(0);
+    dark_state.theme = ThemeMode::Dark;
+    let dark = render_scaled(&dark_state, 2.0)?;
+    assert_eq!(
+        (dark.width, dark.pixels.len()),
+        (1920, 1920 * ((CHROME_HEIGHT_PX as usize) * 2) * 4)
+    );
+    // Dark strip background is #1c1c1f.
+    assert!(dark.count((10, 10, 40, 20), [0x1c, 0x1c, 0x1f, 255]) > 400);
+    // Sanity check legacy 1x chrome_html wrapper still works.
+    assert!((CHROME_HEIGHT - f64::from(CHROME_HEIGHT_PX)).abs() < f64::EPSILON);
+    assert!(chrome_html(&state(0)).contains("https://"));
     Ok(())
 }

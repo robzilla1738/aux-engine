@@ -77,7 +77,7 @@
 )]
 
 pub(super) mod canvas;
-mod gradient;
+pub(super) mod gradient;
 mod marker;
 mod svg;
 
@@ -715,20 +715,23 @@ fn resolve_sides(
     diagnostics: &mut BuildDiagnostics,
 ) -> Edges<Option<BorderSide>> {
     let current = computed.current_color();
+    let ctx = gradient::gradient_value_context(computed);
     let border = match computed.get("border") {
-        Some(value) => shorthand_or_count(value, current, diagnostics),
+        Some(value) => shorthand_or_count(value, current, &ctx, diagnostics),
         None => None,
     };
     let shorthands = SideShorthands {
         border,
-        edge_widths: computed.get("border-width").and_then(edge_widths),
+        edge_widths: computed
+            .get("border-width")
+            .and_then(|value| edge_widths(value, &ctx)),
         edge_styles: computed.get("border-style").and_then(edge_styles),
         edge_colors: computed
             .get("border-color")
             .and_then(|value| edge_colors(value, current)),
     };
     let sides: [Option<BorderSide>; 4] =
-        std::array::from_fn(|index| resolve_side(computed, index, shorthands, diagnostics));
+        std::array::from_fn(|index| resolve_side(computed, index, shorthands, &ctx, diagnostics));
     Edges {
         top: sides[0],
         right: sides[1],
@@ -783,13 +786,14 @@ fn resolve_side(
     computed: &ComputedStyle,
     index: usize,
     shorthands: SideShorthands,
+    ctx: &ValueContext,
     diagnostics: &mut BuildDiagnostics,
 ) -> Option<BorderSide> {
     let (style_name, width_name, color_name, shorthand_name) = SIDE_PROPERTIES[index];
     let current = computed.current_color();
     let side_shorthand = computed
         .get(shorthand_name)
-        .and_then(|value| shorthand_or_count(value, current, diagnostics));
+        .and_then(|value| shorthand_or_count(value, current, ctx, diagnostics));
 
     let style_spec = computed
         .get(style_name)
@@ -800,7 +804,7 @@ fn resolve_side(
         .unwrap_or(StyleSpec::None);
     let width_spec = computed
         .get(width_name)
-        .map(width_spec_from_property)
+        .map(|value| width_spec_from_property(value, ctx))
         .or_else(|| side_shorthand.map(|value| value.width))
         .or_else(|| shorthands.edge_widths.map(|values| values[index]))
         .or_else(|| shorthands.border.map(|value| value.width))
@@ -854,9 +858,10 @@ fn resolve_side(
 fn shorthand_or_count(
     value: &PropertyValue,
     current: Rgba,
+    ctx: &ValueContext,
     diagnostics: &mut BuildDiagnostics,
 ) -> Option<BorderShorthand> {
-    if let Ok(shorthand) = border_shorthand(value, current) {
+    if let Ok(shorthand) = border_shorthand(value, current, ctx) {
         return Some(shorthand);
     }
     diagnostics.unresolved_borders += 1;
@@ -865,7 +870,11 @@ fn shorthand_or_count(
 
 /// Parses `<line-width> || <line-style> || <color>` in any order (CSS 2.2
 /// §8.5.4). A repeated component makes the value invalid.
-fn border_shorthand(value: &PropertyValue, current: Rgba) -> Result<BorderShorthand, ()> {
+fn border_shorthand(
+    value: &PropertyValue,
+    current: Rgba,
+    ctx: &ValueContext,
+) -> Result<BorderShorthand, ()> {
     let owned;
     let values: &[ComponentValue] = match value {
         PropertyValue::Tokens(values) => values,
@@ -875,7 +884,7 @@ fn border_shorthand(value: &PropertyValue, current: Rgba) -> Result<BorderShorth
         }
         PropertyValue::LengthPercentage(length) => {
             return Ok(BorderShorthand {
-                width: width_spec_length(length),
+                width: width_spec_length(length, ctx),
                 style: StyleSpec::None,
                 color: ColorSpec::CurrentColor,
             });
@@ -914,7 +923,7 @@ fn border_shorthand(value: &PropertyValue, current: Rgba) -> Result<BorderShorth
             continue;
         }
         if let Ok(length) = LengthPercentage::parse(group) {
-            set_once(&mut width, width_spec_length(&length))?;
+            set_once(&mut width, width_spec_length(&length, ctx))?;
             continue;
         }
         return Err(());
@@ -986,13 +995,13 @@ fn four_of<T: Copy>(
 }
 
 /// Expands the `border-width` shorthand into per-edge widths.
-fn edge_widths(value: &PropertyValue) -> Option<[WidthSpec; 4]> {
+fn edge_widths(value: &PropertyValue, ctx: &ValueContext) -> Option<[WidthSpec; 4]> {
     match value {
         PropertyValue::Keyword(keyword) => Some([width_spec_keyword(keyword); 4]),
-        PropertyValue::LengthPercentage(length) => Some([width_spec_length(length); 4]),
+        PropertyValue::LengthPercentage(length) => Some([width_spec_length(length, ctx); 4]),
         PropertyValue::Tokens(values) => {
             let groups = value_groups(values);
-            four_of(&groups, width_spec_component)
+            four_of(&groups, |group| width_spec_component(group, ctx))
         }
         // `border-*-width` never computes to a color, so a dynamic here only
         // arrives from hand-built styles; treat like an unresolvable width.
@@ -1031,22 +1040,22 @@ fn edge_colors(value: &PropertyValue, current: Rgba) -> Option<[ColorSpec; 4]> {
     }
 }
 
-fn width_spec_from_property(value: &PropertyValue) -> WidthSpec {
+fn width_spec_from_property(value: &PropertyValue, ctx: &ValueContext) -> WidthSpec {
     match value {
         PropertyValue::Keyword(keyword) => width_spec_keyword(keyword),
-        PropertyValue::LengthPercentage(length) => width_spec_length(length),
+        PropertyValue::LengthPercentage(length) => width_spec_length(length, ctx),
         PropertyValue::Number(number) if number.abs() <= EPS => WidthSpec::Px(0.0),
-        PropertyValue::Tokens(values) => width_spec_component(values),
+        PropertyValue::Tokens(values) => width_spec_component(values, ctx),
         _ => WidthSpec::Unresolved,
     }
 }
 
-fn width_spec_component(component: &[ComponentValue]) -> WidthSpec {
+fn width_spec_component(component: &[ComponentValue], ctx: &ValueContext) -> WidthSpec {
     if let [ComponentValue::PreservedToken(Token::Ident(ident))] = component {
         return width_spec_keyword(ident);
     }
     match LengthPercentage::parse(component) {
-        Ok(length) => width_spec_length(&length),
+        Ok(length) => width_spec_length(&length, ctx),
         Err(_) => WidthSpec::Unresolved,
     }
 }
@@ -1063,12 +1072,21 @@ fn width_spec_keyword(keyword: &str) -> WidthSpec {
     }
 }
 
-fn width_spec_length(length: &LengthPercentage) -> WidthSpec {
-    match length {
-        LengthPercentage::Length(value, unit) => unit
-            .to_px_absolute(*value)
-            .map_or(WidthSpec::Unresolved, WidthSpec::Px),
-        LengthPercentage::Percentage(_) | LengthPercentage::Calc(_) => WidthSpec::Unresolved,
+/// Resolves a `<line-width>` length to CSS pixels.
+///
+/// Spec: CSS Backgrounds 3 §4.3 (`<line-width>` is `<length [0,∞]> | thin | medium | thick`;
+/// percentages are invalid) and CSS Values 4 §6, §10 (relative lengths and math functions).
+fn width_spec_length(length: &LengthPercentage, ctx: &ValueContext) -> WidthSpec {
+    if matches!(length, LengthPercentage::Percentage(_)) {
+        return WidthSpec::Unresolved;
+    }
+    let no_percent = ValueContext {
+        percentage_basis: None,
+        ..*ctx
+    };
+    match length.resolve(&no_percent) {
+        Some(px) if px.is_finite() => WidthSpec::Px(px),
+        _ => WidthSpec::Unresolved,
     }
 }
 
@@ -1149,6 +1167,7 @@ fn resolve_corners(
     } else {
         None
     };
+    let ctx = gradient::gradient_value_context(computed);
     let mut corners = Corners::default();
     for (index, name) in CORNER_NAMES.iter().enumerate() {
         let spec = if let Some(value) = computed.get(name) {
@@ -1165,8 +1184,8 @@ fn resolve_corners(
             continue;
         };
         let resolved = (
-            radius_px(&horizontal, rect.width()),
-            radius_px(&vertical, rect.height()),
+            radius_px(&horizontal, rect.width(), &ctx),
+            radius_px(&vertical, rect.height(), &ctx),
         );
         let radius = if let (Some(x), Some(y)) = resolved {
             Radius {
@@ -1220,13 +1239,14 @@ fn radius_value(value: &PropertyValue) -> Result<RadiusSpec, ()> {
 /// Resolves one radius axis to CSS pixels.
 ///
 /// Horizontal percentages resolve against the border-box width and vertical ones
-/// against the border-box height (CSS Backgrounds 3 §5.1).
-fn radius_px(length: &LengthPercentage, basis: f64) -> Option<f64> {
-    match length {
-        LengthPercentage::Length(value, unit) => unit.to_px_absolute(*value),
-        LengthPercentage::Percentage(percent) => Some(basis * percent / 100.0),
-        LengthPercentage::Calc(_) => None,
-    }
+/// against the border-box height (CSS Backgrounds 3 §5.1). Relative lengths and
+/// CSS math functions resolve against `ctx` (CSS Values 4 §6, §10).
+fn radius_px(length: &LengthPercentage, basis: f64, ctx: &ValueContext) -> Option<f64> {
+    let axis_ctx = ValueContext {
+        percentage_basis: Some(basis),
+        ..*ctx
+    };
+    length.resolve(&axis_ctx).filter(|px| px.is_finite())
 }
 
 /// Parses the `border-radius` shorthand into four corner pairs.
@@ -3494,42 +3514,42 @@ fn emit_split_borders(
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
-    if !corners.is_zero() {
-        diagnostics.unsupported_radius_borders += 1;
-        return;
-    }
-    let inner = rect.inset(Edges {
+    let widths = Edges {
         top: sides.top.map_or(0.0, |side| side.width),
         right: sides.right.map_or(0.0, |side| side.width),
         bottom: sides.bottom.map_or(0.0, |side| side.width),
         left: sides.left.map_or(0.0, |side| side.width),
-    });
-    // CSS Backgrounds 3 §4.4. With a single solid color there is no
-    // color transition at the corner. Even for asymmetric widths the
-    // entire ring must cover the backdrop once, without antialiasing
-    // both halves of a diagonal independently.
-    if let Some(top) = sides.top
-        && [sides.top, sides.right, sides.bottom, sides.left]
+    };
+    let inner = rect.inset(widths);
+    // Spec: CSS Backgrounds 3 §4.4 & §5.2 — when every painted side is solid
+    // with the same color there is no color transition at any corner, so the
+    // outer border box minus the inner padding-edge box paints the exact ring
+    // (including partial or asymmetric sides with border-radius) without
+    // diagonal seam antialiasing.
+    let present = [sides.top, sides.right, sides.bottom, sides.left];
+    if let Some(first) = present.iter().flatten().next()
+        && present
             .iter()
-            .all(|side| {
-                side.is_some_and(|border| {
-                    border.style == BorderStyle::Solid && border.color == top.color
-                })
-            })
+            .flatten()
+            .all(|border| border.style == BorderStyle::Solid && border.color == first.color)
     {
         push_ring_item(
             Ring {
                 outer: rect,
                 outer_corners: corners,
                 inner,
-                inner_corners: corners,
+                inner_corners: shrink_corners_by_edges(corners, widths),
             },
-            top.color,
+            first.color,
             Count::Border,
             slot,
             diagnostics,
             items,
         );
+        return;
+    }
+    if !corners.is_zero() {
+        diagnostics.unsupported_radius_borders += 1;
         return;
     }
     for (side, border) in [
@@ -3843,8 +3863,9 @@ fn emit_outline(
     items: &mut Vec<DisplayItem>,
 ) {
     let current = computed.current_color();
+    let ctx = gradient::gradient_value_context(computed);
     let shorthand = computed.get("outline").and_then(|value| {
-        if let Ok(shorthand) = border_shorthand(value, current) {
+        if let Ok(shorthand) = border_shorthand(value, current, &ctx) {
             Some(shorthand)
         } else {
             diagnostics.unresolved_outlines += 1;
@@ -3858,7 +3879,7 @@ fn emit_outline(
         .unwrap_or(StyleSpec::None);
     let width_spec = computed
         .get("outline-width")
-        .map(width_spec_from_property)
+        .map(|value| width_spec_from_property(value, &ctx))
         .or_else(|| shorthand.map(|value| value.width))
         .unwrap_or(WidthSpec::Initial);
     let color_spec = computed
@@ -3886,7 +3907,7 @@ fn emit_outline(
     if width <= EPS {
         return;
     }
-    let Some(offset) = outline_offset(computed) else {
+    let Some(offset) = outline_offset(computed, &ctx) else {
         diagnostics.unresolved_outlines += 1;
         return;
     };
@@ -3981,18 +4002,27 @@ fn emit_outline(
 }
 
 /// Resolves `outline-offset`, which has no shorthand and is a `<length>`.
-fn outline_offset(computed: &ComputedStyle) -> Option<f64> {
+///
+/// Spec: CSS UI 4 §4.4 — `<length>` (negative values are valid; percentages are
+/// invalid) and CSS Values 4 §6, §10 (relative lengths and math functions).
+fn outline_offset(computed: &ComputedStyle, ctx: &ValueContext) -> Option<f64> {
+    let no_percent = ValueContext {
+        percentage_basis: None,
+        ..*ctx
+    };
+    let resolve_length = |length: &LengthPercentage| {
+        if matches!(length, LengthPercentage::Percentage(_)) {
+            return None;
+        }
+        length.resolve(&no_percent).filter(|px| px.is_finite())
+    };
     match computed.get("outline-offset") {
         None => Some(0.0),
-        Some(PropertyValue::LengthPercentage(length)) => match length {
-            LengthPercentage::Length(value, unit) => unit.to_px_absolute(*value),
-            LengthPercentage::Percentage(_) | LengthPercentage::Calc(_) => None,
-        },
+        Some(PropertyValue::LengthPercentage(length)) => resolve_length(length),
         Some(PropertyValue::Number(number)) if number.abs() <= EPS => Some(0.0),
-        Some(PropertyValue::Tokens(values)) => match LengthPercentage::parse(values) {
-            Ok(LengthPercentage::Length(value, unit)) => unit.to_px_absolute(value),
-            _ => None,
-        },
+        Some(PropertyValue::Tokens(values)) => LengthPercentage::parse(values)
+            .ok()
+            .and_then(|length| resolve_length(&length)),
         Some(_) => None,
     }
 }
@@ -5054,25 +5084,43 @@ mod tests {
     }
 
     #[test]
-    fn absolute_units_resolve_without_a_used_value_context() {
-        assert_eq!(width_spec_length(&px(4.0)), WidthSpec::Px(4.0));
+    fn line_width_resolves_absolute_relative_and_math_lengths_and_rejects_percentages() {
+        let ctx = ValueContext {
+            font_size: 20.0,
+            root_font_size: 16.0,
+            ..ValueContext::default()
+        };
+        assert_eq!(width_spec_length(&px(4.0), &ctx), WidthSpec::Px(4.0));
         assert_eq!(
-            width_spec_length(&LengthPercentage::Length(1.0, LengthUnit::In)),
+            width_spec_length(&LengthPercentage::Length(1.0, LengthUnit::In), &ctx),
             WidthSpec::Px(96.0)
         );
         assert_eq!(
-            width_spec_length(&LengthPercentage::Length(1.0, LengthUnit::Em)),
+            width_spec_length(&LengthPercentage::Length(0.25, LengthUnit::Em), &ctx),
+            WidthSpec::Px(5.0)
+        );
+        assert_eq!(
+            width_spec_length(&LengthPercentage::Length(0.0625, LengthUnit::Rem), &ctx),
+            WidthSpec::Px(1.0)
+        );
+        assert_eq!(
+            width_spec_from_property(&value("border-top-width", "max(1px, 0.125rem)"), &ctx),
+            WidthSpec::Px(2.0)
+        );
+        assert_eq!(
+            width_spec_length(&LengthPercentage::Percentage(10.0), &ctx),
             WidthSpec::Unresolved
         );
         assert_eq!(
-            width_spec_length(&LengthPercentage::Percentage(10.0)),
+            width_spec_from_property(&value("border-top-width", "calc(10% + 1px)"), &ctx),
             WidthSpec::Unresolved
         );
     }
 
     #[test]
     fn border_shorthand_reads_width_style_and_color_in_any_order() {
-        let parsed = border_shorthand(&value("border", "red solid 2px"), Rgba::BLACK).ok();
+        let ctx = ValueContext::default();
+        let parsed = border_shorthand(&value("border", "red solid 2px"), Rgba::BLACK, &ctx).ok();
         assert_eq!(
             parsed,
             Some(BorderShorthand {
@@ -5081,14 +5129,29 @@ mod tests {
                 color: ColorSpec::Color(Rgba::from_u8(255, 0, 0, 255)),
             })
         );
-        assert!(border_shorthand(&value("border", "2px 3px"), Rgba::BLACK).is_err());
-        assert!(border_shorthand(&value("border", "nonsense"), Rgba::BLACK).is_err());
-        assert!(border_shorthand(&value("border", "solid dashed"), Rgba::BLACK).is_err());
+        let math_parsed = border_shorthand(
+            &value("border", "max(1px, .0625rem) solid red"),
+            Rgba::BLACK,
+            &ctx,
+        )
+        .ok();
+        assert_eq!(
+            math_parsed,
+            Some(BorderShorthand {
+                width: WidthSpec::Px(1.0),
+                style: StyleSpec::Style(BorderStyle::Solid),
+                color: ColorSpec::Color(Rgba::from_u8(255, 0, 0, 255)),
+            })
+        );
+        assert!(border_shorthand(&value("border", "2px 3px"), Rgba::BLACK, &ctx).is_err());
+        assert!(border_shorthand(&value("border", "nonsense"), Rgba::BLACK, &ctx).is_err());
+        assert!(border_shorthand(&value("border", "solid dashed"), Rgba::BLACK, &ctx).is_err());
     }
 
     #[test]
     fn edge_shorthands_expand_clockwise_from_the_top() {
-        let widths = edge_widths(&value("border-width", "1px 2px 3px"));
+        let ctx = ValueContext::default();
+        let widths = edge_widths(&value("border-width", "1px 2px 3px"), &ctx);
         assert_eq!(
             widths,
             Some([

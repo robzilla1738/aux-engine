@@ -216,7 +216,7 @@ pub(super) fn resolve_single_layer(
     }
 }
 
-pub(super) fn gradient_value_context(computed: &ComputedStyle) -> ValueContext {
+pub(in crate::builder) fn gradient_value_context(computed: &ComputedStyle) -> ValueContext {
     let font_size = computed.font_size_px().unwrap_or(16.0);
     let root_font_size = computed.root_font_size_px.unwrap_or(16.0);
     let mut ctx = match (computed.viewport_width, computed.viewport_height) {
@@ -226,7 +226,7 @@ pub(super) fn gradient_value_context(computed: &ComputedStyle) -> ValueContext {
     ctx.font_size = font_size;
     ctx.root_font_size = root_font_size;
     ctx.line_height = font_size * 1.2;
-    ctx.root_line_height = root_font_size * 1.2;
+    ctx.root_line_height = computed.root_line_height_px.unwrap_or(root_font_size * 1.2);
     ctx
 }
 

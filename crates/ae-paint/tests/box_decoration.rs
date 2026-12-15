@@ -515,11 +515,11 @@ fn unsupported_border_style_is_counted_not_painted() -> TestResult {
 }
 
 #[test]
-fn font_relative_border_width_is_counted_not_approximated() -> TestResult {
+fn percentage_border_width_is_counted_not_approximated() -> TestResult {
     let root_style = styles(&[("padding", "0px"), ("height", "10px")]);
     let tree = layout_document(&root_style, Vec::new())?;
     let painted = styles(&[
-        ("border-top-width", "1em"),
+        ("border-top-width", "10%"),
         ("border-top-style", "solid"),
         ("border-top-color", TOP_COLOR),
     ]);
@@ -1417,5 +1417,88 @@ fn background_clip_padding_box_and_content_box_inset_painted_rect() -> TestResul
             bg.y1
         );
     }
+    Ok(())
+}
+
+#[test]
+fn border_width_radius_and_outline_offset_resolve_rem_and_math_functions() -> TestResult {
+    // Spec: CSS Backgrounds 3 §4.3 & §5.1, CSS UI 4 §4.4, CSS Values 4 §6 & §10 —
+    // relative lengths (`rem`, `em`) and math functions (`max()`, `calc()`) must
+    // resolve for borders, border-radius, and outline-offset.
+    let root_style = styles(&[("padding", "0px")]);
+    let mut box_style = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "30px"),
+        ("border", "max(1px, 0.125rem) solid rgb(255, 0, 0)"),
+        ("border-radius", "0.375rem"),
+        ("outline", "0.125rem solid rgb(0, 0, 255)"),
+        ("outline-offset", "-0.125rem"),
+    ]);
+    box_style.root_font_size_px = Some(16.0);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&box_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| box_style.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+
+    assert_eq!(builder.diagnostics().unresolved_borders, 0);
+    assert_eq!(builder.diagnostics().unresolved_border_radii, 0);
+    assert_eq!(builder.diagnostics().unresolved_outlines, 0);
+    assert_eq!(builder.diagnostics().border_items, 1);
+    assert_eq!(builder.diagnostics().outline_items, 1);
+
+    let image = rasterize(&list)?;
+    // Rounded top-left corner at (0, 0) stays transparent (radius = 6px).
+    assert_eq!(image.pixel(0, 0), Some([0, 0, 0, 0]));
+    // Top border edge is painted at (20, 0) (outline offset -2px + width 2px overlaps it in blue).
+    assert_eq!(image.pixel(20, 0), Some([0, 0, 255, 255]));
+    Ok(())
+}
+
+#[test]
+fn partial_single_color_rounded_border_paints_rounded_ring() -> TestResult {
+    // Spec: CSS Backgrounds 3 §4.4 & §5.2 — partial single-color solid borders
+    // (e.g. top/left/right with bottom: none) with `border-radius` paint cleanly
+    // as a rounded ring without dropping the border.
+    let root_style = styles(&[("padding", "0px")]);
+    let box_style = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "30px"),
+        ("border-top-width", "2px"),
+        ("border-right-width", "2px"),
+        ("border-left-width", "2px"),
+        ("border-top-style", "solid"),
+        ("border-right-style", "solid"),
+        ("border-left-style", "solid"),
+        ("border-top-color", "rgb(0, 128, 0)"),
+        ("border-right-color", "rgb(0, 128, 0)"),
+        ("border-left-color", "rgb(0, 128, 0)"),
+        ("border-radius", "6px"),
+    ]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&box_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| box_style.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+
+    assert_eq!(builder.diagnostics().unsupported_radius_borders, 0);
+    assert_eq!(builder.diagnostics().border_items, 1);
+
+    let image = rasterize(&list)?;
+    // Top-left corner (0, 0) is rounded away; top, left, and right edges paint green;
+    // unbordered bottom edge (y = 31 on 44x32 border box) stays transparent.
+    assert_eq!(image.pixel(0, 0), Some([0, 0, 0, 0]));
+    assert_eq!(image.pixel(20, 0), Some([0, 128, 0, 255]));
+    assert_eq!(image.pixel(0, 15), Some([0, 128, 0, 255]));
+    assert_eq!(image.pixel(43, 15), Some([0, 128, 0, 255]));
+    assert_eq!(image.pixel(20, 31), Some([0, 0, 0, 0]));
     Ok(())
 }

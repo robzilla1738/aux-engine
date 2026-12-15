@@ -17,14 +17,15 @@ use std::sync::Arc;
 use ae_css::conditional::{ContainerCondition, SupportsCondition};
 use ae_css::media::MediaEnvironment;
 use ae_css::parser::{ComponentValue, RawDeclaration, parse_declaration_list};
+use ae_css::selector::SelectorList;
 use ae_css::stylesheet::{CompiledStyleRule, LayerSegment, RuleCondition, ScopeSpec, Stylesheet};
 use ae_css::tokenizer::Token;
 use ae_css::{PseudoClass, PseudoElement, SimpleSelector};
 
 use crate::bloom::StyleBloom;
 use crate::cascade::{
-    CascadeInput, CascadeOrigin, CascadedProperty, LAYER_IMPLICIT, cascade_declarations,
-    cascade_property_key, deferred_shorthand, expand_shorthands,
+    CascadeInput, CascadeOrigin, CascadedProperty, DeferredShorthand, LAYER_IMPLICIT,
+    cascade_declarations, cascade_property_key, deferred_shorthand, expand_shorthands,
 };
 use crate::computed::{
     ComputedStyle, CustomProperties, CustomPropertyLookup, compute_value, cyclic_custom_properties,
@@ -252,6 +253,28 @@ struct SharedStyle {
     parent: Option<Arc<ComputedStyle>>,
 }
 
+const RULE_MASK_ELEMENT: u8 = 1 << 0;
+const RULE_MASK_BEFORE: u8 = 1 << 1;
+const RULE_MASK_AFTER: u8 = 1 << 2;
+const RULE_MASK_FIRST_LINE: u8 = 1 << 3;
+const RULE_MASK_FIRST_LETTER: u8 = 1 << 4;
+const RULE_MASK_OTHER_PSEUDO: u8 = 1 << 5;
+const RULE_MASK_ALL: u8 = RULE_MASK_ELEMENT
+    | RULE_MASK_BEFORE
+    | RULE_MASK_AFTER
+    | RULE_MASK_FIRST_LINE
+    | RULE_MASK_FIRST_LETTER
+    | RULE_MASK_OTHER_PSEUDO;
+
+/// Pre-expanded, grammar-validated rule declaration cached per stylesheet rule.
+#[derive(Debug, Clone)]
+struct PreExpandedInput {
+    declaration: RawDeclaration,
+    declaration_index: usize,
+    css_wide_only: bool,
+    deferred_shorthand: Option<DeferredShorthand>,
+}
+
 /// Per-sheet matching state. Namespace bindings are lexical to each stylesheet
 /// (CSS Namespaces 3 §2.1), never merged document-wide.
 #[derive(Debug)]
@@ -263,6 +286,94 @@ struct SheetIndex {
     default_namespace: Option<String>,
     /// Ordinal in document order (UA sheet = 0); high bits of the composite cascade order.
     sheet_ord: u64,
+    /// Pre-expanded and grammar-validated declarations indexed by `style_rules` index.
+    rule_inputs: Vec<Vec<PreExpandedInput>>,
+    /// Bitmask of target pseudo-element categories indexed by `style_rules` index.
+    rule_pseudo_mask: Vec<u8>,
+    /// Precomputed cascade layer positions indexed by `style_rules` index.
+    rule_layers: Vec<Vec<u32>>,
+}
+
+fn rule_pseudo_mask(selectors: &SelectorList) -> u8 {
+    let mut mask = 0_u8;
+    for selector in &selectors.selectors {
+        let Some(subject) = selector.compounds.last() else {
+            mask |= RULE_MASK_ELEMENT;
+            continue;
+        };
+        let mut last_pseudo = None;
+        for simple in &subject.simples {
+            if let SimpleSelector::PseudoElement(pseudo) = simple {
+                last_pseudo = Some(pseudo);
+            }
+        }
+        match last_pseudo {
+            None => mask |= RULE_MASK_ELEMENT,
+            Some(PseudoElement::Before) => mask |= RULE_MASK_BEFORE,
+            Some(PseudoElement::After) => mask |= RULE_MASK_AFTER,
+            Some(PseudoElement::FirstLine) => mask |= RULE_MASK_FIRST_LINE,
+            Some(PseudoElement::FirstLetter) => mask |= RULE_MASK_FIRST_LETTER,
+            Some(PseudoElement::Part(_) | PseudoElement::Slotted(_)) => return RULE_MASK_ALL,
+            Some(_) => mask |= RULE_MASK_OTHER_PSEUDO,
+        }
+    }
+    mask
+}
+
+fn preexpand_declarations(declarations: &[RawDeclaration]) -> Vec<PreExpandedInput> {
+    let mut out = Vec::new();
+    for (declaration_index, source) in declarations.iter().enumerate() {
+        let from_all = source.name.eq_ignore_ascii_case("all");
+        for declaration in expand_shorthands(std::slice::from_ref(source)) {
+            if !validate_declaration_value(&declaration.name, &declaration.value) {
+                continue;
+            }
+            let deferred = if crate::properties::contains_var_reference_pub(&declaration.value) {
+                deferred_shorthand(&declaration.name)
+            } else {
+                None
+            };
+            out.push(PreExpandedInput {
+                declaration,
+                declaration_index,
+                css_wide_only: from_all,
+                deferred_shorthand: deferred,
+            });
+        }
+    }
+    out
+}
+
+fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u64) -> SheetIndex {
+    let mut namespaces = HashMap::new();
+    let mut default_namespace = None;
+    for (key, value) in &sheet.namespaces {
+        if key.is_empty() {
+            default_namespace = Some(value.clone());
+        } else {
+            namespaces.insert(key.clone(), value.clone());
+        }
+    }
+    let mut index = RuleIndex::new();
+    let mut rule_inputs = Vec::with_capacity(sheet.style_rules.len());
+    let mut rule_pseudo_mask_vec = Vec::with_capacity(sheet.style_rules.len());
+    for (idx, rule) in sheet.style_rules.iter().enumerate() {
+        index.insert(&rule.selectors, idx);
+        rule_inputs.push(preexpand_declarations(&rule.declarations));
+        rule_pseudo_mask_vec.push(rule_pseudo_mask(&rule.selectors));
+    }
+    let rule_layers = vec![Vec::new(); sheet.style_rules.len()];
+    SheetIndex {
+        sheet,
+        origin,
+        index,
+        namespaces,
+        default_namespace,
+        sheet_ord,
+        rule_inputs,
+        rule_pseudo_mask: rule_pseudo_mask_vec,
+        rule_layers,
+    }
 }
 
 struct AncestorStyles<'a, E> {
@@ -409,29 +520,9 @@ impl StyleResolver {
         for sheet in author_sheets {
             index_inputs.push((Arc::clone(sheet), CascadeOrigin::Author));
         }
-        for (sheet_idx, (sheet, origin)) in index_inputs.iter().enumerate() {
+        for (sheet_idx, (sheet, origin)) in index_inputs.into_iter().enumerate() {
             let sheet_ord = u64::try_from(sheet_idx).unwrap_or(u64::MAX);
-            let mut namespaces = HashMap::new();
-            let mut default_namespace = None;
-            for (key, value) in &sheet.namespaces {
-                if key.is_empty() {
-                    default_namespace = Some(value.clone());
-                } else {
-                    namespaces.insert(key.clone(), value.clone());
-                }
-            }
-            let mut index = RuleIndex::new();
-            for (idx, rule) in sheet.style_rules.iter().enumerate() {
-                index.insert(&rule.selectors, idx);
-            }
-            indices.push(SheetIndex {
-                sheet: Arc::clone(sheet),
-                origin: *origin,
-                index,
-                namespaces,
-                default_namespace,
-                sheet_ord,
-            });
+            indices.push(build_sheet_index(sheet, origin, sheet_ord));
         }
         let invalidation = indices
             .iter()
@@ -522,20 +613,7 @@ impl StyleResolver {
     /// document order after existing sheets.
     pub fn add_user_sheet(&mut self, sheet: Arc<Stylesheet>) {
         let sheet_ord = u64::try_from(self.indices.len()).unwrap_or(u64::MAX);
-        let mut index = RuleIndex::new();
-        for (idx, rule) in sheet.style_rules.iter().enumerate() {
-            index.insert(&rule.selectors, idx);
-        }
         let analysis = crate::invalidation::analyze_stylesheet(&sheet);
-        let mut namespaces = HashMap::new();
-        let mut default_namespace = None;
-        for (key, value) in &sheet.namespaces {
-            if key.is_empty() {
-                default_namespace = Some(value.clone());
-            } else {
-                namespaces.insert(key.clone(), value.clone());
-            }
-        }
         if sheet_selects_pseudo(&sheet, &PseudoElement::FirstLine) {
             self.pseudo_flags |= PSEUDO_FIRST_LINE;
         }
@@ -550,14 +628,8 @@ impl StyleResolver {
         }
         self.pseudo_keys.extend(sheet_pseudo_keys(&sheet));
         self.pseudo_chains.extend(sheet_pseudo_chains(&sheet));
-        self.indices.push(SheetIndex {
-            sheet,
-            origin: CascadeOrigin::User,
-            index,
-            namespaces,
-            default_namespace,
-            sheet_ord,
-        });
+        self.indices
+            .push(build_sheet_index(sheet, CascadeOrigin::User, sheet_ord));
         self.invalidation = self.invalidation.union(analysis);
         self.rebuild_conditional_state();
     }
@@ -586,7 +658,7 @@ impl StyleResolver {
     fn rebuild_conditional_state(&mut self) {
         self.layer_orderings = OriginLayerOrderings::default();
         self.property_registry.clear();
-        for entry in &self.indices {
+        for entry in &mut self.indices {
             let sheet_ord = u32::try_from(entry.sheet_ord).unwrap_or(u32::MAX);
             let mut layers = entry.sheet.layer_order.clone();
             layers.sort_by_key(|layer| layer.order);
@@ -605,6 +677,10 @@ impl StyleResolver {
                 {
                     self.property_registry.insert(rule.name.clone(), reg);
                 }
+            }
+            let ordering = self.layer_orderings.get(entry.origin);
+            for (rule_idx, rule) in entry.sheet.style_rules.iter().enumerate() {
+                entry.rule_layers[rule_idx] = ordering.position(&rule.layer_path, sheet_ord);
             }
         }
         self.markers = Arc::new(markers::MarkerScope::collect(self));
@@ -655,13 +731,13 @@ impl StyleResolver {
             // Lowercase tag names to match `matcher::prefix_key` lookups so mixed-case
             // SVG ancestors (`linearGradient`) and uppercase HTML tags never suffer
             // Bloom false negatives.
-            bloom.push(&current.tag_name().to_ascii_lowercase());
+            bloom.push_with(None, &current.tag_name(), true);
             if let Some(id) = current.id() {
-                bloom.push(&format!("#{id}"));
+                bloom.push_with(Some(b'#'), &id, false);
             }
             if let Some(classes) = current.class_attr() {
                 for class in classes.split_ascii_whitespace() {
-                    bloom.push(&format!(".{class}"));
+                    bloom.push_with(Some(b'.'), class, false);
                 }
             }
         }
@@ -720,14 +796,17 @@ impl StyleResolver {
         parts: &[PartStyle<'_, E>],
         lookup: &dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
     ) -> ElementStyles {
-        let style = self.resolve_at(
+        let element_bloom = Self::build_bloom(element);
+        let style = self.resolve_at_with_bloom(
             element,
             None,
+            &[],
             &AncestorStyles { parent, lookup },
             host,
             shadow,
             assignments,
             parts,
+            Some(&element_bloom),
         );
         let pseudo_parent = AncestorStyles {
             parent: Some(&style),
@@ -742,14 +821,16 @@ impl StyleResolver {
                 .iter()
                 .any(|part| part.resolver.pseudo_flags & PSEUDO_FIRST_LINE != 0))
         .then(|| {
-            self.resolve_at(
+            self.resolve_at_with_bloom(
                 element,
                 Some(&FIRST_LINE),
+                &[],
                 &pseudo_parent,
                 host,
                 shadow,
                 assignments,
                 parts,
+                Some(&element_bloom),
             )
         })
         .filter(|line| !line.specified.is_empty());
@@ -762,14 +843,16 @@ impl StyleResolver {
                 .iter()
                 .any(|part| part.resolver.pseudo_flags & PSEUDO_FIRST_LETTER != 0))
         .then(|| {
-            self.resolve_at(
+            self.resolve_at_with_bloom(
                 element,
                 Some(&FIRST_LETTER),
+                &[],
                 &pseudo_parent,
                 host,
                 shadow,
                 assignments,
                 parts,
+                Some(&element_bloom),
             )
         })
         .filter(|letter| !letter.specified.is_empty());
@@ -784,14 +867,16 @@ impl StyleResolver {
         let after = (self.pseudo_flags & PSEUDO_AFTER != 0)
             || inner.any(|tree| tree.pseudo_flags & PSEUDO_AFTER != 0);
         let content_box = content_pseudo(element).map(|pseudo| {
-            self.resolve_at(
+            self.resolve_at_with_bloom(
                 element,
                 Some(&pseudo),
+                &[],
                 &pseudo_parent,
                 host,
                 shadow,
                 assignments,
                 parts,
+                Some(&element_bloom),
             )
         });
         let chain_present = |key: &str| {
@@ -818,7 +903,7 @@ impl StyleResolver {
                 parent: content_box,
                 lookup,
             };
-            Some(self.resolve_at_chain(
+            Some(self.resolve_at_with_bloom(
                 element,
                 Some(final_pseudo),
                 &chain,
@@ -827,20 +912,30 @@ impl StyleResolver {
                 shadow,
                 assignments,
                 parts,
+                Some(&element_bloom),
             ))
         };
         let content_before = resolve_content_chain(has_before_chain, &BEFORE, content_box.as_ref());
         let content_after = resolve_content_chain(has_after_chain, &AFTER, content_box.as_ref());
         let mut resolve_pseudo = |pseudo| {
-            let computed = self.resolve_at(
+            let computed = self.resolve_at_with_bloom(
                 element,
                 Some(pseudo),
+                &[],
                 &pseudo_parent,
                 host,
                 shadow,
                 assignments,
                 parts,
+                Some(&element_bloom),
             );
+            if computed.specified.is_empty()
+                && shadow.is_none()
+                && assignments.is_empty()
+                && parts.is_empty()
+            {
+                return (None, None);
+            }
             let box_style = crate::computed::generated_textual_content_syntax(&computed)
                 .then(|| Arc::clone(&computed));
             (box_style, Some(computed))
@@ -855,36 +950,61 @@ impl StyleResolver {
         } else {
             (None, None)
         };
-        let mut pseudo_keys: HashSet<String> = self.pseudo_keys.clone();
-        if let Some(tree) = shadow {
-            pseudo_keys.extend(tree.pseudo_keys.iter().cloned());
-        }
-        pseudo_keys.extend(
-            assignments
-                .iter()
-                .flat_map(|slot| slot.resolver.pseudo_keys.iter().cloned()),
-        );
-        pseudo_keys.extend(
-            parts
-                .iter()
-                .flat_map(|part| part.resolver.pseudo_keys.iter().cloned()),
-        );
         let mut other_pseudos = HashMap::new();
-        for key in pseudo_keys {
-            let Some(pseudo) = cssom_pseudo_from_key(&key) else {
-                continue;
-            };
-            let computed = self.resolve_at(
-                element,
-                Some(&pseudo),
-                &pseudo_parent,
-                host,
-                shadow,
-                assignments,
-                parts,
+        if shadow.is_none() && assignments.is_empty() && parts.is_empty() {
+            let keys: Vec<String> = self.pseudo_keys.iter().cloned().collect();
+            for key in keys {
+                let Some(pseudo) = cssom_pseudo_from_key(&key) else {
+                    continue;
+                };
+                let computed = self.resolve_at_with_bloom(
+                    element,
+                    Some(&pseudo),
+                    &[],
+                    &pseudo_parent,
+                    host,
+                    shadow,
+                    assignments,
+                    parts,
+                    Some(&element_bloom),
+                );
+                if !computed.specified.is_empty() {
+                    other_pseudos.insert(key, computed);
+                }
+            }
+        } else {
+            let mut pseudo_keys: HashSet<String> = self.pseudo_keys.clone();
+            if let Some(tree) = shadow {
+                pseudo_keys.extend(tree.pseudo_keys.iter().cloned());
+            }
+            pseudo_keys.extend(
+                assignments
+                    .iter()
+                    .flat_map(|slot| slot.resolver.pseudo_keys.iter().cloned()),
             );
-            if !computed.specified.is_empty() {
-                other_pseudos.insert(key, computed);
+            pseudo_keys.extend(
+                parts
+                    .iter()
+                    .flat_map(|part| part.resolver.pseudo_keys.iter().cloned()),
+            );
+            for key in pseudo_keys {
+                let Some(pseudo) = cssom_pseudo_from_key(&key) else {
+                    continue;
+                };
+                let computed = self.resolve_at_with_bloom(
+                    element,
+                    Some(&pseudo),
+                    &[],
+                    &pseudo_parent,
+                    host,
+                    shadow,
+                    assignments,
+                    parts,
+                    Some(&element_bloom),
+                );
+                if !computed.specified.is_empty() {
+                    other_pseudos.insert(key, computed);
+                }
             }
         }
         ElementStyles {
@@ -1064,7 +1184,7 @@ impl StyleResolver {
         assignments: &[SlotStyle<'_, E>],
         parts: &[PartStyle<'_, E>],
     ) -> Arc<ComputedStyle> {
-        self.resolve_at_chain(
+        self.resolve_at_with_bloom(
             element,
             pseudo,
             &[],
@@ -1073,17 +1193,14 @@ impl StyleResolver {
             shadow,
             assignments,
             parts,
+            None,
         )
     }
 
-    /// Resolves a pseudo-element chain whose last member is `pseudo`.
-    ///
-    /// `pseudo_chain` is empty for an unchained pseudo. When non-empty it is the
-    /// full tree-abiding chain (`::details-content::before`), letting selector
-    /// matching distinguish it from the unchained final pseudo while computation
-    /// still treats the last member as the box being computed.
+    /// Resolves a pseudo-element chain whose last member is `pseudo`, optionally reusing a
+    /// precomputed ancestor Bloom filter across an element and its pseudo-elements.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_at_chain<E: Element>(
+    fn resolve_at_with_bloom<E: Element>(
         &mut self,
         element: &E,
         pseudo: Option<&PseudoElement>,
@@ -1093,8 +1210,9 @@ impl StyleResolver {
         shadow: Option<&Self>,
         assignments: &[SlotStyle<'_, E>],
         parts: &[PartStyle<'_, E>],
+        bloom: Option<&StyleBloom>,
     ) -> Arc<ComputedStyle> {
-        let mut style = self.cascade_at(
+        let mut style = self.cascade_at_with_bloom(
             element,
             pseudo,
             pseudo_chain,
@@ -1103,6 +1221,7 @@ impl StyleResolver {
             shadow,
             assignments,
             parts,
+            bloom,
         );
         if pseudo.is_none() {
             markers::list_hints(&mut style, element);
@@ -1159,7 +1278,7 @@ impl StyleResolver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cascade_at<E: Element>(
+    fn cascade_at_with_bloom<E: Element>(
         &mut self,
         element: &E,
         pseudo: Option<&PseudoElement>,
@@ -1169,6 +1288,7 @@ impl StyleResolver {
         shadow: Option<&Self>,
         assignments: &[SlotStyle<'_, E>],
         parts: &[PartStyle<'_, E>],
+        shared_bloom: Option<&StyleBloom>,
     ) -> Arc<ComputedStyle> {
         let parent = ancestors.parent;
         let parent_style = parent.cloned();
@@ -1218,7 +1338,13 @@ impl StyleResolver {
             });
         }
 
-        let bloom = Self::build_bloom(element);
+        let owned_bloom;
+        let bloom = if let Some(bloom) = shared_bloom {
+            bloom
+        } else {
+            owned_bloom = Self::build_bloom(element);
+            &owned_bloom
+        };
 
         let mut inputs: Vec<CascadeInput> = Vec::new();
         let mut steps: Vec<RuleStep> = Vec::new();
@@ -1315,18 +1441,33 @@ impl StyleResolver {
                 ));
             }
         }
+        let wanted_pseudo_mask = match pseudo {
+            None => RULE_MASK_ELEMENT,
+            Some(PseudoElement::Before) => RULE_MASK_BEFORE,
+            Some(PseudoElement::After) => RULE_MASK_AFTER,
+            Some(PseudoElement::FirstLine) => RULE_MASK_FIRST_LINE,
+            Some(PseudoElement::FirstLetter) => RULE_MASK_FIRST_LETTER,
+            Some(_) => RULE_MASK_OTHER_PSEUDO,
+        };
         for (tree, sheet_entry, matching_host, subject, boundary, context_depth) in contexts {
             let sheet_ord = sheet_entry.sheet_ord;
+            let filter_own_pseudo =
+                matches!(boundary, CascadeBoundary::Own) && pseudo_chain.is_empty();
             let base_ctx: MatchingContext<'_, E> = MatchingContext {
                 scope: None,
                 pseudo,
                 pseudo_chain,
                 namespaces: &sheet_entry.namespaces,
-                bloom: matches!(boundary, CascadeBoundary::Own).then_some(&bloom),
+                bloom: matches!(boundary, CascadeBoundary::Own).then_some(bloom),
                 host: matching_host,
                 default_namespace: sheet_entry.default_namespace.as_deref(),
             };
             for rule_idx in sheet_entry.index.candidates(subject) {
+                if filter_own_pseudo
+                    && (sheet_entry.rule_pseudo_mask[rule_idx] & wanted_pseudo_mask) == 0
+                {
+                    continue;
+                }
                 let Some(rule) = sheet_entry.sheet.style_rules.get(rule_idx) else {
                     continue;
                 };
@@ -1351,26 +1492,24 @@ impl StyleResolver {
                 profile_parts.extend_from_slice(&specificity.classes.to_le_bytes());
                 profile_parts.extend_from_slice(&specificity.types.to_le_bytes());
                 profile_parts.extend_from_slice(&proximity.unwrap_or(u32::MAX).to_le_bytes());
-                let layer_position = tree.layer_orderings.get(sheet_entry.origin).position(
-                    &rule.layer_path,
-                    u32::try_from(sheet_ord).unwrap_or(u32::MAX),
-                );
+                let layer_position = &sheet_entry.rule_layers[rule_idx];
                 let order = (sheet_ord << 32) | u64::from(rule.source_order);
-                // Invalid declarations are dropped at the cascade boundary exactly as a
-                // grammarful parser would drop them at parse time (CSS Cascade 4 §4.1).
-                append_expanded_inputs(
-                    &mut inputs,
-                    &rule.declarations,
-                    &CascadeSlot {
+                // Declarations are already expanded and grammar-validated per rule on `SheetIndex`.
+                for pre in &sheet_entry.rule_inputs[rule_idx] {
+                    inputs.push(CascadeInput {
+                        declaration: pre.declaration.clone(),
                         origin: sheet_entry.origin,
                         context_depth,
                         element_attached: false,
-                        layer_position: &layer_position,
+                        layer_position: layer_position.clone(),
                         specificity,
                         proximity,
                         order,
-                    },
-                );
+                        declaration_index: pre.declaration_index,
+                        css_wide_only: pre.css_wide_only,
+                        deferred_shorthand: pre.deferred_shorthand,
+                    });
+                }
             }
         }
         // HTML presentational hints: author origin, pre-layer, specificity 0, order 0
@@ -1402,6 +1541,19 @@ impl StyleResolver {
                     profile_parts.push(b';');
                 }
             }
+        }
+        if pseudo.is_some_and(|p| {
+            !matches!(
+                p,
+                PseudoElement::DetailsContent
+                    | PseudoElement::Placeholder
+                    | PseudoElement::FileSelectorButton
+            )
+        }) && pseudo_chain.is_empty()
+            && steps.is_empty()
+            && inputs.is_empty()
+        {
+            return Arc::new(ComputedStyle::default());
         }
         // Inline style: author origin, element-attached. The element-attached criterion
         // outranks layers/specificity entirely, so specificity is correctly zero here.
@@ -1614,7 +1766,9 @@ impl StyleResolver {
                 }
                 _ => None,
             },
-            properties: HashMap::new(),
+            properties: HashMap::with_capacity(
+                cascaded.len() + parent_style.map_or(0, |parent| parent.properties.len().min(32)),
+            ),
             custom_properties: custom,
             had_invalid_var: false,
             ..ComputedStyle::default()
@@ -3478,7 +3632,9 @@ fn compute_custom_properties_registered(
     for (name, reg) in registry {
         if !reg.inherits {
             if let Some(initial) = &reg.initial_value {
-                base_changes.insert(name.clone(), Some(initial.clone()));
+                if inherited.get(name) != Some(initial) {
+                    base_changes.insert(name.clone(), Some(initial.clone()));
+                }
             } else if inherited.contains_key(name) {
                 base_changes.insert(name.clone(), None);
             }

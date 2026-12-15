@@ -837,9 +837,13 @@ impl CustomProperties {
     #[must_use]
     pub fn from_overlay(
         base: &Self,
-        changes: HashMap<String, Option<Vec<ComponentValue>>>,
+        mut changes: HashMap<String, Option<Vec<ComponentValue>>>,
     ) -> Self {
         const MAX_OVERLAY_DEPTH: u8 = 8;
+        changes.retain(|k, v| match v {
+            Some(tokens) => base.get(k) != Some(tokens),
+            None => base.contains_key(k),
+        });
         if changes.is_empty() {
             return base.clone();
         }

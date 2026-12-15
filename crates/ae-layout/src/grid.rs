@@ -20,9 +20,12 @@
 //! cycle the `grid-auto-rows`/`grid-auto-columns` list. Explicit areas may
 //! overlap.
 
+use std::rc::Rc;
+
 use ae_base::NodeSlot;
 
 use crate::block::{self, BoxEnv, FlowState};
+use crate::cache::LayoutCache;
 use crate::error::LayoutError;
 use crate::flex::{self, BaselineGroup};
 use crate::flow::{self, content_width_spec, shift_fragment, unit_px};
@@ -82,19 +85,13 @@ pub(crate) fn layout(
 ///
 /// Spec: CSS Grid 1 §11.1 & §11.4. Sums resolved track min-content and
 /// max-content contributions plus `column-gap`.
-pub(crate) fn inline_intrinsic(
+fn solve_grid_intrinsic_columns(
     element: &ElementNode<'_>,
+    used: &UsedStyle,
     fonts: &ae_text::FontSet,
     inherited: &crate::used::Inherited,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
-    if establishes_subgrid(element.style, "grid-template-columns") {
-        return block::flow_content_intrinsic(element, fonts, inherited);
-    }
-    let used = resolve(element.style, inherited)?;
-    // Spec: CSS Conditional 5 §2.1 & CSS Containment 3 §3.2 (`inline-size` / `size`).
-    if used.container.is_some() {
-        return Ok((0.0, 0.0));
-    }
     let font = used.font_size;
     let root = used.root_font_size;
     let col_gap = used::gap_px(element.style, "column-gap", font, root, None)?;
@@ -111,7 +108,7 @@ pub(crate) fn inline_intrinsic(
     let areas = named_areas(element.style)?;
     grow_explicit(&mut columns, &auto_columns, area_extent(&areas, false));
     area_line_names(&areas, &mut columns.lines, false);
-    let child_inherited = inherited.child(&used);
+    let child_inherited = inherited.child(used);
     let initial_cols = columns.tracks.len().max(1);
     grow_explicit(&mut columns, &auto_columns, initial_cols);
     let placed = place_children(
@@ -134,11 +131,11 @@ pub(crate) fn inline_intrinsic(
     for item in &placed {
         let (min, max) = match &item.source {
             GridSource::Element(child) => {
-                let child_used = resolve(child.style, &child_inherited)?;
-                grid_item_inline_contribution(child, &child_used, fonts, &child_inherited)?
+                let child_used = crate::used::resolve_cached(child.style, &child_inherited, cache)?;
+                grid_item_inline_contribution(child, &child_used, fonts, &child_inherited, cache)?
             }
             GridSource::Text(text) => {
-                let (tmin, tmax) = crate::inline::measure_text(text, &used, fonts)?;
+                let (tmin, tmax) = crate::inline::measure_text_cached(text, used, fonts, cache)?;
                 (tmin.max(0.0), tmax.max(tmin).max(0.0))
             }
         };
@@ -171,6 +168,36 @@ pub(crate) fn inline_intrinsic(
         .sum();
     let gaps = col_gap * unit_px(tracks.len().saturating_sub(1));
     Ok((min_sum + gaps, (max_sum + gaps).max(min_sum + gaps)))
+}
+
+pub(crate) fn inline_intrinsic_cached(
+    element: &ElementNode<'_>,
+    fonts: &ae_text::FontSet,
+    inherited: &crate::used::Inherited,
+    cache: Option<&LayoutCache>,
+) -> Result<(f64, f64), LayoutError> {
+    if establishes_subgrid(element.style, "grid-template-columns") {
+        return block::flow_content_intrinsic_cached(element, fonts, inherited, cache);
+    }
+    let memo = cache.and_then(|c| {
+        c.get_intrinsic(element, 0, inherited)
+            .map(Ok)
+            .or_else(|| c.node_id(element).map(Err))
+    });
+    if let Some(Ok((_, size))) = memo {
+        return Ok(size);
+    }
+    let used = crate::used::resolve_cached(element.style, inherited, cache)?;
+    // Spec: CSS Conditional 5 §2.1 & CSS Containment 3 §3.2 (`inline-size` / `size`).
+    let size = if used.container.is_some() {
+        (0.0, 0.0)
+    } else {
+        solve_grid_intrinsic_columns(element, &used, fonts, inherited, cache)?
+    };
+    if let (Some(cache), Some(Err(node_id))) = (cache, memo) {
+        cache.insert_intrinsic(node_id, 0, inherited, size);
+    }
+    Ok(size)
 }
 
 struct GridCtx<'a> {
@@ -1675,7 +1702,12 @@ fn source_contribution(
     match source {
         GridSource::Element(element) => element_contribution(element, inherited, ctx),
         GridSource::Text(text) => {
-            let (min, max) = crate::inline::measure_text(text, container, ctx.env.ctx.fonts)?;
+            let (min, max) = crate::inline::measure_text_cached(
+                text,
+                container,
+                ctx.env.ctx.fonts,
+                Some(ctx.env.ctx.cache.as_ref()),
+            )?;
             Ok((min.max(0.0), max.max(min).max(0.0)))
         }
     }
@@ -1686,8 +1718,15 @@ fn element_contribution(
     inherited: &crate::used::Inherited,
     ctx: &GridCtx<'_>,
 ) -> Result<(f64, f64), LayoutError> {
-    let used = resolve(element.style, inherited)?;
-    grid_item_inline_contribution(element, &used, ctx.env.ctx.fonts, inherited)
+    let used =
+        crate::used::resolve_cached(element.style, inherited, Some(ctx.env.ctx.cache.as_ref()))?;
+    grid_item_inline_contribution(
+        element,
+        &used,
+        ctx.env.ctx.fonts,
+        inherited,
+        Some(ctx.env.ctx.cache.as_ref()),
+    )
 }
 
 /// Computes `(min, max)` outer inline-axis contribution of a grid item.
@@ -1699,11 +1738,12 @@ fn grid_item_inline_contribution(
     used: &UsedStyle,
     fonts: &ae_text::FontSet,
     inherited: &crate::used::Inherited,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
     let (raw_min, raw_max) = if let Some(content) = block::definite_content_width(used, None) {
         (content, content)
     } else {
-        crate::flex::inline_intrinsic(element, fonts, inherited)?
+        crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?
     };
     let scroll_zero = matches!(used.min_width, used::Specified::Auto)
         && crate::flex::establishes_scroll_container(element.style);
@@ -1723,7 +1763,11 @@ fn subgrid_column_spans(
     let Some(element) = item.source.element() else {
         return Ok(Vec::new());
     };
-    let used = resolve(element.style, &ctx.inherited)?;
+    let used = crate::used::resolve_cached(
+        element.style,
+        &ctx.inherited,
+        Some(ctx.env.ctx.cache.as_ref()),
+    )?;
     let inherited = ctx.inherited.child(&used);
     let lines = merged_axis_lines(
         element.style,
@@ -2011,7 +2055,11 @@ fn subgrid_row_blocks(
     let Some(element) = item.source.element() else {
         return Ok(Vec::new());
     };
-    let used = resolve(element.style, &ctx.inherited)?;
+    let used = crate::used::resolve_cached(
+        element.style,
+        &ctx.inherited,
+        Some(ctx.env.ctx.cache.as_ref()),
+    )?;
     let inherited = ctx.inherited.child(&used);
     let local = if establishes_subgrid(element.style, "grid-template-columns") {
         None
@@ -2151,7 +2199,8 @@ fn block_outer(
     ctx: &GridCtx<'_>,
     width: f64,
 ) -> Result<f64, LayoutError> {
-    let used = resolve(element.style, inherited)?;
+    let used =
+        crate::used::resolve_cached(element.style, inherited, Some(ctx.env.ctx.cache.as_ref()))?;
     let extra = edge_sum(&used, true, width);
     let margins = item_margins(&used, width);
     let margin = margins.top.fixed + margins.bottom.fixed;
@@ -2539,7 +2588,11 @@ fn collect<'a>(
                 index,
                 element: child,
             } => {
-                let used = resolve(child.style, &ctx.inherited)?;
+                let used = crate::used::resolve_cached(
+                    child.style,
+                    &ctx.inherited,
+                    Some(ctx.env.ctx.cache.as_ref()),
+                )?;
                 if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
                     continue;
                 }
@@ -2682,7 +2735,11 @@ fn measure(
         let area = span_size(columns, item.col, item.col_end, col_gap, col_collapsed);
         let (laid, margins, align_h) = match &item.source {
             GridSource::Element(element) => {
-                let used = resolve(element.style, &ctx.inherited)?;
+                let used = crate::used::resolve_cached(
+                    element.style,
+                    &ctx.inherited,
+                    Some(ctx.env.ctx.cache.as_ref()),
+                )?;
                 let margins = item_margins(&used, area);
                 let align = self_alignment(element.style, "justify-self", ctx.items.inline)?;
                 let width = force_width(element, &used, area, align, ctx, &margins)?;
@@ -2913,7 +2970,11 @@ fn prepare_item(
     let area_h = (span_h - lead_y - tail_y).max(0.0);
     let (laid, margins, align_w, align_h) = match &item.source {
         GridSource::Element(element) => {
-            let used = resolve(element.style, &ctx.inherited)?;
+            let used = crate::used::resolve_cached(
+                element.style,
+                &ctx.inherited,
+                Some(ctx.env.ctx.cache.as_ref()),
+            )?;
             let margins = item_margins(&used, area_w);
             let align_w = self_alignment(element.style, "justify-self", ctx.items.inline)?;
             let align_h = self_alignment(element.style, "align-self", ctx.items.block)?;
@@ -3068,6 +3129,7 @@ fn layout_grid_text(
         width,
         height,
         node: ctx.node,
+        cache: Some(Rc::clone(&ctx.env.ctx.cache)),
     })?;
     Ok(block::fragment_box(fragment))
 }
@@ -3099,7 +3161,12 @@ fn text_inline_size(
     if align == ItemAlign::Stretch {
         return Ok(Some(area.max(0.0)));
     }
-    let (min, max) = crate::inline::measure_text(text, ctx.env.style, ctx.env.ctx.fonts)?;
+    let (min, max) = crate::inline::measure_text_cached(
+        text,
+        ctx.env.style,
+        ctx.env.ctx.fonts,
+        Some(ctx.env.ctx.cache.as_ref()),
+    )?;
     let available = area.max(0.0);
     let fit = min.max(available).min(max.max(min));
     Ok(Some(fit.max(0.0)))
@@ -3128,7 +3195,12 @@ fn force_width(
     if align == ItemAlign::Stretch && !margins.left.auto && !margins.right.auto {
         return Ok(Some(fill_content(area, used, area, false, margins)));
     }
-    let (min, max) = crate::flex::inline_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?;
+    let (min, max) = crate::flex::inline_intrinsic_cached(
+        element,
+        ctx.env.ctx.fonts,
+        &ctx.inherited,
+        Some(ctx.env.ctx.cache.as_ref()),
+    )?;
     let available =
         (area - margins.left.fixed - margins.right.fixed - edge_sum(used, false, area)).max(0.0);
     let fit = min.max(available).min(max.max(min));

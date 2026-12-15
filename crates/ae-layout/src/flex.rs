@@ -10,19 +10,22 @@
 //! baseline` (first or last) aligns text baselines within each line and grows
 //! the line for the baseline offsets (CSS Box Alignment 3 §9).
 
+use std::rc::Rc;
+
 use ae_base::NodeSlot;
 use ae_css::{ComponentValue, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 use ae_text::{BaseDirection, FontSet};
 
 use crate::block::{self, BoxEnv, FlowState};
+use crate::cache::LayoutCache;
 use crate::error::LayoutError;
 use crate::flow::{self, EPS, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer};
 use crate::used::{
     self, BoxSizing, Display, Inherited, Role, Specified, SpecifiedPx, UsedMargin, UsedStyle,
-    resolve, resolve_specified,
+    resolve_specified,
 };
 
 pub(crate) fn layout(
@@ -98,7 +101,11 @@ fn record_out_of_flow_static_positions(
         let crate::tree::Node::Element(node) = child else {
             continue;
         };
-        let used = resolve(node.style, &ctx.inherited)?;
+        let used = crate::used::resolve_cached(
+            node.style,
+            &ctx.inherited,
+            Some(ctx.env.ctx.cache.as_ref()),
+        )?;
         if used.display == Display::None || !used.position.is_out_of_flow() {
             continue;
         }
@@ -501,7 +508,11 @@ fn collect<'a>(
                 index,
                 element: child,
             } => {
-                let used = resolve(child.style, &ctx.inherited)?;
+                let used = crate::used::resolve_cached(
+                    child.style,
+                    &ctx.inherited,
+                    Some(ctx.env.ctx.cache.as_ref()),
+                )?;
                 if used.display == Display::None || used.position.is_out_of_flow() {
                     continue;
                 }
@@ -526,8 +537,12 @@ fn flex_text_item<'a>(
     run: crate::anonymous::TextRun,
     ctx: &FlexCtx<'_>,
 ) -> Result<FlexItem<'a>, LayoutError> {
-    let (min_content, max_content) =
-        crate::inline::measure_text(&run.source, ctx.env.style, ctx.env.ctx.fonts)?;
+    let (min_content, max_content) = crate::inline::measure_text_cached(
+        &run.source,
+        ctx.env.style,
+        ctx.env.ctx.fonts,
+        Some(ctx.env.ctx.cache.as_ref()),
+    )?;
     let base = if ctx.direction.row {
         max_content
     } else {
@@ -580,8 +595,81 @@ fn layout_text_item(
         width,
         height,
         node: ctx.node,
+        cache: Some(Rc::clone(&ctx.env.ctx.cache)),
     })?;
     Ok(block::fragment_box(fragment))
+}
+
+fn flex_item_base_and_min<'a>(
+    element: &'a ElementNode<'a>,
+    used: &UsedStyle,
+    ctx: &FlexCtx<'_>,
+    main_spec: &Specified,
+    cross_spec: &Specified,
+    main_extra: f64,
+    cross_extra: f64,
+) -> Result<(f64, f64, Option<f64>), LayoutError> {
+    let row = ctx.direction.row;
+    let main_basis = if row {
+        Some(ctx.env.metrics.solved.content)
+    } else {
+        ctx.main_limit
+    };
+    let intrinsic = flex_basis_intrinsic(element.style);
+    let definite_main = definite_content(main_spec, used, main_extra, main_basis);
+    let mut measured_inline_intrinsic = None;
+    let mut inline_intrinsic = || -> Result<(f64, f64), LayoutError> {
+        if let Some(pair) = measured_inline_intrinsic {
+            return Ok(pair);
+        }
+        let pair = content_inline_intrinsic(element, ctx)?;
+        measured_inline_intrinsic = Some(pair);
+        Ok(pair)
+    };
+    let mut measured_block_height = None;
+    let base = match intrinsic {
+        Some(kind) => intrinsic_main(element, used, kind, ctx, row, cross_extra, cross_spec)?,
+        None => match definite_main {
+            Some(value) => value,
+            None if row => inline_intrinsic()?.1,
+            None => {
+                let h = measure_block_main(element, used, ctx, cross_extra, cross_spec)?;
+                measured_block_height = Some(h);
+                h
+            }
+        },
+    };
+    let (minimum, maximum) = if row {
+        (&used.min_width, &used.max_width)
+    } else {
+        (&used.min_height, &used.max_height)
+    };
+    let max = definite_content(maximum, used, main_extra, main_basis);
+    // Spec: CSS Flexbox Level 1 §4.5 (Automatic Minimum Size of Flex Items).
+    // A scroll container has automatic minimum size 0; otherwise an `auto`
+    // minimum size resolves along the main axis (inline for row, block height
+    // for column), capped by the item's specified main size and max size.
+    let min = match definite_content(minimum, used, main_extra, main_basis) {
+        Some(value) => value,
+        None if establishes_scroll_container(element.style) => 0.0,
+        None => {
+            let content_min = if row {
+                inline_intrinsic()?.0
+            } else if let Some(h) = measured_block_height {
+                h
+            } else {
+                measure_block_main(element, used, ctx, cross_extra, cross_spec)?
+            };
+            let size_spec = if row { &used.width } else { &used.height };
+            let specified_cap = definite_content(size_spec, used, main_extra, main_basis);
+            let mut auto_min = specified_cap.map_or(content_min, |s| content_min.min(s));
+            if let Some(max_cap) = max {
+                auto_min = auto_min.min(max_cap);
+            }
+            auto_min
+        }
+    };
+    Ok((base, min, max))
 }
 
 fn flex_item<'a>(
@@ -610,11 +698,6 @@ fn flex_item<'a>(
     } else {
         used.width.clone()
     };
-    let main_basis = if row {
-        Some(ctx.env.metrics.solved.content)
-    } else {
-        ctx.main_limit
-    };
     let cross_basis = if row {
         ctx.cross_limit
     } else {
@@ -624,55 +707,15 @@ fn flex_item<'a>(
     let cross_extra = axis_padding_border(used, ctx, !row);
     let (margin_main_start, margin_main_end) = axis_margins(used, ctx, ctx.main_axis);
     let (margin_cross_start, margin_cross_end) = axis_margins(used, ctx, ctx.cross_axis);
-    let definite_main = definite_content(&main_spec, used, main_extra, main_basis);
-    let mut measured_block_height = None;
-    let base = match intrinsic {
-        Some(kind) => intrinsic_main(element, used, kind, ctx, row, cross_extra, &cross_spec)?,
-        None => match definite_main {
-            Some(value) => value,
-            None if row => content_inline_intrinsic(element, ctx)?.1,
-            None => {
-                let h = measure_block_main(element, used, ctx, cross_extra, &cross_spec)?;
-                measured_block_height = Some(h);
-                h
-            }
-        },
-    };
-    let minimum = if row {
-        &used.min_width
-    } else {
-        &used.min_height
-    };
-    let maximum = if row {
-        &used.max_width
-    } else {
-        &used.max_height
-    };
-    let max = definite_content(maximum, used, main_extra, main_basis);
-    // Spec: CSS Flexbox Level 1 §4.5 (Automatic Minimum Size of Flex Items).
-    // A scroll container has automatic minimum size 0; otherwise an `auto`
-    // minimum size resolves along the main axis (inline for row, block height
-    // for column), capped by the item's specified main size and max size.
-    let min = match definite_content(minimum, used, main_extra, main_basis) {
-        Some(value) => value,
-        None if establishes_scroll_container(element.style) => 0.0,
-        None => {
-            let content_min = if row {
-                content_inline_intrinsic(element, ctx)?.0
-            } else if let Some(h) = measured_block_height {
-                h
-            } else {
-                measure_block_main(element, used, ctx, cross_extra, &cross_spec)?
-            };
-            let size_spec = if row { &used.width } else { &used.height };
-            let specified_cap = definite_content(size_spec, used, main_extra, main_basis);
-            let mut auto_min = specified_cap.map_or(content_min, |s| content_min.min(s));
-            if let Some(max_cap) = max {
-                auto_min = auto_min.min(max_cap);
-            }
-            auto_min
-        }
-    };
+    let (base, min, max) = flex_item_base_and_min(
+        element,
+        used,
+        ctx,
+        &main_spec,
+        &cross_spec,
+        main_extra,
+        cross_extra,
+    )?;
     Ok(FlexItem {
         index,
         order: used::integer_of(element.style, "order", 0)?,
@@ -863,93 +906,109 @@ fn content_inline_intrinsic(
     element: &ElementNode<'_>,
     ctx: &FlexCtx<'_>,
 ) -> Result<(f64, f64), LayoutError> {
-    inline_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)
+    inline_intrinsic_cached(
+        element,
+        ctx.env.ctx.fonts,
+        &ctx.inherited,
+        Some(ctx.env.ctx.cache.as_ref()),
+    )
 }
 
-/// Inline-axis min/max-content size of an element's content.
-///
-/// Spec: CSS Flexbox Level 1 §9.9.1. A nested flex container sums the items'
-/// contributions instead of collapsing to the largest sibling as the block
-/// formatting path does. Single-line row containers sum their min-content
-/// contributions because they cannot wrap; multi-line containers use the
-/// largest one.
-pub(crate) fn inline_intrinsic(
+pub(crate) fn inline_intrinsic_cached(
     element: &ElementNode<'_>,
     fonts: &FontSet,
     inherited: &Inherited,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
-    let used = resolve(element.style, inherited)?;
+    let memo = cache.and_then(|c| {
+        c.get_intrinsic(element, 0, inherited)
+            .map(Ok)
+            .or_else(|| c.node_id(element).map(Err))
+    });
+    if let Some(Ok((_, size))) = memo {
+        return Ok(size);
+    }
+    let used = crate::used::resolve_cached(element.style, inherited, cache)?;
     // Spec: CSS Conditional 5 §2.1 & CSS Containment 3 §3.2 (`inline-size` / `size`).
-    if used.container.is_some() {
-        return Ok((0.0, 0.0));
-    }
-    if matches!(used.display, Display::Grid | Display::InlineGrid) {
-        return crate::grid::inline_intrinsic(element, fonts, inherited);
-    }
-    if !matches!(used.display, Display::Flex | Display::InlineFlex) {
-        return block::flow_content_intrinsic(element, fonts, inherited);
-    }
-    let next = inherited.child(&used);
-    let row = flex_direction(element.style)?.row;
-    let wrap = flex_wrap(element.style)?.wrap;
-    let gap = used::gap_px(
-        element.style,
-        if row { "column-gap" } else { "row-gap" },
-        used.font_size,
-        used.root_font_size,
-        None,
-    )?;
-    let mut largest_min = 0.0_f64;
-    let mut sum_min = 0.0_f64;
-    let mut total_max = 0.0_f64;
-    let mut count = 0usize;
-    for child in crate::anonymous::flow_children(&element.children) {
-        let (min, max) = match child {
-            crate::anonymous::Child::Text(run) => {
-                crate::inline::measure_text(&run.source, &used, fonts)?
-            }
-            crate::anonymous::Child::Element { element: child, .. } => {
-                let child_used = resolve(child.style, &next)?;
-                if child_used.display == Display::None || child_used.position.is_out_of_flow() {
-                    continue;
+    let size = if used.container.is_some() {
+        (0.0, 0.0)
+    } else if matches!(used.display, Display::Grid | Display::InlineGrid) {
+        crate::grid::inline_intrinsic_cached(element, fonts, inherited, cache)?
+    } else if !matches!(used.display, Display::Flex | Display::InlineFlex) {
+        block::flow_content_intrinsic_cached(element, fonts, inherited, cache)?
+    } else {
+        let next = inherited.child(&used);
+        let row = flex_direction(element.style)?.row;
+        let wrap = flex_wrap(element.style)?.wrap;
+        let gap = used::gap_px(
+            element.style,
+            if row { "column-gap" } else { "row-gap" },
+            used.font_size,
+            used.root_font_size,
+            None,
+        )?;
+        let mut largest_min = 0.0_f64;
+        let mut sum_min = 0.0_f64;
+        let mut total_max = 0.0_f64;
+        let mut count = 0usize;
+        for child in crate::anonymous::flow_children(&element.children) {
+            let (min, max) = match child {
+                crate::anonymous::Child::Text(run) => {
+                    crate::inline::measure_text_cached(&run.source, &used, fonts, cache)?
                 }
-                // Spec: CSS Flexbox 1 §4 & §4.5 — a flex item's `float` has no effect,
-                // and a scroll container with `min-width: auto` has content min size 0.
-                let (mut min, max) = block::margin_box_intrinsic(child, &child_used, fonts, &next)?;
-                if row
-                    && matches!(child_used.min_width, Specified::Auto)
-                    && establishes_scroll_container(child.style)
-                {
-                    min = block::horizontal_margin_box_extra(&child_used);
+                crate::anonymous::Child::Element { element: child, .. } => {
+                    let child_used = crate::used::resolve_cached(child.style, &next, cache)?;
+                    if child_used.display == Display::None || child_used.position.is_out_of_flow() {
+                        continue;
+                    }
+                    // Spec: CSS Flexbox 1 §4 & §4.5 — a flex item's `float` has no effect,
+                    // and a scroll container with `min-width: auto` has content min size 0.
+                    let (mut min, max) = block::margin_box_intrinsic_cached(
+                        child,
+                        &child_used,
+                        fonts,
+                        &next,
+                        cache,
+                    )?;
+                    if row
+                        && matches!(child_used.min_width, Specified::Auto)
+                        && establishes_scroll_container(child.style)
+                    {
+                        min = block::horizontal_margin_box_extra(&child_used);
+                    }
+                    (min, max)
                 }
-                (min, max)
-            }
-        };
-        largest_min = largest_min.max(min);
-        sum_min += min;
-        total_max = if row {
-            total_max + max
+            };
+            largest_min = largest_min.max(min);
+            sum_min += min;
+            total_max = if row {
+                total_max + max
+            } else {
+                total_max.max(max)
+            };
+            count += 1;
+        }
+        let gap_total = if count > 1 {
+            gap * unit_px(count - 1)
         } else {
-            total_max.max(max)
+            0.0
         };
-        count += 1;
+        let min = if row && !wrap {
+            sum_min + gap_total
+        } else {
+            largest_min
+        };
+        let max = if row {
+            total_max + gap_total
+        } else {
+            total_max
+        };
+        (min, max)
+    };
+    if let (Some(cache), Some(Err(node_id))) = (cache, memo) {
+        cache.insert_intrinsic(node_id, 0, inherited, size);
     }
-    let gap_total = if count > 1 {
-        gap * unit_px(count - 1)
-    } else {
-        0.0
-    };
-    let min = if row && !wrap {
-        sum_min + gap_total
-    } else {
-        largest_min
-    };
-    let max = if row {
-        total_max + gap_total
-    } else {
-        total_max
-    };
-    Ok((min, max))
+    Ok(size)
 }
 
 fn outer_main(item: &FlexItem<'_>) -> f64 {
@@ -1309,9 +1368,12 @@ fn item_outer_cross(
     }
     let (min, max) = match &item.content {
         ItemContent::Element(element) => content_inline_intrinsic(element, ctx)?,
-        ItemContent::Text(text) => {
-            crate::inline::measure_text(text, ctx.env.style, ctx.env.ctx.fonts)?
-        }
+        ItemContent::Text(text) => crate::inline::measure_text_cached(
+            text,
+            ctx.env.style,
+            ctx.env.ctx.fonts,
+            Some(ctx.env.ctx.cache.as_ref()),
+        )?,
     };
     // Spec: CSS Flexbox Level 1 §9.4. The hypothetical cross size is
     // fit-content for an automatic cross size in a column container.

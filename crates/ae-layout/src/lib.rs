@@ -17,6 +17,7 @@ mod anchor;
 mod anonymous;
 mod block;
 pub use block::forms_fixed_containing_block;
+mod cache;
 mod constraint;
 mod error;
 mod exclusion;

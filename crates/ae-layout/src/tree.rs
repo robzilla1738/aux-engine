@@ -4,11 +4,14 @@
 //!
 //! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
 
+use std::rc::Rc;
+
 use ae_base::NodeSlot;
 use ae_style::{ComputedStyle, ContainerBox};
 use ae_text::FontSet;
 
 use crate::block::{self, BlockContext};
+use crate::cache::LayoutCache;
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::ExclusionSpace;
@@ -100,12 +103,14 @@ pub fn layout_with_break(
     constraint: &ConstraintSpace,
     break_token: Option<&BreakToken>,
 ) -> Result<LayoutResult, LayoutError> {
-    let ctx = BlockContext::new(
+    let cache = Rc::new(LayoutCache::for_tree(root));
+    let ctx = BlockContext::with_cache(
         fonts,
         constraint,
         Role::Root,
         break_token,
         Inherited::root(),
+        cache,
     );
     let mut exclusions = ExclusionSpace::new();
     let mut laid = block::layout_block(root, &ctx, &mut exclusions)?;

@@ -19,6 +19,9 @@
 //! Line-end white space and the terminating newline take the paragraph level
 //! (rule L1); the painted sequence applies rule L2.
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use ae_base::NodeSlot;
 use ae_css::LengthPercentage;
 use ae_style::ComputedStyle;
@@ -29,6 +32,7 @@ use ae_text::{
 };
 
 use crate::block::{BlockContext, collect_inline_items, layout_block};
+use crate::cache::LayoutCache;
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::ExclusionSpace;
@@ -138,6 +142,8 @@ pub(crate) struct LineContext<'a> {
     /// character data must use the pseudo style as-is; only descendants merge
     /// their own declarations over it.
     pub first_line_origin: Option<&'a ComputedStyle>,
+    /// Shared pass-local cache, when available.
+    pub cache: Option<Rc<LayoutCache>>,
 }
 
 pub(crate) struct LineLayout {
@@ -597,7 +603,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 inherited,
                 node,
             } => {
-                let used = resolve(style, inherited)?;
+                let used = crate::used::resolve_cached(style, inherited, ctx.cache.as_deref())?;
                 let align = inline_align(style, &used)?;
                 let first_line = ctx
                     .first_line
@@ -620,6 +626,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 push_shaped_text(
                     &mut runs,
                     ctx.fonts,
+                    ctx.cache.as_deref(),
                     &ShapedText {
                         text,
                         used: &used,
@@ -643,6 +650,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 push_shaped_text(
                     &mut runs,
                     ctx.fonts,
+                    ctx.cache.as_deref(),
                     &ShapedText {
                         text,
                         used,
@@ -699,9 +707,26 @@ fn merged_first_line_style(style: &ComputedStyle, first_line: &ComputedStyle) ->
     merged
 }
 
+fn shape_cached(
+    text: &str,
+    query: &FontQuery,
+    fonts: &FontSet,
+    features: &std::collections::BTreeMap<[u8; 4], u32>,
+    cache: Option<&LayoutCache>,
+) -> Result<Arc<ae_text::ShapedText>, LayoutError> {
+    if let Some(cache) = cache {
+        cache.shape_text(text, query, fonts, features)
+    } else {
+        Ok(Arc::new(shape_text_with_settings(
+            text, query, fonts, features,
+        )?))
+    }
+}
+
 fn push_shaped_text(
     runs: &mut Vec<Run>,
     fonts: &FontSet,
+    cache: Option<&LayoutCache>,
     text: &ShapedText<'_>,
     collapse_state: &mut CollapseState,
 ) -> Result<(), LayoutError> {
@@ -725,7 +750,13 @@ fn push_shaped_text(
     if prepared.is_empty() {
         return Ok(());
     }
-    let shaped = shape_text_with_settings(&prepared, &text.used.font, fonts, &text.used.features)?;
+    let shaped = shape_cached(
+        &prepared,
+        &text.used.font,
+        fonts,
+        &text.used.features,
+        cache,
+    )?;
     let mut run = Run::new(false, false, None);
     run.node = text.node;
     run.box_pseudo = text.box_pseudo;
@@ -738,7 +769,7 @@ fn push_shaped_text(
     run.font_size = text.used.font_size;
     run.line_height = text.used.line_height;
     run.shaped = Some(ShapedRun {
-        clusters: shaped.clusters,
+        clusters: shaped.clusters.clone(),
         letter_spacing: text.used.letter_spacing,
         word_spacing: text.used.word_spacing,
         word_break: text.used.word_break,
@@ -747,15 +778,16 @@ fn push_shaped_text(
         preserve_spaces: preserves_spaces(text.used.white_space),
     });
     if let Some(first_line) = &text.first_line {
-        let shaped = shape_text_with_settings(
+        let shaped = shape_cached(
             &prepared,
             &first_line.used.font,
             fonts,
             &first_line.used.features,
+            cache,
         )?;
         run.first_line = Some(FirstLineRun {
             shaped: ShapedRun {
-                clusters: shaped.clusters,
+                clusters: shaped.clusters.clone(),
                 letter_spacing: first_line.used.letter_spacing,
                 word_spacing: first_line.used.word_spacing,
                 word_break: first_line.used.word_break,
@@ -875,6 +907,7 @@ fn place_item_float(
         content_left,
         content_right: content_left + ctx.content_width,
         y0: ctx.constraint.bfc_block_offset + local_y,
+        cache: ctx.cache.clone(),
     };
     let fragment = crate::block::place_floated(element, &place, exclusions)?;
     Ok(wrap_effect_groups(fragment, &groups))
@@ -2384,7 +2417,18 @@ fn layout_atomic(
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let block_ctx = BlockContext::new(ctx.fonts, &constraint, Role::Atomic, None, inherited);
+    let block_ctx = if let Some(cache) = &ctx.cache {
+        BlockContext::with_cache(
+            ctx.fonts,
+            &constraint,
+            Role::Atomic,
+            None,
+            inherited,
+            Rc::clone(cache),
+        )
+    } else {
+        BlockContext::new(ctx.fonts, &constraint, Role::Atomic, None, inherited)
+    };
     let mut exclusions = ExclusionSpace::new();
     let laid = layout_block(element, &block_ctx, &mut exclusions)?;
     let basis = ctx.content_width;
@@ -2568,6 +2612,7 @@ fn layout_ruby_part(
         // contexts; the containing block's ::first-line does not reach them.
         first_line: None,
         first_line_origin: None,
+        cache: ctx.cache.clone(),
     };
     layout_lines(items, &part, &mut ExclusionSpace::new(), None)
 }
@@ -2619,11 +2664,12 @@ pub(crate) struct TextMeasure {
     pub trailing_space: f64,
 }
 
-pub(crate) fn measure_text_in_context(
+pub(crate) fn measure_text_in_context_cached(
     text: &str,
     style: &UsedStyle,
     fonts: &FontSet,
     state: &mut CollapseState,
+    cache: Option<&LayoutCache>,
 ) -> Result<TextMeasure, LayoutError> {
     let prepared = prepare_text_in_context(
         text,
@@ -2640,7 +2686,7 @@ pub(crate) fn measure_text_in_context(
             trailing_space: 0.0,
         });
     }
-    let shaped = shape_text_with_settings(&prepared, &style.font, fonts, &style.features)?;
+    let shaped = shape_cached(&prepared, &style.font, fonts, &style.features, cache)?;
     let preserve = preserves_spaces(style.white_space);
     let allow_wrap = wraps(style.white_space);
     let letter_spacing = style.letter_spacing;
@@ -2716,13 +2762,14 @@ pub(crate) fn measure_text_in_context(
     })
 }
 
-pub(crate) fn measure_text(
+pub(crate) fn measure_text_cached(
     text: &str,
     style: &UsedStyle,
     fonts: &FontSet,
+    cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
     let mut state = CollapseState::new();
-    let measured = measure_text_in_context(text, style, fonts, &mut state)?;
+    let measured = measure_text_in_context_cached(text, style, fonts, &mut state, cache)?;
     let max_content = (measured.max_content - measured.trailing_space).max(0.0);
     Ok((measured.min_content, max_content.max(measured.min_content)))
 }

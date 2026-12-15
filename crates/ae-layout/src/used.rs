@@ -10,12 +10,14 @@
 //! `auto` is treated as no cap.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token, ValueContext};
 use ae_style::computed::{ComputedStyle, PropertyValue, initial_value};
 use ae_style::is_inherited_property;
 use ae_text::{BaseDirection, CaseTransform, FontQuery, UnicodeBidi};
 
+use crate::cache::LayoutCache;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, FloatSide};
 
@@ -62,7 +64,7 @@ impl Inherited {
 }
 
 /// Box role for blockification (CSS Display 3 §2.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Role {
     Root,
     InFlow,
@@ -314,6 +316,17 @@ pub(crate) struct UsedStyle {
     pub container: Option<ContainerKind>,
     pub container_names: Vec<String>,
     pub columns: ColumnSpec,
+}
+
+pub(crate) fn resolve_cached(
+    style: &ComputedStyle,
+    inherited: &Inherited,
+    cache: Option<&LayoutCache>,
+) -> Result<Arc<UsedStyle>, LayoutError> {
+    match cache {
+        Some(cache) => cache.resolve_used(style, inherited),
+        None => Ok(Arc::new(resolve(style, inherited)?)),
+    }
 }
 
 pub(crate) fn resolve(

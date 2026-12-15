@@ -34,14 +34,29 @@ impl StyleBloom {
     /// Order-independent hash pair for an inserted key string.
     #[must_use]
     pub fn hashes(key: &str) -> (u32, u32) {
+        Self::hashes_with(None, key, false)
+    }
+
+    /// Order-independent hash pair matching [`Self::hashes`] without allocating a string
+    /// when adding a leading prefix byte (`b'#'` / `b'.'`) or ASCII-lowercasing tags.
+    #[must_use]
+    pub fn hashes_with(prefix: Option<u8>, key: &str, lowercase: bool) -> (u32, u32) {
         // FNV-1a with two distinct seeds; good avalanche for short strings.
         let mut h1: u32 = 0x811c_9dc5;
         let mut h2: u32 = 0x0100_0193;
-        for byte in key.as_bytes() {
-            h1 = (h1 ^ u32::from(*byte)).wrapping_mul(0x0100_0193);
-            h2 = (h2.wrapping_add(u32::from(*byte))).wrapping_mul(0x85eb_ca6b);
+        if let Some(p) = prefix {
+            h1 = (h1 ^ u32::from(p)).wrapping_mul(0x0100_0193);
+            h2 = (h2.wrapping_add(u32::from(p))).wrapping_mul(0x85eb_ca6b);
         }
-        h1 ^= u32::try_from(key.len())
+        for mut byte in key.bytes() {
+            if lowercase {
+                byte = byte.to_ascii_lowercase();
+            }
+            h1 = (h1 ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            h2 = (h2.wrapping_add(u32::from(byte))).wrapping_mul(0x85eb_ca6b);
+        }
+        let total_len = key.len().saturating_add(usize::from(prefix.is_some()));
+        h1 ^= u32::try_from(total_len)
             .unwrap_or(0)
             .wrapping_mul(0x27d4_eb2f);
         (h1 % BITS, h2 % BITS)
@@ -49,7 +64,16 @@ impl StyleBloom {
 
     /// Pushes an ancestor key (tag, id, or class) when descending the tree.
     pub fn push(&mut self, key: &str) {
-        let (a, b) = Self::hashes(key);
+        self.push_pair(Self::hashes(key));
+    }
+
+    /// Pushes an ancestor key with an optional prefix (`b'#'` or `b'.'`) and optional
+    /// ASCII-lowercasing without heap allocation.
+    pub fn push_with(&mut self, prefix: Option<u8>, key: &str, lowercase: bool) {
+        self.push_pair(Self::hashes_with(prefix, key, lowercase));
+    }
+
+    fn push_pair(&mut self, (a, b): (u32, u32)) {
         self.bits |= (1_u128 << a) | (1_u128 << b);
         self.entries.push((a, b));
         self.depth = self.depth.saturating_add(1);
@@ -124,5 +148,19 @@ mod tests {
         assert_eq!(bloom.depth(), 1);
         bloom.clear();
         assert!(!bloom.may_contain("div"));
+    }
+
+    #[test]
+    fn push_with_matches_equivalent_formatted_keys() {
+        let mut formatted = StyleBloom::new();
+        formatted.push(".btn");
+        formatted.push("#Hero");
+        let mut prefixed = StyleBloom::new();
+        prefixed.push_with(Some(b'.'), "Btn", true);
+        prefixed.push_with(Some(b'#'), "Hero", false);
+        assert_eq!(prefixed.bits, formatted.bits);
+        assert_eq!(prefixed.depth(), formatted.depth());
+        assert!(prefixed.may_contain(".btn"));
+        assert!(prefixed.may_contain("#Hero"));
     }
 }

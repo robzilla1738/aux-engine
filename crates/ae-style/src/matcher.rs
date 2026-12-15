@@ -1191,26 +1191,17 @@ impl RuleIndex {
     /// buckets imply non-candidates are skipped. Universal rules are always candidates.
     #[must_use]
     pub fn candidates<E: Element>(&self, element: &E) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::new();
-        let mut seen: Vec<usize> = Vec::new();
-        let mut push_all = |indices: &Vec<usize>| {
-            for idx in indices {
-                if !seen.contains(idx) {
-                    seen.push(*idx);
-                    out.push(*idx);
-                }
-            }
-        };
-        push_all(&self.universal);
+        let mut out: Vec<usize> = Vec::with_capacity(self.universal.len() + 16);
+        out.extend_from_slice(&self.universal);
         if let Some(id) = element.id()
             && let Some(indices) = self.by_id.get(&id.to_ascii_lowercase())
         {
-            push_all(indices);
+            out.extend_from_slice(indices);
         }
         if let Some(classes) = element.class_attr() {
             for class in classes.split_ascii_whitespace() {
                 if let Some(indices) = self.by_class.get(&class.to_ascii_lowercase()) {
-                    push_all(indices);
+                    out.extend_from_slice(indices);
                 }
             }
         }
@@ -1218,17 +1209,19 @@ impl RuleIndex {
             .by_type
             .get(element.tag_name().to_ascii_lowercase().as_str())
         {
-            push_all(indices);
+            out.extend_from_slice(indices);
         }
         // Attribute and pseudo buckets cannot be probed without knowing which attributes the
         // selector needs; conservatively include all rules in those buckets. They remain far
         // smaller than the universal set in real sheets.
         for indices in self.by_attribute.values() {
-            push_all(indices);
+            out.extend_from_slice(indices);
         }
         for indices in self.by_pseudo.values() {
-            push_all(indices);
+            out.extend_from_slice(indices);
         }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 }

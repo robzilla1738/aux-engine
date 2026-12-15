@@ -15083,3 +15083,36 @@ fn static_inline_horizontal_margin_advances_following_text() -> Result<(), Strin
     near("second run x", line.children[1].rect.x, 32.0)?;
     Ok(())
 }
+
+#[test]
+fn nested_flex_inside_grid_memoizes_intrinsic_and_box_layout() -> Result<(), String> {
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "auto 1fr"),
+        ("column-gap", "10px"),
+        ("width", "300px"),
+    ]);
+    let flex_style = styles(&[("display", "flex"), ("column-gap", "6px")]);
+    let item_style = mono_inline(&[("display", "block"), ("flex-shrink", "0")]);
+    let fill_style = mono_inline(&[("display", "block")]);
+    let nested_flex = element(
+        &flex_style,
+        vec![
+            Node::Element(element(&item_style, vec![Node::Text("AB")])),
+            Node::Element(element(&item_style, vec![Node::Text("CD")])),
+        ],
+    );
+    let fill = element(&fill_style, vec![Node::Text("EF")]);
+    let root = element(
+        &grid_style,
+        vec![Node::Element(nested_flex), Node::Element(fill)],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    let children = &laid.fragment_tree.root.children;
+    // Two 2-char mono items ("AB", "CD") + 6px flex gap = 86px first auto column; 10px gap -> 96px.
+    near("first auto column width", children[0].rect.width, 86.0)?;
+    near("second column x", children[1].rect.x, 96.0)?;
+    near("second column width", children[1].rect.width, 204.0)?;
+    Ok(())
+}

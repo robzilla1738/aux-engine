@@ -383,6 +383,15 @@ pub struct CascadedProperty {
     pub input: CascadeInput,
 }
 
+#[inline]
+fn same_property_name(a: &str, b: &str) -> bool {
+    if a.starts_with("--") || b.starts_with("--") {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
 /// Runs the cascade: for each property, selects the highest-precedence declaration.
 ///
 /// Spec: CSS Cascade Level 5 §6.1 — "the cascade takes an unordered list of declared values
@@ -392,10 +401,13 @@ pub struct CascadedProperty {
 /// case-sensitive per CSS Custom Properties Level 1 §2.1 and are never folded.
 #[must_use]
 pub fn cascade_declarations(inputs: &[CascadeInput]) -> Vec<CascadedProperty> {
-    let mut winners: Vec<(String, usize)> = Vec::new();
+    let mut winners: Vec<(&str, usize)> = Vec::new();
     for (idx, input) in inputs.iter().enumerate() {
-        let name = cascade_property_key(&input.declaration.name);
-        match winners.iter_mut().find(|(n, _)| *n == name) {
+        let name = input.declaration.name.as_str();
+        match winners
+            .iter_mut()
+            .find(|(n, _)| same_property_name(n, name))
+        {
             Some((_, best_idx)) => {
                 let best = &inputs[*best_idx];
                 // `>=` semantics are encoded inside compare_precedence through order of

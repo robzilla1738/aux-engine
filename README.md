@@ -1,16 +1,18 @@
-# Aux Engine
+# Aux Engine (Public Research Preview)
 
-Aux Engine is an experimental web engine written in Rust. It builds
-independently of the Aux browser. Evaluate JavaScript, render HTML to a
-PNG, or embed a web view with the [Rust SDK](crates/ae-embed/).
+Aux Engine (`ae-*`) is an experimental, standalone, clean-room web engine written in Rust — built without embedding Chromium/Blink, Gecko, or WebKit. Evaluate JavaScript, render web pages headlessly, run Chromium differential compatibility suites, launch the native Apple Silicon browser (`Aux Engine Preview.app`), or embed a web view with the [Rust SDK](crates/ae-embed/).
 
-The headless tools run on macOS and Linux. On Apple Silicon Macs, the
-reference shell also opens a native window with tabs, an address bar,
-navigation and scrolling. See [current capabilities and known gaps](docs/STATUS.md)
-and the [roadmap](docs/ROADMAP-EXECUTION-GRAPH.md#current-work-queue).
+> **Experimental Research Preview**: Aux Engine is under active development and its security/sandbox boundaries and external red-team audit remain incomplete. Use controlled test pages and do not browse sensitive accounts or untrusted high-risk sites. See [SECURITY.md](SECURITY.md), [RELEASE-NOTES-PREVIEW.md](docs/RELEASE-NOTES-PREVIEW.md), and [COMPATIBILITY-MATRIX.md](docs/COMPATIBILITY-MATRIX.md).
 
-**Use controlled test pages.** The engine is under development and its
-security boundaries are incomplete. See the [security policy](SECURITY.md).
+## Research Preview Snapshot
+
+See [RESEARCH-PREVIEW-STATUS.md](docs/RESEARCH-PREVIEW-STATUS.md) and [COMPATIBILITY-MATRIX.md](docs/COMPATIBILITY-MATRIX.md) for live tracked metrics (`main` @ `5609ce7a9`, Wave 2):
+
+- **Memory Safety Architecture**: `44 / 54` workspace crates enforce `#![forbid(unsafe_code)]` (Tier 0); `156` audited `unsafe` sites across `9` Tier 1/2 crates (`cargo xtask ledger`: `0` violations, [UNSAFE-FLOOR.md](docs/security/UNSAFE-FLOOR.md)).
+- **Verification & Miri**: `cargo xtask verify` passes **4,211** workspace tests (`0` failed, `8` ignored across `219` suites), `cargo-deny`, `oxlint`, and fuzz target checks; CI passes `Miri Strict Provenance` and cross-platform builds (`macOS arm64`, `Linux x86-64`, `Linux arm64`).
+- **Standards Baseline**: **52,336 / 52,336** runnable Test262 cases (`100.000%` Tier 0 interpreter; `1,050 / 1,328` 9-dir native JIT) and **673 / 678** WPT CSS reftests (`672` pixel-identical).
+- **Performance & Memory**: `perf_lab --enforce` measures **26.06 ms** cold start, **0.14 ms** spare renderer assignment, and `0` frame drops across `60 / 120 / 240 Hz`; live Wave 2 RSS runs at `70.3–367.1 MB` (`10.1%–50.5%` of Chrome's process tree).
+- **Native macOS Preview**: Headless CLI tools run on macOS and Linux; on Apple Silicon (`macOS arm64`), `ae-shell` builds a native Retina 2x browser window (`Aux Engine Preview.app`) with multi-tab browsing, `NSMenu` bar, Find-in-Page, Zoom, New Tab Page, per-tab `SharedSubresourceCache`, and standalone `.dmg` packaging ([packaging/macos/](packaging/macos/README.md)).
 
 ## Run locally
 
@@ -33,13 +35,17 @@ The expression prints `42`. A successful `cmp` prints nothing. The
 what each page tests. The same render command accepts an HTTP(S) URL in
 place of the input path.
 
-## Open a native window
+## Open a native window & build the macOS DMG
 
-On macOS arm64, pass one local file per tab. Close the window to exit.
+On macOS arm64, launch local HTML files or `http(s)` URLs in the native tabbed browser (`--theme light|dark`, `--width`, `--height`), or build the standalone `.app` and `.dmg`:
 
 ```fish
 cargo run -p ae-shell -- window crates/ae-shell-headless/tests/pages/block.html crates/ae-shell-headless/tests/pages/flex-grid.html
+./packaging/macos/build-dmg.sh
+./packaging/macos/verify-standalone.sh
 ```
+
+See [macOS packaging guide](packaging/macos/README.md) for bundle verification details (`Aux Engine Preview.app`, `out/Aux-Engine-Preview.dmg`).
 
 ## Replay a browser session
 
@@ -90,10 +96,15 @@ full conformance runs.
 
 | Area | Start here |
 | --- | --- |
-| Architecture and milestones | [Specification](SPEC.md), [execution graph](docs/ROADMAP-EXECUTION-GRAPH.md), [working rules](AGENTS.md) |
+| Research Preview & Compat | [Preview release notes](docs/RELEASE-NOTES-PREVIEW.md), [Preview status](docs/RESEARCH-PREVIEW-STATUS.md), [Compatibility matrix](docs/COMPATIBILITY-MATRIX.md), [Status baseline](docs/STATUS.md) |
+| Architecture and milestones | [Specification](SPEC.md), [execution graph](docs/ROADMAP-EXECUTION-GRAPH.md), [working rules](AGENTS.md), [Evidence bundle](docs/EVIDENCE-BUNDLE.md) |
 | Engine crates | [Workspace members](Cargo.toml), [crate sources](crates/), [render contract](docs/lane-contracts/render.md) |
-| Shells and embedding | [Headless CLI](crates/ae-shell-headless/src/main.rs), [reference shell](crates/ae-shell/src/main.rs), [Rust SDK](crates/ae-embed/), [language bindings](bindings/) |
-| Safety and testing | [Unsafe ledger](security/unsafe-ledger.toml), [proofs](proofs/README.md), [fuzzing](fuzz/README.md), [performance lab](docs/perf-lab.md) |
+| Shells, packaging & compat lab | [Headless CLI](crates/ae-shell-headless/src/main.rs), [reference shell](crates/ae-shell/src/main.rs), [macOS packaging](packaging/macos/README.md), [Compat Lab](tools/compat/README.md), [Rust SDK](crates/ae-embed/), [bindings](bindings/) |
+| Safety, proofs & testing | [Unsafe ledger](security/unsafe-ledger.toml), [Unsafe floor](docs/security/UNSAFE-FLOOR.md), [Red-team pack](docs/security/REDTEAM-PACK.md), [proofs](proofs/README.md), [fuzzing](fuzz/README.md), [performance lab](docs/perf-lab.md) |
+
+## Clean-Room & AI-Assisted Engineering
+
+Aux Engine's core crates are clean-room Rust implementations with third-party dependency checks (`cargo-deny`) and pinned conformance oracles (`corpus-pins.toml`). This Public Research Preview was built with AI-assisted coding and verification agents operating under strict automated gates (`cargo xtask verify`, Miri strict provenance, `#![forbid(unsafe_code)]`, `security/unsafe-ledger.toml`, and Chrome differential testing). See [RELEASE-NOTES-PREVIEW.md](docs/RELEASE-NOTES-PREVIEW.md#clean-room--ai-assisted-engineering-disclosure) for details.
 
 ## Contributing
 

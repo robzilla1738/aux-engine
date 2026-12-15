@@ -360,6 +360,26 @@ impl GenericFamily {
         }
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Serif => 0,
+            Self::SansSerif => 1,
+            Self::Monospace => 2,
+            Self::Cursive => 3,
+            Self::Fantasy => 4,
+            Self::SystemUi => 5,
+            Self::UiSerif => 6,
+            Self::UiSansSerif => 7,
+            Self::UiMonospace => 8,
+            Self::UiRounded => 9,
+            Self::Math => 10,
+            Self::Fangsong => 11,
+            Self::Kai => 12,
+            Self::KhmerMul => 13,
+            Self::Nastaliq => 14,
+        }
+    }
+
     /// Categories a face can stand in for, inferred from its family and
     /// PostScript names.
     ///
@@ -546,6 +566,8 @@ pub struct Face {
     ascent: f64,
     descent: f64,
     line_gap: f64,
+    /// Bitmask of ASCII scalar coverage (0..128) precomputed from `cmap`.
+    ascii_mask: u128,
 }
 
 impl std::fmt::Debug for Face {
@@ -591,6 +613,7 @@ impl Face {
         let postscript = font_name(&font, NameId::POSTSCRIPT_NAME).unwrap_or_default();
         let upem = font.units_per_em();
         let generics = GenericFamily::classify(&family, &postscript);
+        let ascii_mask = ascii_coverage_mask(&font);
         Ok(Self {
             font,
             family,
@@ -603,6 +626,7 @@ impl Face {
             ascent,
             descent,
             line_gap,
+            ascii_mask,
         })
     }
 
@@ -682,6 +706,11 @@ impl Face {
     ///
     #[must_use]
     pub fn covers(&self, text: &str) -> bool {
+        if let [byte] = text.as_bytes()
+            && *byte < 128
+        {
+            return ((self.ascii_mask >> u32::from(*byte)) & 1) != 0;
+        }
         font_covers(&self.font, text)
     }
 
@@ -918,6 +947,8 @@ pub fn builtin_face() -> Result<Face, TextError> {
 #[derive(Debug, Clone)]
 pub struct FontSet {
     faces: Vec<Face>,
+    by_family: std::collections::HashMap<String, Vec<usize>>,
+    by_generic: [Vec<usize>; GenericFamily::ALL.len()],
 }
 
 impl FontSet {
@@ -941,7 +972,15 @@ impl FontSet {
 
     #[must_use]
     pub fn new(faces: Vec<Face>) -> Self {
-        Self { faces }
+        let mut set = Self {
+            faces: Vec::with_capacity(faces.len()),
+            by_family: std::collections::HashMap::new(),
+            by_generic: std::array::from_fn(|_| Vec::new()),
+        };
+        for face in faces {
+            set.push(face);
+        }
+        set
     }
 
     /// Appends a face. Equal matches keep the earlier face.
@@ -949,6 +988,14 @@ impl FontSet {
     /// [`Self::match_family`] breaks ties by document order, so the user-agent
     /// face stays first and an authored `@font-face` is appended after it.
     pub fn push(&mut self, face: Face) {
+        let index = self.faces.len();
+        self.by_family
+            .entry(face.family.to_ascii_lowercase())
+            .or_default()
+            .push(index);
+        for generic in &face.generics {
+            self.by_generic[generic.index()].push(index);
+        }
         self.faces.push(face);
     }
 
@@ -1002,40 +1049,45 @@ impl FontSet {
     #[must_use]
     pub fn face_for_cluster(&self, query: &FontQuery, grapheme: &str) -> Option<(usize, bool)> {
         let primary = self.match_family(query)?;
+        Some(self.face_for_cluster_with_primary(primary, query, grapheme))
+    }
+
+    pub(crate) fn face_covers(&self, index: usize, grapheme: &str) -> bool {
+        self.faces
+            .get(index)
+            .is_some_and(|face| face.covers(grapheme))
+    }
+
+    pub(crate) fn face_for_cluster_with_primary(
+        &self,
+        primary: usize,
+        query: &FontQuery,
+        grapheme: &str,
+    ) -> (usize, bool) {
         // A covering primary is also the face chosen for paint. Unlisted
         // fallback candidates must not displace it solely by weight.
         if self.faces[primary].covers(grapheme) {
-            return Some((primary, false));
+            return (primary, false);
         }
         if let Some(index) = self.best_listed_covering(&query.families, query, grapheme) {
-            return Some((index, false));
+            return (index, false);
         }
         if let Some(index) = self.best_unlisted_covering(&query.families, query, grapheme) {
-            return Some((index, false));
+            return (index, false);
         }
-        Some((primary, !self.faces[primary].covers(grapheme)))
+        (primary, true)
     }
 
     fn best_in_family(&self, family: &str, query: &FontQuery) -> Option<usize> {
         let family = family.trim();
-        let mut matches: Vec<usize> = self
-            .faces
-            .iter()
-            .enumerate()
-            .filter(|(_, face)| face.family.eq_ignore_ascii_case(family_name(family)))
-            .map(|(index, _)| index)
-            .collect();
-        if matches.is_empty() {
-            let generic = GenericFamily::parse(family)?;
-            matches = self
-                .faces
-                .iter()
-                .enumerate()
-                .filter(|(_, face)| face.generics.contains(&generic))
-                .map(|(index, _)| index)
-                .collect();
+        let literal = family_name(family).to_ascii_lowercase();
+        if let Some(matches) = self.by_family.get(&literal)
+            && !matches.is_empty()
+        {
+            return best_match(&self.faces, matches, query);
         }
-        best_match(&self.faces, &matches, query)
+        let generic = GenericFamily::parse(family)?;
+        best_match(&self.faces, &self.by_generic[generic.index()], query)
     }
 
     /// Best covering face from the first listed family that has one.
@@ -1046,14 +1098,20 @@ impl FontSet {
         grapheme: &str,
     ) -> Option<usize> {
         for family in families {
-            let matches: Vec<usize> = self
-                .faces
+            let trimmed = family.trim();
+            let literal = family_name(trimmed).to_ascii_lowercase();
+            let named = self.by_family.get(&literal).map_or(&[][..], Vec::as_slice);
+            let generic = GenericFamily::parse(trimmed)
+                .map_or(&[][..], |g| self.by_generic[g.index()].as_slice());
+            if named.is_empty() && generic.is_empty() {
+                continue;
+            }
+            let candidates = named
                 .iter()
-                .enumerate()
-                .filter(|(_, face)| family_matches(face, family) && face.covers(grapheme))
-                .map(|(index, _)| index)
-                .collect();
-            if let Some(index) = best_match(&self.faces, &matches, query) {
+                .copied()
+                .chain(generic.iter().copied())
+                .filter(|&index| self.faces[index].covers(grapheme));
+            if let Some(index) = best_match_iter(&self.faces, candidates, query) {
                 return Some(index);
             }
         }
@@ -1067,16 +1125,11 @@ impl FontSet {
         query: &FontQuery,
         grapheme: &str,
     ) -> Option<usize> {
-        let matches: Vec<usize> = self
-            .faces
-            .iter()
-            .enumerate()
-            .filter(|(_, face)| {
-                !families.iter().any(|family| family_matches(face, family)) && face.covers(grapheme)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        best_match(&self.faces, &matches, query)
+        let candidates = self.faces.iter().enumerate().filter_map(|(index, face)| {
+            (!families.iter().any(|family| family_matches(face, family)) && face.covers(grapheme))
+                .then_some(index)
+        });
+        best_match_iter(&self.faces, candidates, query)
     }
 }
 
@@ -1106,16 +1159,21 @@ fn has_token(names: &str, token: &str) -> bool {
 }
 
 fn best_match(faces: &[Face], indexes: &[usize], query: &FontQuery) -> Option<usize> {
-    if indexes.is_empty() {
-        return None;
-    }
+    best_match_iter(faces, indexes.iter().copied(), query)
+}
+
+fn best_match_iter(
+    faces: &[Face],
+    indexes: impl Iterator<Item = usize> + Clone,
+    query: &FontQuery,
+) -> Option<usize> {
     let want_italic = query.italic;
     let italic_exists = indexes
-        .iter()
-        .any(|index| faces[*index].italic == want_italic);
+        .clone()
+        .any(|index| faces[index].italic == want_italic);
     let mut best: Option<(usize, (u8, u16), f64)> = None;
     for index in indexes {
-        let face = &faces[*index];
+        let face = &faces[index];
         if italic_exists && face.italic != want_italic {
             continue;
         }
@@ -1126,10 +1184,13 @@ fn best_match(faces: &[Face], indexes: &[usize], query: &FontQuery) -> Option<us
                 rank < best_rank
                     || (rank == best_rank
                         && stretch_prefer(query.stretch, face.stretch, best_stretch))
+                    || (rank == best_rank
+                        && (face.stretch - best_stretch).abs() <= 0.01
+                        && index < best.map_or(usize::MAX, |(i, _, _)| i))
             }
         };
         if replace {
-            best = Some((*index, rank, face.stretch));
+            best = Some((index, rank, face.stretch));
         }
     }
     best.map(|(index, _, _)| index)
@@ -1189,20 +1250,32 @@ fn font_name(font: &Font, id: NameId) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn font_covers(font: &Font, text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return true;
-    }
+fn ascii_coverage_mask(font: &Font) -> u128 {
     let cmap = font.charmap();
-    if chars.len() >= 2 && is_variation_selector(chars[1]) {
+    let mut mask = 0u128;
+    for code in 0u32..128 {
+        if cmap.map_unicode(code).is_some() {
+            mask |= 1u128 << code;
+        }
+    }
+    mask
+}
+
+fn font_covers(font: &Font, text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    let cmap = font.charmap();
+    if let Some(second) = chars.next()
+        && is_variation_selector(second)
+    {
         return cmap
-            .map_unicode_variant(u32::from(chars[0]), u32::from(chars[1]))
+            .map_unicode_variant(u32::from(first), u32::from(second))
             .is_some();
     }
-    chars
-        .iter()
-        .all(|ch| is_default_ignorable(*ch) || cmap.map_unicode(u32::from(*ch)).is_some())
+    text.chars()
+        .all(|ch| is_default_ignorable(ch) || cmap.map_unicode(u32::from(ch)).is_some())
 }
 
 fn is_variation_selector(ch: char) -> bool {

@@ -207,6 +207,8 @@ impl<'gc> Interp<'gc> {
         self.set_str(registry, TAKEN_KEY, taken, true)?;
         self.set_str(registry, "length", Val::number(0.0), true)?;
         let timestamp = Val::number(now_ms);
+        let callback_fuel = self.fuel;
+        let mut frame_fuel_remaining = callback_fuel.saturating_mul(8);
         let mut ran = 0;
         for index in 0..queued {
             // Re-read through the roots: the callback may have moved the heap.
@@ -217,6 +219,8 @@ impl<'gc> Interp<'gc> {
             if !self.is_callable(callback)? {
                 continue;
             }
+            let step_budget = callback_fuel.min(frame_fuel_remaining);
+            self.fuel = step_budget;
             match self.call_value(callback, Val::undef(), &[timestamp], CallMode::Call) {
                 Ok(_) => {}
                 Err(Fail::Throw(value)) => self.animation_frame_report_error(value)?,
@@ -226,6 +230,10 @@ impl<'gc> Interp<'gc> {
                 Ok(()) => {}
                 Err(Fail::Throw(value)) => self.animation_frame_report_error(value)?,
                 Err(fail) => return Err(fail),
+            }
+            if callback_fuel != u64::MAX {
+                let spent = step_budget.saturating_sub(self.fuel);
+                frame_fuel_remaining = frame_fuel_remaining.saturating_sub(spent);
             }
             ran += 1;
         }

@@ -73,14 +73,19 @@ impl<'gc> Interp<'gc> {
         face: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
-        let already = self.font_set_has(this, face)?;
-        if self.as_bool(already) != Some(true) {
-            let items = self.font_set_items(this)?;
-            let len_val = self.get_str(items, "length")?;
-            let len = usize::try_from(self.to_index(len_val)?).unwrap_or(0);
-            self.set_str(items, &len.to_string(), face, true)?;
-        }
-        Ok(this)
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let face_root = vm.root_native(face);
+            let already = vm.font_set_has(this_root.get(vm), face_root.get(vm))?;
+            if vm.as_bool(already) != Some(true) {
+                let items = vm.font_set_items(this_root.get(vm))?;
+                let items_root = vm.root_native(items);
+                let len_val = vm.get_str(items_root.get(vm), "length")?;
+                let len = usize::try_from(vm.to_index(len_val)?).unwrap_or(0);
+                vm.create_data_str(items_root.get(vm), &len.to_string(), face_root.get(vm))?;
+            }
+            Ok(this_root.get(vm))
+        })
     }
 
     /// `FontFaceSet.prototype.delete(font)` (CSS Font Loading 3 §3.1).
@@ -90,25 +95,31 @@ impl<'gc> Interp<'gc> {
         face: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.require_font_face_set(this)?;
-        let items = self.font_set_items(this)?;
-        let len_val = self.get_str(items, "length")?;
-        let len = usize::try_from(self.to_index(len_val)?).unwrap_or(0);
-        let fresh = self.new_array()?;
-        let mut removed = false;
-        let mut out_idx = 0usize;
-        for i in 0..len {
-            let entry = self.get_str(items, &i.to_string())?;
-            if !removed && self.same_value_zero(entry, face)? {
-                removed = true;
-                continue;
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let face_root = vm.root_native(face);
+            let items = vm.font_set_items(this_root.get(vm))?;
+            let items_root = vm.root_native(items);
+            let len_val = vm.get_str(items_root.get(vm), "length")?;
+            let len = usize::try_from(vm.to_index(len_val)?).unwrap_or(0);
+            let fresh = vm.new_array()?;
+            let fresh_root = vm.root_native(fresh);
+            let mut removed = false;
+            let mut out_idx = 0usize;
+            for i in 0..len {
+                let entry = vm.get_str(items_root.get(vm), &i.to_string())?;
+                if !removed && vm.same_value_zero(entry, face_root.get(vm))? {
+                    removed = true;
+                    continue;
+                }
+                vm.create_data_str(fresh_root.get(vm), &out_idx.to_string(), entry)?;
+                out_idx += 1;
             }
-            self.set_str(fresh, &out_idx.to_string(), entry, true)?;
-            out_idx += 1;
-        }
-        if removed {
-            self.set_str(this, "\0faces", fresh, true)?;
-        }
-        Ok(Val::bool(removed))
+            if removed {
+                vm.set_str(this_root.get(vm), "\0faces", fresh_root.get(vm), true)?;
+            }
+            Ok(Val::bool(removed))
+        })
     }
 
     /// `FontFaceSet.prototype.clear()` (CSS Font Loading 3 §3.1).

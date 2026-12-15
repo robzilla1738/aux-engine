@@ -27,8 +27,8 @@
 //! `document.implementation.createHTMLDocument` append further documents. A
 //! create/query call routes by the document handle the VM passes (or by the
 //! handle's own document, for node-scoped calls). Moving a node *between*
-//! documents is document adoption, which `ae-dom` does not express; the host
-//! reports `NotSupportedError` rather than corrupting either tree.
+//! documents adopts its subtree via [`DomHost::adopt_node`] (WHATWG DOM §4.2.3
+//! & §4.5) and returns handle remappings so the VM preserves JS wrapper identity.
 //!
 //! Selector queries are answered by the [`selectors`] adapter, which projects the tree onto
 //! `ae-style`'s `Element` trait through [`StyleElement`](crate::dom::StyleElement) and
@@ -1669,6 +1669,71 @@ impl DomHost for RuntimeDomHost {
         Ok(pack_in(doc_index, cloned))
     }
 
+    fn adopt_node(
+        &mut self,
+        doc: u64,
+        handle: u64,
+    ) -> Result<(u64, Vec<(u64, u64)>), DomHostError> {
+        let (doc_index, doc_slot) = unpack(doc);
+        let doc_type = self.read_at(doc_index, |document| document.node_type(doc_slot))?;
+        if doc_type != 9 {
+            return Err(DomHostError::InvalidNodeType(
+                "adoptNode receiver must be a Document".to_owned(),
+            ));
+        }
+        let (src_index, src_slot) = unpack(handle);
+        let src_type = self.read_at(src_index, |document| document.node_type(src_slot))?;
+        // WHATWG DOM §4.5 `adoptNode` step 1: Document throws NotSupportedError;
+        // ShadowRoot throws HierarchyRequestError.
+        if src_type == 9 {
+            return Err(DomHostError::NotSupported(
+                "adoptNode cannot adopt a Document".to_owned(),
+            ));
+        }
+        if self.shadow_root_info(handle)?.is_some() {
+            return Err(DomHostError::HierarchyRequest(
+                "adoptNode cannot adopt a ShadowRoot".to_owned(),
+            ));
+        }
+        if doc_index == src_index {
+            if let Some(parent) = self.read_at(src_index, |document| document.parent(src_slot))? {
+                self.with_at(src_index, |document| {
+                    document.remove_child(parent, src_slot).map(|_| ())
+                })?;
+                if src_index == 0 {
+                    self.style.mark_dirty();
+                }
+            }
+            return Ok((handle, Vec::new()));
+        }
+        let dest_ref = self.document_at(doc_index)?;
+        let src_ref = self.document_at(src_index)?;
+        let (new_root, slot_pairs) = {
+            let mut dest = dest_ref
+                .try_borrow_mut()
+                .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+            let src = src_ref
+                .try_borrow()
+                .map_err(|_| DomHostError::Host("source document is busy".to_owned()))?;
+            src.clone_subtree_into_with_map(&mut dest, src_slot)
+                .map_err(dom_host_error)?
+        };
+        if let Some(parent) = self.read_at(src_index, |document| document.parent(src_slot))? {
+            self.with_at(src_index, |document| {
+                document.remove_child(parent, src_slot).map(|_| ())
+            })?;
+            if src_index == 0 {
+                self.style.mark_dirty();
+            }
+        }
+        let new_handle = pack_in(doc_index, new_root);
+        let pairs = slot_pairs
+            .into_iter()
+            .map(|(old_s, new_s)| (pack_in(src_index, old_s), pack_in(doc_index, new_s)))
+            .collect();
+        Ok((new_handle, pairs))
+    }
+
     fn template_contents(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| document.template_contents(slot))
@@ -2093,6 +2158,11 @@ impl DomHost for RuntimeDomHost {
     fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError> {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| document.outer_html(slot))
+    }
+
+    fn serialize_xml(&mut self, handle: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.serialize_xml(slot))
     }
 
     fn text_content(&mut self, handle: u64) -> Result<String, DomHostError> {

@@ -1640,18 +1640,21 @@ fn dom_parser_builds_a_namespace_aware_xml_document() -> TestResult {
         "true"
     );
 
-    // A node cannot move between two documents: adoption is not modeled, and the
-    // host reports it instead of silently corrupting either tree.
+    // WHATWG DOM §4.2.3: moving a node between two documents adopts it into the
+    // destination document while preserving wrapper identity and detaching it
+    // from the source tree.
     assert_eq!(
         window
             .eval(
                 "var html = new DOMParser().parseFromString('<html></html>', 'text/html');
-                 errorName(function () {
-                   html.documentElement.appendChild(xml.documentElement);
-                 })"
+                 var moved = xml.documentElement;
+                 html.documentElement.appendChild(moved);
+                 [moved.ownerDocument === html,
+                  html.documentElement.lastChild === moved,
+                  xml.documentElement === null].join(',')"
             )?
             .value,
-        "NotSupportedError"
+        "true,true,true"
     );
     Ok(())
 }
@@ -3012,6 +3015,179 @@ fn screen_orientation_is_a_working_event_target() -> TestResult {
             )?
             .value,
         "true,true,change:true:true"
+    );
+    Ok(())
+}
+
+/// Spec: ECMA-262 §24.2.3.6 (`Set.prototype.forEach`), §24.2.1.2 (`new Set`),
+/// §24.1.1.2 (`new Map`), §24.2.4 (`Set` combining methods) & Aux Engine SPEC §9 —
+/// receiver, iterator, and callback handles stay rooted across minor GC churn.
+#[test]
+fn set_and_map_higher_order_and_iterable_loops_survive_minor_gc() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval(
+                "(function () {
+                   function churn(n) {
+                     var last = null;
+                     for (var i = 0; i < n; i += 1) { last = { i: i, s: 'k-' + i }; }
+                     return last;
+                   }
+                   var s = new Set(['a', 'b', 'c', 'd', 'e']);
+                   var seen = [];
+                   s.forEach(function (v, v2, selfSet) {
+                     churn(8000);
+                     seen.push(v + ':' + (v === v2) + ':' + (selfSet === s));
+                   });
+                   var genSet = {
+                     [Symbol.iterator]: function () {
+                       var i = 0;
+                       return {
+                         next: function () {
+                           churn(6000);
+                           if (i >= 4) return { done: true, value: undefined };
+                           return { done: false, value: 's' + (i++) };
+                         }
+                       };
+                     }
+                   };
+                   var builtSet = new Set(genSet);
+                   var genMap = {
+                     [Symbol.iterator]: function () {
+                       var i = 0;
+                       return {
+                         next: function () {
+                           churn(6000);
+                           if (i >= 4) return { done: true, value: undefined };
+                           var k = 'm' + i;
+                           i += 1;
+                           return { done: false, value: [k, i * 10] };
+                         }
+                       };
+                     }
+                   };
+                   var builtMap = new Map(genMap);
+                   var setLike = {
+                     size: 10,
+                     has: function (k) { churn(6000); return k === 'b' || k === 'd'; },
+                     keys: function () { return ['b', 'd'][Symbol.iterator](); }
+                   };
+                   var inter = Array.from(s.intersection(setLike)).join('|');
+                   return [
+                     seen.length === 5 && seen[0] === 'a:true:true' && seen[4] === 'e:true:true',
+                     builtSet.size === 4 && builtSet.has('s3'),
+                     builtMap.size === 4 && builtMap.get('m3') === 40,
+                     inter === 'b|d'
+                   ].join(',');
+                 })()"
+            )?
+            .value,
+        "true,true,true,true"
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG DOM §4.2.3 (adopt) & §4.5 (`Document.prototype.adoptNode`):
+/// adopting a node or inserting a secondary-document node/fragment migrates its
+/// subtree into the target document while preserving JS wrapper identity and
+/// event listeners.
+#[test]
+fn adopt_node_and_cross_document_insertion_preserve_identity_and_listeners() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval(
+                "(function () {
+                   var sub = document.implementation.createHTMLDocument('sub');
+                   var r = sub.createRange();
+                   r.selectNode(sub.body);
+                   var frag = r.createContextualFragment('<div id=\"imported\"><span>hello</span></div>');
+                   var div = frag.firstChild;
+                   var hits = 0;
+                   div.addEventListener('ping', function () { hits += 1; });
+
+                   // Cross-document appendChild implicitly adopts fragment and subtree.
+                   document.body.appendChild(frag);
+                   div.dispatchEvent(new Event('ping'));
+                   var appendOk = document.getElementById('imported') === div
+                     && div.ownerDocument === document
+                     && div.firstChild.ownerDocument === document
+                     && div.textContent === 'hello'
+                     && hits === 1;
+
+                   // Direct Document.adoptNode preserves identity and detaches from old parent.
+                   var p = sub.createElement('p');
+                   p.textContent = 'adopted';
+                   sub.body.appendChild(p);
+                   var ret = document.adoptNode(p);
+                   var adoptOk = ret === p
+                     && p.ownerDocument === document
+                     && p.parentNode === null
+                     && sub.body.childNodes.length === 0;
+
+                   // Adopting a Document throws NotSupportedError.
+                   var docErr = '';
+                   try { document.adoptNode(sub); } catch (e) { docErr = e.name; }
+
+                   return [appendOk, adoptOk, docErr].join(',');
+                 })()"
+            )?
+            .value,
+        "true,true,NotSupportedError"
+    );
+    Ok(())
+}
+
+/// Spec: W3C DOM Parsing & Serialization §2.2 / §4 (`XMLSerializer`).
+#[test]
+fn xml_serializer_serializes_elements_documents_fragments_and_namespaces() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval(
+                "(function () {
+                   var ser = new XMLSerializer();
+                   var div = document.createElement('div');
+                   div.setAttribute('data-q', 'a\"b&<c>');
+                   div.appendChild(document.createTextNode('1 < 2 & 3 > 0'));
+                   div.appendChild(document.createElement('br'));
+                   var htmlXml = ser.serializeToString(div);
+
+                   var xmlDoc = new DOMParser().parseFromString(
+                     '<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\"/></svg>',
+                     'image/svg+xml'
+                   );
+                   var svgXml = ser.serializeToString(xmlDoc);
+
+                   var frag = document.createDocumentFragment();
+                   frag.appendChild(document.createComment('note'));
+                   frag.appendChild(document.createTextNode('ok'));
+                   var fragXml = ser.serializeToString(frag);
+
+                   var callErr = '';
+                   try { XMLSerializer(); } catch (e) { callErr = e.name; }
+                   var argErr = '';
+                   try { ser.serializeToString({}); } catch (e) { argErr = e.name; }
+
+                   return [
+                     ser instanceof XMLSerializer,
+                     htmlXml === '<div xmlns=\"http://www.w3.org/1999/xhtml\" data-q=\"a&quot;b&amp;&lt;c&gt;\">1 &lt; 2 &amp; 3 &gt; 0<br/></div>',
+                     svgXml === '<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\"/></svg>',
+                     fragXml === '<!--note-->ok',
+                     callErr,
+                     argErr
+                   ].join('|');
+                 })()"
+            )?
+            .value,
+        "true|true|true|true|TypeError|TypeError"
     );
     Ok(())
 }

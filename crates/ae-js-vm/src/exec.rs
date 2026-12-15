@@ -2334,7 +2334,7 @@ mod dom_nodes_attr;
 mod dom_nodes_equality;
 pub(crate) mod dom_nodes_interfaces;
 mod dom_nodes_namespaces;
-mod dom_parser;
+pub(crate) mod dom_parser;
 mod dom_range;
 mod dom_range_data;
 mod dom_traversal_filter;

@@ -2327,6 +2327,46 @@ impl<'gc> Interp<'gc> {
         })
     }
 
+    /// Re-keys any event listeners attached to `old_key` onto `new_key` when a
+    /// DOM node is adopted into another document (WHATWG DOM §4.2.3).
+    pub(crate) fn dom_listeners_rebind_target(
+        &mut self,
+        old_key: &str,
+        new_key: &str,
+    ) -> Result<(), Fail<'gc>> {
+        let registry = self.dom_listener_registry()?;
+        let count = self.dom_listener_count(registry)?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.with_native_roots(|vm| {
+            let reg_root = vm.root_native(registry);
+            let new_key_val = vm.new_string(new_key)?;
+            let new_key_root = vm.root_native(new_key_val);
+            for index in 0..count {
+                let record = vm.get_str(reg_root.get(vm), &index.to_string())?;
+                if record.cell.is_none() {
+                    continue;
+                }
+                if vm.dom_record_string(record, 0)? != old_key {
+                    continue;
+                }
+                let type_name = vm.dom_record_string(record, 1)?;
+                vm.with_native_roots(|vm| {
+                    let rec_root = vm.root_native(record);
+                    vm.set_str(rec_root.get(vm), "0", new_key_root.get(vm), true)?;
+                    vm.dom_listener_bucket_push(
+                        reg_root.get(vm),
+                        new_key,
+                        &type_name,
+                        rec_root.get(vm),
+                    )
+                })?;
+            }
+            Ok(())
+        })
+    }
+
     /// `[key, type, callback, flags, signal]` records for one target key and type.
     pub(crate) fn dom_listener_snapshot(
         &mut self,

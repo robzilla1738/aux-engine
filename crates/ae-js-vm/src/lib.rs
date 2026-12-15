@@ -859,6 +859,21 @@ pub trait DomHost {
             "importNode requires an owned document".to_owned(),
         ))
     }
+
+    /// `Document.adoptNode(node)` and cross-document pre-insert adoption
+    /// (WHATWG DOM §4.2.3 & §4.5). Detaches `handle` from its old parent and,
+    /// when moving across documents, migrates its subtree into `doc`, returning
+    /// `(new_root_handle, vec_of_(old_handle, new_handle))` so the VM rebinds
+    /// live JS wrapper identity.
+    fn adopt_node(
+        &mut self,
+        _doc: u64,
+        _handle: u64,
+    ) -> Result<(u64, Vec<(u64, u64)>), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "adoptNode requires an owned document".to_owned(),
+        ))
+    }
     /// Spec: WHATWG HTML §4.12.3, the template element's inert contents.
     /// Hosts without template elements have no matching receivers.
     fn template_contents(&mut self, _handle: u64) -> Result<Option<u64>, DomHostError> {
@@ -1314,6 +1329,11 @@ pub trait DomHost {
 
     /// `Element.outerHTML` getter, WHATWG DOM §4.6 and WHATWG HTML §13.3.
     fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError>;
+
+    /// `XMLSerializer.prototype.serializeToString(node)` (W3C DOM Parsing & Serialization §4).
+    fn serialize_xml(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.outer_html(handle)
+    }
 
     /// `Node.nodeValue` getter, WHATWG DOM §4.4: character data for `Text` and
     /// `Comment`, `None` (`null` in JavaScript) for every other node kind.

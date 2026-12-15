@@ -796,6 +796,8 @@ pub(crate) const N_DOM_IS_DEFAULT_NAMESPACE: u32 = 2916;
 pub(crate) const N_DOM_SPLIT_TEXT: u32 = 2917;
 /// `Document.importNode(node, deep)` (WHATWG DOM §4.5).
 pub(crate) const N_DOM_IMPORT_NODE: u32 = 2940;
+/// `Document.adoptNode(node)` (WHATWG DOM §4.5).
+pub(crate) const N_DOM_ADOPT_NODE: u32 = 24_045;
 /// `Document.createRange()`, WHATWG DOM §5.6.
 pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
 /// `new Range()`, WHATWG DOM §5.6.
@@ -1279,6 +1281,10 @@ pub(crate) const N_STYLE_CSS_FLOAT: u32 = 2574;
 pub(crate) const N_DOM_PARSER_CTOR: u32 = 2590;
 /// `DOMParser.parseFromString(str, type)`.
 pub(crate) const N_DOM_PARSER_PARSE: u32 = 2591;
+/// `XMLSerializer` constructor (W3C DOM Parsing & Serialization §4).
+pub(crate) const N_XML_SERIALIZER_CTOR: u32 = 24_046;
+/// `XMLSerializer.prototype.serializeToString(root)`.
+pub(crate) const N_XML_SERIALIZER_SERIALIZE: u32 = 24_047;
 /// `Document.getElementsByName(elementName)`.
 pub(crate) const N_DOM_GET_BY_NAME: u32 = 2592;
 /// `Window.requestAnimationFrame(callback)`.
@@ -6089,6 +6095,7 @@ pub(crate) fn call<'gc>(
         N_DOM_CREATE_COMMENT => vm.dom_create_comment(this, arg(0)),
         N_DOM_CREATE_DOCUMENT_TYPE => vm.dom_create_document_type(this, arg(0), arg(1), arg(2)),
         N_DOM_IMPORT_NODE => vm.dom_import_node(this, arg(0), arg(1)),
+        N_DOM_ADOPT_NODE => vm.dom_adopt_node(this, arg(0)),
         N_DOM_CREATE_TREE_WALKER => {
             vm.dom_create_tree_walker(this, arg(0), arg(1), arg(2), args.len())
         }
@@ -6529,6 +6536,10 @@ pub(crate) fn call<'gc>(
         N_DOM_STATIC_RANGE_COLLAPSED => vm.dom_static_range_collapsed(this),
         N_DOM_PARSER_CTOR => vm.dom_parser_constructor(new_target, construct),
         N_DOM_PARSER_PARSE => vm.dom_parser_parse_from_string(this, arg(0), arg(1), args.len()),
+        N_XML_SERIALIZER_CTOR => vm.xml_serializer_constructor(new_target, construct),
+        N_XML_SERIALIZER_SERIALIZE => {
+            vm.xml_serializer_serialize_to_string(this, arg(0), args.len())
+        }
         N_DOM_HAS_ATTRIBUTES => vm.dom_has_attributes(this),
         N_DOM_INSERT_ADJACENT_ELEMENT => {
             let value = vm.dom_insert_adjacent_element(this, arg(0), arg(1))?;
@@ -15887,6 +15898,11 @@ pub(crate) fn install_dom(
                 length: 1,
             },
             Method {
+                name: "adoptNode",
+                id: N_DOM_ADOPT_NODE,
+                length: 1,
+            },
+            Method {
                 name: "createNodeIterator",
                 id: N_DOM_CREATE_NODE_ITERATOR,
                 length: 1,
@@ -19110,6 +19126,65 @@ pub(crate) fn install_dom(
     // `DOMParser` is constructible, so it is registered separately from the
     // host-created interfaces above.
     def_gc(scope, global, "DOMParser", parser_ctor, true, false, true)?;
+    let xml_ser_proto = ordinary(scope)?;
+    set_proto(scope, xml_ser_proto, object_proto)?;
+    install(
+        scope,
+        xml_ser_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "serializeToString",
+            id: N_XML_SERIALIZER_SERIALIZE,
+            length: 1,
+        }],
+    )?;
+    def_brand(scope, xml_ser_proto, string_proto, "XMLSerializer")?;
+    let xml_ser_ctor = make_fn(
+        scope,
+        "XMLSerializer",
+        0,
+        N_XML_SERIALIZER_CTOR,
+        function_proto,
+        true,
+    )?;
+    def_gc(
+        scope,
+        xml_ser_ctor,
+        "prototype",
+        xml_ser_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        xml_ser_proto,
+        "constructor",
+        xml_ser_ctor,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        cache,
+        crate::exec::dom_parser::XML_SERIALIZER_PROTO_KEY,
+        xml_ser_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "XMLSerializer",
+        xml_ser_ctor,
+        true,
+        false,
+        true,
+    )?;
     crate::exec::cssom::install_globals(
         scope,
         &crate::exec::cssom::CssomInstall {

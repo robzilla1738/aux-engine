@@ -2114,6 +2114,38 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// Nullable string-reflecting CORS attribute getter (`crossOrigin`;
+    /// WHATWG HTML §2.6.6 / §4.2.4 / §4.8.3 / §4.12.1).
+    pub(crate) fn dom_html_nullable_attr_get(
+        &mut self,
+        this: Val<'gc>,
+        attr: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        match self.dom_host_call(|host| host.get_attribute(handle, attr))? {
+            Some(value) => self.new_string(&value),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// Nullable string-reflecting CORS attribute setter (`crossOrigin`;
+    /// WHATWG HTML §2.6.6 — setting `null` removes the content attribute).
+    pub(crate) fn dom_html_nullable_attr_set(
+        &mut self,
+        this: Val<'gc>,
+        attr: &str,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        if self.is_null(value) {
+            self.dom_host_call(|host| host.remove_attribute(handle, attr))?;
+        } else {
+            let text = self.to_string(value)?;
+            self.dom_host_call(|host| host.set_attribute(handle, attr, &text))?;
+        }
+        Ok(Val::undef())
+    }
+
     /// Boolean-reflecting global `HTMLElement` content attribute getter
     /// (`hidden`; WHATWG HTML §6.1).
     pub(crate) fn dom_html_bool_attr_get(

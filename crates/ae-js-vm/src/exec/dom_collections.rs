@@ -284,6 +284,37 @@ impl<'gc> Interp<'gc> {
         Ok(names)
     }
 
+    /// Web IDL §3.9.7 steps 2–5: checks that `name` is not shadowed by an
+    /// indexed property, own property, or (without `[LegacyOverrideBuiltIns]`)
+    /// a prototype-chain property.
+    fn dom_legacy_named_not_shadowed(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        shape: LegacyShape,
+        name: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        let key = parse_key(name);
+        if let PKey::Index(index) = key
+            && self.dom_legacy_index_supported(cell, index)?
+        {
+            return Ok(false);
+        }
+        if self.prop_at(cell, &key)?.is_some() {
+            return Ok(false);
+        }
+        if shape.overrides_built_ins() {
+            return Ok(true);
+        }
+        let mut current = self.proto_of(cell)?;
+        while let Some(prototype) = current {
+            if self.prop_at(prototype, &key)?.is_some() {
+                return Ok(false);
+            }
+            current = self.proto_of(prototype)?;
+        }
+        Ok(true)
+    }
+
     /// The named property visibility algorithm (Web IDL §3.9.7) over a
     /// pre-computed supported-name list.
     fn dom_legacy_named_visible_among(
@@ -296,30 +327,7 @@ impl<'gc> Interp<'gc> {
         if !names.iter().any(|candidate| candidate == name) {
             return Ok(false);
         }
-        let key = parse_key(name);
-        // A supported array index is exposed by the indexed getter; the same
-        // spelling cannot also materialize as a named property.
-        if let PKey::Index(index) = key
-            && self.dom_legacy_index_supported(cell, index)?
-        {
-            return Ok(false);
-        }
-        // An own property hides the named property.
-        if self.prop_at(cell, &key)?.is_some() {
-            return Ok(false);
-        }
-        if shape.overrides_built_ins() {
-            return Ok(true);
-        }
-        // Otherwise an own property anywhere on the prototype chain hides it.
-        let mut current = self.proto_of(cell)?;
-        while let Some(prototype) = current {
-            if self.prop_at(prototype, &key)?.is_some() {
-                return Ok(false);
-            }
-            current = self.proto_of(prototype)?;
-        }
-        Ok(true)
+        self.dom_legacy_named_not_shadowed(cell, shape, name)
     }
 
     /// Whether `name` is a visible named property of `cell`.
@@ -329,6 +337,12 @@ impl<'gc> Interp<'gc> {
         shape: LegacyShape,
         name: &str,
     ) -> Result<bool, Fail<'gc>> {
+        if matches!(shape, LegacyShape::Style) {
+            if !self.style_inline_has_named(cell, name)? {
+                return Ok(false);
+            }
+            return self.dom_legacy_named_not_shadowed(cell, shape, name);
+        }
         let names = self.dom_legacy_supported_names(cell, shape)?;
         self.dom_legacy_named_visible_among(cell, shape, &names, name)
     }

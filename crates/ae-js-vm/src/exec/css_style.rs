@@ -892,7 +892,50 @@ impl<'gc> Interp<'gc> {
         Ok(supported_names(&decls))
     }
 
+    /// Whether an unset CSS property `name` / `property` is a host-supported
+    /// CSSOM §6.7.2 IDL attribute on `CSSStyleDeclaration`.
+    fn style_host_supports_unset_named(
+        &mut self,
+        name: &str,
+        property: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        if property.starts_with("--") {
+            return Ok(false);
+        }
+        // CSSOM §6.7.2 dashed attributes are lowercase; uppercase dashes like
+        // `BORDER-COLOR` are not IDL attributes on `CSSStyleDeclaration`.
+        if name.contains('-') && name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Ok(false);
+        }
+        if self.dom_host.is_none() {
+            return Ok(false);
+        }
+        self.dom_host_call_raw(|host| Ok(host.css_property_is_supported(property)))
+    }
+
+    /// Whether `name` is a supported CSSOM §6.7.2 named property on an inline
+    /// or rule `CSSStyleDeclaration` (either declared in the block or a
+    /// supported CSS property in canonical camelCase/kebab-case spelling).
+    pub(crate) fn style_inline_has_named(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        name: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(property) = js_name_to_css(name) else {
+            return Ok(false);
+        };
+        let decls = self.read_style(cell)?;
+        if find_value(&decls, &property).is_some() {
+            return Ok(true);
+        }
+        self.style_host_supports_unset_named(name, &property)
+    }
+
     /// The value of a visible named property, if this declaration has it.
+    ///
+    /// Spec: CSSOM §6.7.2 — supported CSS properties exist as attributes on
+    /// `CSSStyleDeclaration` and return `""` when not set in the declaration
+    /// block, so feature checks such as `'transform' in el.style` succeed.
     pub(crate) fn style_named_value(
         &mut self,
         cell: Gc<'gc, JsCell>,
@@ -905,7 +948,13 @@ impl<'gc> Interp<'gc> {
             return self.computed_property_value_for(cell, &property).map(Some);
         }
         let decls = self.read_style(cell)?;
-        Ok(find_value(&decls, &property).map(str::to_owned))
+        if let Some(value) = find_value(&decls, &property) {
+            return Ok(Some(value.to_owned()));
+        }
+        if self.style_host_supports_unset_named(name, &property)? {
+            return Ok(Some(String::new()));
+        }
+        Ok(None)
     }
 
     /// Named property setter. `false` means `name` is an interface member and

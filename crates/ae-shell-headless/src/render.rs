@@ -3000,13 +3000,23 @@ fn collect_selected_text(
 ///
 /// # Errors
 /// Returns a boundary error when `node` or the stored selection is not in the tree.
+fn selection_contains_in_tree(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
+    match document.selection_contains_node(slot) {
+        Ok(contained) => Ok(contained),
+        // A text run in a Shadow DOM tree is in a different tree than a
+        // light-DOM selection range (and vice versa), so it is not selected.
+        Err(DomError::WrongDocument) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
     if document.selection().range().is_none() {
         return Ok(false);
     }
     let mut current = Some(node);
     while let Some(slot) = current {
-        if document.selection_contains_node(slot)? {
+        if selection_contains_in_tree(document, slot)? {
             return Ok(true);
         }
         current = document.parent(slot)?;
@@ -3018,7 +3028,7 @@ fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, Dom
             let data = document.character_data(slot)?;
             if !data.is_empty() {
                 saw_text = true;
-                if !document.selection_contains_node(slot)? {
+                if !selection_contains_in_tree(document, slot)? {
                     return Ok(false);
                 }
             }
@@ -4891,6 +4901,30 @@ document.getElementById('t').style.backgroundColor = 'green';
             "{:?}",
             page.script_error_messages
         );
+        Ok(())
+    }
+
+    #[test]
+    fn light_dom_selection_paints_cleanly_alongside_shadow_dom_text() -> TestResult {
+        let html = "<!doctype html><body>\
+            <p id=\"light\">Light text</p>\
+            <div id=\"host\"><template shadowrootmode=\"open\"><p>Shadow text</p></template></div>\
+            <script>\
+              var p = document.getElementById('light');\
+              var r = document.createRange();\
+              r.selectNodeContents(p);\
+              var sel = window.getSelection();\
+              sel.removeAllRanges();\
+              sel.addRange(r);\
+            </script>\
+            </body>";
+        let page = render_html(html, &options(320.0))?;
+        assert_eq!(
+            page.diagnostics.script_errors, 0,
+            "{:?}",
+            page.script_error_messages
+        );
+        assert!(page.diagnostics.glyph_runs > 0);
         Ok(())
     }
 }

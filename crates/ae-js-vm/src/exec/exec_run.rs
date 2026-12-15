@@ -590,6 +590,7 @@ impl<'gc> Interp<'gc> {
             module_loader: None,
             module_byte_loader: None,
             script_referrer: String::new(),
+            import_map: crate::import_map::ImportMap::default(),
             module_parent: None,
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
@@ -622,13 +623,20 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         // A deferred module can evaluate while an outer call is still
         // collecting arguments. `push_script` clears these stacks for the
-        // nested body; the caller's pending `ArgMark` has to come back.
-        let saved_marks = std::mem::take(&mut self.marks);
-        let saved_args = std::mem::take(&mut self.arg_stack);
-        let outcome = self.run_span_body(main, start, stop);
-        self.marks = saved_marks;
-        self.arg_stack = saved_args;
-        outcome
+        // nested body; root saved `arg_stack` values across GC and root the
+        // async module promise across `run_until` (SPEC.md §9).
+        self.with_native_roots(|vm| {
+            let saved_marks = std::mem::take(&mut vm.marks);
+            let saved_args = std::mem::take(&mut vm.arg_stack);
+            let saved_arg_roots: Vec<_> = saved_args
+                .into_iter()
+                .map(|val| vm.root_native(val))
+                .collect();
+            let outcome = vm.run_span_body(main, start, stop);
+            vm.marks = saved_marks;
+            vm.arg_stack = saved_arg_roots.into_iter().map(|r| r.get(vm)).collect();
+            outcome
+        })
     }
 
     fn run_span_body(
@@ -640,6 +648,7 @@ impl<'gc> Interp<'gc> {
         self.prefix_stop = stop;
         let depth = self.frames.len();
         let promise = self.push_script(main)?;
+        let promise_root = promise.map(|cell| self.root_cell(cell));
         if stop.is_some()
             && let Some(frame) = self.frames.last_mut()
         {
@@ -656,7 +665,7 @@ impl<'gc> Interp<'gc> {
         if stop.is_some() {
             Ok(None)
         } else {
-            Ok(promise)
+            Ok(promise_root.map(|root| root.get(self)))
         }
     }
 

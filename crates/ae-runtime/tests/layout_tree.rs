@@ -996,16 +996,27 @@ fn canvas_fallback_content_generates_no_box() -> TestResult {
     Ok(())
 }
 
-/// Media elements without a rendering this tier implements stay typed gaps.
+/// HTML `<audio>` follows WHATWG HTML §4.8.10.14 & §15.3.2: without `controls`
+/// it generates no box; with `controls` it projects as an atomic replaced box.
 #[test]
-fn unsupported_replaced_elements_still_refuse() -> TestResult {
-    match arena("<html><body><audio></audio></body></html>") {
-        Err(LayoutTreeError::Unsupported { property, value }) => {
-            assert_eq!(property, "element");
-            assert_eq!(value, "audio");
-        }
-        other => return Err(missing(&format!("audio: {other:?}")).into()),
-    }
+fn audio_projects_hidden_without_controls_and_atomic_with_controls() -> TestResult {
+    let (_doc, hidden) = arena("<html><body><audio></audio></body></html>")?;
+    assert_eq!(
+        hidden.element_count(),
+        2,
+        "audio without controls generates no box"
+    );
+    assert!(hidden.hidden_element_count() >= 1);
+
+    let (_doc, visible) = arena("<html><body><audio controls></audio></body></html>")?;
+    let result = visible.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut flat = Vec::new();
+    fragments(&result.fragment_tree.root, &mut flat);
+    assert!(
+        flat.iter()
+            .any(|f| near(f.rect.width, 300.0) && near(f.rect.height, 32.0)),
+        "expected 300x32 atomic box for <audio controls>"
+    );
     Ok(())
 }
 
@@ -1189,16 +1200,32 @@ fn unloaded_images_project_alternative_presentation() -> TestResult {
     Ok(())
 }
 
-/// Still-unsupported replaced elements stay a typed gap.
+/// Still-unsupported HTML-namespace replaced elements stay a typed gap.
 #[test]
 fn unsupported_boxes_are_reported() -> TestResult {
-    match arena("<html><body><audio></audio></body></html>") {
+    let mut document = Document::new()?;
+    document.set_document_html("<html><body></body></html>")?;
+    let body = document
+        .first_child(
+            document
+                .first_child(document.root())?
+                .ok_or_else(|| missing("no html"))?,
+        )?
+        .ok_or_else(|| missing("no head"))?;
+    let body = document
+        .next_sibling(body)?
+        .ok_or_else(|| missing("no body"))?;
+    let html_svg = document.create_element("svg")?;
+    document.append_child(body, html_svg)?;
+    let styles = RenderTree::build(&document);
+    let fonts = fonts()?;
+    match LayoutArena::build(&document, &styles, fonts) {
         Err(LayoutTreeError::Unsupported { property, value }) => {
             assert_eq!(property, "element");
-            assert_eq!(value, "audio");
+            assert_eq!(value, "svg");
         }
         other => {
-            return Err(missing(&format!("expected Unsupported for audio: {other:?}")).into());
+            return Err(missing(&format!("expected Unsupported for html svg: {other:?}")).into());
         }
     }
     Ok(())

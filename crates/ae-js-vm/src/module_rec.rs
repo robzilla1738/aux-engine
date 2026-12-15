@@ -9,6 +9,8 @@ use std::path::{Component, Path};
 
 use ae_js_syntax::{ModuleItem, Script, Stmt};
 
+use crate::import_map::ImportMap;
+
 /// Indirect binding name for a source-phase import (`~source~`).
 pub(crate) const SOURCE_BINDING: &str = "*source*";
 /// Host module id that provides a `%AbstractModuleSource%` instance.
@@ -233,7 +235,7 @@ pub(crate) fn prepare_graph(
                 let script = ae_js_syntax::parse_module(&source).map_err(|err| ResolveError {
                     message: format!("{id}: {err}"),
                 })?;
-                for (request, request_kind) in typed_requests(&script, &id)? {
+                for (request, request_kind) in typed_requests_with_map(&script, &id, None)? {
                     pending.push((request, request_kind));
                 }
                 DiscoveredModule {
@@ -252,22 +254,24 @@ pub(crate) fn prepare_graph(
     let kinds: Vec<ModuleType> = order.iter().map(|module| module.kind).collect();
     let mut prepared = Vec::new();
     for module in order {
-        let (imports, exports) = link_entries(&module.script, &module.id, &ids, &kinds)?;
-        let RequestEdges { deps, edges } = request_edges(&module.script, &module.id, &ids, &kinds)?;
+        let (imports, exports) = link_entries(&module.script, &module.id, &ids, &kinds, None)?;
+        let RequestEdges { deps, edges } =
+            request_edges(&module.script, &module.id, &ids, &kinds, None)?;
         prepared.push(module.into_prepared(imports, exports, deps, edges));
     }
     resolve_imports(&prepared)?;
     Ok(prepared)
 }
 
-/// Links `new_sources` onto `existing`. Modules already in `existing` keep
-/// their records. New modules may import those existing ids.
+/// Links `new_sources` onto `existing` using `import_map` for specifier
+/// resolution. Modules already in `existing` keep their records.
 ///
 /// # Errors
 /// A parse error, an unresolvable specifier, or a failed export resolution.
-pub(crate) fn extend_graph(
+pub(crate) fn extend_graph_with_map(
     existing: &[PreparedModule],
     new_modules: &[NewModule],
+    import_map: Option<&ImportMap>,
 ) -> Result<Vec<PreparedModule>, ResolveError> {
     let mut graph = existing.to_vec();
     let base = graph.len();
@@ -324,8 +328,9 @@ pub(crate) fn extend_graph(
     let kinds: Vec<ModuleType> = graph.iter().map(module_record_type).collect();
     for index in base..graph.len() {
         let id = graph[index].id.clone();
-        let (imports, exports) = link_entries(&graph[index].script, &id, &ids, &kinds)?;
-        let RequestEdges { deps, edges } = request_edges(&graph[index].script, &id, &ids, &kinds)?;
+        let (imports, exports) = link_entries(&graph[index].script, &id, &ids, &kinds, import_map)?;
+        let RequestEdges { deps, edges } =
+            request_edges(&graph[index].script, &id, &ids, &kinds, import_map)?;
         graph[index].imports = imports;
         graph[index].exports = exports;
         graph[index].deps = deps;
@@ -369,9 +374,10 @@ pub(crate) fn module_type(attributes: &[(String, String)]) -> ModuleType {
 }
 
 /// Every module this script requests, with the type selected by its attributes.
-pub(crate) fn typed_requests(
+pub(crate) fn typed_requests_with_map(
     script: &Script,
     id: &str,
+    import_map: Option<&ImportMap>,
 ) -> Result<Vec<(String, ModuleType)>, ResolveError> {
     let mut requests = Vec::new();
     for stmt in &script.body {
@@ -396,7 +402,10 @@ pub(crate) fn typed_requests(
             } => (specifier, attributes),
             _ => continue,
         };
-        requests.push((resolve_specifier(id, specifier)?, module_type(attributes)));
+        requests.push((
+            resolve_specifier_with_map(id, specifier, import_map)?,
+            module_type(attributes),
+        ));
     }
     Ok(requests)
 }
@@ -412,6 +421,7 @@ fn link_entries(
     id: &str,
     ids: &[String],
     kinds: &[ModuleType],
+    import_map: Option<&ImportMap>,
 ) -> Result<(Vec<ImportRec>, Vec<ExportRec>), ResolveError> {
     let mut imports = Vec::new();
     let mut exports = Vec::new();
@@ -435,7 +445,7 @@ fn link_entries(
             continue;
         };
         let _ = source_phase;
-        let resolved = resolve_specifier(id, specifier)?;
+        let resolved = resolve_specifier_with_map(id, specifier, import_map)?;
         let kind = module_type(attributes);
         let record = |import: String| ImportedName {
             specifier: resolved.clone(),
@@ -479,7 +489,7 @@ fn link_entries(
                 let request = index_of_kind(
                     ids,
                     kinds,
-                    &resolve_specifier(id, specifier)?,
+                    &resolve_specifier_with_map(id, specifier, import_map)?,
                     module_type(attributes),
                 )?;
                 if *source_phase {
@@ -542,7 +552,7 @@ fn link_entries(
                     let request = index_of_kind(
                         ids,
                         kinds,
-                        &resolve_specifier(id, specifier)?,
+                        &resolve_specifier_with_map(id, specifier, import_map)?,
                         module_type(attributes),
                     )?;
                     for (imported, exported) in names {
@@ -589,7 +599,7 @@ fn link_entries(
                 let request = index_of_kind(
                     ids,
                     kinds,
-                    &resolve_specifier(id, specifier)?,
+                    &resolve_specifier_with_map(id, specifier, import_map)?,
                     module_type(attributes),
                 )?;
                 if let Some(name) = namespace {
@@ -686,6 +696,7 @@ fn request_edges(
     id: &str,
     ids: &[String],
     kinds: &[ModuleType],
+    import_map: Option<&ImportMap>,
 ) -> Result<RequestEdges, ResolveError> {
     let mut edges = Vec::new();
     for stmt in &script.body {
@@ -714,7 +725,7 @@ fn request_edges(
         let request = index_of_kind(
             ids,
             kinds,
-            &resolve_specifier(id, specifier)?,
+            &resolve_specifier_with_map(id, specifier, import_map)?,
             module_type(attributes),
         )?;
         let edge = (request, deferred);
@@ -758,16 +769,37 @@ fn index_of_kind(
         })
 }
 
-/// Resolves `spec` against `base` (either a WHATWG URL or a module path).
+/// Resolves `spec` against `base` without an import map.
+///
+/// # Errors
+/// The specifier is a bare specifier or invalid URL/path.
+pub(crate) fn resolve_specifier(base: &str, spec: &str) -> Result<String, ResolveError> {
+    resolve_specifier_with_map(base, spec, None)
+}
+
+/// Resolves `spec` against `base` (either a WHATWG URL or a module path),
+/// consulting `import_map` first when present.
 ///
 /// Spec: WHATWG HTML §8.1.6.7 ("resolve a module specifier") when `base` parses
 /// as a URL; otherwise ECMA-262 / Test262 path resolution relative to `base`.
 ///
 /// # Errors
-/// The specifier is a bare specifier or invalid URL/path.
-pub(crate) fn resolve_specifier(base: &str, spec: &str) -> Result<String, ResolveError> {
+/// The specifier is a bare specifier, blocked by a `null` import map entry, or
+/// an invalid URL/path.
+pub(crate) fn resolve_specifier_with_map(
+    base: &str,
+    spec: &str,
+    import_map: Option<&ImportMap>,
+) -> Result<String, ResolveError> {
     if spec == HOST_MODULE_SOURCE {
         return Ok(HOST_MODULE_SOURCE.to_owned());
+    }
+    if let Some(map) = import_map
+        && let Some(mapped) = map
+            .resolve(base, spec)
+            .map_err(|message| ResolveError { message })?
+    {
+        return Ok(mapped);
     }
     if let Ok(base_url) = ae_url::Url::parse(base) {
         if spec.starts_with('/')

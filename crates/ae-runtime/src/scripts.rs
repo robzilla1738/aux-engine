@@ -234,13 +234,22 @@ enum ClassicKind {
     External(String),
 }
 
+/// One `<script type="importmap">` element ready for registration.
+struct ImportMapItem {
+    slot: NodeSlot,
+    external: bool,
+    text: String,
+}
+
 /// The preparation decision for one `<script>` element.
 enum PreparedScript {
     /// A classic script with a source to evaluate.
     Classic(ClassicItem),
     /// An ES module script (`type="module"`).
     Module(ClassicItem),
-    /// The element is a script, but its `type` is not JavaScript/module.
+    /// An import map script (`type="importmap"`, WHATWG HTML §4.12.1.1 / §8.1.6.5).
+    ImportMap(ImportMapItem),
+    /// The element is a script, but its `type` is not JavaScript/module/importmap.
     Skipped,
     /// No `src` and no non-empty inline text: nothing to prepare.
     Empty,
@@ -249,6 +258,7 @@ enum PreparedScript {
 /// The scripts and skips found by one tree walk.
 #[derive(Default)]
 struct CollectedScripts {
+    import_maps: Vec<ImportMapItem>,
     items: Vec<ClassicItem>,
     modules: Vec<ClassicItem>,
     skipped: Vec<NodeSlot>,
@@ -324,6 +334,11 @@ impl WindowProxy {
             if self.classic_scripts_prepared.insert(slot) {
                 report.skipped += 1;
             }
+        }
+        // Spec: WHATWG HTML §4.12.1.1 & §8.1.6.5 — register `<script type="importmap">`
+        // elements in tree order before module execution and dynamic `import()`.
+        for item in &collected.import_maps {
+            report.absorb(self.run_import_map_item(item));
         }
         if execute_modules {
             let mut deferred = Vec::new();
@@ -452,6 +467,9 @@ impl WindowProxy {
                 // post-parse script pass.
                 return Ok(report);
             }
+            PreparedScript::ImportMap(item) => {
+                report.absorb(self.run_import_map_item(&item));
+            }
             PreparedScript::Classic(item) => {
                 // WHATWG HTML §4.12.1: a parser-inserted external `defer`
                 // script executes after parsing, not at its end tag.
@@ -517,6 +535,35 @@ impl WindowProxy {
         // after evaluation, whether or not the script threw.
         if let Err(error) = self.fire_element_load(item.slot) {
             report.errors.push(error.to_string());
+        }
+        report
+    }
+
+    /// Registers one `<script type="importmap">` element into the realm's
+    /// import map (WHATWG HTML §4.12.1.1 & §8.1.6.5).
+    fn run_import_map_item(&mut self, item: &ImportMapItem) -> ClassicScriptReport {
+        if !self.classic_scripts_prepared.insert(item.slot) {
+            return ClassicScriptReport::default();
+        }
+        let mut report = ClassicScriptReport::default();
+        if item.external {
+            // Spec: WHATWG HTML §4.12.1.1 step 17 — external import maps are
+            // not supported and fire an `error` event on the script element.
+            report
+                .errors
+                .push("external import map scripts are not supported".to_owned());
+            if let Err(err) = self.fire_script_error(item.slot) {
+                report.errors.push(err.to_string());
+            }
+            return report;
+        }
+        let base_url = if self.url_base.is_empty() {
+            "about:blank"
+        } else {
+            &self.url_base
+        };
+        if let Err(err) = self.realm.register_import_map(&item.text, base_url) {
+            report.errors.push(err.to_string());
         }
         report
     }
@@ -639,6 +686,10 @@ impl WindowProxy {
                         if self.classic_scripts_prepared.insert(slot) {
                             report.skipped += 1;
                         }
+                    }
+                    PreparedScript::ImportMap(item) => {
+                        report.absorb(self.run_import_map_item(&item));
+                        progressed = true;
                     }
                     PreparedScript::Module(item) => {
                         if execute_modules {
@@ -822,6 +873,7 @@ fn walk_classic_scripts(
                 match classic_source(document, current)? {
                     PreparedScript::Classic(item) => collected.items.push(item),
                     PreparedScript::Module(item) => collected.modules.push(item),
+                    PreparedScript::ImportMap(item) => collected.import_maps.push(item),
                     PreparedScript::Skipped => collected.skipped.push(current),
                     PreparedScript::Empty => {}
                 }
@@ -880,6 +932,21 @@ fn is_html(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomE
 
 fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript, DomError> {
     let type_attr = document.attribute(node, "type")?.map(str::to_owned);
+    if is_importmap_type(type_attr.as_deref()) {
+        if document.attribute(node, "src")?.is_some() {
+            return Ok(PreparedScript::ImportMap(ImportMapItem {
+                slot: node,
+                external: true,
+                text: String::new(),
+            }));
+        }
+        let text = document.text_content(node)?;
+        return Ok(PreparedScript::ImportMap(ImportMapItem {
+            slot: node,
+            external: false,
+            text,
+        }));
+    }
     if is_module_type(type_attr.as_deref()) {
         if let Some(src) = document.attribute(node, "src")? {
             return Ok(PreparedScript::Module(ClassicItem {
@@ -929,6 +996,10 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
             deferred: false,
         }))
     }
+}
+
+fn is_importmap_type(type_attr: Option<&str>) -> bool {
+    type_attr.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("importmap"))
 }
 
 fn is_module_type(type_attr: Option<&str>) -> bool {
@@ -1379,6 +1450,103 @@ mod tests {
             window.eval("window.moduleOrder.join(',')")?.value,
             "classic,entry:1,inline:2"
         );
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §8.1.6.5 & §8.1.6.7 (import maps, scopes, prefix
+    /// matching, backtracking guard, null blocking, merging, dynamic `import()`,
+    /// and `import.meta.resolve()`).
+    #[test]
+    fn import_maps_resolve_bare_scoped_prefix_and_dynamic_specifiers() -> TestResult {
+        let mut event_loop = EventLoop::for_document()?;
+        event_loop.window().install_dom()?;
+        event_loop
+            .window()
+            .set_url_base("https://app.example.test/pages/index.html")?;
+        event_loop.window().set_module_loader(|specifier| match specifier {
+            "https://cdn.example.test/react-19.mjs" => {
+                Ok("export const version = 'react-19';".to_owned())
+            }
+            "https://cdn.example.test/react-18.mjs" => {
+                Ok("export const version = 'react-18';".to_owned())
+            }
+            "https://cdn.example.test/pkg/sub/util.mjs" => {
+                Ok("export const tag = 'util-v1';".to_owned())
+            }
+            "https://app.example.test/legacy/entry.mjs" => Ok(
+                "import { version } from 'react'; \
+                 window.legacyVersion = version; \
+                 window.metaResolved = import.meta.resolve('pkg/sub/util.mjs');"
+                    .to_owned(),
+            ),
+            "https://app.example.test/pages/main.mjs" => Ok(
+                "import { version } from 'react'; \
+                 import { tag } from 'pkg/sub/util.mjs'; \
+                 window.mainResult = version + '|' + tag; \
+                 window.mainResolved = import.meta.resolve('react'); \
+                 let blocked = false; \
+                 try { import.meta.resolve('blocked'); } catch (e) { blocked = e.name === 'TypeError'; } \
+                 let backtrack = false; \
+                 try { import.meta.resolve('pkg/../escape.mjs'); } catch (e) { backtrack = e.name === 'TypeError'; } \
+                 window.guardChecks = blocked + ':' + backtrack;"
+                    .to_owned(),
+            ),
+            _ => Err(format!("missing module {specifier}")),
+        });
+        event_loop.window().set_document_html(
+            r#"<!doctype html><body>
+              <script type="importmap">{
+                "imports": {
+                  "react": "https://cdn.example.test/react-19.mjs",
+                  "pkg/": "https://cdn.example.test/pkg/",
+                  "blocked": null
+                },
+                "scopes": {
+                  "/legacy/": {
+                    "react": "https://cdn.example.test/react-18.mjs"
+                  }
+                }
+              }</script>
+              <script type="importmap">{
+                "imports": {
+                  "react": "https://cdn.example.test/ignored-override.mjs",
+                  "extra": "https://cdn.example.test/pkg/sub/util.mjs"
+                }
+              }</script>
+              <script type="module" src="./main.mjs"></script>
+              <script type="module" src="/legacy/entry.mjs"></script>
+              <script>
+                import('extra').then(function (m) { window.dynTag = m.tag; });
+              </script>
+            </body>"#,
+        )?;
+        let report = event_loop
+            .window()
+            .run_all_scripts_with(|_| ClassicScriptLoad::Inert)?;
+        assert_eq!(report.executed, 3);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        event_loop.pump(8)?;
+        assert_eq!(
+            event_loop.window().eval("window.mainResult")?.value,
+            "react-19|util-v1"
+        );
+        assert_eq!(
+            event_loop.window().eval("window.legacyVersion")?.value,
+            "react-18"
+        );
+        assert_eq!(
+            event_loop.window().eval("window.mainResolved")?.value,
+            "https://cdn.example.test/react-19.mjs"
+        );
+        assert_eq!(
+            event_loop.window().eval("window.metaResolved")?.value,
+            "https://cdn.example.test/pkg/sub/util.mjs"
+        );
+        assert_eq!(
+            event_loop.window().eval("window.guardChecks")?.value,
+            "true:true"
+        );
+        assert_eq!(event_loop.window().eval("window.dynTag")?.value, "util-v1");
         Ok(())
     }
 }

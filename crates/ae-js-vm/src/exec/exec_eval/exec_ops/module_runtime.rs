@@ -829,8 +829,9 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("module environment is missing"))
     }
 
-    /// `import.meta` (ECMA-262 `ImportMeta`). One ordinary null-prototype
-    /// object per module, cached on that module's environment.
+    /// `import.meta` (ECMA-262 `ImportMeta`, WHATWG HTML §8.1.6.7.2). One
+    /// ordinary null-prototype object per module, cached on that module's
+    /// environment, exposing `url` and `resolve(specifier)`.
     pub(crate) fn op_load_import_meta(&mut self, dst: u32) -> Result<(), Fail<'gc>> {
         let Some(env) = self.active_module_env()? else {
             return Err(self.syntax_error("import.meta is only valid in a module"));
@@ -839,17 +840,88 @@ impl<'gc> Interp<'gc> {
             let value = self.read_binding(env, slot, false)?;
             return self.store_result(dst, value);
         }
-        let object = self.alloc_with(|_token| JsCell::blank(KIND_ORDINARY))?;
-        let value = Val::from_cell(object);
-        self.add_binding(env, "*import-meta*", BIND_CONST, false, false, false)?;
-        let Some(slot) = self.find_binding(env, "*import-meta*")? else {
-            return Err(host("import.meta cache binding is missing"));
-        };
-        self.write_binding(env, slot, value, true)?;
-        let id = self.scope.get(env).map_err(fail_gc)?.name.clone();
-        let url = self.new_string(&id)?;
-        self.def_val(object, &PKey::Str("url".to_owned()), url, true, true, true)?;
+        let value = self.with_native_roots(|vm| {
+            let env_root = vm.root_cell(env);
+            let object = vm.alloc_with(|_token| JsCell::blank(KIND_ORDINARY))?;
+            let obj_root = vm.root_cell(object);
+            let value = Val::from_cell(object);
+            vm.add_binding(
+                env_root.get(vm),
+                "*import-meta*",
+                BIND_CONST,
+                false,
+                false,
+                false,
+            )?;
+            let Some(slot) = vm.find_binding(env_root.get(vm), "*import-meta*")? else {
+                return Err(host("import.meta cache binding is missing"));
+            };
+            vm.write_binding(
+                env_root.get(vm),
+                slot,
+                Val::from_cell(obj_root.get(vm)),
+                true,
+            )?;
+            let id = vm
+                .scope
+                .get(env_root.get(vm))
+                .map_err(fail_gc)?
+                .name
+                .clone();
+            let url = vm.new_string(&id)?;
+            vm.def_val(
+                obj_root.get(vm),
+                &PKey::Str("url".to_owned()),
+                url,
+                true,
+                true,
+                true,
+            )?;
+            let func_proto = vm.function_proto;
+            let resolve_fn = vm
+                .scope
+                .alloc_with(|token| {
+                    let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
+                    cell.proto = token.field(func_proto);
+                    cell.native_id = crate::native::N_IMPORT_META_RESOLVE;
+                    cell.length = 1.0;
+                    "resolve".clone_into(&mut cell.name);
+                    id.clone_into(&mut cell.text);
+                    cell
+                })
+                .map_err(fail_gc)?;
+            vm.def_val(
+                obj_root.get(vm),
+                &PKey::Str("resolve".to_owned()),
+                Val::from_cell(resolve_fn),
+                true,
+                true,
+                true,
+            )?;
+            let _ = value;
+            Ok(Val::from_cell(obj_root.get(vm)))
+        })?;
         self.store_result(dst, value)
+    }
+
+    /// `import.meta.resolve(specifier)` (WHATWG HTML §8.1.6.7.2).
+    pub(crate) fn import_meta_resolve(
+        &mut self,
+        callee: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(callee_cell) = callee.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        let base = self.scope.get(callee_cell).map_err(fail_gc)?.text.clone();
+        let specifier = self.to_string(args.first().copied().unwrap_or_else(Val::undef))?;
+        let resolved = crate::module_rec::resolve_specifier_with_map(
+            &base,
+            &specifier,
+            Some(&self.import_map),
+        )
+        .map_err(|err| self.type_error(&err.message))?;
+        self.new_string(&resolved)
     }
 
     fn active_module_env(&self) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
@@ -1088,8 +1160,12 @@ impl<'gc> Interp<'gc> {
         kind: crate::module_rec::ModuleType,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         use crate::module_rec::module_record_type;
-        let resolved = crate::module_rec::resolve_specifier(referrer, specifier)
-            .map_err(|err| self.type_error(&err.message))?;
+        let resolved = crate::module_rec::resolve_specifier_with_map(
+            referrer,
+            specifier,
+            Some(&self.import_map),
+        )
+        .map_err(|err| self.type_error(&err.message))?;
         if let Some(index) = self
             .module_graph
             .iter()
@@ -1098,8 +1174,12 @@ impl<'gc> Interp<'gc> {
             return self.namespace_after_evaluation(index, promise, phase);
         }
         let loaded = self.collect_new_sources(&resolved, kind, None)?;
-        let prepared = crate::module_rec::extend_graph(&self.module_graph, &loaded)
-            .map_err(|err| self.syntax_error(&err.message))?;
+        let prepared = crate::module_rec::extend_graph_with_map(
+            &self.module_graph,
+            &loaded,
+            Some(&self.import_map),
+        )
+        .map_err(|err| self.syntax_error(&err.message))?;
         let start = self.module_graph.len();
         for module in &prepared {
             let parent = self
@@ -1285,8 +1365,12 @@ impl<'gc> Interp<'gc> {
             if kind == ModuleType::Source {
                 let script = ae_js_syntax::parse_module(&source)
                     .map_err(|err| self.syntax_error(&err.to_string()))?;
-                let requests = crate::module_rec::typed_requests(&script, &id)
-                    .map_err(|err| self.type_error(&err.message))?;
+                let requests = crate::module_rec::typed_requests_with_map(
+                    &script,
+                    &id,
+                    Some(&self.import_map),
+                )
+                .map_err(|err| self.type_error(&err.message))?;
                 pending.extend(requests);
             }
             loaded.push(crate::module_rec::NewModule {
@@ -1383,7 +1467,7 @@ impl<'gc> Interp<'gc> {
         entry_id: &str,
         inline_source: Option<&str>,
     ) -> Result<crate::exec::EvalOutcome, crate::exec::VmError> {
-        use crate::module_rec::{ModuleType, extend_graph, module_record_type};
+        use crate::module_rec::{ModuleType, extend_graph_with_map, module_record_type};
         let ran: Result<(), Fail<'gc>> = (|| {
             if let Some(existing) = self
                 .module_graph
@@ -1397,8 +1481,9 @@ impl<'gc> Interp<'gc> {
                 return Ok(());
             }
             let loaded = self.collect_new_sources(entry_id, ModuleType::Source, inline_source)?;
-            let prepared = extend_graph(&self.module_graph, &loaded)
-                .map_err(|err| self.syntax_error(&err.message))?;
+            let prepared =
+                extend_graph_with_map(&self.module_graph, &loaded, Some(&self.import_map))
+                    .map_err(|err| self.syntax_error(&err.message))?;
             let start = self.module_graph.len();
             for module in &prepared {
                 let parent = self

@@ -2285,6 +2285,17 @@ fn document_location_default_view_and_referrer() -> Result<(), Box<dyn std::erro
             .value,
         "true"
     );
+    assert_eq!(
+        window.eval("document.URL")?.value,
+        "https://app.example.test/docs/intro?tab=1#top"
+    );
+    assert_eq!(window.eval("document.domain")?.value, "app.example.test");
+    assert_eq!(
+        window
+            .eval("document.domain = 'example.test'; document.domain")?
+            .value,
+        "app.example.test"
+    );
 
     // `[PutForwards=href]` on `Document.location`.
     window.eval("document.location = '/docs/next#sec'")?;
@@ -2294,13 +2305,14 @@ fn document_location_default_view_and_referrer() -> Result<(), Box<dyn std::erro
     );
 
     // Documents without a browsing context still report `null` for `location`
-    // and `defaultView`, and assigning `location` is a no-op.
+    // and `defaultView`, `""` for `domain`, `"about:blank"` for `URL`, and
+    // assigning `location` is a no-op.
     assert_eq!(
         window
             .eval(
                 "(function () { \
                    var detached = new Document(); \
-                   var before = detached.location === null && detached.defaultView === null; \
+                   var before = detached.location === null && detached.defaultView === null && detached.domain === '' && detached.URL === 'about:blank'; \
                    detached.location = '/ignored'; \
                    return before && detached.location === null && window.location.pathname === '/docs/next'; \
                  })()"

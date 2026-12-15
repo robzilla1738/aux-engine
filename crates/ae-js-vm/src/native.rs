@@ -409,6 +409,10 @@ pub(crate) const N_DOM_CONTENT_TYPE: u32 = 3165;
 pub(crate) const N_DOM_REFERRER: u32 = 3166;
 /// `Document.defaultView` getter (WHATWG HTML §7.3.1).
 pub(crate) const N_DOM_DEFAULT_VIEW: u32 = 3167;
+/// `Document.domain` getter (WHATWG HTML §7.5.1).
+pub(crate) const N_DOM_DOMAIN: u32 = 24_002;
+/// `Document.domain` setter (WHATWG HTML §7.5.1).
+pub(crate) const N_DOM_DOMAIN_SET: u32 = 24_003;
 /// `Element.relList` getter (WHATWG HTML §4.6).
 pub(crate) const N_DOM_REL_LIST: u32 = 3170;
 /// `Element.sizes` getter (WHATWG HTML §4.6).
@@ -651,6 +655,8 @@ pub(crate) const N_DOM_TOKEN_LIST_TOGGLE: u32 = 1013;
 pub(crate) const N_DOM_TOKEN_LIST_REPLACE: u32 = 1014;
 /// `DOMTokenList.supports(token)` (WHATWG DOM §7.1).
 pub(crate) const N_DOM_TOKEN_LIST_SUPPORTS: u32 = 3168;
+/// `import.meta.resolve(specifier)` (WHATWG HTML §8.1.6.7.2).
+pub(crate) const N_IMPORT_META_RESOLVE: u32 = 3169;
 /// `DOMTokenList.forEach(callback, thisArg)`.
 pub(crate) const N_DOM_TOKEN_LIST_FOR_EACH: u32 = 1015;
 /// `DOMTokenList.prototype.values` / `keys` / `entries` / `@@iterator`.
@@ -6225,6 +6231,8 @@ pub(crate) fn call<'gc>(
         N_DOM_CONTENT_TYPE => vm.dom_document_content_type(this),
         N_DOM_REFERRER => vm.dom_document_referrer(this),
         N_DOM_DEFAULT_VIEW => vm.dom_document_default_view(this),
+        N_DOM_DOMAIN => vm.dom_document_domain(this),
+        N_DOM_DOMAIN_SET => vm.dom_document_set_domain(this, arg(0)),
         N_DOM_COOKIE => vm.dom_document_cookie(this),
         N_DOM_COOKIE_SET => vm.dom_document_set_cookie(this, arg(0)),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
@@ -6352,6 +6360,7 @@ pub(crate) fn call<'gc>(
         N_DOM_TOKEN_LIST_TOGGLE => vm.dom_token_list_toggle(this, arg(0), arg(1)),
         N_DOM_TOKEN_LIST_REPLACE => vm.dom_token_list_replace(this, arg(0), arg(1)),
         N_DOM_TOKEN_LIST_SUPPORTS => vm.dom_token_list_supports(this, args),
+        N_IMPORT_META_RESOLVE => vm.import_meta_resolve(callee, args),
         N_DOM_TOKEN_LIST_FOR_EACH => vm.dom_token_list_for_each(this, arg(0), arg(1)),
         N_DOM_TOKEN_LIST_ITERATOR => vm.dom_token_list_iterator(this, "values"),
         N_DOM_TOKEN_LIST_KEYS => vm.dom_token_list_iterator(this, "keys"),
@@ -18667,6 +18676,14 @@ pub(crate) fn install_dom(
     ] {
         def_accessor(scope, document_proto, key, id, function_proto)?;
     }
+    def_dom_accessor(
+        scope,
+        document_proto,
+        "domain",
+        N_DOM_DOMAIN,
+        Some(N_DOM_DOMAIN_SET),
+        function_proto,
+    )?;
     def_dom_accessor(
         scope,
         document_proto,

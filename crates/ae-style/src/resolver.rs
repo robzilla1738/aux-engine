@@ -283,7 +283,14 @@ struct PreExpandedInput {
 struct SheetIndex {
     sheet: Arc<Stylesheet>,
     origin: CascadeOrigin,
+    /// Full rule index (used for shadow `::part`/`::slotted` and pseudo-element chains).
     index: RuleIndex,
+    /// Rule index containing only rules that can match an ordinary element.
+    element_index: RuleIndex,
+    /// Per-pseudo-element rule indices: `[::before, ::after, ::first-line, ::first-letter, other]`.
+    pseudo_indices: [RuleIndex; 5],
+    /// Union of `rule_pseudo_mask` across every rule in this sheet.
+    sheet_pseudo_mask: u8,
     namespaces: HashMap<String, String>,
     default_namespace: Option<String>,
     /// Ordinal in document order (UA sheet = 0); high bits of the composite cascade order.
@@ -375,6 +382,9 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
         }
     }
     let mut index = RuleIndex::new();
+    let mut element_index = RuleIndex::new();
+    let mut pseudo_indices = std::array::from_fn(|_| RuleIndex::new());
+    let mut sheet_pseudo_mask = 0_u8;
     let mut rule_inputs = Vec::with_capacity(sheet.style_rules.len());
     let mut rule_has_tree_counting = Vec::with_capacity(sheet.style_rules.len());
     let mut rule_pseudo_mask_vec = Vec::with_capacity(sheet.style_rules.len());
@@ -383,13 +393,32 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
         let expanded = preexpand_declarations(&rule.declarations);
         rule_has_tree_counting.push(expanded.iter().any(|pre| pre.has_tree_counting));
         rule_inputs.push(expanded);
-        rule_pseudo_mask_vec.push(rule_pseudo_mask(&rule.selectors));
+        let mask = rule_pseudo_mask(&rule.selectors);
+        sheet_pseudo_mask |= mask;
+        if (mask & RULE_MASK_ELEMENT) != 0 {
+            element_index.insert(&rule.selectors, idx);
+        }
+        for (slot, bit) in [
+            (0, RULE_MASK_BEFORE),
+            (1, RULE_MASK_AFTER),
+            (2, RULE_MASK_FIRST_LINE),
+            (3, RULE_MASK_FIRST_LETTER),
+            (4, RULE_MASK_OTHER_PSEUDO),
+        ] {
+            if (mask & bit) != 0 {
+                pseudo_indices[slot].insert(&rule.selectors, idx);
+            }
+        }
+        rule_pseudo_mask_vec.push(mask);
     }
     let rule_layers = vec![Vec::new(); sheet.style_rules.len()];
     SheetIndex {
         sheet,
         origin,
         index,
+        element_index,
+        pseudo_indices,
+        sheet_pseudo_mask,
         namespaces,
         default_namespace,
         sheet_ord,
@@ -1495,12 +1524,45 @@ impl StyleResolver {
             Some(PseudoElement::FirstLetter) => RULE_MASK_FIRST_LETTER,
             Some(_) => RULE_MASK_OTHER_PSEUDO,
         };
+        if can_share
+            && pseudo_chain.is_empty()
+            && pseudo.is_some_and(|p| {
+                !matches!(
+                    p,
+                    PseudoElement::DetailsContent
+                        | PseudoElement::Placeholder
+                        | PseudoElement::FileSelectorButton
+                )
+            })
+            && !self
+                .indices
+                .iter()
+                .any(|entry| (entry.sheet_pseudo_mask & wanted_pseudo_mask) != 0)
+        {
+            return Arc::new(ComputedStyle::default());
+        }
+        let mut candidate_buf = Vec::new();
         for (tree, own_sheet_idx, sheet_entry, matching_host, subject, boundary, context_depth) in
             contexts
         {
             let sheet_ord = sheet_entry.sheet_ord;
             let filter_own_pseudo =
                 matches!(boundary, CascadeBoundary::Own) && pseudo_chain.is_empty();
+            if filter_own_pseudo && (sheet_entry.sheet_pseudo_mask & wanted_pseudo_mask) == 0 {
+                continue;
+            }
+            let active_index = if filter_own_pseudo {
+                match pseudo {
+                    None => &sheet_entry.element_index,
+                    Some(PseudoElement::Before) => &sheet_entry.pseudo_indices[0],
+                    Some(PseudoElement::After) => &sheet_entry.pseudo_indices[1],
+                    Some(PseudoElement::FirstLine) => &sheet_entry.pseudo_indices[2],
+                    Some(PseudoElement::FirstLetter) => &sheet_entry.pseudo_indices[3],
+                    Some(_) => &sheet_entry.pseudo_indices[4],
+                }
+            } else {
+                &sheet_entry.index
+            };
             let base_ctx: MatchingContext<'_, E> = MatchingContext {
                 scope: None,
                 pseudo,
@@ -1510,7 +1572,8 @@ impl StyleResolver {
                 host: matching_host,
                 default_namespace: sheet_entry.default_namespace.as_deref(),
             };
-            for rule_idx in sheet_entry.index.candidates(subject) {
+            active_index.candidates_into(subject, &mut candidate_buf);
+            for &rule_idx in &candidate_buf {
                 if filter_own_pseudo
                     && (sheet_entry.rule_pseudo_mask[rule_idx] & wanted_pseudo_mask) == 0
                 {

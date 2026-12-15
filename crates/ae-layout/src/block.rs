@@ -1812,8 +1812,10 @@ fn push_inline<'a>(
         return Ok(());
     }
     let mut edges = emit.ancestors.to_vec();
-    if used.position == Position::Relative {
-        edges.push(rel_edge(path, &used, emit.fonts, emit.basis));
+    let is_relative = used.position == Position::Relative;
+    let track_edges = is_relative || has_inline_margins(&used, emit.basis);
+    if track_edges {
+        edges.push(rel_edge(path, is_relative, &used, emit.fonts, emit.basis));
     }
     let mut groups = emit.effect_groups.to_vec();
     if inline_effect_group(element.style)
@@ -1857,7 +1859,7 @@ fn push_inline<'a>(
             }
         }
     }
-    if used.position == Position::Relative {
+    if track_edges {
         stamp_rel_ends(items, before, origin, path, &used, emit.basis, &edges);
     }
     Ok(())
@@ -1954,7 +1956,31 @@ pub(crate) fn collect_inline_items<'a>(
     push_inline(element, origin, inherited, items, &[], &emit)
 }
 
-fn rel_edge(path: &[usize], used: &UsedStyle, fonts: &FontSet, basis: f64) -> RelEdge {
+fn has_inline_margins(used: &UsedStyle, basis: f64) -> bool {
+    let left_m = margin_px(
+        &used.margin.left,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    )
+    .unwrap_or(0.0);
+    let right_m = margin_px(
+        &used.margin.right,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    )
+    .unwrap_or(0.0);
+    left_m != 0.0 || right_m != 0.0
+}
+
+fn rel_edge(
+    path: &[usize],
+    relative: bool,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    basis: f64,
+) -> RelEdge {
     let (ascent, descent) = inline_font_box(fonts, used);
     let margin_left = margin_px(
         &used.margin.left,
@@ -1965,6 +1991,7 @@ fn rel_edge(path: &[usize], used: &UsedStyle, fonts: &FontSet, basis: f64) -> Re
     .unwrap_or(0.0);
     RelEdge {
         path: path.to_vec(),
+        relative,
         lead: 0.0,
         tail: 0.0,
         margin_left,

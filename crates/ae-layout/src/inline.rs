@@ -70,6 +70,7 @@ impl<'a> InlineItem<'a> {
 #[derive(Clone)]
 pub(crate) struct RelEdge {
     pub path: Vec<usize>,
+    pub relative: bool,
     pub lead: f64,
     pub tail: f64,
     pub margin_left: f64,
@@ -1607,6 +1608,7 @@ fn build_line(
     let spans = painter
         .open
         .into_iter()
+        .filter(|(_, span)| span.edge.relative)
         .map(|(path, span)| (path, inline_padding_box(&span, painter.baseline)))
         .collect();
     (line, spans, painter.static_marks)

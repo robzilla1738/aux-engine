@@ -15035,3 +15035,51 @@ fn absolute_shrink_to_fit_sizes_nested_replaced_inline_child() -> Result<(), Str
     near("abs shrink-to-fit width", abs_frag.rect.width, 240.0)?;
     Ok(())
 }
+
+#[test]
+fn table_empty_row_honors_specified_height() -> Result<(), String> {
+    let table_style = styles(&[
+        ("display", "table"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let spacer_style = styles(&[("display", "table-row"), ("height", "12px")]);
+    let row_style = styles(&[("display", "table-row")]);
+    let cell_style = mono_inline(&[("display", "table-cell")]);
+    let root = element(
+        &table_style,
+        vec![
+            Node::Element(element(&spacer_style, Vec::new())),
+            Node::Element(element(
+                &row_style,
+                vec![Node::Element(element(&cell_style, vec![Node::Text("A")]))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let rows = &laid.fragment_tree.root.children;
+    near("spacer row height", rows[0].rect.height, 12.0)?;
+    near("next row y", rows[1].rect.y, 12.0)?;
+    Ok(())
+}
+
+#[test]
+fn static_inline_horizontal_margin_advances_following_text() -> Result<(), String> {
+    let block_style = styles(&[("display", "block"), ("width", "200px")]);
+    let lead_style = mono_inline(&[("display", "inline"), ("margin-right", "12px")]);
+    let tail_style = mono_inline(&[("display", "inline")]);
+    let root = element(
+        &block_style,
+        vec![
+            Node::Element(element(&lead_style, vec![Node::Text("A")])),
+            Node::Element(element(&tail_style, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let line = &laid.fragment_tree.root.children[0];
+    near("first run x", line.children[0].rect.x, 0.0)?;
+    near("second run x", line.children[1].rect.x, 32.0)?;
+    Ok(())
+}

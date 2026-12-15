@@ -30,6 +30,7 @@ body { margin: 8px; }
 /* WHATWG HTML §15.3.3: flow content */
 article, aside, details, div, dt, figcaption, footer, form, header, hgroup, hr, main, nav,
 section, summary { display: block; }
+center { display: block; text-align: center; }
 address { display: block; font-style: italic; }
 h1 { display: block; font-size: 2em; margin-block: 0.67em; font-weight: bold; }
 h2 { display: block; font-size: 1.5em; margin-block: 0.83em; font-weight: bold; }

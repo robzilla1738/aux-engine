@@ -1580,3 +1580,102 @@ fn mask_image_modulates_gradient_background_and_hides_when_unloaded() -> TestRes
     assert_eq!(image2.pixel(20, 10), Some([0, 0, 0, 0]));
     Ok(())
 }
+
+#[test]
+fn unspaced_gradient_stops_after_var_substitution_and_isolation_stacking_context() -> TestResult {
+    // Spec: CSS Syntax 3 §5.3 & CSS Images 3 §3.4 — adjacent non-whitespace tokens
+    // such as `#0ae448` followed immediately by `20.74%` (produced by minified
+    // `var(--color)20.74%` or `rgb(10,228,72)20%`) must parse as distinct stop components.
+    let root_style = styles(&[("padding", "0px")]);
+    let mut grad_box = styles(&[("display", "block"), ("width", "40px"), ("height", "20px")]);
+    grad_box.properties.insert(
+        "background-image".to_owned(),
+        ae_style::computed::PropertyValue::Tokens(vec![ae_css::ComponentValue::Function {
+            name: "linear-gradient".to_owned(),
+            value: vec![
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Dimension {
+                    value: 90.0,
+                    int_value: Some(90),
+                    unit: "deg".to_owned(),
+                    has_sign: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Comma),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Hash {
+                    value: "0ae448".to_owned(),
+                    is_id: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Percentage {
+                    value: 20.0,
+                    has_sign: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Comma),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Hash {
+                    value: "abff84".to_owned(),
+                    is_id: false,
+                }),
+                ae_css::ComponentValue::PreservedToken(ae_css::Token::Percentage {
+                    value: 80.0,
+                    has_sign: false,
+                }),
+            ],
+        }]),
+    );
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&grad_box, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| (index == 1).then(|| grad_box.clone()))?;
+    let mut builder = ae_paint::DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+    assert_eq!(builder.diagnostics().unresolved_images, 0);
+    let image = rasterize(&list)?;
+    let px = image.pixel(4, 10).ok_or("pixel out of bounds")?;
+    assert!(
+        px[1] > 200 && px[3] == 255,
+        "expected green gradient pixel, got {px:?}"
+    );
+
+    // Spec: CSS Compositing 1 §3.1 — `isolation: isolate` establishes a stacking
+    // context, trapping a `z-index: -1` descendant above the isolated container's
+    // own background rather than behind an outer ancestor's background.
+    let outer = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("background-color", "rgb(0, 0, 255)"),
+    ]);
+    let isolated = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("isolation", "isolate"),
+    ]);
+    let neg_child = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("z-index", "-1"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("background-color", "rgb(0, 200, 0)"),
+    ]);
+    let iso_tree = layout_document(
+        &outer,
+        vec![Node::Element(element(
+            &isolated,
+            vec![Node::Element(element(&neg_child, Vec::new()))],
+        ))],
+    )?;
+    let iso_frags = fragments(&iso_tree);
+    let iso_map = style_map(&iso_frags, |index, _| match index {
+        0 => Some(outer.clone()),
+        1 => Some(isolated.clone()),
+        2 => Some(neg_child.clone()),
+        _ => None,
+    })?;
+    let mut iso_builder = ae_paint::DisplayListBuilder::new(&iso_tree, &iso_map);
+    let iso_list = iso_builder.build();
+    let iso_img = rasterize(&iso_list)?;
+    assert_eq!(iso_img.pixel(10, 10), Some([0, 200, 0, 255]));
+    Ok(())
+}

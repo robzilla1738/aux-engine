@@ -951,22 +951,20 @@ fn tagged_ident(keyword: &str) -> ComponentValue {
 }
 
 /// Splits a value into whitespace-separated component groups.
+/// Splits a token slice into individual non-whitespace component values.
+///
+/// Spec: CSS Syntax 3 §5.3 & CSS Images 3 §3.4 — whitespace is optional between
+/// adjacent component values that do not lexically merge (e.g. `rgb(0,0,0)50%`
+/// or `var(--c)20.74%` after custom-property substitution).
 fn value_groups(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
-    let trimmed = trim_whitespace_slice(values);
-    let mut groups = Vec::new();
-    let mut start = 0_usize;
-    for (index, value) in trimmed.iter().enumerate() {
-        if matches!(value, ComponentValue::PreservedToken(Token::Whitespace)) {
-            if index > start {
-                groups.push(&trimmed[start..index]);
-            }
-            start = index + 1;
-        }
-    }
-    if start < trimmed.len() {
-        groups.push(&trimmed[start..]);
-    }
-    groups
+    values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            (!matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+                .then_some(&values[index..=index])
+        })
+        .collect()
 }
 
 /// Expands one to four edge values into `[top, right, bottom, left]` indices.

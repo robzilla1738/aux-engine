@@ -325,6 +325,7 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "transform" | "translate" | "rotate" | "scale" => "none",
         "content" => "normal",
         "cursor" => "auto",
+        "isolation" => "auto",
         "top" | "right" | "bottom" | "left" => "auto",
         "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
         | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"

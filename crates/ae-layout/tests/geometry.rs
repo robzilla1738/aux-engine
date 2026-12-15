@@ -15791,5 +15791,181 @@ fn nested_inline_absolute_with_auto_top_uses_padding_top_and_line_y() -> Result<
         abs2.rect.y,
         140.0,
     )?;
+
+    // Also verify a leading inline-level `position: absolute` inside an empty
+    // inline container (e.g. `<picture><img style="position:absolute"></picture>`)
+    // with no preceding text still records its static `y` at `padding-top`.
+    let root_leading_inline_abs = element(
+        &root_style,
+        vec![Node::Element(element(
+            &inline_style,
+            vec![Node::Element(element(&inline_abs_style, Vec::new()))],
+        ))],
+    );
+    let laid3 = layout(
+        &root_leading_inline_abs,
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let abs3 = find_box(&laid3.fragment_tree.root, 40.0, 20.0)?;
+    near(
+        "leading nested inline abs x at content edge",
+        abs3.rect.x,
+        0.0,
+    )?;
+    near(
+        "leading nested inline abs y respects padding-top",
+        abs3.rect.y,
+        140.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn border_box_applies_to_min_and_max_width_and_height() -> Result<(), String> {
+    // Spec: CSS Box Sizing 3 §3 — `box-sizing: border-box` includes padding and
+    // border in `min-height`, `max-height`, `min-width`, and `max-width`.
+    let root_style = styles(&[("display", "block"), ("width", "500px")]);
+    let hero_style = styles(&[
+        ("display", "flex"),
+        ("box-sizing", "border-box"),
+        ("width", "100%"),
+        ("min-height", "692px"),
+        ("padding-top", "56px"),
+        ("padding-bottom", "63px"),
+    ]);
+    let card_style = styles(&[
+        ("display", "block"),
+        ("box-sizing", "border-box"),
+        ("max-width", "200px"),
+        ("min-width", "120px"),
+        ("max-height", "80px"),
+        ("padding-left", "20px"),
+        ("padding-right", "20px"),
+        ("padding-top", "15px"),
+        ("padding-bottom", "15px"),
+        ("border-top-width", "5px"),
+        ("border-bottom-width", "5px"),
+        ("border-top-style", "solid"),
+        ("border-bottom-style", "solid"),
+        ("height", "200px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&hero_style, Vec::new())),
+            Node::Element(element(&card_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    let hero = &laid.fragment_tree.root.children[0];
+    let card = &laid.fragment_tree.root.children[1];
+    near("border-box min-height stays 692px", hero.rect.height, 692.0)?;
+    near(
+        "border-box max-width caps border box at 200px",
+        card.rect.width,
+        200.0,
+    )?;
+    near(
+        "border-box max-height caps border box at 80px",
+        card.rect.height,
+        80.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn table_caption_max_content_does_not_widen_table_with_columns() -> Result<(), String> {
+    // Spec: CSS Table 3 §4.7.1 — `CAPMIN` is a minimum width floor on a table,
+    // while caption `max-content` never widens a table that has columns (captions
+    // wrap to the solved table width, as in floated `<figure>` thumbnails).
+    let root_style = styles(&[("display", "block"), ("width", "800px")]);
+    let fig_style = styles(&[
+        ("display", "table"),
+        ("float", "right"),
+        ("padding-left", "3px"),
+        ("padding-right", "3px"),
+        ("border-left-width", "1px"),
+        ("border-right-width", "1px"),
+        ("border-left-style", "solid"),
+        ("border-right-style", "solid"),
+        ("border-spacing", "0px"),
+    ]);
+    let img_box = styles(&[
+        ("display", "block"),
+        ("width", "250px"),
+        ("height", "160px"),
+    ]);
+    let cap_style = styles(&[
+        ("display", "table-caption"),
+        ("caption-side", "bottom"),
+        ("font-family", "monospace"),
+        ("font-size", "14px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(
+            &fig_style,
+            vec![
+                Node::Element(element(&img_box, Vec::new())),
+                Node::Element(element(
+                    &cap_style,
+                    vec![Node::Text(
+                        "A web browser displaying a long multi word caption that should wrap inside the thumbnail width",
+                    )],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let floats = kinds(
+        &laid.fragment_tree.root,
+        &FragmentKind::Float {
+            side: ae_layout::FloatSide::Right,
+        },
+    );
+    if floats.is_empty() {
+        return Err("expected floated table fragment".to_owned());
+    }
+    // 250px image + 6px padding + 2px border = 258px (must NOT inflate to ~700px caption max-content).
+    near(
+        "floated table stays at grid width + chrome",
+        floats[0].rect.width,
+        258.0,
+    )?;
+
+    // Also verify a table inside a flex container computes intrinsic size from its grid,
+    // not caption max-content.
+    let flex_style = styles(&[("display", "flex"), ("width", "800px")]);
+    let table_style = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let flex_root = element(
+        &flex_style,
+        vec![Node::Element(element(
+            &table_style,
+            vec![
+                Node::Element(element(&img_box, Vec::new())),
+                Node::Element(element(
+                    &cap_style,
+                    vec![Node::Text(
+                        "A long multi word caption that must wrap instead of expanding the flex item table",
+                    )],
+                )),
+            ],
+        ))],
+    );
+    let laid_flex = layout(&flex_root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let flex_tables = kinds(&laid_flex.fragment_tree.root, &FragmentKind::Table);
+    if flex_tables.is_empty() {
+        return Err("expected flex item table fragment".to_owned());
+    }
+    near(
+        "flex item table stays at grid width",
+        flex_tables[0].rect.width,
+        250.0,
+    )?;
     Ok(())
 }

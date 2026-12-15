@@ -21,6 +21,7 @@ mod face;
 mod linebreak;
 mod shape;
 mod transform;
+mod woff2;
 
 pub use bidi::{BaseDirection, BidiParams, UnicodeBidi, resolved_levels};
 pub use builtin::builtin_mono_font;
@@ -42,6 +43,7 @@ pub use shape::{
     shape_text_with_settings,
 };
 pub use transform::{CaseTransform, transform_case};
+pub use woff2::decode_woff2_with;
 
 /// Horizontal text metrics for one face at one used font size.
 ///

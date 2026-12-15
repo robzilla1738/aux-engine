@@ -331,7 +331,7 @@ fn non_border_box_background_clip_is_reported_not_overpainted() -> TestResult {
     let root_style = styles(&[
         ("height", "10px"),
         ("background-color", "rgb(1, 2, 3)"),
-        ("background-clip", "content-box"),
+        ("background-clip", "border-area"),
     ]);
     let tree = layout_document(&root_style, Vec::new())?;
     let all = fragments(&tree);
@@ -339,7 +339,7 @@ fn non_border_box_background_clip_is_reported_not_overpainted() -> TestResult {
         (index == 0).then(|| {
             styles(&[
                 ("background-color", "rgb(1, 2, 3)"),
-                ("background-clip", "content-box"),
+                ("background-clip", "border-area"),
             ])
         })
     })?;

@@ -86,6 +86,127 @@ pub(crate) fn assign_auto_width(
     }
 }
 
+/// Computes the `(min, max)` content-box intrinsic inline sizes of a table.
+///
+/// Spec: W3C CSS Table Module Level 3 §4.7.1 ("Computing Table Width") and
+/// CSS 2.2 §17.4 / §17.5.2.2 — a table caption's `min-content` width (`CAPMIN`)
+/// acts as a lower bound on the table's border-box width, while its `max-content`
+/// width never expands a table that has columns (captions wrap to the solved
+/// table width). Only a columnless table sizes to its caption's `max-content`.
+pub(crate) fn inline_intrinsic(
+    element: &ElementNode<'_>,
+    style: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    let extra = style.border.horizontal()
+        + used::padding_px(
+            &style.padding.left,
+            style.font_size,
+            style.root_font_size,
+            0.0,
+        )
+        + used::padding_px(
+            &style.padding.right,
+            style.font_size,
+            style.root_font_size,
+            0.0,
+        );
+    match border_mode(element.style)? {
+        BorderModel::Separate => separate_content_limits(element, style, inherited, fonts, extra),
+        BorderModel::Collapse => {
+            let (min, max) = collapse_border_limits(element, style, inherited, fonts)?;
+            Ok(((min - extra).max(0.0), (max - extra).max(0.0)))
+        }
+    }
+}
+
+fn separate_content_limits(
+    element: &ElementNode<'_>,
+    style: &UsedStyle,
+    inherited: &Inherited,
+    fonts: &FontSet,
+    extra: f64,
+) -> Result<(f64, f64), LayoutError> {
+    let child_inherited = inherited.child(style);
+    let rows = collect_rows(element, &child_inherited, &RowPlace::root(), false)?;
+    let (gap_x, _) = spacing(element.style, style.font_size, style.root_font_size)?;
+    let declared = collect_columns(element, &child_inherited, None)?;
+    let count = column_count(&rows).max(declared.boxes.len());
+    let (cap_min, cap_max) = caption_limits(element, &child_inherited, fonts)?;
+    if count == 0 {
+        if cap_max <= flow::EPS {
+            return Ok((0.0, 0.0));
+        }
+        let min = (cap_min - extra).max(0.0);
+        let max = (cap_max - extra).max(min);
+        return Ok((min, max));
+    }
+    let mut prefs = column_prefs(&rows, count, None, fonts)?;
+    apply_column_prefs(&mut prefs, &declared);
+    let gaps = gap_x * unit_px(count + 1);
+    let grid_min = prefs.iter().map(|pref| pref.min).sum::<f64>() + gaps;
+    let grid_max = prefs.iter().map(|pref| pref.max).sum::<f64>() + gaps;
+    // Spec: CSS Table 3 §4.7.1 — `CAPMIN` is a minimum floor on the table's
+    // border-box width; caption `max-content` does not widen a table with columns.
+    let min = grid_min.max((cap_min - extra).max(0.0));
+    let max = grid_max.max(min);
+    Ok((min, max))
+}
+
+fn collapse_border_limits(
+    element: &ElementNode<'_>,
+    style: &UsedStyle,
+    inherited: &Inherited,
+    fonts: &FontSet,
+) -> Result<(f64, f64), LayoutError> {
+    let child_inherited = inherited.child(style);
+    let rows = collect_rows(element, &child_inherited, &RowPlace::root(), false)?;
+    let declared = collect_columns(element, &child_inherited, None)?;
+    let count = column_count(&rows).max(declared.boxes.len());
+    let borders = collapse_borders(&rows, &declared, borders_of(element.style, style)?, count);
+    let (cap_min, cap_max) = caption_limits(element, &child_inherited, fonts)?;
+    if count == 0 {
+        if cap_max <= flow::EPS {
+            return Ok((0.0, 0.0));
+        }
+        return Ok((cap_min, cap_max.max(cap_min)));
+    }
+    let mut prefs = collapse_column_prefs(&rows, count, &borders, None, fonts)?;
+    apply_column_prefs(&mut prefs, &declared);
+    let grid_min = prefs.iter().map(|pref| pref.min).sum::<f64>();
+    let grid_max = prefs.iter().map(|pref| pref.max).sum::<f64>();
+    let min = grid_min.max(cap_min);
+    let max = grid_max.max(min);
+    Ok((min, max))
+}
+
+fn select_table_width(style: &UsedStyle, min: f64, max: f64, available: f64) -> f64 {
+    match style.width {
+        Specified::MinContent => min,
+        Specified::MaxContent => max.max(min),
+        Specified::FitContent | Specified::Auto | Specified::None | Specified::Length(_) => {
+            available.clamp(min, max.max(min))
+        }
+    }
+}
+
+fn table_width_bound(
+    spec: &Specified,
+    style: &UsedStyle,
+    ctx: &BlockContext<'_>,
+    subtract_extra: f64,
+) -> Option<f64> {
+    resolve_specified(
+        spec,
+        style.font_size,
+        style.root_font_size,
+        Some(ctx.constraint.percentage_inline_basis),
+    )
+    .px()
+    .map(|px| (px - subtract_extra).max(0.0))
+}
+
 /// Shrink-to-fit width for the separated border model.
 fn assign_separate_width(
     element: &ElementNode<'_>,
@@ -93,36 +214,25 @@ fn assign_separate_width(
     ctx: &BlockContext<'_>,
     metrics: &mut BoxMetrics,
 ) -> Result<(), LayoutError> {
-    let inherited = ctx.inherited.child(style);
-    let rows = collect_rows(element, &inherited, &RowPlace::root(), false)?;
-    let (gap_x, _) = spacing(element.style, style.font_size, style.root_font_size)?;
-    let declared = collect_columns(element, &inherited, None)?;
-    let count = column_count(&rows).max(declared.boxes.len());
     let extra = style.border.horizontal() + metrics.padding.horizontal();
-    let (cap_min, cap_max) = caption_limits(element, &inherited, ctx.fonts)?;
-    let content = if count == 0 && cap_max <= flow::EPS {
-        0.0
-    } else {
-        let (mut min, mut max) = if count == 0 {
-            (0.0, 0.0)
-        } else {
-            let mut prefs = column_prefs(&rows, count, None, ctx.fonts)?;
-            apply_column_prefs(&mut prefs, &declared);
-            let gaps = gap_x * unit_px(count + 1);
-            (
-                prefs.iter().map(|pref| pref.min).sum::<f64>() + gaps,
-                prefs.iter().map(|pref| pref.max).sum::<f64>() + gaps,
-            )
-        };
-        min = min.max(cap_min);
-        max = max.max(cap_max);
-        let available = (ctx.constraint.available_inline
-            - metrics.solved.margin_left
-            - metrics.solved.margin_right
-            - extra)
-            .max(0.0);
-        available.clamp(min, max.max(min))
+    let (min, max) = separate_content_limits(element, style, &ctx.inherited, ctx.fonts, extra)?;
+    let available = (ctx.constraint.available_inline
+        - metrics.solved.margin_left
+        - metrics.solved.margin_right
+        - extra)
+        .max(0.0);
+    let bound_extra = match style.box_sizing {
+        used::BoxSizing::BorderBox => extra,
+        used::BoxSizing::ContentBox => 0.0,
     };
+    let mut target = select_table_width(style, min, max, available);
+    if let Some(max_w) = table_width_bound(&style.max_width, style, ctx, bound_extra) {
+        target = target.min(max_w);
+    }
+    if let Some(min_w) = table_width_bound(&style.min_width, style, ctx, bound_extra) {
+        target = target.max(min_w);
+    }
+    let content = target.max(min);
     metrics.solved.content = content;
     metrics.solved.border_box = content + extra;
     Ok(())
@@ -140,34 +250,22 @@ fn assign_collapse_width(
     ctx: &BlockContext<'_>,
     metrics: &mut BoxMetrics,
 ) -> Result<(), LayoutError> {
-    let inherited = ctx.inherited.child(style);
-    let rows = collect_rows(element, &inherited, &RowPlace::root(), false)?;
-    let declared = collect_columns(element, &inherited, None)?;
-    let count = column_count(&rows).max(declared.boxes.len());
-    let borders = collapse_borders(&rows, &declared, borders_of(element.style, style)?, count);
-    let (cap_min, cap_max) = caption_limits(element, &inherited, ctx.fonts)?;
     let content = if let Some(width) = definite_width(style, ctx) {
         width
-    } else if count == 0 && cap_max <= flow::EPS {
-        0.0
     } else {
-        let (mut min, mut max) = if count == 0 {
-            (0.0, 0.0)
-        } else {
-            let mut prefs = collapse_column_prefs(&rows, count, &borders, None, ctx.fonts)?;
-            apply_column_prefs(&mut prefs, &declared);
-            (
-                prefs.iter().map(|pref| pref.min).sum::<f64>(),
-                prefs.iter().map(|pref| pref.max).sum::<f64>(),
-            )
-        };
-        min = min.max(cap_min);
-        max = max.max(cap_max);
+        let (min, max) = collapse_border_limits(element, style, &ctx.inherited, ctx.fonts)?;
         let available = (ctx.constraint.available_inline
             - metrics.solved.margin_left
             - metrics.solved.margin_right)
             .max(0.0);
-        available.clamp(min, max.max(min))
+        let mut target = select_table_width(style, min, max, available);
+        if let Some(max_w) = table_width_bound(&style.max_width, style, ctx, 0.0) {
+            target = target.min(max_w);
+        }
+        if let Some(min_w) = table_width_bound(&style.min_width, style, ctx, 0.0) {
+            target = target.max(min_w);
+        }
+        target.max(min)
     };
     metrics.solved.content = content;
     metrics.solved.border_box = content;

@@ -83,7 +83,7 @@ use ae_base::NodeSlot;
 use ae_css::color::Rgba;
 use ae_css::parser::ComponentValue;
 use ae_css::tokenizer::Token;
-use ae_css::{LengthPercentage, LengthUnit};
+use ae_css::{LengthPercentage, ValueContext};
 use ae_layout::{Fragment, PositionedGlyph};
 use ae_raster::{Color, LinearColor, Rect};
 use ae_style::ComputedStyle;
@@ -479,11 +479,11 @@ fn decorations(
     let style_value = decoration_style(style)?;
     let color = decoration_color(style, text_color)?;
     let em_px = f64::from(size_px);
-    let thickness = decoration_metric(style.get("text-decoration-thickness"), em_px, false)?;
+    let thickness = decoration_metric(style.get("text-decoration-thickness"), style, em_px, false)?;
     // Only underlines read `text-underline-offset`; an unresolvable value must
     // not discard overlines or line-throughs that do not depend on it.
     let underline_offset = if lines.contains(&TextDecorationLine::Underline) {
-        decoration_metric(style.get("text-underline-offset"), em_px, true)?
+        decoration_metric(style.get("text-underline-offset"), style, em_px, true)?
     } else {
         DecorationMetric::Auto
     };
@@ -586,12 +586,13 @@ fn decoration_color(
     }
 }
 
-/// Resolves one decoration length against the run's em size.
+/// Resolves one decoration length against the run's em size and style context.
 ///
 /// `allow_negative` is false for thickness, which CSS requires to be
 /// non-negative (CSS Text Decoration 4 §2.4).
 fn decoration_metric(
     value: Option<&PropertyValue>,
+    style: &ComputedStyle,
     em_px: f64,
     allow_negative: bool,
 ) -> Result<DecorationMetric, Unresolved> {
@@ -601,7 +602,7 @@ fn decoration_metric(
         Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("auto") => {
             return Ok(DecorationMetric::Auto);
         }
-        Some(value) => length_px(value, em_px).ok_or(Unresolved)?,
+        Some(value) => length_px(value, style, em_px).ok_or(Unresolved)?,
     };
     if !px.is_finite() || (!allow_negative && px < 0.0) {
         return Err(Unresolved);
@@ -611,34 +612,32 @@ fn decoration_metric(
 
 /// Resolves a computed length-percentage or token value to CSS pixels.
 ///
-/// Only units paint can evaluate without layout context are accepted:
-/// absolute lengths, `em` (the run's own size), and percentages of `1em`
-/// (CSS Text Decoration 4 §2.4/§2.8 define decoration percentages against
-/// `1em`). Root-, line-height-, metrics-, and viewport-relative units and
-/// `calc()` expressions depend on context paint does not have.
-fn length_px(value: &PropertyValue, em_px: f64) -> Option<f64> {
+/// Spec: CSS Text Decoration 4 §2.4 (`text-decoration-thickness`) and §2.8
+/// (`text-underline-offset`) — percentages resolve against `1em` (`em_px`),
+/// while relative lengths and CSS math functions resolve against the element's
+/// `ValueContext` (CSS Values 4 §6, §10).
+fn length_px(value: &PropertyValue, style: &ComputedStyle, em_px: f64) -> Option<f64> {
+    let mut ctx = super::box_decoration::gradient::gradient_value_context(style);
+    ctx.font_size = em_px;
+    ctx.percentage_basis = Some(em_px);
     match value {
-        PropertyValue::LengthPercentage(length) => length_percentage_px(length, em_px),
-        PropertyValue::Percentage(percent) => Some(percent / 100.0 * em_px),
+        PropertyValue::LengthPercentage(length) => length_percentage_px(length, &ctx),
+        PropertyValue::Percentage(percent) => {
+            let px = percent / 100.0 * em_px;
+            px.is_finite().then_some(px)
+        }
         // `text-decoration-thickness` and `text-underline-offset` are not in the
         // typed length grammar, so the cascade stores their dimensions as tokens.
         PropertyValue::Tokens(tokens) => {
             let length = LengthPercentage::parse(tokens).ok()?;
-            length_percentage_px(&length, em_px)
+            length_percentage_px(&length, &ctx)
         }
         _ => None,
     }
 }
 
-fn length_percentage_px(length: &LengthPercentage, em_px: f64) -> Option<f64> {
-    match length {
-        LengthPercentage::Length(value, unit) => match unit {
-            LengthUnit::Em => Some(value * em_px),
-            unit => unit.to_px_absolute(*value),
-        },
-        LengthPercentage::Percentage(percent) => Some(percent / 100.0 * em_px),
-        LengthPercentage::Calc(_) => None,
-    }
+fn length_percentage_px(length: &LengthPercentage, ctx: &ValueContext) -> Option<f64> {
+    length.resolve(ctx).filter(|px| px.is_finite())
 }
 
 /// Resolves `font-weight` to the numeric face weight.
@@ -1539,12 +1538,45 @@ mod tests {
     }
 
     #[test]
-    fn context_dependent_decoration_length_is_reported() -> TestResult {
+    fn rem_and_math_decoration_lengths_resolve() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let mut text = styles(&[
+            ("font-family", "monospace"),
+            ("text-decoration-line", "underline"),
+            ("text-decoration-thickness", "0.125rem"),
+            ("text-underline-offset", "calc(0.0625rem + 2px)"),
+        ]);
+        text.root_font_size_px = Some(16.0);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let run = one_run(&list.items)?;
+
+        assert_eq!(run.decorations.len(), 1);
+        assert_eq!(run.decorations[0].thickness, DecorationMetric::Px(2.0));
+        assert_eq!(run.decorations[0].offset, DecorationMetric::Px(3.0));
+        assert_eq!(builder.text_diagnostics().unresolved_decorations, 0);
+        assert_eq!(builder.text_diagnostics().decoration_lines, 1);
+        assert_eq!(builder.text_diagnostics().glyph_runs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_decoration_length_is_reported() -> TestResult {
         let root = styles(&[("padding", "0px")]);
         let text = styles(&[
             ("font-family", "monospace"),
             ("text-decoration-line", "underline"),
-            ("text-decoration-thickness", "1rem"),
+            ("text-decoration-thickness", "-2px"),
         ]);
         let tree = layout_document(
             &root,

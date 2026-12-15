@@ -26,7 +26,6 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
     }
     ComputedStyle {
         properties,
-        custom_properties: HashMap::new(),
         had_invalid_var: false,
         ..ComputedStyle::default()
     }

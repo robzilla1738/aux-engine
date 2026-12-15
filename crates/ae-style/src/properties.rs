@@ -226,6 +226,8 @@ enum Grammar {
     LengthPercentageOrAuto,
     /// `<length-percentage> | auto | <intrinsic-size-keyword>` (`width`, etc.).
     Size,
+    /// [`Grammar::Size`] plus `content` (`flex-basis`).
+    FlexBasis,
     /// [`Grammar::Size`] plus `none` (`max-width`, etc.).
     MaxSize,
     /// `<length-percentage> | auto | from-font`.
@@ -369,8 +371,8 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "margin-inline-start"
         | "margin-inline-end"
         | "margin-block-start"
-        | "margin-block-end"
-        | "flex-basis" => (LengthPercentageOrAuto, full),
+        | "margin-block-end" => (LengthPercentageOrAuto, full),
+        "flex-basis" => (Grammar::FlexBasis, full),
         "padding-top"
         | "padding-right"
         | "padding-bottom"
@@ -1042,6 +1044,18 @@ fn numeric_grammar(grammar: Grammar, trimmed: &[ComponentValue]) -> Option<bool>
             is_single_ident_in(
                 trimmed,
                 &["auto", "min-content", "max-content", "fit-content"],
+            ) || is_length_percentage(trimmed)
+        }
+        Grammar::FlexBasis => {
+            is_single_ident_in(
+                trimmed,
+                &[
+                    "auto",
+                    "content",
+                    "min-content",
+                    "max-content",
+                    "fit-content",
+                ],
             ) || is_length_percentage(trimmed)
         }
         Grammar::MaxSize => {

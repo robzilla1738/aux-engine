@@ -27,7 +27,6 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
     }
     ComputedStyle {
         properties,
-        custom_properties: HashMap::new(),
         had_invalid_var: false,
         ..ComputedStyle::default()
     }
@@ -14786,5 +14785,221 @@ fn grid_row_calc_and_text_break_orientation_resolve() -> Result<(), String> {
     let child = &laid.fragment_tree.root.children[0];
     near("child row 2 y", child.rect.y, 30.0)?;
     near("child row 2 height", child.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_flex_min_height_auto_ignores_child_inline_width() -> Result<(), String> {
+    // Regression: column-flex item with `flex: 1` and wide row child must resolve
+    // `min-height: auto` using its block height (~20px), not its inline width (~340px).
+    let col_style = styles(&[("display", "flex"), ("flex-direction", "column")]);
+    let row_item_style = styles(&[("display", "flex"), ("flex-grow", "1"), ("width", "500px")]);
+    let wide_child_style = styles(&[("display", "block"), ("width", "340px"), ("height", "20px")]);
+    let sibling_style = styles(&[("display", "block"), ("height", "15px")]);
+    let root = element(
+        &col_style,
+        vec![
+            Node::Element(element(
+                &row_item_style,
+                vec![Node::Element(element(&wide_child_style, Vec::new()))],
+            )),
+            Node::Element(element(&sibling_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    let first = &laid.fragment_tree.root.children[0];
+    let second = &laid.fragment_tree.root.children[1];
+    near("row_item height", first.rect.height, 20.0)?;
+    near("sibling y", second.rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn inline_size_containment_isolates_grid_column_from_wide_descendant() -> Result<(), String> {
+    let grid_style = styles(&[("display", "grid"), ("width", "400px")]);
+    let container_style = styles(&[("display", "block"), ("container-type", "inline-size")]);
+    let wide_child_style = styles(&[("display", "block"), ("width", "900px"), ("height", "10px")]);
+    let root = element(
+        &grid_style,
+        vec![Node::Element(element(
+            &container_style,
+            vec![Node::Element(element(&wide_child_style, Vec::new()))],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let container = &laid.fragment_tree.root.children[0];
+    near("contained box width", container.rect.width, 400.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_span_across_minmax_zero_fr_tracks_keeps_zero_min_base() -> Result<(), String> {
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "repeat(3, minmax(0, 1fr))"),
+        ("width", "300px"),
+    ]);
+    let span2_style = styles(&[("display", "block"), ("grid-column", "span 2")]);
+    let wide_content_style =
+        styles(&[("display", "block"), ("width", "260px"), ("height", "10px")]);
+    let col3_style = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(
+                &span2_style,
+                vec![Node::Element(element(&wide_content_style, Vec::new()))],
+            )),
+            Node::Element(element(&col3_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    let span2 = &laid.fragment_tree.root.children[0];
+    let col3 = &laid.fragment_tree.root.children[1];
+    near("span-2 track width", span2.rect.width, 200.0)?;
+    near("col-3 x", col3.rect.x, 200.0)?;
+    near("col-3 width", col3.rect.width, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn scroll_container_flex_and_grid_items_have_zero_automatic_min_size() -> Result<(), String> {
+    let flex_style = styles(&[("display", "flex"), ("width", "200px")]);
+    let scroll_item_style = styles(&[
+        ("display", "block"),
+        ("overflow-x", "auto"),
+        ("flex-grow", "1"),
+    ]);
+    let wide_inner_style = styles(&[("display", "block"), ("width", "500px"), ("height", "10px")]);
+    let sibling_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "10px"),
+        ("flex-shrink", "0"),
+    ]);
+    let flex_root = element(
+        &flex_style,
+        vec![
+            Node::Element(element(
+                &scroll_item_style,
+                vec![Node::Element(element(&wide_inner_style, Vec::new()))],
+            )),
+            Node::Element(element(&sibling_style, Vec::new())),
+        ],
+    );
+    let flex_laid = layout(&flex_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "flex scroll item shrinks to remaining 150px",
+        flex_laid.fragment_tree.root.children[0].rect.width,
+        150.0,
+    )?;
+
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "auto"),
+        ("width", "200px"),
+    ]);
+    let grid_root = element(
+        &grid_style,
+        vec![Node::Element(element(
+            &scroll_item_style,
+            vec![Node::Element(element(&wide_inner_style, Vec::new()))],
+        ))],
+    );
+    let grid_laid = layout(&grid_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "grid scroll item does not overflow 200px",
+        grid_laid.fragment_tree.root.children[0].rect.width,
+        200.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn flex_1_container_type_inline_size_fills_row_container() -> Result<(), String> {
+    let flex_style = styles(&[("display", "flex"), ("min-width", "0")]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("container-type", "inline-size"),
+        ("min-width", "0"),
+        ("flex-grow", "1"),
+        ("flex-shrink", "1"),
+        ("flex-basis", "0%"),
+    ]);
+    let root = element(
+        &flex_style,
+        vec![Node::Element(element(
+            &item_style,
+            vec![Node::Text("HELLO VERCEL")],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1280.0))
+        .map_err(|err| err.to_string())?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("flex-1 container item width", item.rect.width, 1280.0)?;
+    Ok(())
+}
+
+#[test]
+fn white_space_nowrap_keeps_spaces_in_min_content_for_grid() -> Result<(), String> {
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "min-content"),
+        ("width", "400px"),
+    ]);
+    let item_style = mono_inline(&[("display", "block"), ("white-space", "nowrap")]);
+    let root = element(
+        &grid_style,
+        vec![Node::Element(element(
+            &item_style,
+            vec![Node::Text("AA BBB")],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let item = &laid.fragment_tree.root.children[0];
+    // 6 mono glyphs (20px each) with nowrap space stays 120px, not "BBB" (60px).
+    near("nowrap min-content width", item.rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_flex_static_position_aligns_by_child_used_size() -> Result<(), String> {
+    let flex_style = styles(&[
+        ("display", "flex"),
+        ("justify-content", "center"),
+        ("align-items", "center"),
+        ("width", "400px"),
+        ("height", "200px"),
+    ]);
+    let abs_box = styles(&[
+        ("position", "absolute"),
+        ("width", "100px"),
+        ("height", "60px"),
+    ]);
+    let abs_full = styles(&[
+        ("position", "absolute"),
+        ("width", "100%"),
+        ("height", "60px"),
+    ]);
+    let root = element(
+        &flex_style,
+        vec![
+            Node::Element(element(&abs_box, Vec::new())),
+            Node::Element(element(&abs_full, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let centered = &laid.fragment_tree.root.children[0];
+    let full = &laid.fragment_tree.root.children[1];
+    near("centered abs x", centered.rect.x, 150.0)?;
+    near("centered abs y", centered.rect.y, 70.0)?;
+    near("100% abs x", full.rect.x, 0.0)?;
     Ok(())
 }

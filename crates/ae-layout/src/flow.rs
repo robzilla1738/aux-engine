@@ -483,6 +483,8 @@ pub(crate) struct AbsStatic {
     pub inline: Option<f64>,
     pub block: Option<f64>,
     pub ltr: bool,
+    pub inline_align: f64,
+    pub block_align: f64,
 }
 
 /// Solves an absolutely positioned non-replaced box.
@@ -560,6 +562,7 @@ pub(crate) fn solve_absolute_basis(
             },
             static_inset: static_pos.and_then(|pos| pos.inline),
             static_start: static_ltr,
+            static_align: static_pos.map_or(0.0, |pos| pos.inline_align),
             prefer_start: cb.ltr,
             size_basis: width_basis,
             margin_basis: width_basis,
@@ -589,6 +592,7 @@ pub(crate) fn solve_absolute_basis(
             },
             static_inset: static_pos.and_then(|pos| pos.block),
             static_start: true,
+            static_align: static_pos.map_or(0.0, |pos| pos.block_align),
             prefer_start: true,
             size_basis: height_basis,
             // Vertical margin percentages resolve against the containing block width.
@@ -629,6 +633,7 @@ struct AbsAxisSpec<'a> {
     names: AbsNames,
     static_inset: Option<f64>,
     static_start: bool,
+    static_align: f64,
     prefer_start: bool,
     size_basis: Option<f64>,
     margin_basis: Option<f64>,
@@ -664,6 +669,7 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
         spec.margin_basis,
         spec.names.margin_end,
     )?;
+    let both_insets_auto = start.is_none() && end.is_none();
     fill_static_inset(
         &mut start,
         &mut end,
@@ -730,7 +736,16 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
         spec.names.min,
         AxisBound::Minimum,
     )?;
-    constrain_solved_axis(&axis, border, content, min, max)
+    let (mut border, content) = constrain_solved_axis(&axis, border, content, min, max)?;
+    if both_insets_auto && spec.static_inset.is_some() && spec.static_align.abs() > EPS {
+        let outer = content + spec.extra;
+        if spec.static_start {
+            border -= outer * spec.static_align;
+        } else {
+            border += outer * spec.static_align;
+        }
+    }
+    Ok((border, content))
 }
 
 struct StaticInset<'a> {
@@ -809,7 +824,8 @@ fn shrink_auto_axis(
     }
     let used_margin_start = margin_start.unwrap_or(0.0);
     let used_margin_end = margin_end.unwrap_or(0.0);
-    if start.is_none() && end.is_none() {
+    let unpositioned = start.is_none() && end.is_none();
+    if unpositioned {
         // Spec: CSS 2.2 §10.3.7 and §10.6.4 use the hypothetical static
         // position when one was recorded. CSS Position 3 §3.1 makes `auto`
         // the initial inset value, meaning no inset: without a recorded
@@ -825,13 +841,17 @@ fn shrink_auto_axis(
     }
     *margin_start = Some(used_margin_start);
     *margin_end = Some(used_margin_end);
-    let available = (spec.containing
-        - start.unwrap_or(0.0)
-        - end.unwrap_or(0.0)
-        - used_margin_start
-        - used_margin_end
-        - spec.extra)
-        .max(0.0);
+    let available = if unpositioned && spec.static_align.abs() > EPS {
+        (spec.containing - used_margin_start - used_margin_end - spec.extra).max(0.0)
+    } else {
+        (spec.containing
+            - start.unwrap_or(0.0)
+            - end.unwrap_or(0.0)
+            - used_margin_start
+            - used_margin_end
+            - spec.extra)
+            .max(0.0)
+    };
     *size = Some(fit_shrink(content.0, content.1, available));
 }
 

@@ -352,7 +352,6 @@ fn hidden_style() -> ComputedStyle {
     );
     ComputedStyle {
         properties,
-        custom_properties: HashMap::new(),
         had_invalid_var: false,
         ..ComputedStyle::default()
     }

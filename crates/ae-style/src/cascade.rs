@@ -110,6 +110,10 @@ pub enum DeferredShorthand {
     ListStyle,
     /// `transition`, expanded into property, duration, timing-function, and delay.
     Transition,
+    /// `flex`, expanded into `flex-grow`, `flex-shrink`, and `flex-basis`.
+    Flex,
+    /// `flex-flow`, expanded into `flex-direction` and `flex-wrap`.
+    FlexFlow,
 }
 
 /// Longhands written by a supported `background` expansion, in reset order.
@@ -219,6 +223,8 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "text-decoration" => Some(DeferredShorthand::TextDecoration),
         "list-style" => Some(DeferredShorthand::ListStyle),
         "transition" => Some(DeferredShorthand::Transition),
+        "flex" => Some(DeferredShorthand::Flex),
+        "flex-flow" => Some(DeferredShorthand::FlexFlow),
         _ => None,
     }
 }
@@ -236,6 +242,8 @@ impl DeferredShorthand {
             Self::TextDecoration => TEXT_DECORATION_LONGHANDS.to_vec(),
             Self::ListStyle => LIST_STYLE_LONGHANDS.to_vec(),
             Self::Transition => TRANSITION_LONGHANDS.to_vec(),
+            Self::Flex => FLEX_LONGHANDS.to_vec(),
+            Self::FlexFlow => FLEX_FLOW_LONGHANDS.to_vec(),
         }
     }
 }
@@ -530,6 +538,156 @@ fn expand_resolved_shorthand(
         DeferredShorthand::TextDecoration => expand_text_decoration(declaration, out),
         DeferredShorthand::ListStyle => expand_list_style(declaration, out),
         DeferredShorthand::Transition => expand_transition(declaration, out),
+        DeferredShorthand::Flex => expand_flex(declaration, out),
+        DeferredShorthand::FlexFlow => expand_flex_flow(declaration, out),
+    }
+}
+
+/// Longhands written by `flex`, in reset order (CSS Flexbox Level 1 §7.1).
+const FLEX_LONGHANDS: [&str; 3] = ["flex-grow", "flex-shrink", "flex-basis"];
+
+/// Longhands written by `flex-flow`, in reset order (CSS Flexbox Level 1 §5.3).
+const FLEX_FLOW_LONGHANDS: [&str; 2] = ["flex-direction", "flex-wrap"];
+
+fn push_longhand_keywords(
+    declaration: &RawDeclaration,
+    names: &[&str],
+    keywords: &[&str],
+    out: &mut Vec<RawDeclaration>,
+) {
+    for (name, raw) in names.iter().zip(keywords) {
+        out.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value: parse_component_values_str(raw),
+            important: declaration.important,
+        });
+    }
+}
+
+/// Expands `flex: none | [ <'flex-grow'> <'flex-shrink'>? || <'flex-basis'> ]`.
+///
+/// Spec: CSS Flexbox Level 1 §7.1 — `none` expands to `0 0 auto`, single `auto`
+/// expands to `1 1 auto`, an omitted `<'flex-grow'>` or `<'flex-shrink'>` defaults
+/// to `1`, and an omitted `<'flex-basis'>` defaults to `0%`. Leading unitless `0`
+/// binds to `<'flex-grow'>`/`<'flex-shrink'>` before `<'flex-basis'>`.
+fn expand_flex(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in FLEX_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let groups = whitespace_groups(&declaration.value);
+    if groups.is_empty() || groups.len() > 3 {
+        return;
+    }
+    if groups
+        .iter()
+        .any(|g| crate::properties::is_cascade_wide_keyword(g))
+    {
+        return;
+    }
+    if groups.len() == 1
+        && let [ComponentValue::PreservedToken(Token::Ident(kw))] = groups[0]
+    {
+        if kw.eq_ignore_ascii_case("none") {
+            push_longhand_keywords(declaration, &FLEX_LONGHANDS, &["0", "0", "auto"], out);
+            return;
+        }
+        if kw.eq_ignore_ascii_case("auto") {
+            push_longhand_keywords(declaration, &FLEX_LONGHANDS, &["1", "1", "auto"], out);
+            return;
+        }
+    }
+
+    let is_num =
+        |g: &[ComponentValue]| crate::properties::validate_declaration_value("flex-grow", g);
+    let is_basis =
+        |g: &[ComponentValue]| crate::properties::validate_declaration_value("flex-basis", g);
+
+    let (grow, shrink, basis) = match groups.as_slice() {
+        [a] if is_num(a) => (Some(*a), None, None),
+        [a] if is_basis(a) => (None, None, Some(*a)),
+        [a, b] if is_num(a) && is_num(b) => (Some(*a), Some(*b), None),
+        [a, b] if is_num(a) && is_basis(b) => (Some(*a), None, Some(*b)),
+        [a, b] if is_basis(a) && is_num(b) => (Some(*b), None, Some(*a)),
+        [a, b, c] if is_num(a) && is_num(b) && is_basis(c) => (Some(*a), Some(*b), Some(*c)),
+        [a, b, c] if is_basis(a) && is_num(b) && is_num(c) => (Some(*b), Some(*c), Some(*a)),
+        _ => return,
+    };
+
+    let mut values = [
+        grow.map_or_else(|| parse_component_values_str("1"), ToOwned::to_owned),
+        shrink.map_or_else(|| parse_component_values_str("1"), ToOwned::to_owned),
+        basis.map_or_else(|| parse_component_values_str("0%"), ToOwned::to_owned),
+    ];
+    for (name, val) in FLEX_LONGHANDS.iter().zip(values.iter_mut()) {
+        out.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value: std::mem::take(val),
+            important: declaration.important,
+        });
+    }
+}
+
+/// Expands `flex-flow: <'flex-direction'> || <'flex-wrap'>`.
+///
+/// Spec: CSS Flexbox Level 1 §5.3.
+fn expand_flex_flow(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in FLEX_FLOW_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let groups = whitespace_groups(&declaration.value);
+    if groups.is_empty() || groups.len() > 2 {
+        return;
+    }
+    let mut direction: Option<&[ComponentValue]> = None;
+    let mut wrap: Option<&[ComponentValue]> = None;
+    for group in groups {
+        if crate::properties::is_cascade_wide_keyword(group) {
+            return;
+        }
+        if crate::properties::validate_declaration_value("flex-direction", group) {
+            if direction.replace(group).is_some() {
+                return;
+            }
+        } else if crate::properties::validate_declaration_value("flex-wrap", group) {
+            if wrap.replace(group).is_some() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    let values = [
+        direction.map_or_else(|| parse_component_values_str("row"), ToOwned::to_owned),
+        wrap.map_or_else(|| parse_component_values_str("nowrap"), ToOwned::to_owned),
+    ];
+    for (name, value) in FLEX_FLOW_LONGHANDS.iter().zip(values) {
+        out.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value,
+            important: declaration.important,
+        });
     }
 }
 
@@ -1915,6 +2073,54 @@ mod tests {
             inherited
                 .iter()
                 .all(|declaration| has_ident(&declaration.value, "inherit"))
+        );
+    }
+
+    #[test]
+    fn flex_and_flex_flow_shorthands_expand_to_longhands() {
+        let one = expand_shorthands(&[decl("flex", "1", true)]);
+        assert_eq!(one.len(), 3);
+        assert!(one.iter().all(|d| d.important));
+        assert_eq!(one[0].name, "flex-grow");
+        assert_eq!(one[0].value, parse_component_values_str("1"));
+        assert_eq!(one[1].name, "flex-shrink");
+        assert_eq!(one[1].value, parse_component_values_str("1"));
+        assert_eq!(one[2].name, "flex-basis");
+        assert_eq!(one[2].value, parse_component_values_str("0%"));
+
+        let none = expand_shorthands(&[decl("flex", "none", false)]);
+        assert_eq!(none[0].value, parse_component_values_str("0"));
+        assert_eq!(none[1].value, parse_component_values_str("0"));
+        assert_eq!(none[2].value, parse_component_values_str("auto"));
+
+        let auto = expand_shorthands(&[decl("flex", "auto", false)]);
+        assert_eq!(auto[0].value, parse_component_values_str("1"));
+        assert_eq!(auto[1].value, parse_component_values_str("1"));
+        assert_eq!(auto[2].value, parse_component_values_str("auto"));
+
+        let two_nums = expand_shorthands(&[decl("flex", "2 0", false)]);
+        assert_eq!(two_nums[0].value, parse_component_values_str("2"));
+        assert_eq!(two_nums[1].value, parse_component_values_str("0"));
+        assert_eq!(two_nums[2].value, parse_component_values_str("0%"));
+
+        let reordered = expand_shorthands(&[decl("flex", "50px 3 2", false)]);
+        assert_eq!(reordered[0].value, parse_component_values_str("3"));
+        assert_eq!(reordered[1].value, parse_component_values_str("2"));
+        assert_eq!(reordered[2].value, parse_component_values_str("50px"));
+
+        assert_eq!(expand_shorthands(&[decl("flex", "-1", false)]), []);
+        assert_eq!(expand_shorthands(&[decl("flex", "1 10px 2", false)]), []);
+        assert_eq!(expand_shorthands(&[decl("flex", "none 1", false)]), []);
+
+        let flow = expand_shorthands(&[decl("flex-flow", "wrap column-reverse", false)]);
+        assert_eq!(flow.len(), 2);
+        assert_eq!(flow[0].name, "flex-direction");
+        assert_eq!(flow[0].value, parse_component_values_str("column-reverse"));
+        assert_eq!(flow[1].name, "flex-wrap");
+        assert_eq!(flow[1].value, parse_component_values_str("wrap"));
+        assert_eq!(
+            expand_shorthands(&[decl("flex-flow", "row column", false)]),
+            []
         );
     }
 }

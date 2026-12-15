@@ -544,7 +544,6 @@ fn anonymous_box(parent: &ComputedStyle, display: &str) -> ComputedStyle {
     }
     ComputedStyle {
         properties,
-        custom_properties: std::collections::HashMap::new(),
         had_invalid_var: false,
         ..ComputedStyle::default()
     }

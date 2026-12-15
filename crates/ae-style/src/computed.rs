@@ -13,7 +13,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ae_css::color::{CssColor, Rgba, parse_color_from_values};
 use ae_css::conditional::StyleQuery;
@@ -281,6 +281,9 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "contain" => "none",
         "flex-direction" => "row",
         "flex-wrap" => "nowrap",
+        "flex-grow" => return Some(PropertyValue::Number(0.0)),
+        "flex-shrink" => return Some(PropertyValue::Number(1.0)),
+        "flex-basis" => "auto",
         "justify-content" | "align-content" | "align-items" | "justify-items" | "align-self"
         | "justify-self" => "normal",
         "background-color" => return Some(PropertyValue::Color(Rgba::from_u8(0, 0, 0, 0))),
@@ -431,7 +434,7 @@ pub struct ComputedStyle {
     /// computed `display`.
     pub pre_blockified_display: Option<String>,
     /// Custom properties after substitution (inherited or registered-initial values included).
-    pub custom_properties: HashMap<String, Vec<ComponentValue>>,
+    pub custom_properties: CustomProperties,
     /// Post-`var()`-substitution color token streams retained for CSS Color 4/5 CSSOM serialization.
     pub cssom_color_tokens: HashMap<String, Vec<ComponentValue>>,
     /// Effective dark `color-scheme` resolved on this element (CSS Color Adjustment 1 §3.1).
@@ -663,8 +666,326 @@ const MAX_SUBSTITUTION_DEPTH: u32 = 512;
 /// without rejecting ordinary declarations. CSS Custom Properties Level 1 §3.3.
 const MAX_SUBSTITUTION_TOKENS: u32 = 65_536;
 
+/// Returns `true` when `values` references a tree-counting CSS function (`sibling-index()` or
+/// `sibling-count()`).
+#[must_use]
+pub(crate) fn tokens_contain_tree_counting(values: &[ComponentValue]) -> bool {
+    values.iter().any(|cv| match cv {
+        ComponentValue::Function { name, value } => {
+            name.eq_ignore_ascii_case("sibling-index")
+                || name.eq_ignore_ascii_case("sibling-count")
+                || tokens_contain_tree_counting(value)
+        }
+        ComponentValue::SimpleBlock { value, .. } => tokens_contain_tree_counting(value),
+        ComponentValue::PreservedToken(_) => false,
+    })
+}
+
+/// Lookup abstraction implemented by [`CustomProperties`], flat `HashMap`s, and temporary
+/// substitution overlays without cloning inherited entries.
+pub trait CustomPropertyLookup {
+    /// Returns the substituted token stream for `name`, if present.
+    fn get_custom_property(&self, name: &str) -> Option<&Vec<ComponentValue>>;
+}
+
+impl<S: std::hash::BuildHasher> CustomPropertyLookup for HashMap<String, Vec<ComponentValue>, S> {
+    fn get_custom_property(&self, name: &str) -> Option<&Vec<ComponentValue>> {
+        self.get(name)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CustomInner {
+    base: Option<Arc<CustomInner>>,
+    own: HashMap<String, Option<Vec<ComponentValue>>>,
+    depth: u8,
+    has_tree_counting: bool,
+}
+
+fn empty_custom_inner() -> Arc<CustomInner> {
+    static EMPTY: OnceLock<Arc<CustomInner>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| {
+        Arc::new(CustomInner {
+            base: None,
+            own: HashMap::new(),
+            depth: 0,
+            has_tree_counting: false,
+        })
+    }))
+}
+
+fn collect_effective<'a>(
+    inner: &'a CustomInner,
+    seen: &mut HashSet<&'a str>,
+    out: &mut Vec<(&'a String, &'a Vec<ComponentValue>)>,
+) {
+    for (k, v) in &inner.own {
+        if seen.insert(k.as_str())
+            && let Some(tokens) = v
+        {
+            out.push((k, tokens));
+        }
+    }
+    if let Some(base) = &inner.base {
+        collect_effective(base, seen, out);
+    }
+}
+
+fn collect_effective_owned(inner: &CustomInner, out: &mut HashMap<String, Vec<ComponentValue>>) {
+    if let Some(base) = &inner.base {
+        collect_effective_owned(base, out);
+    }
+    for (k, v) in &inner.own {
+        match v {
+            Some(tokens) => {
+                out.insert(k.clone(), tokens.clone());
+            }
+            None => {
+                out.remove(k);
+            }
+        }
+    }
+}
+
+/// Copy-on-write custom-property map with `O(1)` parent inheritance sharing.
+///
+/// Spec: CSS Custom Properties Level 1 §2 — custom properties inherit across every
+/// element. Sharing unchanged inherited entries via [`Arc`] avoids deep-cloning
+/// large root variable palettes onto every descendant element.
+#[derive(Debug, Clone)]
+pub struct CustomProperties {
+    inner: Arc<CustomInner>,
+}
+
+impl Default for CustomProperties {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CustomPropertyLookup for CustomProperties {
+    fn get_custom_property(&self, name: &str) -> Option<&Vec<ComponentValue>> {
+        self.get(name)
+    }
+}
+
+impl PartialEq for CustomProperties {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return true;
+        }
+        if self.inner.base.is_none() && other.inner.base.is_none() {
+            let mut a_count = 0usize;
+            for (k, v) in &self.inner.own {
+                if let Some(tokens) = v {
+                    a_count += 1;
+                    if other.get(k) != Some(tokens) {
+                        return false;
+                    }
+                }
+            }
+            let b_count = other.inner.own.values().filter(|v| v.is_some()).count();
+            return a_count == b_count;
+        }
+        let a: Vec<_> = self.iter().collect();
+        let b_len = other.iter().count();
+        if a.len() != b_len {
+            return false;
+        }
+        a.into_iter().all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+impl Eq for CustomProperties {}
+
+impl From<HashMap<String, Vec<ComponentValue>>> for CustomProperties {
+    fn from(map: HashMap<String, Vec<ComponentValue>>) -> Self {
+        if map.is_empty() {
+            return Self::new();
+        }
+        let has_tree_counting = map.values().any(|v| tokens_contain_tree_counting(v));
+        let own = map.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        Self {
+            inner: Arc::new(CustomInner {
+                base: None,
+                own,
+                depth: 0,
+                has_tree_counting,
+            }),
+        }
+    }
+}
+
+impl FromIterator<(String, Vec<ComponentValue>)> for CustomProperties {
+    fn from_iter<T: IntoIterator<Item = (String, Vec<ComponentValue>)>>(iter: T) -> Self {
+        let map: HashMap<String, Vec<ComponentValue>> = iter.into_iter().collect();
+        Self::from(map)
+    }
+}
+
+impl CustomProperties {
+    /// Creates an empty custom-property map without allocating.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: empty_custom_inner(),
+        }
+    }
+
+    /// Creates a child map overlaying `changes` (`Some` overrides, `None` shadows)
+    /// onto `base` without cloning unchanged inherited entries.
+    #[must_use]
+    pub fn from_overlay(
+        base: &Self,
+        changes: HashMap<String, Option<Vec<ComponentValue>>>,
+    ) -> Self {
+        const MAX_OVERLAY_DEPTH: u8 = 8;
+        if changes.is_empty() {
+            return base.clone();
+        }
+        if base.inner.depth >= MAX_OVERLAY_DEPTH {
+            let mut flat = HashMap::new();
+            collect_effective_owned(&base.inner, &mut flat);
+            for (k, v) in changes {
+                match v {
+                    Some(tokens) => {
+                        flat.insert(k, tokens);
+                    }
+                    None => {
+                        flat.remove(&k);
+                    }
+                }
+            }
+            return Self::from(flat);
+        }
+        let added_tree_counting = changes
+            .values()
+            .any(|v| v.as_ref().is_some_and(|t| tokens_contain_tree_counting(t)));
+        let has_tree_counting = base.inner.has_tree_counting || added_tree_counting;
+        let base_ref = if base.inner.base.is_none() && base.inner.own.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(&base.inner))
+        };
+        let depth = base_ref.as_ref().map_or(0, |b| b.depth + 1);
+        let mut own = changes;
+        if base_ref.is_none() {
+            own.retain(|_, v| v.is_some());
+        }
+        Self {
+            inner: Arc::new(CustomInner {
+                base: base_ref,
+                own,
+                depth,
+                has_tree_counting,
+            }),
+        }
+    }
+
+    /// Returns `true` if any active or ancestor custom property in this chain uses
+    /// `sibling-index()` or `sibling-count()`.
+    #[must_use]
+    pub fn has_tree_counting(&self) -> bool {
+        self.inner.has_tree_counting
+    }
+
+    /// Looks up a custom property's token stream.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Vec<ComponentValue>> {
+        let mut cur: Option<&CustomInner> = Some(&self.inner);
+        while let Some(node) = cur {
+            if let Some(entry) = node.own.get(name) {
+                return entry.as_ref();
+            }
+            cur = node.base.as_deref();
+        }
+        None
+    }
+
+    /// Returns `true` if `name` is present in this map.
+    #[must_use]
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Returns `true` if no custom properties are present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        if self.inner.base.is_none() {
+            return self.inner.own.values().all(Option::is_none);
+        }
+        self.iter().next().is_none()
+    }
+
+    /// Returns the number of effective custom properties.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        if self.inner.base.is_none() {
+            return self.inner.own.values().filter(|v| v.is_some()).count();
+        }
+        self.iter().count()
+    }
+
+    /// Inserts or updates one custom property.
+    pub fn insert(
+        &mut self,
+        name: String,
+        value: Vec<ComponentValue>,
+    ) -> Option<Vec<ComponentValue>> {
+        let added_tc = tokens_contain_tree_counting(&value);
+        let prev = self.get(&name).cloned();
+        let inner = self.unique_inner();
+        inner.has_tree_counting |= added_tc;
+        inner.own.insert(name, Some(value));
+        prev
+    }
+
+    /// Removes (or shadows) one custom property.
+    pub fn remove(&mut self, name: &str) -> Option<Vec<ComponentValue>> {
+        let prev = self.get(name).cloned()?;
+        let inner = self.unique_inner();
+        if inner.base.is_some() {
+            inner.own.insert(name.to_owned(), None);
+        } else {
+            inner.own.remove(name);
+        }
+        Some(prev)
+    }
+
+    /// Iterates over all effective `(name, tokens)` entries.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Vec<ComponentValue>)> {
+        let items: Vec<(&String, &Vec<ComponentValue>)> = if self.inner.base.is_none() {
+            self.inner
+                .own
+                .iter()
+                .filter_map(|(k, v)| v.as_ref().map(|t| (k, t)))
+                .collect()
+        } else {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            collect_effective(&self.inner, &mut seen, &mut out);
+            out
+        };
+        items.into_iter()
+    }
+
+    /// Iterates over all effective custom-property names.
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    /// Iterates over all effective token streams.
+    pub fn values(&self) -> impl Iterator<Item = &Vec<ComponentValue>> {
+        self.iter().map(|(_, v)| v)
+    }
+
+    fn unique_inner(&mut self) -> &mut CustomInner {
+        Arc::make_mut(&mut self.inner)
+    }
+}
+
 struct SubstState<'a> {
-    custom: &'a HashMap<String, Vec<ComponentValue>>,
+    custom: &'a dyn CustomPropertyLookup,
     visiting: HashSet<String>,
     memo: HashMap<String, Vec<ComponentValue>>,
     depth: u32,
@@ -817,9 +1138,9 @@ fn split_var_invocation(
 /// # Errors
 /// Returns [`VarError::Cyclic`] for dependency cycles and [`VarError::Invalid`] when a
 /// referenced property is absent with no fallback, or when the walk exceeds its bounds.
-pub fn substitute_var(
+pub fn substitute_var<L: CustomPropertyLookup>(
     values: &[ComponentValue],
-    custom_properties: &HashMap<String, Vec<ComponentValue>>,
+    custom_properties: &L,
 ) -> Result<Vec<ComponentValue>, VarError> {
     let mut state = SubstState {
         custom: custom_properties,
@@ -920,7 +1241,7 @@ fn resolve_var(
     if let Some(cached) = state.memo.get(name) {
         return Ok((cached.clone(), false));
     }
-    let Some(tokens) = state.custom.get(name).cloned() else {
+    let Some(tokens) = state.custom.get_custom_property(name).cloned() else {
         return substitute_fallback(fallback, state);
     };
     if !state.visiting.insert(name.to_owned()) {
@@ -1503,7 +1824,7 @@ mod tests {
         custom.insert("--alias".to_owned(), parse_component_values_str("dark"));
         let style = ComputedStyle {
             properties,
-            custom_properties: custom,
+            custom_properties: custom.into(),
             had_invalid_var: false,
             ..ComputedStyle::default()
         };
@@ -1661,5 +1982,48 @@ mod tests {
         if let PropertyValue::Number(negative_zero) = computed {
             assert!(!negative_zero.is_sign_negative());
         }
+    }
+
+    #[test]
+    fn custom_properties_overlay_shadowing_flattening_and_tree_counting() {
+        let mut root_map = HashMap::new();
+        root_map.insert("--a".to_owned(), parse_component_values_str("1px"));
+        root_map.insert("--b".to_owned(), parse_component_values_str("2px"));
+        root_map.insert(
+            "--idx".to_owned(),
+            parse_component_values_str("sibling-index()"),
+        );
+        let root = CustomProperties::from(root_map);
+        assert!(root.has_tree_counting());
+
+        // Child shadows `--idx` with None and overrides `--a`; `iter()` must omit shadowed keys.
+        let mut child_changes = HashMap::new();
+        child_changes.insert("--a".to_owned(), Some(parse_component_values_str("10px")));
+        child_changes.insert("--idx".to_owned(), None);
+        let child = CustomProperties::from_overlay(&root, child_changes);
+        assert_eq!(child.get("--a"), Some(&parse_component_values_str("10px")));
+        assert_eq!(child.get("--b"), Some(&parse_component_values_str("2px")));
+        assert_eq!(child.get("--idx"), None);
+        assert_eq!(child.iter().count(), 2);
+
+        // Deep chain (> MAX_OVERLAY_DEPTH = 8) flattens cleanly and preserves shadowed removal.
+        let mut cur = child;
+        for step in 0..10 {
+            let mut next = HashMap::new();
+            next.insert(
+                "--step".to_owned(),
+                Some(parse_component_values_str(&format!("{step}"))),
+            );
+            cur = CustomProperties::from_overlay(&cur, next);
+        }
+        assert!(!cur.has_tree_counting());
+        assert_eq!(cur.get("--idx"), None);
+        assert_eq!(cur.get("--a"), Some(&parse_component_values_str("10px")));
+        assert_eq!(cur.get("--b"), Some(&parse_component_values_str("2px")));
+        assert_eq!(cur.get("--step"), Some(&parse_component_values_str("9")));
+
+        // Semantic equality holds across overlay vs flat representation.
+        let flat: CustomProperties = cur.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
+        assert_eq!(cur, flat);
     }
 }

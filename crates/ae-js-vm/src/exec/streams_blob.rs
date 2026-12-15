@@ -117,10 +117,10 @@ const KEY_BLOB_URL_STORE: &str = "\0blobUrlStore";
 const KEY_BLOB_URL_SEQ: &str = "\0blobUrlSeq";
 
 pub(crate) fn owns(id: u32) -> bool {
-    (N_BLOB_CTOR..=N_STREAMS_BLOB_LAST).contains(&id)
+    (N_BLOB_CTOR..=N_STREAMS_BLOB_LAST).contains(&id) || super::streams_writable::owns(id)
 }
 
-fn proto_with_tag<'gc>(
+pub(super) fn proto_with_tag<'gc>(
     scope: &mut GcScope<'gc>,
     parent_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
@@ -624,6 +624,14 @@ pub(crate) fn install<'gc>(
     )?;
 
     def_gc(scope, global, "navigator", nav_obj, false, true, true)?;
+    super::streams_writable::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
     Ok(())
 }
 
@@ -637,6 +645,9 @@ pub(crate) fn call<'gc>(
     new_target: Val<'gc>,
     construct: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if super::streams_writable::owns(id) {
+        return super::streams_writable::call(vm, id, callee, this, args, new_target, construct);
+    }
     let arg = |idx: usize| args.get(idx).copied().unwrap_or_else(Val::undef);
     match id {
         N_BLOB_CTOR => vm.blob_construct(arg(0), arg(1), args.len(), new_target, construct),
@@ -762,14 +773,14 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(root))
     }
 
-    fn sb_proto(&mut self, key: &str) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    pub(super) fn sb_proto(&mut self, key: &str) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let cache = self.sb_cache()?;
         let v = self.get_str(cache, key)?;
         v.cell
             .ok_or_else(|| host(format!("missing streams_blob prototype {key}")))
     }
 
-    fn sb_callback_fn(
+    pub(super) fn sb_callback_fn(
         &mut self,
         native_id: u32,
         target: Gc<'gc, JsCell>,
@@ -785,7 +796,7 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
-    fn sb_callback_target(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(super) fn sb_callback_target(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(fn_cell) = callee.cell else {
             return Err(host("callback callee missing"));
         };
@@ -803,7 +814,7 @@ impl<'gc> Interp<'gc> {
         self.call_value(resolve_fn, ctor, &[val], CallMode::Call)
     }
 
-    fn sb_promise_then(
+    pub(super) fn sb_promise_then(
         &mut self,
         val: Val<'gc>,
         on_fulfilled: Val<'gc>,
@@ -825,7 +836,7 @@ impl<'gc> Interp<'gc> {
         })
     }
 
-    fn sb_make_type_error_val(&mut self, message: &str) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(super) fn sb_make_type_error_val(&mut self, message: &str) -> Result<Val<'gc>, Fail<'gc>> {
         match self.type_error(message) {
             Fail::Throw(v) => Ok(v),
             Fail::Host(m) => Err(host(m)),
@@ -2413,7 +2424,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn sb_reject_type_error(&mut self, msg: &str) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(super) fn sb_reject_type_error(&mut self, msg: &str) -> Result<Val<'gc>, Fail<'gc>> {
         self.with_native_roots(|vm| {
             let err = vm.sb_type_error_val(msg)?;
             let err_root = vm.root_native(err);

@@ -149,7 +149,15 @@ pub fn lower_display_list(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
 ) -> Result<DisplayScene, PaintError> {
-    lower_with(width, height, background, display_list, trees, &mut NoText)
+    lower_with(
+        width,
+        height,
+        1.0,
+        background,
+        display_list,
+        trees,
+        &mut NoText,
+    )
 }
 
 /// Lowers a display list, rasterizing text through `text`.
@@ -166,17 +174,80 @@ pub fn lower_display_list_with_text(
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
-    lower_with(width, height, background, display_list, trees, text)
+    lower_with(width, height, 1.0, background, display_list, trees, text)
 }
 
-fn lower_with(
+/// Lowers `display_list` with a `device_scale` factor applied across scene
+/// dimensions, transforms, clips, blurs, and glyph rasterization (`size_px * device_scale`).
+///
+/// # Errors
+/// Returns [`lower_display_list_with_text`]'s errors, or [`PaintError::Validation`]
+/// if `device_scale` is non-finite, non-positive, or overflows scene dimensions.
+pub fn lower_display_list_with_text_scaled(
     width: u32,
     height: u32,
+    device_scale: f64,
     background: LinearColor,
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
+    if !device_scale.is_finite() || device_scale <= 0.0 {
+        return Err(PaintError::Validation(format!(
+            "device_scale must be finite and positive, got {device_scale}"
+        )));
+    }
+    lower_with(
+        width,
+        height,
+        device_scale,
+        background,
+        display_list,
+        trees,
+        text,
+    )
+}
+
+fn scale_dimension(dim: u32, scale: f64) -> Result<u32, PaintError> {
+    if dim == 0 {
+        return Ok(0);
+    }
+    let scaled = (f64::from(dim) * scale).round();
+    if !scaled.is_finite() || scaled < 1.0 || scaled > f64::from(u32::MAX) {
+        return Err(PaintError::Validation(
+            "scaled scene dimension overflows u32".into(),
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(scaled as u32)
+}
+
+fn lower_with(
+    width: u32,
+    height: u32,
+    device_scale: f64,
+    background: LinearColor,
+    display_list: &DisplayList,
+    trees: &PaintPropertyTrees,
+    text: &mut dyn TextProvider,
+) -> Result<DisplayScene, PaintError> {
+    #[allow(clippy::cast_possible_truncation)]
+    let scale_f32 = device_scale as f32;
+    if !scale_f32.is_finite() || scale_f32 <= 0.0 {
+        return Err(PaintError::Validation("device_scale overflows f32".into()));
+    }
+    let has_scale = (device_scale - 1.0).abs() > f64::EPSILON;
+    let scene_w = if has_scale {
+        scale_dimension(width, device_scale)?
+    } else {
+        width
+    };
+    let scene_h = if has_scale {
+        scale_dimension(height, device_scale)?
+    } else {
+        height
+    };
+    let scale_tx = AffineTransform::scale(scale_f32, scale_f32);
     let layers = isolation_layers(display_list, trees)?;
     let mut commands = Vec::with_capacity(display_list.items.len());
     let mut cursor = LayerCursor::default();
@@ -184,7 +255,15 @@ fn lower_with(
         if trees.effects.opacity_to_root(item.effect)? == 0.0 {
             continue;
         }
-        let resolved_clip = resolve_clip(item, trees)?;
+        let mut resolved_clip = resolve_clip(item, trees)?;
+        if has_scale {
+            resolved_clip.rect = resolved_clip
+                .rect
+                .map(|r| scale_tx.transform_rect_bounds(r));
+            for (_, path) in &mut resolved_clip.complex {
+                *path = path.transformed(scale_tx);
+            }
+        }
         sync_scopes(
             &mut cursor,
             item.effect,
@@ -202,6 +281,7 @@ fn lower_with(
         };
         push_item(
             item,
+            scale_f32,
             opacity,
             item_clip,
             trees,
@@ -211,7 +291,25 @@ fn lower_with(
         )?;
     }
     close_scopes(&mut cursor, 0, trees, &mut commands)?;
-    DisplayScene::new(width, height, background, commands)
+    if has_scale {
+        for command in &mut commands {
+            match command {
+                DisplayCommand::EndLayer {
+                    filter: LayerFilter::Blur { radius },
+                    ..
+                } => *radius *= scale_f32,
+                DisplayCommand::BackdropFilter { filters, .. } => {
+                    for filter in filters {
+                        if let LayerFilter::Blur { radius } = filter {
+                            *radius *= scale_f32;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    DisplayScene::new(scene_w, scene_h, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))
 }
 
@@ -1001,8 +1099,10 @@ fn tone(color: LinearColor, paint: DirectPaint<'_>) -> LinearColor {
     scale_opacity(transfer_color(color, paint.transfers), paint.opacity)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_item(
     item: &DisplayItem,
+    device_scale: f32,
     opacity: f32,
     clip: Option<Rect>,
     trees: &PaintPropertyTrees,
@@ -1010,7 +1110,20 @@ fn push_item(
     text: &mut dyn TextProvider,
     commands: &mut Vec<DisplayCommand>,
 ) -> Result<(), PaintError> {
-    let transform = trees.item_transform(item)?;
+    let raw_transform = trees.item_transform(item)?;
+    let transform = if (device_scale - 1.0).abs() > f32::EPSILON {
+        AffineTransform::new(
+            device_scale * raw_transform.a,
+            device_scale * raw_transform.b,
+            device_scale * raw_transform.c,
+            device_scale * raw_transform.d,
+            device_scale * raw_transform.e,
+            device_scale * raw_transform.f,
+        )
+        .map_err(|err| PaintError::Raster(err.to_string()))?
+    } else {
+        raw_transform
+    };
     let transfers = direct_transfers(trees, item.effect, layers)?;
     let paint = DirectPaint {
         opacity,

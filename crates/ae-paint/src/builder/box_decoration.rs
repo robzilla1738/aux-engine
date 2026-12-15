@@ -1618,17 +1618,11 @@ fn emit_background_image(
     });
 }
 
-/// Emits a two-stop `linear-gradient()` background over the padding box, or
-/// counts it unresolved. Gradients need no image store, so this runs whether
-/// or not decoded images were supplied.
+/// Emits CSS background gradient layers (linear, radial, conic, repeating,
+/// rounded, multi-stop, Oklab, and multi-layer) over the padding box, or counts
+/// unsupported gradient forms in `unresolved_images`.
 ///
-/// Spec: CSS Backgrounds 3 §3.2 (the image paints over the background color,
-/// which `emit_background` already emitted), §3.9 (a gradient has no
-/// intrinsic size and fills the padding-box positioning area), and CSS
-/// Images 3 §3.1.1 (gradient line geometry, owned by [`gradient`]). A
-/// rounded box, a non-default clip or origin, or a non-default
-/// repeat/size/position asks for geometry this slice does not compute, so
-/// it is counted in `unresolved_images` instead of being approximated.
+/// Spec: CSS Backgrounds 3 §3.2, §3.9; CSS Images 3 §3.1–§3.4; CSS Images 4 §3.
 fn emit_gradient_background(
     corners: Corners,
     padding_box: BoxRect,
@@ -1640,17 +1634,13 @@ fn emit_gradient_background(
     if padding_box.is_empty() {
         return;
     }
-    match gradient::resolve_background_gradient(computed, padding_box) {
-        gradient::BackgroundGradient::None => {}
-        gradient::BackgroundGradient::Unsupported => {
+    match gradient::resolve_background_gradients(computed, padding_box) {
+        gradient::BackgroundGradients::None => {}
+        gradient::BackgroundGradients::Unsupported => {
             diagnostics.unresolved_images += 1;
         }
-        gradient::BackgroundGradient::Gradient(linear) => {
-            if !corners.is_zero()
-                || !clips_to_border_box(computed)
-                || !gradient_origin_is_padding_box(computed)
-                || has_non_repeat_background(computed)
-            {
+        gradient::BackgroundGradients::Layers(layers) => {
+            if !gradient_box_supported(computed) {
                 diagnostics.unresolved_images += 1;
                 return;
             }
@@ -1658,31 +1648,154 @@ fn emit_gradient_background(
                 diagnostics.invalid_rects += 1;
                 return;
             };
-            diagnostics.image_items += 1;
-            items.push(DisplayItem {
-                node: slot,
-                kind: DisplayItemKind::LinearGradientRect {
-                    rect: area,
-                    gradient: linear,
-                },
-                transform: TransformNodeId::ROOT,
-                clip: None,
-                effect: EffectNodeId::ROOT,
-                scroll: ScrollNodeId::ROOT,
-            });
+            let shape_path = if corners.is_zero() {
+                None
+            } else {
+                let mut builder = PathBuilder::new();
+                if rounded_rect_path(&mut builder, padding_box, corners, true).is_err() {
+                    diagnostics.invalid_rects += 1;
+                    return;
+                }
+                Some(builder.finish())
+            };
+            let rect_path = || -> Option<Path> {
+                let mut builder = PathBuilder::new();
+                builder.move_to(area.x0, area.y0).ok()?;
+                builder.line_to(area.x1, area.y0).ok()?;
+                builder.line_to(area.x1, area.y1).ok()?;
+                builder.line_to(area.x0, area.y1).ok()?;
+                builder.close();
+                Some(builder.finish())
+            };
+            for layer in layers {
+                match layer {
+                    gradient::ResolvedGradient::TwoStopLinear(linear) if corners.is_zero() => {
+                        diagnostics.image_items += 1;
+                        items.push(DisplayItem {
+                            node: slot,
+                            kind: DisplayItemKind::LinearGradientRect {
+                                rect: area,
+                                gradient: linear,
+                            },
+                            transform: TransformNodeId::ROOT,
+                            clip: None,
+                            effect: EffectNodeId::ROOT,
+                            scroll: ScrollNodeId::ROOT,
+                        });
+                    }
+                    other => {
+                        let Some(path) = shape_path.clone().or_else(rect_path) else {
+                            diagnostics.invalid_rects += 1;
+                            return;
+                        };
+                        let (kind, stops, repeating, space) = match other {
+                            gradient::ResolvedGradient::TwoStopLinear(linear) => (
+                                ae_raster::GradientKind::Linear {
+                                    x0: linear.x0,
+                                    y0: linear.y0,
+                                    x1: linear.x1,
+                                    y1: linear.y1,
+                                },
+                                vec![
+                                    ae_raster::GradientStop {
+                                        offset: linear.start_pos,
+                                        color: linear.start_color,
+                                    },
+                                    ae_raster::GradientStop {
+                                        offset: linear.end_pos,
+                                        color: linear.end_color,
+                                    },
+                                ],
+                                false,
+                                match linear.interpolation {
+                                    ae_raster::ColorSpace::Srgb => ae_raster::GradientSpace::Srgb,
+                                    ae_raster::ColorSpace::LinearSrgb
+                                    | ae_raster::ColorSpace::DisplayP3 => {
+                                        ae_raster::GradientSpace::LinearSrgb
+                                    }
+                                },
+                            ),
+                            gradient::ResolvedGradient::Multi {
+                                kind,
+                                stops,
+                                repeating,
+                                space,
+                            } => (kind, stops, repeating, space),
+                        };
+                        diagnostics.image_items += 1;
+                        items.push(DisplayItem {
+                            node: slot,
+                            kind: DisplayItemKind::FillGradient {
+                                path,
+                                fill_rule: FillRule::NonZero,
+                                kind,
+                                stops,
+                                repeating,
+                                space,
+                            },
+                            transform: TransformNodeId::ROOT,
+                            clip: None,
+                            effect: EffectNodeId::ROOT,
+                            scroll: ScrollNodeId::ROOT,
+                        });
+                    }
+                }
+            }
         }
     }
 }
 
-/// Whether `background-origin` leaves the positioning area at its initial
-/// value, the padding box (CSS Backgrounds 3 §3.7). Any other origin sizes
-/// the gradient against a different box, which this slice does not do.
-fn gradient_origin_is_padding_box(computed: &ComputedStyle) -> bool {
-    match computed.get("background-origin") {
+fn gradient_box_supported(computed: &ComputedStyle) -> bool {
+    let box_kw_ok = |prop: &str, allowed: &[&str]| match computed.get(prop) {
         None => true,
-        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("padding-box"),
+        Some(PropertyValue::Keyword(kw)) => allowed.iter().any(|a| kw.eq_ignore_ascii_case(a)),
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
+            ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => true,
+            ComponentValue::PreservedToken(Token::Ident(kw)) => {
+                allowed.iter().any(|a| kw.eq_ignore_ascii_case(a))
+            }
+            _ => false,
+        }),
         Some(_) => false,
+    };
+    if !box_kw_ok(
+        "background-clip",
+        &["border-box", "padding-box", "content-box"],
+    ) || !box_kw_ok(
+        "background-origin",
+        &["padding-box", "border-box", "content-box"],
+    ) {
+        return false;
     }
+    if !box_kw_ok(
+        "background-repeat",
+        &["repeat", "no-repeat", "repeat-x", "repeat-y"],
+    ) {
+        return false;
+    }
+    let size_or_pos_full = |prop: &str, allowed_kw: &[&str]| match computed.get(prop) {
+        None => true,
+        Some(PropertyValue::Keyword(kw)) => allowed_kw.iter().any(|a| kw.eq_ignore_ascii_case(a)),
+        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
+            ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => true,
+            ComponentValue::PreservedToken(Token::Ident(kw)) => {
+                allowed_kw.iter().any(|a| kw.eq_ignore_ascii_case(a))
+            }
+            ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
+                prop == "background-position"
+                    && (*value == 0.0 || (*value - 50.0).abs() <= f64::EPSILON)
+                    || prop == "background-size" && (*value - 100.0).abs() <= f64::EPSILON
+            }
+            ComponentValue::PreservedToken(Token::Number { value, .. }) => *value == 0.0,
+            _ => false,
+        }),
+        Some(_) => false,
+    };
+    size_or_pos_full("background-size", &["auto", "cover", "contain"])
+        && size_or_pos_full(
+            "background-position",
+            &["center", "top", "bottom", "left", "right"],
+        )
 }
 
 /// First `url()` reference in `background-image`, else in `background`.
@@ -1727,7 +1840,7 @@ fn first_url(tokens: &[ComponentValue]) -> Option<String> {
 }
 
 /// Whether `background-repeat`/`background-size`/`background-position` ask for
-/// anything but default `repeat` tiling (unimplemented tilings stay unpainted).
+/// anything but default `repeat` tiling (used by URL backgrounds).
 fn has_non_repeat_background(computed: &ComputedStyle) -> bool {
     for property in [
         "background-repeat",

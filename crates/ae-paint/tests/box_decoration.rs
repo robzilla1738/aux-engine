@@ -833,43 +833,69 @@ fn linear_gradient_paints_over_background_color_in_order() -> TestResult {
 }
 
 #[test]
-fn linear_gradient_on_rounded_box_is_unresolved() -> TestResult {
-    // The gradient rect cannot follow corner arcs (CSS Backgrounds 3 §5.5),
-    // so a rounded box counts the gradient unresolved instead of overflowing.
+fn linear_gradient_on_rounded_box_emits_fill_gradient() -> TestResult {
+    // Rounded boxes lower gradients through DisplayItemKind::FillGradient
+    // with the rounded corner path (CSS Backgrounds 3 §5.5).
     let painted = styles(&[
         ("background-image", "linear-gradient(red, blue)"),
         ("border-radius", "14px"),
     ]);
     let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
-    assert!(only_gradient(&list).is_none());
-    assert_eq!(image_items, 0);
-    assert_eq!(unresolved, 1);
+    assert_eq!(image_items, 1);
+    assert_eq!(unresolved, 0);
+    assert!(matches!(
+        list.items.last().map(|item| &item.kind),
+        Some(DisplayItemKind::FillGradient { .. })
+    ));
     Ok(())
 }
 
 #[test]
-fn multi_layer_and_unsupported_gradient_forms_are_unresolved() -> TestResult {
-    let cases = [
-        "linear-gradient(red, blue), linear-gradient(green, yellow)",
-        "repeating-linear-gradient(red, blue)",
-        "radial-gradient(red, blue)",
-        "conic-gradient(red, blue)",
-        "linear-gradient(red, green, blue)",
-        "linear-gradient(red)",
-        "linear-gradient(red calc(10px), blue)",
-        "linear-gradient(to right in oklab, red, blue)",
-        "linear-gradient(color(srgb 1 0 0), blue)",
-        "linear-gradient(rgb(from red r g b), blue)",
+fn multi_layer_radial_conic_oklab_and_multi_stop_gradients_resolve() -> TestResult {
+    let supported = [
+        (
+            "linear-gradient(red, blue), linear-gradient(green, yellow)",
+            2,
+        ),
+        ("repeating-linear-gradient(red 0px, blue 20px)", 1),
+        ("radial-gradient(red, blue)", 1),
+        ("radial-gradient(42% 38% at 50% 30%, #2f5bff, #0000 72%)", 1),
+        ("conic-gradient(from 45deg, red, yellow, blue)", 1),
+        (
+            "linear-gradient(#92d2ff 0%, #4a95ff 30%, #2a6dff 62%, #1650f2 100%)",
+            1,
+        ),
+        ("linear-gradient(red calc(10px), blue)", 1),
+        ("linear-gradient(to right in oklab, red, blue)", 1),
+        ("linear-gradient(color(srgb 1 0 0), blue)", 1),
+        ("linear-gradient(rgb(from red r g b), blue)", 1),
     ];
-    for value in cases {
+    for (value, expected_items) in supported {
         let painted = styles(&[("background-image", value)]);
+        let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
+        assert_eq!(image_items, expected_items, "image_items for {value}");
+        assert_eq!(unresolved, 0, "unresolved count for {value}");
+        assert!(
+            list.items.iter().any(|item| matches!(
+                item.kind,
+                DisplayItemKind::FillGradient { .. } | DisplayItemKind::LinearGradientRect { .. }
+            )),
+            "expected gradient item for {value}"
+        );
+    }
+
+    for invalid in [
+        "linear-gradient(red)",
+        "linear-gradient(to nowhere, red, blue)",
+    ] {
+        let painted = styles(&[("background-image", invalid)]);
         let (list, (image_items, unresolved, _), _) = gradient_document(&painted, 220, 80)?;
         assert!(
             only_gradient(&list).is_none(),
-            "gradient painted for {value}"
+            "gradient painted for {invalid}"
         );
-        assert_eq!(image_items, 0, "image_items for {value}");
-        assert_eq!(unresolved, 1, "unresolved count for {value}");
+        assert_eq!(image_items, 0, "image_items for {invalid}");
+        assert_eq!(unresolved, 1, "unresolved count for {invalid}");
     }
     Ok(())
 }

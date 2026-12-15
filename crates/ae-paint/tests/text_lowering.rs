@@ -13,7 +13,7 @@ use ae_paint::{
     DecorationGeometry, DecorationMetric, DecorationMetrics, DisplayItem, DisplayItemKind,
     DisplayList, FontFaceId, GlyphRun, PaintError, PaintPropertyTrees, ShapedGlyph, TextDecoration,
     TextDecorationLine, TextDecorationStyle, TextProvider, lower_display_list,
-    lower_display_list_with_text,
+    lower_display_list_with_text, lower_display_list_with_text_scaled,
 };
 use ae_raster::{
     AffineTransform, Color, CpuRasterizer, DisplayCommand, GlyphMask, LinearColor, Path, Rect,
@@ -170,9 +170,10 @@ impl TextProvider for Provider {
         &mut self,
         _face_key: u32,
         glyph_id: u32,
-        _device_ppem: f32,
+        device_ppem: f32,
     ) -> Result<Option<Arc<GlyphMask>>, PaintError> {
-        self.lookups.push((glyph_id, 0));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        self.lookups.push((glyph_id, device_ppem.round() as u32));
         if let Some(reason) = self.failure.as_deref() {
             return Err(PaintError::Unsupported(reason.to_owned()));
         }
@@ -617,5 +618,38 @@ fn rotated_decorations_lower_to_quads_not_device_rects() -> TestResult {
         .filter(|command| matches!(command, DisplayCommand::FillPath { .. }))
         .count();
     assert_eq!(fills, 2, "one glyph outline plus one underline quad");
+    Ok(())
+}
+
+#[test]
+fn device_scale_scales_scene_bounds_and_rasterizes_glyphs_at_device_ppem() -> TestResult {
+    let list = display_list(run(vec![glyph(1, 10.0, BASELINE)], Vec::new())?)?;
+    let mut provider = Provider::new();
+    let scene = lower_display_list_with_text_scaled(
+        100,
+        50,
+        2.0,
+        LinearColor::WHITE,
+        &list,
+        &PaintPropertyTrees::new(),
+        &mut provider,
+    )
+    .map_err(|err| err.to_string())?;
+    assert_eq!((scene.width, scene.height), (200, 100));
+    let Some(DisplayCommand::GlyphRun { glyphs, .. }) = scene.commands.first() else {
+        return Err("expected scaled GlyphRun command".into());
+    };
+    assert_eq!(glyphs.len(), 1);
+    assert!((glyphs[0].x - 20.0).abs() < 1e-4);
+    assert!((glyphs[0].y - (BASELINE * 2.0)).abs() < 1e-4);
+    // `face()` size_px is 16.0; at device_scale 2.0 it requests 32ppem.
+    assert!(
+        provider
+            .lookups
+            .iter()
+            .any(|&(id, ppem)| id == 1 && ppem == 32),
+        "expected glyph 1 at 32ppem, got {:?}",
+        provider.lookups
+    );
     Ok(())
 }

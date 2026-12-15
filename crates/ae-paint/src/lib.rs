@@ -31,7 +31,7 @@ pub use display::{
 };
 pub use lower::{
     DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
-    lower_display_list_with_text,
+    lower_display_list_with_text, lower_display_list_with_text_scaled,
 };
 pub use properties::{
     ClipNode, ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect,

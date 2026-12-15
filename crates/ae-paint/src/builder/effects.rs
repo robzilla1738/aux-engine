@@ -64,7 +64,9 @@
 
 use ae_css::parser::ComponentValue;
 use ae_css::tokenizer::Token;
-use ae_css::values::{LengthPercentage, ValueContext, parse_angle};
+use ae_css::values::{
+    LengthPercentage, ValueContext, parse_angle, resolve_math_number_or_percentage,
+};
 use ae_layout::PhysicalRect;
 use ae_raster::{AffineTransform, LayerFilter, Rect};
 use ae_style::{ComputedStyle, PropertyValue};
@@ -875,13 +877,17 @@ fn effect_plan(
     }
 }
 
-/// Parses `backdrop-filter` into ordered `ae-raster` `LayerFilter` operations.
+/// Parses `backdrop-filter` (or `-webkit-backdrop-filter`) into ordered
+/// `ae-raster` `LayerFilter` operations.
 ///
 /// Spec: CSS Filter Effects 2 §2.1.
 pub(crate) fn parse_backdrop_filters(
     style: &ComputedStyle,
 ) -> Result<Option<Vec<LayerFilter>>, ()> {
-    let Some(prop) = style.get("backdrop-filter") else {
+    let Some(prop) = style
+        .get("backdrop-filter")
+        .or_else(|| style.get("-webkit-backdrop-filter"))
+    else {
         return Ok(None);
     };
     if let PropertyValue::Keyword(kw) = prop
@@ -1490,19 +1496,30 @@ fn is_zero_length(value: &ComponentValue) -> bool {
     )
 }
 
-/// Resolves a unitless `<number>`.
+/// Resolves a unitless `<number>`, including math functions (`calc()`, `min()`, `max()`, `clamp()`).
 fn number(value: &ComponentValue) -> Option<f32> {
     match value {
         ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
+        ComponentValue::Function { .. } => {
+            let (resolved, is_pct) =
+                resolve_math_number_or_percentage(std::slice::from_ref(value))?;
+            (!is_pct).then(|| finite(resolved)).flatten()
+        }
         _ => None,
     }
 }
 
-/// Resolves a `<number>` or `<percentage>` scale factor (`50%` is `0.5`).
+/// Resolves a `<number>` or `<percentage>` scale factor (`50%` is `0.5`),
+/// including math functions (`calc()`, `min()`, `max()`, `clamp()`).
 fn scale_factor(value: &ComponentValue) -> Option<f32> {
     match value {
         ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
         ComponentValue::PreservedToken(Token::Percentage { value, .. }) => finite(*value / 100.0),
+        ComponentValue::Function { .. } => {
+            let (resolved, is_pct) =
+                resolve_math_number_or_percentage(std::slice::from_ref(value))?;
+            finite(if is_pct { resolved / 100.0 } else { resolved })
+        }
         _ => None,
     }
 }
@@ -2679,6 +2696,40 @@ mod tests {
             image.pixel(20, 30).ok_or("missing bottom pixel")?,
             [0, 0, 255, 255]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn webkit_backdrop_filter_and_scale_calc_resolve_cleanly() -> TestResult {
+        let root_style = styles(&[("height", "40px"), ("width", "40px")]);
+        let child_style = styles(&[("display", "block"), ("height", "20px"), ("width", "20px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |idx, _| {
+            if idx == 1 {
+                Some(styles(&[
+                    ("background-color", "rgb(0, 255, 0)"),
+                    ("-webkit-backdrop-filter", "blur(4px)"),
+                    ("transform", "scale(calc(13 / 16))"),
+                ]))
+            } else {
+                None
+            }
+        })?;
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        assert!(
+            list.items
+                .iter()
+                .any(|item| matches!(item.kind, crate::DisplayItemKind::BackdropFilter { .. }))
+        );
+        let diag = builder.property_diagnostics();
+        assert_eq!(diag.unsupported_transforms, 0);
+        assert_eq!(diag.unsupported_backdrop_filters, 0);
+        assert_eq!(diag.suppressed_backgrounds, 0);
         Ok(())
     }
 }

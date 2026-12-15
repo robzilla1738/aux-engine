@@ -94,20 +94,6 @@ struct ResolvedStop {
     hint_before: Option<f64>,
 }
 
-/// Resolves all gradient layers in `background-image`, else in `background`.
-/// Returns `None` if a `url()` layer is present so the image store path keeps
-/// exact precedence and diagnostics.
-pub(super) fn resolve_background_gradients(
-    computed: &ComputedStyle,
-    padding: BoxRect,
-) -> BackgroundGradients {
-    resolve_gradients_for_properties(
-        computed,
-        padding,
-        &[("background-image", false), ("background", true)],
-    )
-}
-
 /// Resolves gradient layers in `mask-image`, `-webkit-mask-image`, `mask`, or
 /// `-webkit-mask` when no `url()` mask reference takes precedence.
 ///
@@ -171,13 +157,13 @@ fn resolve_gradients_for_properties(
     BackgroundGradients::None
 }
 
-enum LayerResult {
+pub(super) enum LayerResult {
     Skip,
     Unsupported,
     Gradient(ResolvedGradient),
 }
 
-fn resolve_single_layer(
+pub(super) fn resolve_single_layer(
     layer: &[ComponentValue],
     shorthand: bool,
     padding: BoxRect,
@@ -230,7 +216,7 @@ fn resolve_single_layer(
     }
 }
 
-fn gradient_value_context(computed: &ComputedStyle) -> ValueContext {
+pub(super) fn gradient_value_context(computed: &ComputedStyle) -> ValueContext {
     let font_size = computed.font_size_px().unwrap_or(16.0);
     let root_font_size = computed.root_font_size_px.unwrap_or(16.0);
     ValueContext {
@@ -242,7 +228,7 @@ fn gradient_value_context(computed: &ComputedStyle) -> ValueContext {
     }
 }
 
-fn layer_has_url(layer: &[ComponentValue]) -> bool {
+pub(super) fn layer_has_url(layer: &[ComponentValue]) -> bool {
     layer.iter().any(|component| match component {
         ComponentValue::PreservedToken(Token::Url(_)) => true,
         ComponentValue::Function { name, value } => {

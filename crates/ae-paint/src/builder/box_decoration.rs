@@ -88,9 +88,9 @@ use std::collections::HashSet;
 use ae_base::NodeSlot;
 use ae_css::ComponentValue;
 use ae_css::color::{CssColor, Rgba, parse_color_from_values};
-use ae_css::parser::trim_whitespace_slice;
+use ae_css::parser::{split_top_level_commas, trim_whitespace_slice};
 use ae_css::tokenizer::Token;
-use ae_css::values::{LengthPercentage, LengthUnit};
+use ae_css::values::{LengthPercentage, LengthUnit, ValueContext};
 use ae_layout::{Fragment, FragmentKind, PhysicalRect};
 use ae_raster::{Color, FillRule, LinearColor, Path, PathBuilder, RasterError, Rect};
 use ae_style::ComputedStyle;
@@ -269,22 +269,28 @@ pub(super) fn emit_box(
         || paint.canvas_source.is_none()
         || fragment.node != paint.canvas_source
     {
-        if clips_to_border_box(computed) {
-            emit_background(rect, corners, computed, slot, images, diagnostics, items);
+        if has_background_clip_text(computed) {
+            // `background-clip: text` paints its background layers masked to
+            // descendant glyph runs via `Recorder` (`ClippedTextBackground`).
         } else {
-            diagnostics.unresolved_backgrounds += 1;
+            if clips_to_border_box(computed) {
+                emit_background(rect, corners, computed, slot, images, diagnostics, items);
+            } else {
+                diagnostics.unresolved_backgrounds += 1;
+            }
+            emit_background_image(
+                rect,
+                fragment.padding_origin(),
+                corners,
+                padding_box,
+                computed,
+                slot,
+                images,
+                diagnostics,
+                items,
+                &mut clips,
+            );
         }
-        emit_background_image(
-            rect,
-            fragment.padding_origin(),
-            corners,
-            padding_box,
-            computed,
-            slot,
-            images,
-            diagnostics,
-            items,
-        );
     }
     if matches!(
         computed.get("display"),
@@ -1558,18 +1564,82 @@ fn emit_frame_bitmap(
     });
 }
 
-/// Emits `background-image` tiles under the box's other decoration.
+/// Whether `background-clip` (or `-webkit-background-clip`) selects `text`.
 ///
-/// Spec: CSS Backgrounds 3 §3.2 (the image paints over the background color)
-/// and CSS Images 3 §5.2 (default `repeat` tiling from the padding-box
-/// origin at the intrinsic size). Only `repeat` tiling at the intrinsic size
-/// is implemented; `background-size`, `background-position`, and
-/// `no-repeat`/`round`/`space` report `unresolved_images` instead of
-/// painting a wrong tile. A missing image never blocks the color.
+/// Spec: CSS Backgrounds 4 §2 (`background-clip: text`).
+pub(super) fn has_background_clip_text(computed: &ComputedStyle) -> bool {
+    for prop in ["background-clip", "-webkit-background-clip"] {
+        let Some(val) = computed.get(prop) else {
+            continue;
+        };
+        let is_text = match val {
+            PropertyValue::Keyword(kw) => kw.eq_ignore_ascii_case("text"),
+            PropertyValue::Tokens(tokens) => matches!(
+                trim_whitespace_slice(tokens),
+                [ComponentValue::PreservedToken(Token::Ident(kw))]
+                    if kw.eq_ignore_ascii_case("text")
+            ),
+            _ => false,
+        };
+        if is_text {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the background display items for an element using `background-clip: text`.
 ///
-/// When no `url()` wins in either property, a two-stop `linear-gradient()`
-/// is emitted over the padding box instead (see [`gradient`]); every other
-/// image form reports `unresolved_images`. The URL path below is unchanged.
+/// Used both for box elements (`<h1>`) and inline text elements (`<span>`).
+pub(super) fn build_text_clip_background_layers(
+    fragment: &Fragment,
+    computed: &ComputedStyle,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+) -> Vec<DisplayItemKind> {
+    let Some(rect) = BoxRect::from_physical(fragment.rect) else {
+        return Vec::new();
+    };
+    let padding_box = rect.inset(Edges {
+        top: fragment.border.top,
+        right: fragment.border.right,
+        bottom: fragment.border.bottom,
+        left: fragment.border.left,
+    });
+    let corners = Corners::default();
+    let mut items = Vec::new();
+    let mut clips = Vec::new();
+    emit_background(
+        rect,
+        corners,
+        computed,
+        slot,
+        images,
+        diagnostics,
+        &mut items,
+    );
+    emit_background_image_inner(
+        rect,
+        fragment.padding_origin(),
+        corners,
+        padding_box,
+        computed,
+        slot,
+        images,
+        diagnostics,
+        &mut items,
+        &mut clips,
+        true,
+    );
+    items.into_iter().map(|item| item.kind).collect()
+}
+
+/// Emits `background-image` layers (CSS Backgrounds 3 §3.2) bottom-to-top.
+///
+/// Supports mixed comma-separated `url()` and gradient layers, `background-repeat`
+/// (`repeat`, `no-repeat`, `repeat-x`, `repeat-y`), `background-size` (`auto`,
+/// `cover`, `contain`, `<length-percentage>{1,2}`), and `background-position`.
 #[allow(clippy::too_many_arguments)]
 fn emit_background_image(
     rect: BoxRect,
@@ -1581,23 +1651,424 @@ fn emit_background_image(
     images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
+    clips: &mut Vec<ItemClip>,
 ) {
-    let Some(url) = background_image_url(computed) else {
-        emit_gradient_background(corners, padding_box, computed, slot, diagnostics, items);
+    emit_background_image_inner(
+        rect,
+        origin,
+        corners,
+        padding_box,
+        computed,
+        slot,
+        images,
+        diagnostics,
+        items,
+        clips,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_background_image_inner(
+    rect: BoxRect,
+    origin: (f64, f64),
+    corners: Corners,
+    padding_box: BoxRect,
+    computed: &ComputedStyle,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+    clips: &mut Vec<ItemClip>,
+    allow_text_clip: bool,
+) {
+    let Some((tokens, shorthand)) = background_image_tokens(computed) else {
         return;
     };
+    let layers = split_top_level_commas(tokens);
+    let ctx = gradient::gradient_value_context(computed);
+    let current = computed.current_color();
+    let grad_box = if padding_box.is_empty() {
+        rect
+    } else {
+        padding_box
+    };
+
+    // Spec: CSS Backgrounds 3 §3.2 — layer 0 is topmost; paint from bottom to top.
+    for (layer_idx, layer) in layers.iter().enumerate().rev() {
+        if gradient::layer_has_url(layer) {
+            let Some(url) = first_url(layer) else {
+                if images.is_some() {
+                    diagnostics.unresolved_images += 1;
+                }
+                continue;
+            };
+            emit_url_background_layer(
+                &url,
+                layer_idx,
+                rect,
+                origin,
+                padding_box,
+                computed,
+                &ctx,
+                slot,
+                images,
+                diagnostics,
+                items,
+                clips,
+            );
+            continue;
+        }
+        if grad_box.is_empty() {
+            continue;
+        }
+        match gradient::resolve_single_layer(layer, shorthand, grad_box, current, &ctx) {
+            gradient::LayerResult::Skip => {}
+            gradient::LayerResult::Unsupported => {
+                diagnostics.unresolved_images += 1;
+            }
+            gradient::LayerResult::Gradient(resolved) => {
+                if !gradient_box_supported_inner(computed, allow_text_clip) {
+                    diagnostics.unresolved_images += 1;
+                    continue;
+                }
+                emit_gradient_layers(corners, grad_box, vec![resolved], slot, diagnostics, items);
+            }
+        }
+    }
+}
+
+fn background_image_tokens(computed: &ComputedStyle) -> Option<(&[ComponentValue], bool)> {
+    if let Some(value) = computed.get("background-image") {
+        return match value {
+            PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => None,
+            PropertyValue::Tokens(tokens) => Some((tokens, false)),
+            _ => None,
+        };
+    }
+    if let Some(PropertyValue::Tokens(tokens)) = computed.get("background") {
+        return Some((tokens, true));
+    }
+    None
+}
+
+fn property_layer_slice<'a>(
+    computed: &'a ComputedStyle,
+    name: &str,
+    layer_idx: usize,
+) -> Option<&'a [ComponentValue]> {
+    let PropertyValue::Tokens(tokens) = computed.get(name)? else {
+        return None;
+    };
+    let parts = split_top_level_commas(tokens);
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts[layer_idx % parts.len()])
+}
+
+fn background_layer_repeat(computed: &ComputedStyle, layer_idx: usize) -> Option<(bool, bool)> {
+    let parse_kw = |kw: &str| -> Option<(bool, bool)> {
+        if kw.eq_ignore_ascii_case("repeat") {
+            Some((true, true))
+        } else if kw.eq_ignore_ascii_case("no-repeat") {
+            Some((false, false))
+        } else if kw.eq_ignore_ascii_case("repeat-x") {
+            Some((true, false))
+        } else if kw.eq_ignore_ascii_case("repeat-y") {
+            Some((false, true))
+        } else {
+            None
+        }
+    };
+    let parse_axis = |kw: &str| -> Option<bool> {
+        if kw.eq_ignore_ascii_case("repeat") {
+            Some(true)
+        } else if kw.eq_ignore_ascii_case("no-repeat") {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    match computed.get("background-repeat") {
+        None => Some((true, true)),
+        Some(PropertyValue::Keyword(kw)) => parse_kw(kw),
+        Some(PropertyValue::Tokens(tokens)) => {
+            let parts = split_top_level_commas(tokens);
+            let slice = if parts.is_empty() {
+                tokens.as_slice()
+            } else {
+                parts[layer_idx % parts.len()]
+            };
+            let idents: Vec<&str> = slice
+                .iter()
+                .filter_map(|t| match t {
+                    ComponentValue::PreservedToken(Token::Whitespace) => None,
+                    ComponentValue::PreservedToken(Token::Ident(s)) => Some(s.as_str()),
+                    _ => Some(""),
+                })
+                .collect();
+            match idents.as_slice() {
+                [] => Some((true, true)),
+                [single] => parse_kw(single),
+                [rx, ry] => Some((parse_axis(rx)?, parse_axis(ry)?)),
+                _ => None,
+            }
+        }
+        Some(_) => None,
+    }
+}
+
+fn resolve_bg_len_pct(comp: &ComponentValue, basis: f64, ctx: &ValueContext) -> Option<f64> {
+    let context = ValueContext {
+        percentage_basis: Some(basis),
+        ..*ctx
+    };
+    match comp {
+        ComponentValue::PreservedToken(Token::Number { value, .. }) if *value == 0.0 => Some(0.0),
+        other => LengthPercentage::parse(std::slice::from_ref(other))
+            .ok()?
+            .resolve(&context),
+    }
+}
+
+fn background_layer_size(
+    computed: &ComputedStyle,
+    layer_idx: usize,
+    area_w: f64,
+    area_h: f64,
+    img_w: f64,
+    img_h: f64,
+    ctx: &ValueContext,
+) -> Option<(f64, f64)> {
+    let parse_axis = |comp: &ComponentValue, basis: f64| -> Option<Option<f64>> {
+        if let ComponentValue::PreservedToken(Token::Ident(kw)) = comp
+            && kw.eq_ignore_ascii_case("auto")
+        {
+            return Some(None);
+        }
+        resolve_bg_len_pct(comp, basis, ctx).map(|px| Some(px.max(0.0)))
+    };
+    let cover_size = || {
+        let scale = (area_w / img_w).max(area_h / img_h);
+        (img_w * scale, img_h * scale)
+    };
+    let contain_size = || {
+        let scale = (area_w / img_w).min(area_h / img_h);
+        (img_w * scale, img_h * scale)
+    };
+    match computed.get("background-size") {
+        None => Some((img_w, img_h)),
+        Some(PropertyValue::Keyword(kw)) => {
+            if kw.eq_ignore_ascii_case("auto") {
+                Some((img_w, img_h))
+            } else if kw.eq_ignore_ascii_case("cover") {
+                Some(cover_size())
+            } else if kw.eq_ignore_ascii_case("contain") {
+                Some(contain_size())
+            } else {
+                None
+            }
+        }
+        Some(PropertyValue::Tokens(_)) => {
+            let slice = property_layer_slice(computed, "background-size", layer_idx)?;
+            let comps: Vec<&ComponentValue> = slice
+                .iter()
+                .filter(|t| !matches!(t, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            match comps.as_slice() {
+                [] => Some((img_w, img_h)),
+                [ComponentValue::PreservedToken(Token::Ident(kw))] => {
+                    if kw.eq_ignore_ascii_case("auto") {
+                        Some((img_w, img_h))
+                    } else if kw.eq_ignore_ascii_case("cover") {
+                        Some(cover_size())
+                    } else if kw.eq_ignore_ascii_case("contain") {
+                        Some(contain_size())
+                    } else {
+                        None
+                    }
+                }
+                [single] => match parse_axis(single, area_w)? {
+                    None => Some((img_w, img_h)),
+                    Some(w) => Some((w, (w * img_h / img_w).max(0.0))),
+                },
+                [first, second] => {
+                    match (parse_axis(first, area_w)?, parse_axis(second, area_h)?) {
+                        (None, None) => Some((img_w, img_h)),
+                        (Some(w), None) => Some((w, (w * img_h / img_w).max(0.0))),
+                        (None, Some(h)) => Some(((h * img_w / img_h).max(0.0), h)),
+                        (Some(w), Some(h)) => Some((w, h)),
+                    }
+                }
+                _ => None,
+            }
+        }
+        Some(_) => None,
+    }
+}
+
+fn background_layer_position(
+    computed: &ComputedStyle,
+    layer_idx: usize,
+    area_w: f64,
+    area_h: f64,
+    tile_w: f64,
+    tile_h: f64,
+    ctx: &ValueContext,
+) -> Option<(f64, f64)> {
+    let pct_pos = |pct: f64, area: f64, tile: f64| (area - tile) * (pct / 100.0);
+    let len_or_pct = |comp: &ComponentValue, area: f64, tile: f64| -> Option<f64> {
+        match comp {
+            ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
+                Some(pct_pos(*value, area, tile))
+            }
+            ComponentValue::PreservedToken(Token::Number { value, .. }) if *value == 0.0 => {
+                Some(0.0)
+            }
+            other => {
+                let lp = LengthPercentage::parse(std::slice::from_ref(other)).ok()?;
+                match lp {
+                    LengthPercentage::Percentage(p) => Some(pct_pos(p, area, tile)),
+                    _ => resolve_bg_len_pct(other, area - tile, ctx),
+                }
+            }
+        }
+    };
+    let resolve_kw_x = |kw: &str| -> Option<f64> {
+        if kw.eq_ignore_ascii_case("left") {
+            Some(0.0)
+        } else if kw.eq_ignore_ascii_case("center") {
+            Some(pct_pos(50.0, area_w, tile_w))
+        } else if kw.eq_ignore_ascii_case("right") {
+            Some(area_w - tile_w)
+        } else {
+            None
+        }
+    };
+    let resolve_kw_y = |kw: &str| -> Option<f64> {
+        if kw.eq_ignore_ascii_case("top") {
+            Some(0.0)
+        } else if kw.eq_ignore_ascii_case("center") {
+            Some(pct_pos(50.0, area_h, tile_h))
+        } else if kw.eq_ignore_ascii_case("bottom") {
+            Some(area_h - tile_h)
+        } else {
+            None
+        }
+    };
+    let slice = match computed.get("background-position") {
+        None => return Some((0.0, 0.0)),
+        Some(PropertyValue::Keyword(kw)) => {
+            if let Some(x) = resolve_kw_x(kw) {
+                return Some((x, pct_pos(50.0, area_h, tile_h)));
+            }
+            if let Some(y) = resolve_kw_y(kw) {
+                return Some((pct_pos(50.0, area_w, tile_w), y));
+            }
+            return None;
+        }
+        Some(PropertyValue::Tokens(_)) => {
+            property_layer_slice(computed, "background-position", layer_idx)?
+        }
+        Some(_) => return None,
+    };
+    let comps: Vec<&ComponentValue> = slice
+        .iter()
+        .filter(|t| !matches!(t, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    match comps.as_slice() {
+        [] => Some((0.0, 0.0)),
+        [single] => {
+            if let ComponentValue::PreservedToken(Token::Ident(kw)) = single {
+                if let Some(x) = resolve_kw_x(kw) {
+                    return Some((x, pct_pos(50.0, area_h, tile_h)));
+                }
+                if let Some(y) = resolve_kw_y(kw) {
+                    return Some((pct_pos(50.0, area_w, tile_w), y));
+                }
+                return None;
+            }
+            Some((
+                len_or_pct(single, area_w, tile_w)?,
+                pct_pos(50.0, area_h, tile_h),
+            ))
+        }
+        [a, b] => {
+            if let (
+                ComponentValue::PreservedToken(Token::Ident(ka)),
+                ComponentValue::PreservedToken(Token::Ident(kb)),
+            ) = (a, b)
+            {
+                if let (Some(x), Some(y)) = (resolve_kw_x(ka), resolve_kw_y(kb)) {
+                    return Some((x, y));
+                }
+                if let (Some(y), Some(x)) = (resolve_kw_y(ka), resolve_kw_x(kb)) {
+                    return Some((x, y));
+                }
+                return None;
+            }
+            let x = match a {
+                ComponentValue::PreservedToken(Token::Ident(kw)) => resolve_kw_x(kw)?,
+                other => len_or_pct(other, area_w, tile_w)?,
+            };
+            let y = match b {
+                ComponentValue::PreservedToken(Token::Ident(kw)) => resolve_kw_y(kw)?,
+                other => len_or_pct(other, area_h, tile_h)?,
+            };
+            Some((x, y))
+        }
+        [
+            ComponentValue::PreservedToken(Token::Ident(ex)),
+            ox,
+            ComponentValue::PreservedToken(Token::Ident(ey)),
+            oy,
+        ] => {
+            let x_off = resolve_bg_len_pct(ox, area_w - tile_w, ctx)?;
+            let y_off = resolve_bg_len_pct(oy, area_h - tile_h, ctx)?;
+            let x = if ex.eq_ignore_ascii_case("left") {
+                x_off
+            } else if ex.eq_ignore_ascii_case("right") {
+                area_w - tile_w - x_off
+            } else {
+                return None;
+            };
+            let y = if ey.eq_ignore_ascii_case("top") {
+                y_off
+            } else if ey.eq_ignore_ascii_case("bottom") {
+                area_h - tile_h - y_off
+            } else {
+                return None;
+            };
+            Some((x, y))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_url_background_layer(
+    url: &str,
+    layer_idx: usize,
+    rect: BoxRect,
+    origin: (f64, f64),
+    padding_box: BoxRect,
+    computed: &ComputedStyle,
+    ctx: &ValueContext,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+    clips: &mut Vec<ItemClip>,
+) {
     let Some(store) = images else {
         return;
     };
-    if has_non_repeat_background(computed) {
-        diagnostics.unresolved_images += 1;
-        return;
-    }
     let Some(resolve) = store.resolve_url.as_ref() else {
         diagnostics.unresolved_images += 1;
         return;
     };
-    let Some(key) = resolve(&url) else {
+    let Some(key) = resolve(url) else {
         diagnostics.unresolved_images += 1;
         return;
     };
@@ -1609,70 +2080,151 @@ fn emit_background_image(
         diagnostics.unresolved_images += 1;
         return;
     }
-    let Some(area) = rect.raster() else {
+    let Some((repeat_x, repeat_y)) = background_layer_repeat(computed, layer_idx) else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    let pos_area = if padding_box.is_empty() {
+        rect
+    } else {
+        padding_box
+    };
+    let area_w = pos_area.width().max(0.0);
+    let area_h = pos_area.height().max(0.0);
+    let Some((tile_w, tile_h)) = background_layer_size(
+        computed,
+        layer_idx,
+        area_w,
+        area_h,
+        f64::from(image.width),
+        f64::from(image.height),
+        ctx,
+    ) else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    if tile_w <= 0.0 || tile_h <= 0.0 {
+        return;
+    }
+    let Some((pos_x, pos_y)) =
+        background_layer_position(computed, layer_idx, area_w, area_h, tile_w, tile_h, ctx)
+    else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    let Some(clip_area) = rect.raster() else {
         diagnostics.invalid_rects += 1;
         return;
     };
-    // Spec: CSS Backgrounds 3 §§2.4, 2.11. Keep the grid origin
-    // independent of the painting area. Rasterization samples each
-    // destination pixel once, including partial tiles on every edge.
-    if area.x1 <= area.x0 || area.y1 <= area.y0 {
+    if clip_area.x1 <= clip_area.x0 || clip_area.y1 <= clip_area.y0 {
         return;
     }
+    let tile_origin_x = if padding_box.is_empty() {
+        rect.x0
+    } else {
+        origin.0
+    };
+    let tile_origin_y = if padding_box.is_empty() {
+        rect.y0
+    } else {
+        origin.1
+    };
     let tile = Rect {
-        x0: origin.0 as f32,
-        y0: origin.1 as f32,
-        x1: (origin.0 + f64::from(image.width)) as f32,
-        y1: (origin.1 + f64::from(image.height)) as f32,
+        x0: (tile_origin_x + pos_x) as f32,
+        y0: (tile_origin_y + pos_y) as f32,
+        x1: (tile_origin_x + pos_x + tile_w) as f32,
+        y1: (tile_origin_y + pos_y + tile_h) as f32,
     };
     if !tile.x0.is_finite() || !tile.y0.is_finite() || tile.x1 <= tile.x0 || tile.y1 <= tile.y0 {
         diagnostics.invalid_rects += 1;
         return;
     }
-    diagnostics.image_items += 1;
-    items.push(DisplayItem {
-        node: slot,
-        kind: DisplayItemKind::RepeatedImage {
-            rect: area,
-            tile: crate::display::ImageTile {
-                rect: tile,
-                image: std::sync::Arc::clone(image),
-            },
-        },
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    });
-}
-
-/// Emits CSS background gradient layers (linear, radial, conic, repeating,
-/// rounded, multi-stop, Oklab, and multi-layer) over the padding box, or counts
-/// unsupported gradient forms in `unresolved_images`.
-///
-/// Spec: CSS Backgrounds 3 §3.2, §3.9; CSS Images 3 §3.1–§3.4; CSS Images 4 §3.
-fn emit_gradient_background(
-    corners: Corners,
-    padding_box: BoxRect,
-    computed: &ComputedStyle,
-    slot: NodeSlot,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) {
-    if padding_box.is_empty() {
-        return;
-    }
-    match gradient::resolve_background_gradients(computed, padding_box) {
-        gradient::BackgroundGradients::None => {}
-        gradient::BackgroundGradients::Unsupported => {
-            diagnostics.unresolved_images += 1;
+    let image_tile = crate::display::ImageTile {
+        rect: tile,
+        image: std::sync::Arc::clone(image),
+    };
+    match (repeat_x, repeat_y) {
+        (true, true) => {
+            diagnostics.image_items += 1;
+            items.push(DisplayItem {
+                node: slot,
+                kind: DisplayItemKind::RepeatedImage {
+                    rect: clip_area,
+                    tile: image_tile,
+                },
+                transform: TransformNodeId::ROOT,
+                clip: None,
+                effect: EffectNodeId::ROOT,
+                scroll: ScrollNodeId::ROOT,
+            });
         }
-        gradient::BackgroundGradients::Layers(layers) => {
-            if !gradient_box_supported(computed) {
-                diagnostics.unresolved_images += 1;
+        (true, false) => {
+            let strip = Rect {
+                x0: clip_area.x0,
+                y0: tile.y0.max(clip_area.y0),
+                x1: clip_area.x1,
+                y1: tile.y1.min(clip_area.y1),
+            };
+            if strip.y1 <= strip.y0 {
                 return;
             }
-            emit_gradient_layers(corners, padding_box, layers, slot, diagnostics, items);
+            diagnostics.image_items += 1;
+            items.push(DisplayItem {
+                node: slot,
+                kind: DisplayItemKind::RepeatedImage {
+                    rect: strip,
+                    tile: image_tile,
+                },
+                transform: TransformNodeId::ROOT,
+                clip: None,
+                effect: EffectNodeId::ROOT,
+                scroll: ScrollNodeId::ROOT,
+            });
+        }
+        (false, true) => {
+            let strip = Rect {
+                x0: tile.x0.max(clip_area.x0),
+                y0: clip_area.y0,
+                x1: tile.x1.min(clip_area.x1),
+                y1: clip_area.y1,
+            };
+            if strip.x1 <= strip.x0 {
+                return;
+            }
+            diagnostics.image_items += 1;
+            items.push(DisplayItem {
+                node: slot,
+                kind: DisplayItemKind::RepeatedImage {
+                    rect: strip,
+                    tile: image_tile,
+                },
+                transform: TransformNodeId::ROOT,
+                clip: None,
+                effect: EffectNodeId::ROOT,
+                scroll: ScrollNodeId::ROOT,
+            });
+        }
+        (false, false) => {
+            let idx = items.len();
+            diagnostics.image_items += 1;
+            items.push(DisplayItem {
+                node: slot,
+                kind: DisplayItemKind::Image(image_tile),
+                transform: TransformNodeId::ROOT,
+                clip: None,
+                effect: EffectNodeId::ROOT,
+                scroll: ScrollNodeId::ROOT,
+            });
+            if tile.x0 < clip_area.x0
+                || tile.y0 < clip_area.y0
+                || tile.x1 > clip_area.x1
+                || tile.y1 > clip_area.y1
+            {
+                clips.push(ItemClip {
+                    bounds: clip_area,
+                    items: idx..idx + 1,
+                });
+            }
         }
     }
 }
@@ -1784,7 +2336,7 @@ fn emit_gradient_layers(
     }
 }
 
-fn gradient_box_supported(computed: &ComputedStyle) -> bool {
+fn gradient_box_supported_inner(computed: &ComputedStyle, allow_text_clip: bool) -> bool {
     let box_kw_ok = |prop: &str, allowed: &[&str]| match computed.get(prop) {
         None => true,
         Some(PropertyValue::Keyword(kw)) => allowed.iter().any(|a| kw.eq_ignore_ascii_case(a)),
@@ -1797,13 +2349,17 @@ fn gradient_box_supported(computed: &ComputedStyle) -> bool {
         }),
         Some(_) => false,
     };
-    if !box_kw_ok(
-        "background-clip",
-        &["border-box", "padding-box", "content-box"],
-    ) || !box_kw_ok(
-        "background-origin",
-        &["padding-box", "border-box", "content-box"],
-    ) {
+    let clip_allowed: &[&str] = if allow_text_clip {
+        &["border-box", "padding-box", "content-box", "text"]
+    } else {
+        &["border-box", "padding-box", "content-box"]
+    };
+    if !box_kw_ok("background-clip", clip_allowed)
+        || !box_kw_ok(
+            "background-origin",
+            &["padding-box", "border-box", "content-box"],
+        )
+    {
         return false;
     }
     if !box_kw_ok(
@@ -1835,21 +2391,6 @@ fn gradient_box_supported(computed: &ComputedStyle) -> bool {
             "background-position",
             &["center", "top", "bottom", "left", "right"],
         )
-}
-
-/// First `url()` reference in `background-image`, else in `background`.
-fn background_image_url(computed: &ComputedStyle) -> Option<String> {
-    for property in ["background-image", "background"] {
-        let Some(value) = computed.get(property) else {
-            continue;
-        };
-        if let PropertyValue::Tokens(tokens) = value
-            && let Some(url) = first_url(tokens)
-        {
-            return Some(url);
-        }
-    }
-    None
 }
 
 /// Paints a `background-color` modulated by a gradient `mask-image` when
@@ -2029,47 +2570,6 @@ fn first_url(tokens: &[ComponentValue]) -> Option<String> {
     None
 }
 
-/// Whether `background-repeat`/`background-size`/`background-position` ask for
-/// anything but default `repeat` tiling from the top-left origin (used by URL backgrounds).
-fn has_non_repeat_background(computed: &ComputedStyle) -> bool {
-    let repeat_ok = match computed.get("background-repeat") {
-        None => true,
-        Some(PropertyValue::Keyword(kw)) => kw.eq_ignore_ascii_case("repeat"),
-        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
-            ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => true,
-            ComponentValue::PreservedToken(Token::Ident(kw)) => kw.eq_ignore_ascii_case("repeat"),
-            _ => false,
-        }),
-        Some(_) => false,
-    };
-    let size_ok = match computed.get("background-size") {
-        None => true,
-        Some(PropertyValue::Keyword(kw)) => kw.eq_ignore_ascii_case("auto"),
-        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
-            ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => true,
-            ComponentValue::PreservedToken(Token::Ident(kw)) => kw.eq_ignore_ascii_case("auto"),
-            _ => false,
-        }),
-        Some(_) => false,
-    };
-    let pos_ok = match computed.get("background-position") {
-        None => true,
-        Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
-            ComponentValue::PreservedToken(Token::Whitespace) => true,
-            ComponentValue::PreservedToken(
-                Token::Percentage { value, .. }
-                | Token::Number { value, .. }
-                | Token::Dimension { value, .. },
-            ) => *value == 0.0,
-            ComponentValue::PreservedToken(Token::Ident(kw)) => {
-                kw.eq_ignore_ascii_case("left") || kw.eq_ignore_ascii_case("top")
-            }
-            _ => false,
-        }),
-        Some(_) => false,
-    };
-    !(repeat_ok && size_ok && pos_ok)
-}
 fn clips_to_border_box(computed: &ComputedStyle) -> bool {
     match computed.get("background-clip") {
         None => true,

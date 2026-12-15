@@ -280,6 +280,7 @@ pub(crate) struct UsedStyle {
     pub box_sizing: BoxSizing,
     pub width: Specified,
     pub height: Specified,
+    pub aspect_ratio: Option<f64>,
     pub min_width: Specified,
     pub max_width: Specified,
     pub min_height: Specified,
@@ -361,6 +362,7 @@ pub(crate) fn resolve(
         box_sizing: box_sizing_of(style)?,
         width: read_size(style, "width", false)?,
         height: read_size(style, "height", false)?,
+        aspect_ratio: aspect_ratio_of(style),
         min_width: read_size(style, "min-width", false)?,
         max_width: max_size(style, "max-width")?,
         min_height: read_size(style, "min-height", false)?,
@@ -717,6 +719,77 @@ fn finite_integer(value: f64) -> Option<i32> {
 
 fn zero_len() -> LengthPercentage {
     LengthPercentage::Length(0.0, LengthUnit::Px)
+}
+
+/// Parses CSS `aspect-ratio` (`auto | <ratio> | auto && <ratio>`) as `width / height`.
+///
+/// Spec: CSS Box Sizing 4 §5.1 — non-positive or non-finite ratios behave as `auto`.
+fn aspect_ratio_of(style: &ComputedStyle) -> Option<f64> {
+    let value = style.get("aspect-ratio")?;
+    match value {
+        PropertyValue::Number(n) => (n.is_finite() && *n > 0.0).then_some(*n),
+        PropertyValue::Tokens(tokens) => {
+            let comps: Vec<&ae_css::ComponentValue> = tokens
+                .iter()
+                .filter(|t| {
+                    !matches!(
+                        t,
+                        ae_css::ComponentValue::PreservedToken(
+                            ae_css::tokenizer::Token::Whitespace
+                        )
+                    )
+                })
+                .collect();
+            let mut slice = comps.as_slice();
+            if let Some(first) = slice.first()
+                && matches!(
+                    first,
+                    ae_css::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Ident(kw))
+                    if kw.eq_ignore_ascii_case("auto")
+                )
+            {
+                slice = &slice[1..];
+            } else if let Some(last) = slice.last()
+                && matches!(
+                    last,
+                    ae_css::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Ident(kw))
+                    if kw.eq_ignore_ascii_case("auto")
+                )
+            {
+                slice = &slice[..slice.len() - 1];
+            }
+            let ratio_number = |cv: &ae_css::ComponentValue| -> Option<f64> {
+                match cv {
+                    ae_css::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Number {
+                        value,
+                        ..
+                    }) => (value.is_finite() && *value > 0.0).then_some(*value),
+                    ae_css::ComponentValue::Function { .. } => {
+                        let (v, is_pct) = ae_css::values::resolve_math_number_or_percentage(
+                            std::slice::from_ref(cv),
+                        )?;
+                        (!is_pct && v.is_finite() && v > 0.0).then_some(v)
+                    }
+                    _ => None,
+                }
+            };
+            match slice {
+                [num] => ratio_number(num),
+                [
+                    w,
+                    ae_css::ComponentValue::PreservedToken(ae_css::tokenizer::Token::Delim('/')),
+                    h,
+                ] => {
+                    let w = ratio_number(w)?;
+                    let h = ratio_number(h)?;
+                    let ratio = w / h;
+                    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn read_size(

@@ -33,10 +33,10 @@ use crate::inline::{self, InlineBody, InlineItem, LineContext, RelEdge};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
-    BreakMode, ContainerKind, Display, Edges, Inherited, Position, Role, Specified, SpecifiedPx,
-    UsedStyle, anonymous_style, anonymous_table_style, blockify, establishes_bfc, is_atomic_inline,
-    is_block_level, is_table_internal, margin_px, padding_px, resolve, resolve_cached,
-    resolve_length, resolve_specified,
+    BoxSizing, BreakMode, ContainerKind, Display, Edges, Inherited, OverflowAxes, Position, Role,
+    Specified, SpecifiedPx, UsedStyle, anonymous_style, anonymous_table_style, blockify,
+    establishes_bfc, is_atomic_inline, is_block_level, is_table_internal, margin_px, padding_px,
+    resolve, resolve_cached, resolve_length, resolve_specified,
 };
 
 pub(crate) struct BlockContext<'a> {
@@ -1008,6 +1008,52 @@ fn resolve_intrinsic_spec(
     }
 }
 
+fn transferred_width_from_height(
+    style: &UsedStyle,
+    content_height: Option<f64>,
+    min_height: f64,
+    max_height: Option<f64>,
+    extra: f64,
+    vertical_extra: f64,
+) -> Option<f64> {
+    if !matches!(style.width, Specified::Auto) {
+        return None;
+    }
+    let ratio = style.aspect_ratio?;
+    let raw_h = content_height?;
+    let clamped_h = max_height.map_or(raw_h, |m| raw_h.min(m)).max(min_height);
+    let transferred = match style.box_sizing {
+        BoxSizing::BorderBox => ((clamped_h + vertical_extra) * ratio - extra).max(0.0),
+        BoxSizing::ContentBox => (clamped_h * ratio).max(0.0),
+    };
+    Some(transferred)
+}
+
+fn apply_ratio_height(
+    style: &UsedStyle,
+    element: &ElementNode<'_>,
+    solved: &SolvedInline,
+    vertical_extra: f64,
+    content_height: &mut Option<f64>,
+    min_height: &mut f64,
+) {
+    if content_height.is_some() || !matches!(style.height, Specified::Auto) {
+        return;
+    }
+    let Some(ratio) = style.aspect_ratio else {
+        return;
+    };
+    let preferred_h = match style.box_sizing {
+        BoxSizing::BorderBox => (solved.border_box / ratio - vertical_extra).max(0.0),
+        BoxSizing::ContentBox => (solved.content / ratio).max(0.0),
+    };
+    if element.children.is_empty() || style.overflow != OverflowAxes::Visible {
+        *content_height = Some(preferred_h);
+    } else {
+        *min_height = min_height.max(preferred_h);
+    }
+}
+
 fn solve_box(
     style: &UsedStyle,
     ctx: &BlockContext<'_>,
@@ -1023,10 +1069,31 @@ fn solve_box(
         left: padding_px(&style.padding.left, font, root, basis),
     };
     let extra = style.border.horizontal() + padding.horizontal();
+    let vertical_extra = style.border.vertical() + padding.vertical();
+    let block_basis = ctx.constraint.percentage_block_basis;
+    let height_spec = resolve_specified(&style.height, font, root, block_basis);
+    let mut content_height = ctx
+        .forced_content_height
+        .map(|height| height.max(0.0))
+        .or_else(|| content_width_spec(height_spec, style.box_sizing, vertical_extra));
+    let mut min_height = match resolve_specified(&style.min_height, font, root, block_basis) {
+        SpecifiedPx::Px(value) => value.max(0.0),
+        SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
+    };
+    let max_height = resolve_specified(&style.max_height, font, root, block_basis).px();
     let margin_left = margin_px(&style.margin.left, font, root, basis);
     let margin_right = margin_px(&style.margin.right, font, root, basis);
     let specified = resolve_specified(&style.width, font, root, Some(basis));
-    let mut width = content_width_spec(specified, style.box_sizing, extra);
+    let mut width = content_width_spec(specified, style.box_sizing, extra).or_else(|| {
+        transferred_width_from_height(
+            style,
+            content_height,
+            min_height,
+            max_height,
+            extra,
+            vertical_extra,
+        )
+    });
     // Table shrink-to-fit is owned by `table::assign_auto_width`, not float intrinsics.
     let shrinks = matches!(ctx.role, Role::Float | Role::Atomic);
     let shrink = shrinks && width.is_none() && style.display != Display::Table;
@@ -1077,18 +1144,14 @@ fn solve_box(
         solved.content = content;
         solved.border_box = content + extra;
     }
-    let block_basis = ctx.constraint.percentage_block_basis;
-    let height_spec = resolve_specified(&style.height, font, root, block_basis);
-    let vertical_extra = style.border.vertical() + padding.vertical();
-    let mut content_height = content_width_spec(height_spec, style.box_sizing, vertical_extra);
-    if let Some(height) = ctx.forced_content_height {
-        content_height = Some(height.max(0.0));
-    }
-    let min_height = match resolve_specified(&style.min_height, font, root, block_basis) {
-        SpecifiedPx::Px(value) => value.max(0.0),
-        SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
-    };
-    let max_height = resolve_specified(&style.max_height, font, root, block_basis).px();
+    apply_ratio_height(
+        style,
+        element,
+        &solved,
+        vertical_extra,
+        &mut content_height,
+        &mut min_height,
+    );
     Ok(BoxMetrics {
         solved,
         padding,
@@ -3652,7 +3715,13 @@ fn count_owned_out_of_flow(
 
 /// Properties whose specified value other than `none` makes a box the
 /// containing block of absolute and fixed descendants.
-const FIXED_CB_PROPERTIES: [&str; 4] = ["transform", "perspective", "filter", "backdrop-filter"];
+const FIXED_CB_PROPERTIES: [&str; 5] = [
+    "transform",
+    "perspective",
+    "filter",
+    "backdrop-filter",
+    "-webkit-backdrop-filter",
+];
 
 /// CSS Positioned Layout §2.1. Properties establishing a containing block
 /// for fixed descendants, shared by layout and CSSOM View offset queries.
@@ -5111,7 +5180,35 @@ pub(crate) fn definite_content_width(used: &UsedStyle, basis: Option<f64>) -> Op
             used.root_font_size,
             pad_basis,
         );
-    content_width_spec(spec, used.box_sizing, extra)
+    if let Some(width) = content_width_spec(spec, used.box_sizing, extra) {
+        return Some(width);
+    }
+    if matches!(used.width, Specified::Auto)
+        && let Some(ratio) = used.aspect_ratio
+    {
+        let h_spec = resolve_specified(&used.height, used.font_size, used.root_font_size, None);
+        let v_extra = used.border.vertical()
+            + padding_px(
+                &used.padding.top,
+                used.font_size,
+                used.root_font_size,
+                pad_basis,
+            )
+            + padding_px(
+                &used.padding.bottom,
+                used.font_size,
+                used.root_font_size,
+                pad_basis,
+            );
+        if let Some(h) = content_width_spec(h_spec, used.box_sizing, v_extra) {
+            let transferred = match used.box_sizing {
+                BoxSizing::BorderBox => ((h + v_extra) * ratio - extra).max(0.0),
+                BoxSizing::ContentBox => (h * ratio).max(0.0),
+            };
+            return Some(transferred);
+        }
+    }
+    None
 }
 
 pub(crate) fn horizontal_margin_box_extra(used: &UsedStyle) -> f64 {

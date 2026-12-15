@@ -817,6 +817,10 @@ impl Track {
             Track::Px(_) | Track::Fit { .. } => false,
         }
     }
+
+    fn is_flexible(self) -> bool {
+        matches!(self, Track::Fr { share, .. } if share > flow::EPS)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1145,7 +1149,10 @@ fn row_sizes(
     }
     // Spec: CSS Grid 1 §7.6. Implicit rows cycle the `grid-auto-rows` list.
     let tracks = tracks_with_implicit(&ctx.rows, &ctx.auto_rows, count, "grid-auto-rows")?;
-    if tracks.iter().any(|track| track.is_content()) {
+    if tracks
+        .iter()
+        .any(|track| track.is_content() || (ctx.content_height.is_none() && track.is_flexible()))
+    {
         return Ok(row_sizes_content(ctx, &tracks, measured));
     }
     let gaps = ctx.row_gap * unit_px(count.saturating_sub(1));
@@ -1302,7 +1309,7 @@ struct TrackLimit {
 fn size_content_tracks(tracks: &[Track], budget: &AxisBudget, spans: &[ItemSpan]) -> Vec<f64> {
     let mut limits = tracks.iter().copied().map(track_limit).collect::<Vec<_>>();
     apply_spans(&mut limits, spans, budget.gap);
-    finish_sizes(&mut limits, budget)
+    finish_sizes(&mut limits, budget, spans)
 }
 
 fn track_limit(track: Track) -> TrackLimit {
@@ -1526,7 +1533,7 @@ fn add_flex_base(limits: &mut [TrackLimit], start: usize, end: usize, gap: f64, 
     }
 }
 
-fn finish_sizes(limits: &mut [TrackLimit], budget: &AxisBudget) -> Vec<f64> {
+fn finish_sizes(limits: &mut [TrackLimit], budget: &AxisBudget, spans: &[ItemSpan]) -> Vec<f64> {
     clamp_fit_content(limits);
     for limit in limits.iter_mut() {
         if limit.growth.is_none() {
@@ -1535,6 +1542,7 @@ fn finish_sizes(limits: &mut [TrackLimit], budget: &AxisBudget) -> Vec<f64> {
     }
     let mut sizes: Vec<f64> = limits.iter().map(|limit| limit.base.max(0.0)).collect();
     let Some(space) = budget.limit else {
+        expand_indefinite_flexible(&mut sizes, limits, spans, budget.gap);
         return sizes;
     };
     let free = axis_free(&sizes, space, budget.gap);
@@ -1545,6 +1553,58 @@ fn finish_sizes(limits: &mut [TrackLimit], budget: &AxisBudget) -> Vec<f64> {
         stretch_auto(&mut sizes, limits, leftover);
     }
     sizes
+}
+
+/// Sizes flexible tracks under an indefinite container constraint.
+///
+/// Spec: CSS Grid 1 §11.7.1 — when free space is indefinite (e.g. `height: auto`
+/// with `grid-template-rows: repeat(2, minmax(0, 1fr))`), each flexible track
+/// takes `max(base, flex_fraction * fr)` where `flex_fraction` accommodates every
+/// flexible track's used base size and every spanning item's max-content size.
+fn expand_indefinite_flexible(
+    sizes: &mut [f64],
+    limits: &[TrackLimit],
+    spans: &[ItemSpan],
+    gap: f64,
+) {
+    if !limits.iter().any(|limit| limit.share > flow::EPS) {
+        return;
+    }
+    let mut flex_fraction = 0.0_f64;
+    for (index, limit) in limits.iter().enumerate() {
+        if limit.share > flow::EPS {
+            flex_fraction = flex_fraction.max(sizes[index] / limit.share.max(1.0));
+        }
+    }
+    for span in spans {
+        if span.start >= sizes.len() || span.end <= span.start {
+            continue;
+        }
+        let end = span.end.min(sizes.len());
+        let mut span_fr = 0.0_f64;
+        let mut fixed_sum = 0.0_f64;
+        for index in span.start..end {
+            if limits[index].share > flow::EPS {
+                span_fr += limits[index].share;
+            } else {
+                fixed_sum += sizes[index];
+            }
+        }
+        if span_fr <= flow::EPS {
+            continue;
+        }
+        let gaps = gap * unit_px(end.saturating_sub(span.start).saturating_sub(1));
+        let leftover = (span.max.max(0.0) - gaps - fixed_sum).max(0.0);
+        flex_fraction = flex_fraction.max(leftover / span_fr.max(1.0));
+    }
+    if flex_fraction <= flow::EPS {
+        return;
+    }
+    for (index, limit) in limits.iter().enumerate() {
+        if limit.share > flow::EPS {
+            sizes[index] = sizes[index].max(flex_fraction * limit.share);
+        }
+    }
 }
 
 /// Caps a `fit-content()` growth limit without pulling the base below it.

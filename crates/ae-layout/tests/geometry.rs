@@ -15116,3 +15116,65 @@ fn nested_flex_inside_grid_memoizes_intrinsic_and_box_layout() -> Result<(), Str
     near("second column width", children[1].rect.width, 204.0)?;
     Ok(())
 }
+
+#[test]
+fn grid_template_rows_minmax_zero_fr_with_auto_height_expands_to_items() -> Result<(), String> {
+    // Spec: CSS Grid 1 §11.7.1 — indefinite free space still sizes `minmax(0, 1fr)`
+    // tracks from the grid items' max-content block contribution.
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-rows", "repeat(2, minmax(0, 1fr))"),
+        ("row-gap", "8px"),
+        ("width", "200px"),
+    ]);
+    let item1 = styles(&[("display", "block"), ("height", "30px")]);
+    let item2 = styles(&[("display", "block"), ("height", "20px")]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(&item1, Vec::new())),
+            Node::Element(element(&item2, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let children = &laid.fragment_tree.root.children;
+    near("row 1 height", children[0].rect.height, 30.0)?;
+    near("row 2 y", children[1].rect.y, 38.0)?;
+    near(
+        "grid container height",
+        laid.fragment_tree.root.rect.height,
+        68.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn aspect_ratio_transfers_across_definite_and_auto_axes() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("width", "400px")]);
+    let w_from_h = styles(&[
+        ("display", "inline-block"),
+        ("height", "32px"),
+        ("aspect-ratio", "3 / 2"),
+    ]);
+    let h_from_w = styles(&[
+        ("display", "block"),
+        ("width", "160px"),
+        ("aspect-ratio", "16 / 9"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&w_from_h, Vec::new())),
+            Node::Element(element(&h_from_w, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let children = &laid.fragment_tree.root.children;
+    // Mixed inline-block + block creates an anonymous block > line > inline-block wrapper.
+    let inline_block = &children[0].children[0].children[0];
+    near("width from definite height", inline_block.rect.width, 48.0)?;
+    near("height from definite width", children[1].rect.height, 90.0)?;
+    Ok(())
+}

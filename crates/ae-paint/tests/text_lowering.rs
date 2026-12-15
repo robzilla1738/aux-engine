@@ -702,3 +702,54 @@ fn filtered_image_lowers_through_begin_end_layer() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn clipped_text_background_masks_solid_fill_to_glyph_alpha() -> TestResult {
+    let mut provider = Provider::new();
+    provider.masks.insert(1, Arc::new(square_mask()));
+    let mask_run = run(vec![glyph(1, 0.0, BASELINE)], Vec::new())?;
+    let mut allocator = SlotAllocator::new();
+    let slot = allocator.allocate().map_err(|err| err.to_string())?;
+    let list = DisplayList {
+        items: vec![DisplayItem {
+            node: slot,
+            kind: DisplayItemKind::ClippedTextBackground {
+                layers: vec![DisplayItemKind::SolidRect {
+                    rect: Rect::new(0.0, 0.0, 32.0, 32.0).map_err(|e| e.to_string())?,
+                    color: LinearColor::new(1.0, 0.0, 0.0, 1.0).map_err(|e| e.to_string())?,
+                }],
+                mask: mask_run,
+            },
+            transform: ae_paint::TransformNodeId::ROOT,
+            clip: None,
+            effect: ae_paint::EffectNodeId::ROOT,
+            scroll: ae_paint::ScrollNodeId::ROOT,
+        }],
+    };
+    let scene = lower_with(&list, &mut provider)?;
+    assert!(matches!(
+        scene.commands.as_slice(),
+        [
+            DisplayCommand::BeginLayer,
+            DisplayCommand::SolidRect { .. },
+            DisplayCommand::BeginAlphaMask,
+            DisplayCommand::GlyphRun { .. },
+            DisplayCommand::EndAlphaMask,
+            DisplayCommand::EndLayer { .. }
+        ]
+    ));
+    let img = CpuRasterizer::new()
+        .rasterize(&scene)
+        .map_err(|e| e.to_string())?;
+    // `square_mask()` covers x=[1, 7), y=[12, 20) at BASELINE=20.
+    assert_eq!(
+        img.pixel(3, 15).ok_or("missing glyph pixel")?,
+        [255, 0, 0, 255]
+    );
+    // Outside glyph coverage remains white canvas.
+    assert_eq!(
+        img.pixel(25, 15).ok_or("missing outside pixel")?,
+        [255, 255, 255, 255]
+    );
+    Ok(())
+}

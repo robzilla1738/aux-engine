@@ -679,6 +679,7 @@ impl InteractiveBrowser {
         let client_x = f64::from(hit.frame_content_x - scroll_x);
         let client_y = f64::from(hit.frame_content_y - scroll_y);
 
+        let before_loc = self.frame_location_href(frame_id);
         let down_allowed =
             self.fire_mouse_event(frame_id, element, HostMouseEvent::Down, client_x, client_y)?;
         if down_allowed {
@@ -700,16 +701,55 @@ impl InteractiveBrowser {
         self.fire_mouse_event(frame_id, element, HostMouseEvent::Up, client_x, client_y)?;
         let activated =
             self.fire_mouse_event(frame_id, element, HostMouseEvent::Click, client_x, client_y)?;
-        let navigation = if activated {
+        let mut navigation = if activated {
             self.activation_target(frame_id, element)?
         } else {
             None
         };
+        if navigation.is_none() {
+            navigation = self.script_location_navigation(frame_id, before_loc.as_deref())?;
+        }
         Ok(ClickOutcome {
             hit,
             navigation,
             activated,
         })
+    }
+
+    /// Reads the frame's current script `location.href` when a JS realm exists.
+    fn frame_location_href(&mut self, frame_id: FrameId) -> Option<String> {
+        self.evaluate_in_frame(frame_id, "location.href").ok()
+    }
+
+    /// Detects a programmatic `Location` navigation (`location.href = ...`,
+    /// `location.assign(...)`, `location.replace(...)`) initiated by a script
+    /// event handler.
+    ///
+    /// Spec: WHATWG HTML §7.2.4 (`Location` interface). Distinguishes
+    /// `Location` navigations (which reset `history.state` to `null`) from
+    /// stateful same-document `history.pushState(state, ...)` calls (§7.2.2.2)
+    /// so SPA state updates do not trigger redundant full reloads while
+    /// programmatic redirects (such as Turbo Drive / click handlers calling
+    /// `preventDefault()` followed by `location.href = target`) navigate.
+    fn script_location_navigation(
+        &mut self,
+        frame_id: FrameId,
+        before_loc: Option<&str>,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        let Some(after_loc) = self.frame_location_href(frame_id) else {
+            return Ok(None);
+        };
+        if before_loc == Some(after_loc.as_str()) {
+            return Ok(None);
+        }
+        let state_is_null = self
+            .evaluate_in_frame(frame_id, "history.state === null")
+            .is_ok_and(|v| v == "true");
+        if !state_is_null {
+            return Ok(None);
+        }
+        let frame_url = self.frame_ref(frame_id)?.url.clone();
+        Ok(resolve_click_navigation(&frame_url, &after_loc, None))
     }
 
     /// The frame's stored viewport scroll offset in CSS pixels.

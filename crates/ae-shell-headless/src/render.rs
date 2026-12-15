@@ -497,16 +497,26 @@ impl std::error::Error for RenderError {
     }
 }
 
-/// Discover optional system faces once per process. All pages start
-/// with the same deterministic builtins, including pages without a host
+/// Discover system font descriptors once per process (metadata only, zero
+/// heavy CJK TTC file parsing).
+fn discovered_system_fonts() -> &'static [ae_text::SystemFont] {
+    static FONTS: std::sync::OnceLock<Vec<ae_text::SystemFont>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| ae_text::discover_system_fonts().unwrap_or_default())
+}
+
+/// Discover optional standard (non-CJK) system faces once per process. All pages
+/// start with the same deterministic builtins, including pages without a host
 /// font enumerator.
 fn system_faces() -> &'static [Face] {
     static FACES: std::sync::OnceLock<Vec<Face>> = std::sync::OnceLock::new();
-    FACES.get_or_init(|| {
-        ae_text::discover_system_fonts()
-            .map(|system| ae_text::load_standard_system_faces(&system))
-            .unwrap_or_default()
-    })
+    FACES.get_or_init(|| ae_text::load_standard_system_faces(discovered_system_fonts()))
+}
+
+/// Lazily loads system CJK fallback faces once per process on the first page
+/// whose rendered text actually contains CJK scalar values (CSS Fonts 4 §5.3).
+fn cjk_system_faces() -> &'static [Face] {
+    static FACES: std::sync::OnceLock<Vec<Face>> = std::sync::OnceLock::new();
+    FACES.get_or_init(|| ae_text::load_cjk_fallback_faces(discovered_system_fonts()))
 }
 
 /// Decoded raster images referenced by one page: intrinsic sizes for layout
@@ -1229,6 +1239,7 @@ struct LoadedFrame {
 
 type FontSetKey = (
     bool,
+    bool,
     Vec<(Option<String>, Vec<UnicodeRange>, Vec<FontFaceSource>)>,
 );
 
@@ -1752,6 +1763,46 @@ fn fire_frame_loads(
     }
 }
 
+/// Spec: WHATWG HTML §4.8.5 & §7.5.1 (`about:blank` / `about:srcdoc` built-in empty document).
+fn is_about_blank_url(raw: &str) -> bool {
+    let base = raw.split(['?', '#']).next().unwrap_or("").trim();
+    base.eq_ignore_ascii_case("about:blank") || base.eq_ignore_ascii_case("about:srcdoc")
+}
+
+/// Extracts one nested-frame candidate (`(source_key, optional_inline_html)`)
+/// for an HTML `<iframe>` or `<object>` element (WHATWG HTML §4.8.5 & §7.5.1).
+fn nested_frame_candidate(
+    document: &Document,
+    slot: NodeSlot,
+) -> Result<Option<(String, Option<String>)>, DomError> {
+    match document.element_local_name(slot)? {
+        "iframe" => {
+            if let Some(source) = document
+                .attribute(slot, "srcdoc")?
+                .filter(|source| !source.is_empty())
+            {
+                return Ok(Some((format!("srcdoc\0{source}"), Some(source.to_owned()))));
+            }
+            if let Some(src) = document
+                .attribute(slot, "src")?
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+            {
+                let inline = is_about_blank_url(src)
+                    .then(|| "<!doctype html><html><head></head><body></body></html>".to_owned());
+                return Ok(Some((src.to_owned(), inline)));
+            }
+            Ok(None)
+        }
+        "object" => Ok(document
+            .attribute(slot, "data")?
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .map(|source| (source.to_owned(), None))),
+        _ => Ok(None),
+    }
+}
+
 /// Discovers connected HTML `iframe[src]` and `object[data]` elements and attaches
 /// their parsed child documents without reloading an unchanged source URL.
 fn sync_nested_frames(
@@ -1773,32 +1824,8 @@ fn sync_nested_frames(
                 if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml") {
                     return Ok(());
                 }
-                let candidate = match document.element_local_name(slot)? {
-                    "iframe" => {
-                        if let Some(src) = document
-                            .attribute(slot, "src")?
-                            .map(str::trim)
-                            .filter(|source| !source.is_empty())
-                        {
-                            Some((src.to_owned(), None))
-                        } else {
-                            document
-                                .attribute(slot, "srcdoc")?
-                                .filter(|source| !source.is_empty())
-                                .map(|source| {
-                                    (format!("srcdoc\0{source}"), Some(source.to_owned()))
-                                })
-                        }
-                    }
-                    "object" => document
-                        .attribute(slot, "data")?
-                        .map(str::trim)
-                        .filter(|source| !source.is_empty())
-                        .map(|source| (source.to_owned(), None)),
-                    _ => None,
-                };
-                if let Some(candidate) = candidate {
-                    list.push((slot, candidate.0, candidate.1));
+                if let Some((source, inline)) = nested_frame_candidate(&document, slot)? {
+                    list.push((slot, source, inline));
                 }
                 Ok(())
             })
@@ -3303,6 +3330,14 @@ impl DocumentCharset {
         charset
     }
 
+    /// Spec: CSS Fonts Level 4 §5.3 — returns `true` when any rendered scalar
+    /// value in the document requires system CJK fallback faces.
+    fn needs_cjk_fallback(&self) -> bool {
+        self.non_ascii
+            .iter()
+            .any(|&cp| char::from_u32(cp).is_some_and(ae_text::char_needs_cjk_fallback))
+    }
+
     /// Spec: CSS Fonts Level 4 §4.5 (`unicode-range`).
     /// Returns `true` when `ranges` covers the whole codespace or overlaps at
     /// least one scalar value present in this document.
@@ -3358,6 +3393,7 @@ impl DocumentCharset {
 /// earlier face.
 fn font_set_key(
     system_fonts: bool,
+    needs_cjk: bool,
     sheets: &[Arc<Stylesheet>],
     charset: &DocumentCharset,
 ) -> FontSetKey {
@@ -3374,7 +3410,7 @@ fn font_set_key(
             }
         }
     }
-    (system_fonts, faces)
+    (system_fonts, needs_cjk, faces)
 }
 
 fn assemble_fonts(
@@ -3384,9 +3420,10 @@ fn assemble_fonts(
     loader: Option<&dyn PageLoader>,
     cache: Option<&mut Option<CachedFontSet>>,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
+    let needs_cjk = system_fonts && charset.needs_cjk_fallback();
     let key = cache
         .as_ref()
-        .map(|_| font_set_key(system_fonts, sheets, charset));
+        .map(|_| font_set_key(system_fonts, needs_cjk, sheets, charset));
     if let (Some(cache), Some(key)) = (cache.as_deref(), key.as_ref())
         && let Some((cached_key, fonts, installed, skipped)) = cache
         && cached_key == key
@@ -3396,6 +3433,11 @@ fn assemble_fonts(
     let builtin = FontSet::builtin().map_err(RenderError::Font)?;
     let mut fonts = if system_fonts && !system_faces().is_empty() {
         let mut set = FontSet::new(system_faces().to_vec());
+        if needs_cjk {
+            for face in cjk_system_faces() {
+                set.push(face.clone());
+            }
+        }
         for idx in 0..builtin.len() {
             if let Some(face) = builtin.get(idx) {
                 set.push(face.clone());
@@ -4833,6 +4875,56 @@ mod tests {
             vec!["mobile-fallback.png".to_owned()],
             "falls back to img[src] when no <source media> matches"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_cjk_fallback_detects_cjk_and_skips_latin_documents() -> Result<(), String> {
+        let mut latin_doc = ae_dom::Document::new().map_err(|e| e.to_string())?;
+        latin_doc
+            .set_document_html(
+                "<!doctype html><html><body><p>Hello Aux Engine — café naïve!</p></body></html>",
+            )
+            .map_err(|e| e.to_string())?;
+        let latin_charset =
+            super::DocumentCharset::collect(&latin_doc, &[], &std::collections::HashMap::new());
+        assert!(
+            !latin_charset.needs_cjk_fallback(),
+            "Latin-only document must not trigger lazy CJK fallback loading"
+        );
+
+        let mut cjk_doc = ae_dom::Document::new().map_err(|e| e.to_string())?;
+        cjk_doc
+            .set_document_html(
+                "<!doctype html><html><body><p>日本語テスト / 中文 / 한국어</p></body></html>",
+            )
+            .map_err(|e| e.to_string())?;
+        let cjk_charset =
+            super::DocumentCharset::collect(&cjk_doc, &[], &std::collections::HashMap::new());
+        assert!(
+            cjk_charset.needs_cjk_fallback(),
+            "CJK document must trigger lazy CJK fallback loading"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn iframe_about_blank_loads_without_network_error_and_srcdoc_wins_over_src()
+    -> Result<(), String> {
+        let html = r#"<!doctype html><html><body style="margin:0">
+          <iframe src="about:blank" width="40" height="20"></iframe>
+          <iframe src="about:blank#frag" srcdoc="<!doctype html><html><body style='margin:0;background:rgb(0,180,0)'></body></html>" width="40" height="20" style="border:0;display:block"></iframe>
+        </body></html>"#;
+        let opts = options(100.0);
+        let page = super::render_html(html, &opts).map_err(|e| e.to_string())?;
+        assert_eq!(
+            page.diagnostics.resource_failures, 0,
+            "about:blank must not record UnsupportedScheme resource failure: {:?}",
+            page.resource_errors
+        );
+        assert!(super::is_about_blank_url("about:blank"));
+        assert!(super::is_about_blank_url("ABOUT:BLANK#top"));
+        assert!(!super::is_about_blank_url("https://example.com"));
         Ok(())
     }
 

@@ -875,6 +875,67 @@ fn hit_testing_respects_z_index_and_ignores_visibility_hidden_overlays()
     Ok(())
 }
 
+#[test]
+fn click_honors_programmatic_location_navigation_without_reloading_stateful_push_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <a id="turbo" href="/fallback" style="display:block;width:200px;height:40px">Turbo Link</a>
+  <button id="btn" type="button" style="display:block;width:200px;height:40px">JS Button</button>
+  <a id="spa" href="/spa" style="display:block;width:200px;height:40px">SPA Link</a>
+  <script>
+    document.getElementById("turbo").addEventListener("click", function(e) {
+      e.preventDefault();
+      location.href = "/tree/main/compiler";
+    });
+    document.getElementById("btn").addEventListener("click", function() {
+      location.assign("/button-dest");
+    });
+    document.getElementById("spa").addEventListener("click", function(e) {
+      e.preventDefault();
+      history.pushState({ page: 2 }, "", "/spa-2");
+    });
+  </script>
+</body></html>"#;
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://repo.example/root",
+        html,
+    )?;
+
+    // 1. Click handler calls preventDefault() + location.href = ... (e.g. Turbo Drive fallback).
+    let turbo = browser.click_at(40.0, 20.0)?;
+    assert!(!turbo.activated);
+    assert_eq!(
+        turbo.navigation,
+        Some(ClickNavigation::Load(
+            "https://repo.example/tree/main/compiler".to_owned()
+        ))
+    );
+
+    // 2. Non-anchor <button> navigates via location.assign(...).
+    let btn = browser.click_at(40.0, 60.0)?;
+    assert!(btn.activated);
+    assert_eq!(
+        btn.navigation,
+        Some(ClickNavigation::Load(
+            "https://repo.example/button-dest".to_owned()
+        ))
+    );
+
+    // 3. Stateful history.pushState({ page: 2 }, ...) must not force a full document reload.
+    let spa = browser.click_at(40.0, 100.0)?;
+    assert!(!spa.activated);
+    assert_eq!(spa.navigation, None);
+
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

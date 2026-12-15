@@ -57,7 +57,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use ae_base::NodeSlot;
-use ae_codec::{CodecError, Image as CodecImage, decode_png};
+use ae_codec::{CodecError, Image as CodecImage, decode_image as codec_decode_image};
 use ae_css::values::{LengthPercentage, LengthUnit, ValueContext};
 use ae_dom::{Document, DomError, Namespace};
 use ae_style::{ComputedStyle, PropertyValue};
@@ -303,9 +303,11 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, ImageError> {
         return Err(ImageError::Decode(CodecError::Truncated));
     }
     match sniff_format(bytes) {
-        ImageFormat::Png => decode_png(bytes)
-            .map(DecodedImage::from_codec_image)
-            .map_err(ImageError::Decode),
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP => {
+            codec_decode_image(bytes)
+                .map(DecodedImage::from_codec_image)
+                .map_err(ImageError::Decode)
+        }
         format => Err(ImageError::UnsupportedFormat(format)),
     }
 }
@@ -1206,25 +1208,18 @@ mod tests {
 
     #[test]
     fn unsupported_formats_are_named() {
-        let cases: &[(&[u8], ImageFormat)] = &[
-            (b"GIF89a\x01\x00\x01\x00", ImageFormat::Gif),
-            (b"\xFF\xD8\xFF\xE0\x00\x10JFIF", ImageFormat::Jpeg),
-            (b"RIFF\x24\x00\x00\x00WEBPVP8 ", ImageFormat::WebP),
-            (
-                b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>",
-                ImageFormat::Svg,
-            ),
-        ];
-        for (bytes, format) in cases {
-            assert_eq!(sniff_format(bytes), *format);
-            assert_eq!(
-                decode_image(bytes),
-                Err(ImageError::UnsupportedFormat(*format)),
-                "{}",
-                format.name()
-            );
-        }
+        let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        assert_eq!(sniff_format(svg), ImageFormat::Svg);
+        assert_eq!(
+            decode_image(svg),
+            Err(ImageError::UnsupportedFormat(ImageFormat::Svg)),
+            "SVG"
+        );
         assert_eq!(sniff_format(b"\x00\x01\x02"), ImageFormat::Unknown);
+        assert_eq!(
+            decode_image(b"\x00\x01\x02"),
+            Err(ImageError::UnsupportedFormat(ImageFormat::Unknown)),
+        );
     }
 
     #[test]
@@ -1271,8 +1266,14 @@ mod tests {
         check_size("data url", size, 1.0, 1.0)?;
 
         assert_eq!(
-            decode_data_url("data:image/gif;base64,R0lGODlhAQABAAA="),
-            Err(ImageError::UnsupportedFormat(ImageFormat::Gif))
+            decode_data_url(
+                "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+            )?
+            .intrinsic_size(),
+            IntrinsicSize {
+                width: 1,
+                height: 1
+            }
         );
         assert_eq!(
             decode_data_url("https://example.com/a.png"),

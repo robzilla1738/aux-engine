@@ -596,6 +596,24 @@ mod lexlangprobe {
         assert!(script(".0e_1;").is_err());
         Ok(())
     }
+
+    #[test]
+    fn single_statement_body_resets_inside_nested_bodies() -> Result<(), SyntaxError> {
+        // Spec: ECMA-262 §14.6, §14.7, §14.11, §14.12, §15.2, §15.3, §15.7.14.
+        // Single-statement restrictions must not leak into nested function,
+        // arrow, block, switch, or class static-block statement lists.
+        script("if (1) throw Error(function(e) { let n = 1; return n; }(1));")?;
+        script("if (1) for (let n of [1]) x && function(e) { let t = 1; }(n);")?;
+        script("if (1) (() => { let t = 1; function inner() {} })();")?;
+        script("if (1) switch (1) { case 1: let y = 2; }")?;
+        script("if (1) (class C { static { let s = 1; function f() {} } });")?;
+        script("with ({}) { function allowedInBlock() {} let x = 1; }")?;
+        // Single-statement direct lexical/function/class restrictions still hold.
+        assert!(script("if (1) let x = 1;").is_err());
+        assert!(script("if (1) class C {}").is_err());
+        assert!(script("with ({}) function f() {}").is_err());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

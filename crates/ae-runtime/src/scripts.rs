@@ -736,6 +736,11 @@ fn classic_source(document: &Document, node: NodeSlot) -> Result<PreparedScript,
     if !is_classic_type(type_attr.as_deref()) {
         return Ok(PreparedScript::Skipped);
     }
+    // Spec: WHATWG HTML §4.12.1.1 step 19 — a user agent that supports
+    // module scripts must not execute classic scripts carrying `nomodule`.
+    if document.attribute(node, "nomodule")?.is_some() {
+        return Ok(PreparedScript::Skipped);
+    }
     if let Some(src) = document.attribute(node, "src")? {
         // Spec: WHATWG HTML §4.12.1, `async` takes precedence when both
         // attributes are present, so only a non-async script is deferred.

@@ -1227,9 +1227,12 @@ impl<'a> Parser<'a> {
 
     fn parse_block(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         let saved_no_decl = self.no_lexical_decl;
+        let saved_no_fn = self.no_fn_decl;
         self.no_lexical_decl = false;
+        self.no_fn_decl = false;
         let result = self.parse_block_inner(depth);
         self.no_lexical_decl = saved_no_decl;
+        self.no_fn_decl = saved_no_fn;
         result
     }
 
@@ -1735,36 +1738,48 @@ impl<'a> Parser<'a> {
         let discriminant = self.parse_expression(depth + 1, true)?;
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::LBrace, "'{'")?;
-        let mut cases = Vec::new();
-        let mut seen_default = false;
-        while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
-            let test = if self.eat_kw(Kw::Case)? {
-                let expr = self.parse_expression(depth + 1, true)?;
-                self.expect(Tok::Colon, "':'")?;
-                Some(expr)
-            } else if self.eat_kw(Kw::Default)? {
-                if seen_default {
-                    return Err(self.err("duplicate 'default' clause in switch"));
+        // Spec: ECMA-262 §14.12 — CaseClause holds a StatementList, so an
+        // enclosing single-statement body restriction never enters the switch.
+        let saved_no_decl = self.no_lexical_decl;
+        let saved_no_fn = self.no_fn_decl;
+        self.no_lexical_decl = false;
+        self.no_fn_decl = false;
+        let parsed = (|| {
+            let mut cases = Vec::new();
+            let mut seen_default = false;
+            while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
+                let test = if self.eat_kw(Kw::Case)? {
+                    let expr = self.parse_expression(depth + 1, true)?;
+                    self.expect(Tok::Colon, "':'")?;
+                    Some(expr)
+                } else if self.eat_kw(Kw::Default)? {
+                    if seen_default {
+                        return Err(self.err("duplicate 'default' clause in switch"));
+                    }
+                    seen_default = true;
+                    self.expect(Tok::Colon, "':'")?;
+                    None
+                } else {
+                    return Err(self.err("expected 'case' or 'default'"));
+                };
+                let mut body = Vec::new();
+                while !matches!(self.cur.kind, Tok::RBrace | Tok::Eof)
+                    && !self.at_kw(Kw::Case)
+                    && !self.at_kw(Kw::Default)
+                {
+                    // Case-block function declarations are block-level for annex-B
+                    // purposes — the CaseBlock is a single lexical scope whose
+                    // collisions validate as early errors (ECMA-262 §14.11.2).
+                    let annex = self.at_function_decl()?;
+                    body.push(self.parse_stmt(depth + 1, annex)?);
                 }
-                seen_default = true;
-                self.expect(Tok::Colon, "':'")?;
-                None
-            } else {
-                return Err(self.err("expected 'case' or 'default'"));
-            };
-            let mut body = Vec::new();
-            while !matches!(self.cur.kind, Tok::RBrace | Tok::Eof)
-                && !self.at_kw(Kw::Case)
-                && !self.at_kw(Kw::Default)
-            {
-                // Case-block function declarations are block-level for annex-B
-                // purposes — the CaseBlock is a single lexical scope whose
-                // collisions validate as early errors (ECMA-262 §14.11.2).
-                let annex = self.at_function_decl()?;
-                body.push(self.parse_stmt(depth + 1, annex)?);
+                cases.push(SwitchCase { test, body });
             }
-            cases.push(SwitchCase { test, body });
-        }
+            Ok(cases)
+        })();
+        self.no_lexical_decl = saved_no_decl;
+        self.no_fn_decl = saved_no_fn;
+        let cases = parsed?;
         self.expect(Tok::RBrace, "'}'")?;
         Ok(Stmt::Switch {
             discriminant,
@@ -2863,6 +2878,8 @@ impl<'a> Parser<'a> {
         let outer_static = self.in_static_block;
         self.in_static_block = false;
         let outer_labels_arrow = std::mem::take(&mut self.active_labels);
+        let saved_no_decl = self.no_lexical_decl;
+        let saved_no_fn = self.no_fn_decl;
         let parsed = (|| {
             if self.cur.kind == Tok::LBrace {
                 self.advance()?;
@@ -2871,6 +2888,10 @@ impl<'a> Parser<'a> {
                 if let Some(top) = self.brace_stack.last_mut() {
                     *top = true;
                 }
+                // Spec: ECMA-262 §15.3 — FunctionBody is a StatementList, not a
+                // single-statement context.
+                self.no_lexical_decl = false;
+                self.no_fn_decl = false;
                 let stmts = self.parse_stmt_list(depth + 1, false)?;
                 self.expect(Tok::RBrace, "'}'")?;
                 let strict = has_use_strict(&stmts);
@@ -2880,6 +2901,8 @@ impl<'a> Parser<'a> {
                 Ok((Vec::new(), Some(Box::new(expr)), false))
             }
         })();
+        self.no_lexical_decl = saved_no_decl;
+        self.no_fn_decl = saved_no_fn;
         self.in_static_block = outer_static;
         self.in_async = outer_async;
         self.module_top = outer_module_top;
@@ -3355,7 +3378,14 @@ impl<'a> Parser<'a> {
         self.in_async = is_async;
         let outer_generator = self.in_generator;
         self.in_generator = is_generator;
+        // Spec: ECMA-262 §15.2 — FunctionBody is a fresh StatementList.
+        let saved_no_decl = self.no_lexical_decl;
+        let saved_no_fn = self.no_fn_decl;
+        self.no_lexical_decl = false;
+        self.no_fn_decl = false;
         let body_result = self.parse_stmt_list(depth + 1, false);
+        self.no_lexical_decl = saved_no_decl;
+        self.no_fn_decl = saved_no_fn;
         self.in_async = outer_async;
         self.module_top = outer_module_top;
         self.in_generator = outer_generator;
@@ -3981,9 +4011,13 @@ impl<'a> Parser<'a> {
                     let outer_async = self.in_async;
                     let outer_generator = self.in_generator;
                     let outer_static = self.in_static_block;
+                    let saved_no_decl = self.no_lexical_decl;
+                    let saved_no_fn = self.no_fn_decl;
                     self.in_async = false;
                     self.in_generator = false;
                     self.in_static_block = true;
+                    self.no_lexical_decl = false;
+                    self.no_fn_decl = false;
                     // Static-block function declarations are block-level
                     // bindings, so the statement loop needs the same
                     // Annex-B-position lookahead bare blocks use — the
@@ -3998,6 +4032,8 @@ impl<'a> Parser<'a> {
                         }
                         Ok(stmts)
                     })(self);
+                    self.no_lexical_decl = saved_no_decl;
+                    self.no_fn_decl = saved_no_fn;
                     self.in_async = outer_async;
                     self.in_generator = outer_generator;
                     self.in_static_block = outer_static;

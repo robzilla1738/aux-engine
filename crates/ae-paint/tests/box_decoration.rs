@@ -1679,3 +1679,85 @@ fn unspaced_gradient_stops_after_var_substitution_and_isolation_stacking_context
     assert_eq!(iso_img.pixel(10, 10), Some([0, 200, 0, 255]));
     Ok(())
 }
+
+#[test]
+fn svg_radial_and_object_bounding_box_linear_gradients_rasterize_across_shape() -> TestResult {
+    // Spec: SVG 2 §13.2.2–§13.2.3 — `objectBoundingBox` `<linearGradient>` spans
+    // the full shape width (not 0..1px), and `<radialGradient>` paints center-to-edge.
+    use ae_css::color::Rgba;
+    use ae_layout::{SvgNode, collect_svg_node_draws};
+
+    let l0 = SvgNode::new("stop", &[("offset", "0%"), ("stop-color", "#ff0000")], &[]);
+    let l1 = SvgNode::new(
+        "stop",
+        &[("offset", "100%"), ("stop-color", "#0000ff")],
+        &[],
+    );
+    let l_stops = [l0, l1];
+    let lin = SvgNode::new("linearGradient", &[("id", "lg")], &l_stops);
+    let r0 = SvgNode::new(
+        "stop",
+        &[("offset", "0%"), ("style", "stop-color: currentColor")],
+        &[],
+    );
+    let r1 = SvgNode::new(
+        "stop",
+        &[("offset", "100%"), ("stop-color", "#000000")],
+        &[],
+    );
+    let r_stops = [r0, r1];
+    let rad = SvgNode::new("radialGradient", &[("id", "rg")], &r_stops);
+    let def_children = [lin, rad];
+    let defs = SvgNode::new("defs", &[], &def_children);
+    let top_rect = SvgNode::new(
+        "rect",
+        &[
+            ("x", "0"),
+            ("y", "0"),
+            ("width", "40"),
+            ("height", "20"),
+            ("fill", "url(#lg)"),
+        ],
+        &[],
+    );
+    let bot_rect = SvgNode::new(
+        "rect",
+        &[
+            ("x", "0"),
+            ("y", "20"),
+            ("width", "40"),
+            ("height", "20"),
+            ("style", "fill: url(#rg)"),
+        ],
+        &[],
+    );
+    let children = [defs, top_rect, bot_rect];
+    let svg = SvgNode::new("svg", &[("viewBox", "0 0 40 40")], &children);
+    let draws = collect_svg_node_draws(&svg, 40.0, 40.0, Rgba::new(0.0, 1.0, 0.0, 1.0));
+    let image = ae_paint::rasterize_svg_draws(40, 40, &draws).ok_or("rasterize svg")?;
+
+    // Linear gradient spans 0..40px: left pixel is red, right pixel is blue.
+    let left = image.pixel(2, 10).ok_or("left pixel")?;
+    let right = image.pixel(38, 10).ok_or("right pixel")?;
+    assert!(
+        left[0] > 200 && left[2] < 50,
+        "expected red left, got {left:?}"
+    );
+    assert!(
+        right[2] > 200 && right[0] < 50,
+        "expected blue right, got {right:?}"
+    );
+
+    // Radial gradient uses currentColor (green) at center (20, 30) and black at corners (1, 21).
+    let center = image.pixel(20, 30).ok_or("center pixel")?;
+    let corner = image.pixel(1, 21).ok_or("corner pixel")?;
+    assert!(
+        center[1] > 200 && center[3] == 255,
+        "expected green center, got {center:?}"
+    );
+    assert!(
+        corner[1] < 30 && corner[3] == 255,
+        "expected dark corner, got {corner:?}"
+    );
+    Ok(())
+}

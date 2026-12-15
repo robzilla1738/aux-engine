@@ -7,8 +7,8 @@ use ae_base::NodeSlot;
 use ae_css::color::{Rgba, linear_to_srgb, srgb_to_linear};
 use ae_layout::{
     PhysicalRect, SvgDiffuseLighting, SvgDraw, SvgFill, SvgFillRule, SvgLineCap, SvgLineJoin,
-    SvgLinearGradient, SvgPaint, SvgPathDraw, SvgPathOp, SvgRect, SvgSpread, SvgStroke,
-    ViewportTransform,
+    SvgLinearGradient, SvgPaint, SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgRect, SvgSpread,
+    SvgStroke, ViewportTransform,
 };
 use ae_raster::scene::{Image, pixel_byte_len};
 use ae_raster::{
@@ -268,6 +268,31 @@ pub(super) fn emit_path_draw(
             path,
             fill_rule,
             paint,
+            None,
+            *opacity,
+            viewport,
+            slot,
+            diagnostics,
+            items,
+        );
+    } else if let Some((radial, rule, opacity)) = &draw.radial_fill
+        && let Some(path) = ops_to_raster_path(&draw.ops, draw.transform, viewport.x0, viewport.y0)
+    {
+        if let Some(bounds) = path.control_bounds() {
+            overflows |= f64::from(bounds.x0) < viewport.x0
+                || f64::from(bounds.y0) < viewport.y0
+                || f64::from(bounds.x1) > viewport.x1
+                || f64::from(bounds.y1) > viewport.y1;
+        }
+        let fill_rule = match rule {
+            SvgFillRule::NonZero => FillRule::NonZero,
+            SvgFillRule::EvenOdd => FillRule::EvenOdd,
+        };
+        emit_svg_paint(
+            path,
+            fill_rule,
+            &SvgPaint::Solid(Rgba::TRANSPARENT),
+            Some(radial),
             *opacity,
             viewport,
             slot,
@@ -290,6 +315,7 @@ pub(super) fn emit_path_draw(
             path,
             FillRule::NonZero,
             &stroke.paint,
+            stroke.radial.as_ref(),
             stroke.opacity,
             viewport,
             slot,
@@ -305,13 +331,15 @@ fn emit_svg_paint(
     path: Path,
     fill_rule: FillRule,
     paint: &SvgPaint,
+    radial: Option<&SvgRadialGradient>,
     opacity: f64,
     viewport: BoxRect,
     slot: NodeSlot,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
-    let Some(kind) = paint_to_display_kind(path, fill_rule, paint, opacity, viewport) else {
+    let Some(kind) = paint_to_display_kind(path, fill_rule, paint, radial, opacity, viewport)
+    else {
         diagnostics.unresolved_images += 1;
         return;
     };
@@ -330,12 +358,46 @@ fn paint_to_display_kind(
     path: Path,
     fill_rule: FillRule,
     paint: &SvgPaint,
+    radial: Option<&SvgRadialGradient>,
     opacity: f64,
     viewport: BoxRect,
 ) -> Option<DisplayItemKind> {
     let alpha_scale = (opacity as f32).clamp(0.0, 1.0);
     if alpha_scale <= 0.0 {
         return None;
+    }
+    if let Some(grad) = radial {
+        if !(grad.rx > 0.0 && grad.ry > 0.0 && grad.rx.is_finite() && grad.ry.is_finite()) {
+            return None;
+        }
+        let stops = grad
+            .stops
+            .iter()
+            .filter_map(|(offset, rgba)| {
+                let mut color = linear_color(*rgba)?;
+                color.a *= alpha_scale;
+                Some(GradientStop {
+                    offset: *offset as f32,
+                    color,
+                })
+            })
+            .collect::<Vec<_>>();
+        if stops.is_empty() {
+            return None;
+        }
+        return Some(DisplayItemKind::FillGradient {
+            path,
+            fill_rule,
+            kind: GradientKind::Radial {
+                cx: (viewport.x0 + grad.cx) as f32,
+                cy: (viewport.y0 + grad.cy) as f32,
+                rx: grad.rx as f32,
+                ry: grad.ry as f32,
+            },
+            stops,
+            repeating: matches!(grad.spread, SvgSpread::Repeat),
+            space: GradientSpace::Srgb,
+        });
     }
     match paint {
         SvgPaint::Solid(rgba) => {
@@ -418,7 +480,25 @@ pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option
                     SvgFillRule::EvenOdd => FillRule::EvenOdd,
                 };
                 if let Some(cmd) = display_kind_to_command(paint_to_display_kind(
-                    path, fill_rule, paint, *opacity, viewport,
+                    path, fill_rule, paint, None, *opacity, viewport,
+                )?) {
+                    commands.push(cmd);
+                }
+            } else if let Some((radial, rule, opacity)) = &path_draw.radial_fill
+                && let Some(path) =
+                    ops_to_raster_path(&path_draw.ops, path_draw.transform, 0.0, 0.0)
+            {
+                let fill_rule = match rule {
+                    SvgFillRule::NonZero => FillRule::NonZero,
+                    SvgFillRule::EvenOdd => FillRule::EvenOdd,
+                };
+                if let Some(cmd) = display_kind_to_command(paint_to_display_kind(
+                    path,
+                    fill_rule,
+                    &SvgPaint::Solid(Rgba::TRANSPARENT),
+                    Some(radial),
+                    *opacity,
+                    viewport,
                 )?) {
                     commands.push(cmd);
                 }
@@ -431,6 +511,7 @@ pub fn rasterize_svg_draws(width: u32, height: u32, draws: &[SvgDraw]) -> Option
                     path,
                     FillRule::NonZero,
                     &stroke.paint,
+                    stroke.radial.as_ref(),
                     stroke.opacity,
                     viewport,
                 )?)

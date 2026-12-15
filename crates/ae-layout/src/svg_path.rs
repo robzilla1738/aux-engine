@@ -79,11 +79,39 @@ pub enum SvgLineJoin {
     Bevel,
 }
 
+/// Resolved SVG radial gradient in viewport pixel coordinates.
+///
+/// Spec: SVG 2 §13.2.3 (`radialGradient`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgRadialGradient {
+    /// Center X in viewport CSS pixels.
+    pub cx: f64,
+    /// Center Y in viewport CSS pixels.
+    pub cy: f64,
+    /// Horizontal radius in viewport CSS pixels.
+    pub rx: f64,
+    /// Vertical radius in viewport CSS pixels.
+    pub ry: f64,
+    /// Ordered `(offset, sRGB RGBA)` stops.
+    pub stops: Vec<(f64, Rgba)>,
+    /// Spread method (`pad`, `repeat`, `reflect`).
+    pub spread: SvgSpread,
+}
+
+/// Internal resolved paint for SVG path fills and strokes.
+#[derive(Debug, Clone, PartialEq)]
+enum ResolvedPathPaint {
+    Standard(SvgPaint),
+    Radial(SvgRadialGradient),
+}
+
 /// Resolved SVG stroke style (SVG 2 §13.5–§13.7).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SvgStroke {
-    /// Stroke paint.
+    /// Stroke paint (solid or linear gradient; ignored when `radial` is `Some`).
     pub paint: SvgPaint,
+    /// Optional radial-gradient stroke paint (SVG 2 §13.2.3).
+    pub radial: Option<SvgRadialGradient>,
     /// Stroke width in SVG user units.
     pub width: f64,
     /// Endpoint cap style.
@@ -101,8 +129,10 @@ pub struct SvgStroke {
 pub struct SvgPathDraw {
     /// Path geometry in the element's local user coordinate system.
     pub ops: Vec<SvgPathOp>,
-    /// Optional fill `(paint, fill_rule, fill_opacity)`.
+    /// Optional fill `(paint, fill_rule, fill_opacity)` for solid or linear gradients.
     pub fill: Option<(SvgPaint, SvgFillRule, f64)>,
+    /// Optional radial-gradient fill `(gradient, fill_rule, fill_opacity)` (SVG 2 §13.2.3).
+    pub radial_fill: Option<(SvgRadialGradient, SvgFillRule, f64)>,
     /// Optional stroke style.
     pub stroke: Option<SvgStroke>,
     /// Cumulative affine matrix `[a, b, c, d, e, f]` mapping local user coords
@@ -698,70 +728,121 @@ impl DrawState {
 
     fn child(&self, node: &SvgNode<'_>) -> Self {
         let mut next = self.clone();
-        if let Some(v) = node.attribute("color")
+        if let Some(v) = svg_prop(node, "color")
             && let Some(c) = parse_svg_color(v, next.current_color)
         {
             next.current_color = c;
         }
-        if let Some(v) = node.attribute("fill") {
+        if let Some(v) = svg_prop(node, "fill") {
             next.fill_raw = Some(v.to_owned());
         }
-        if let Some(v) = node.attribute("fill-rule") {
+        if let Some(v) = svg_prop(node, "fill-rule") {
             next.fill_rule = if v.trim().eq_ignore_ascii_case("evenodd") {
                 SvgFillRule::EvenOdd
             } else {
                 SvgFillRule::NonZero
             };
         }
-        if let Some(v) = node
-            .attribute("fill-opacity")
-            .and_then(|s| s.trim().parse::<f64>().ok())
-        {
+        if let Some(v) = svg_prop(node, "fill-opacity").and_then(|s| s.trim().parse::<f64>().ok()) {
             next.fill_opacity = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = node.attribute("stroke") {
+        if let Some(v) = svg_prop(node, "stroke") {
             next.stroke_raw = Some(v.to_owned());
         }
-        if let Some(v) = node
-            .attribute("stroke-width")
+        if let Some(v) = svg_prop(node, "stroke-width")
             .and_then(|s| s.trim().trim_end_matches("px").parse::<f64>().ok())
         {
             next.stroke_width = v.max(0.0);
         }
-        if let Some(v) = node.attribute("stroke-linecap") {
+        if let Some(v) = svg_prop(node, "stroke-linecap") {
             next.stroke_linecap = match v.trim().to_ascii_lowercase().as_str() {
                 "round" => SvgLineCap::Round,
                 "square" => SvgLineCap::Square,
                 _ => SvgLineCap::Butt,
             };
         }
-        if let Some(v) = node.attribute("stroke-linejoin") {
+        if let Some(v) = svg_prop(node, "stroke-linejoin") {
             next.stroke_linejoin = match v.trim().to_ascii_lowercase().as_str() {
                 "round" => SvgLineJoin::Round,
                 "bevel" => SvgLineJoin::Bevel,
                 _ => SvgLineJoin::Miter,
             };
         }
-        if let Some(v) = node
-            .attribute("stroke-miterlimit")
-            .and_then(|s| s.trim().parse::<f64>().ok())
+        if let Some(v) =
+            svg_prop(node, "stroke-miterlimit").and_then(|s| s.trim().parse::<f64>().ok())
         {
             next.stroke_miterlimit = v.max(1.0);
         }
-        if let Some(v) = node
-            .attribute("stroke-opacity")
-            .and_then(|s| s.trim().parse::<f64>().ok())
+        if let Some(v) = svg_prop(node, "stroke-opacity").and_then(|s| s.trim().parse::<f64>().ok())
         {
             next.stroke_opacity = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = node
-            .attribute("opacity")
-            .and_then(|s| s.trim().parse::<f64>().ok())
-        {
+        if let Some(v) = svg_prop(node, "opacity").and_then(|s| s.trim().parse::<f64>().ok()) {
             next.opacity *= v.clamp(0.0, 1.0);
         }
         next
     }
+}
+
+/// Reads an SVG style property from the element's presentation attribute first
+/// (so callers that already ran CSS `<style>` + `!important` cascade and wrote
+/// the cascaded winner onto attributes are never overwritten by raw `style="..."`),
+/// falling back to inline `style="..."` when the presentation attribute is absent.
+fn svg_prop<'a>(node: &'a SvgNode<'a>, name: &str) -> Option<&'a str> {
+    if let Some(attr) = node.attribute(name) {
+        return Some(attr);
+    }
+    let style_attr = node.attribute("style")?;
+    let mut found = None;
+    for decl in style_attr.split(';') {
+        let Some((prop, val)) = decl.split_once(':') else {
+            continue;
+        };
+        if prop.trim().eq_ignore_ascii_case(name) {
+            let val = val.trim();
+            let val = val.strip_suffix("!important").map_or(val, str::trim);
+            if !val.is_empty() {
+                found = Some(val);
+            }
+        }
+    }
+    found
+}
+
+#[derive(Debug, Clone)]
+enum GradientDef {
+    Linear(LinearGradDef),
+    Radial(RadialGradDef),
+}
+
+#[derive(Debug, Clone)]
+struct RawStop {
+    offset: f64,
+    color_raw: Option<String>,
+    opacity: f64,
+}
+
+#[derive(Debug, Clone)]
+struct LinearGradDef {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    user_space: bool,
+    spread: SvgSpread,
+    transform: [f64; 6],
+    stops: Vec<RawStop>,
+}
+
+#[derive(Debug, Clone)]
+struct RadialGradDef {
+    cx: f64,
+    cy: f64,
+    r: f64,
+    user_space: bool,
+    spread: SvgSpread,
+    transform: [f64; 6],
+    stops: Vec<RawStop>,
 }
 
 /// Converts a full standalone `<svg>` node tree (including `<path>`, basic
@@ -812,7 +893,11 @@ pub fn collect_svg_node_draws(
         if node.name == "linearGradient"
             && let Some(grad) = parse_linear_grad_def(node, &defs, 0)
         {
-            grads.insert(id, grad);
+            grads.insert(id, GradientDef::Linear(grad));
+        } else if node.name == "radialGradient"
+            && let Some(grad) = parse_radial_grad_def(node, &defs, 0)
+        {
+            grads.insert(id, GradientDef::Radial(grad));
         }
     }
     let coord_viewport = match view_box {
@@ -844,31 +929,7 @@ fn index_svg_ids<'a>(node: &'a SvgNode<'a>, defs: &mut HashMap<&'a str, &'a SvgN
     }
 }
 
-/// Parses an SVG `<linearGradient>` with `href`/`xlink:href` template inheritance.
-///
-/// Spec: SVG 2 §13.2.2 (linear gradients and `href` attribute inheritance).
-fn parse_linear_grad_def<'a>(
-    node: &'a SvgNode<'a>,
-    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
-    depth: usize,
-) -> Option<SvgLinearGradient> {
-    if depth > 8 {
-        return None;
-    }
-    let inherited = node
-        .attribute("href")
-        .or_else(|| node.attribute("xlink:href"))
-        .and_then(|s| s.trim().strip_prefix('#'))
-        .and_then(|id| defs.get(id).copied())
-        .filter(|target| target.name == "linearGradient" || target.name == "radialGradient")
-        .and_then(|target| parse_linear_grad_def(target, defs, depth + 1));
-    let (base_start, base_end) = inherited
-        .as_ref()
-        .map_or(([0.0, 0.0], [1.0, 0.0]), |g| (g.start, g.end));
-    let x1 = parse_grad_coord(node.attribute("x1"), base_start[0]);
-    let y1 = parse_grad_coord(node.attribute("y1"), base_start[1]);
-    let x2 = parse_grad_coord(node.attribute("x2"), base_end[0]);
-    let y2 = parse_grad_coord(node.attribute("y2"), base_end[1]);
+fn parse_grad_stops(node: &SvgNode<'_>) -> Vec<RawStop> {
     let mut stops = Vec::new();
     for child in node.children {
         if child.name != "stop" {
@@ -886,34 +947,163 @@ fn parse_linear_grad_def<'a>(
             })
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
-        let mut color = child
-            .attribute("stop-color")
-            .and_then(|s| parse_svg_color(s, Rgba::BLACK))
-            .unwrap_or(Rgba::BLACK);
-        if let Some(op) = child
-            .attribute("stop-opacity")
+        let color_raw = svg_prop(child, "stop-color").map(str::to_owned);
+        let opacity = svg_prop(child, "stop-opacity")
             .and_then(|s| s.trim().parse::<f64>().ok())
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                color.a *= (op.clamp(0.0, 1.0)) as f32;
-            }
-        }
-        stops.push((offset, color));
+            .map_or(1.0, |v| v.clamp(0.0, 1.0));
+        stops.push(RawStop {
+            offset,
+            color_raw,
+            opacity,
+        });
     }
+    stops
+}
+
+fn parse_spread_method(node: &SvgNode<'_>, default: SvgSpread) -> SvgSpread {
+    match node
+        .attribute("spreadMethod")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("repeat") => SvgSpread::Repeat,
+        Some("reflect") => SvgSpread::Reflect,
+        Some("pad") => SvgSpread::Pad,
+        _ => default,
+    }
+}
+
+fn gradient_template<'a>(
+    node: &'a SvgNode<'a>,
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+) -> Option<&'a SvgNode<'a>> {
+    node.attribute("href")
+        .or_else(|| node.attribute("xlink:href"))
+        .and_then(|s| s.trim().strip_prefix('#'))
+        .and_then(|id| defs.get(id).copied())
+        .filter(|target| target.name == "linearGradient" || target.name == "radialGradient")
+}
+
+/// Parses an SVG `<linearGradient>` with `href`/`xlink:href` template inheritance.
+///
+/// Spec: SVG 2 §13.2.2 (linear gradients, `gradientUnits`, and `href` inheritance).
+fn parse_linear_grad_def<'a>(
+    node: &'a SvgNode<'a>,
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+    depth: usize,
+) -> Option<LinearGradDef> {
+    if depth > 8 {
+        return None;
+    }
+    let inherited = gradient_template(node, defs)
+        .and_then(|target| parse_linear_grad_def(target, defs, depth + 1));
+    let (bx1, by1, bx2, by2, base_user_space, base_spread, base_tx) = inherited.as_ref().map_or(
+        (
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            false,
+            SvgSpread::Pad,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        ),
+        |g| (g.x1, g.y1, g.x2, g.y2, g.user_space, g.spread, g.transform),
+    );
+    let user_space = node
+        .attribute("gradientUnits")
+        .map_or(base_user_space, |u| {
+            u.trim().eq_ignore_ascii_case("userSpaceOnUse")
+        });
+    let x1 = parse_grad_coord(node.attribute("x1"), bx1);
+    let y1 = parse_grad_coord(node.attribute("y1"), by1);
+    let x2 = parse_grad_coord(node.attribute("x2"), bx2);
+    let y2 = parse_grad_coord(node.attribute("y2"), by2);
+    let spread = parse_spread_method(node, base_spread);
+    let transform = node
+        .attribute("gradientTransform")
+        .and_then(parse_svg_transform)
+        .unwrap_or(base_tx);
+    let mut stops = parse_grad_stops(node);
     if stops.is_empty() {
         stops = inherited.map(|g| g.stops).unwrap_or_default();
     }
     if stops.is_empty() {
         return None;
     }
-    Some(SvgLinearGradient {
-        units: ViewportTransform::IDENTITY,
-        start: [x1, y1],
-        end: [x2, y2],
+    Some(LinearGradDef {
+        x1,
+        y1,
+        x2,
+        y2,
+        user_space,
+        spread,
+        transform,
         stops,
-        linear_rgb: false,
-        spread: SvgSpread::Pad,
+    })
+}
+
+/// Parses an SVG `<radialGradient>` with `href`/`xlink:href` template inheritance.
+///
+/// Spec: SVG 2 §13.2.3 (radial gradients, `gradientUnits`, and `href` inheritance).
+fn parse_radial_grad_def<'a>(
+    node: &'a SvgNode<'a>,
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+    depth: usize,
+) -> Option<RadialGradDef> {
+    if depth > 8 {
+        return None;
+    }
+    let template = gradient_template(node, defs);
+    let inherited_radial = template
+        .filter(|t| t.name == "radialGradient")
+        .and_then(|target| parse_radial_grad_def(target, defs, depth + 1));
+    let inherited_stops = inherited_radial
+        .as_ref()
+        .map(|g| g.stops.clone())
+        .or_else(|| {
+            template
+                .and_then(|target| parse_linear_grad_def(target, defs, depth + 1))
+                .map(|g| g.stops)
+        });
+    let (bcx, bcy, br, base_user_space, base_spread, base_tx) = inherited_radial.as_ref().map_or(
+        (
+            0.5,
+            0.5,
+            0.5,
+            false,
+            SvgSpread::Pad,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        ),
+        |g| (g.cx, g.cy, g.r, g.user_space, g.spread, g.transform),
+    );
+    let user_space = node
+        .attribute("gradientUnits")
+        .map_or(base_user_space, |u| {
+            u.trim().eq_ignore_ascii_case("userSpaceOnUse")
+        });
+    let cx = parse_grad_coord(node.attribute("cx"), bcx);
+    let cy = parse_grad_coord(node.attribute("cy"), bcy);
+    let r = parse_grad_coord(node.attribute("r"), br).max(0.0);
+    let spread = parse_spread_method(node, base_spread);
+    let transform = node
+        .attribute("gradientTransform")
+        .and_then(parse_svg_transform)
+        .unwrap_or(base_tx);
+    let mut stops = parse_grad_stops(node);
+    if stops.is_empty() {
+        stops = inherited_stops.unwrap_or_default();
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    Some(RadialGradDef {
+        cx,
+        cy,
+        r,
+        user_space,
+        spread,
+        transform,
+        stops,
     })
 }
 
@@ -935,7 +1125,7 @@ fn walk_svg_children<'a>(
     transform: [f64; 6],
     viewport: (f64, f64),
     defs: &HashMap<&'a str, &'a SvgNode<'a>>,
-    grads: &HashMap<&'a str, SvgLinearGradient>,
+    grads: &HashMap<&'a str, GradientDef>,
     depth: &mut usize,
     out: &mut Vec<SvgDraw>,
 ) {
@@ -987,7 +1177,7 @@ fn walk_svg_use<'a>(
     tx: [f64; 6],
     viewport: (f64, f64),
     defs: &HashMap<&'a str, &'a SvgNode<'a>>,
-    grads: &HashMap<&'a str, SvgLinearGradient>,
+    grads: &HashMap<&'a str, GradientDef>,
     depth: &mut usize,
     out: &mut Vec<SvgDraw>,
 ) {
@@ -1058,14 +1248,11 @@ fn walk_svg_node<'a>(
     parent_tx: [f64; 6],
     viewport: (f64, f64),
     defs: &HashMap<&'a str, &'a SvgNode<'a>>,
-    grads: &HashMap<&'a str, SvgLinearGradient>,
+    grads: &HashMap<&'a str, GradientDef>,
     depth: &mut usize,
     out: &mut Vec<SvgDraw>,
 ) {
-    if node
-        .attribute("display")
-        .is_some_and(|d| d.trim() == "none")
-    {
+    if svg_prop(node, "display").is_some_and(|d| d.trim().eq_ignore_ascii_case("none")) {
         return;
     }
     if matches!(
@@ -1118,26 +1305,46 @@ fn walk_svg_node<'a>(
         "use" => walk_svg_use(node, &state, tx, viewport, defs, grads, depth, out),
         _ => {
             if let Some(ops) = shape_ops(node, viewport) {
-                let fill = resolve_paint(state.fill_raw.as_deref(), true, &state, grads)
-                    .map(|p| (p, state.fill_rule, state.fill_opacity * state.opacity));
-                let stroke = if state.stroke_width > 0.0 {
-                    resolve_paint(state.stroke_raw.as_deref(), false, &state, grads).map(|paint| {
-                        SvgStroke {
-                            paint,
-                            width: state.stroke_width,
-                            line_cap: state.stroke_linecap,
-                            line_join: state.stroke_linejoin,
-                            miter_limit: state.stroke_miterlimit,
-                            opacity: state.stroke_opacity * state.opacity,
+                let bbox = ops_transformed_bounds(&ops, tx);
+                let fill_opacity = state.fill_opacity * state.opacity;
+                let (fill, radial_fill) =
+                    match resolve_paint(state.fill_raw.as_deref(), true, &state, grads, tx, bbox) {
+                        Some(ResolvedPathPaint::Standard(p)) => {
+                            (Some((p, state.fill_rule, fill_opacity)), None)
                         }
-                    })
+                        Some(ResolvedPathPaint::Radial(r)) => {
+                            (None, Some((r, state.fill_rule, fill_opacity)))
+                        }
+                        None => (None, None),
+                    };
+                let stroke = if state.stroke_width > 0.0 {
+                    resolve_paint(state.stroke_raw.as_deref(), false, &state, grads, tx, bbox).map(
+                        |resolved| {
+                            let (paint, radial) = match resolved {
+                                ResolvedPathPaint::Standard(p) => (p, None),
+                                ResolvedPathPaint::Radial(r) => {
+                                    (SvgPaint::Solid(Rgba::TRANSPARENT), Some(r))
+                                }
+                            };
+                            SvgStroke {
+                                paint,
+                                radial,
+                                width: state.stroke_width,
+                                line_cap: state.stroke_linecap,
+                                line_join: state.stroke_linejoin,
+                                miter_limit: state.stroke_miterlimit,
+                                opacity: state.stroke_opacity * state.opacity,
+                            }
+                        },
+                    )
                 } else {
                     None
                 };
-                if fill.is_some() || stroke.is_some() {
+                if fill.is_some() || radial_fill.is_some() || stroke.is_some() {
                     out.push(SvgDraw::Path(Box::new(SvgPathDraw {
                         ops,
                         fill,
+                        radial_fill,
                         stroke,
                         transform: tx,
                     })));
@@ -1211,14 +1418,141 @@ fn attr_len(node: &SvgNode<'_>, name: &str, basis: f64) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+fn apply_affine(tx: [f64; 6], x: f64, y: f64) -> [f64; 2] {
+    [tx[0] * x + tx[2] * y + tx[4], tx[1] * x + tx[3] * y + tx[5]]
+}
+
+fn ops_transformed_bounds(ops: &[SvgPathOp], tx: [f64; 6]) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut include = |pt: [f64; 2]| {
+        let [px, py] = apply_affine(tx, pt[0], pt[1]);
+        if px.is_finite() && py.is_finite() {
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+    };
+    for op in ops {
+        match *op {
+            SvgPathOp::MoveTo(p) | SvgPathOp::LineTo(p) => include(p),
+            SvgPathOp::QuadTo { c, end } => {
+                include(c);
+                include(end);
+            }
+            SvgPathOp::CubicTo { c1, c2, end } => {
+                include(c1);
+                include(c2);
+                include(end);
+            }
+            SvgPathOp::Close => {}
+        }
+    }
+    (min_x.is_finite() && min_y.is_finite() && max_x >= min_x && max_y >= min_y).then_some((
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.0),
+        (max_y - min_y).max(0.0),
+    ))
+}
+
+fn resolve_raw_stops(raw: &[RawStop], current: Rgba) -> Vec<(f64, Rgba)> {
+    raw.iter()
+        .map(|s| {
+            let mut color = s
+                .color_raw
+                .as_deref()
+                .and_then(|c| parse_svg_color(c, current))
+                .unwrap_or(Rgba::BLACK);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                color.a *= s.opacity as f32;
+            }
+            (s.offset, color)
+        })
+        .collect()
+}
+
+fn resolve_gradient_def(
+    def: &GradientDef,
+    current: Rgba,
+    tx: [f64; 6],
+    bbox: Option<(f64, f64, f64, f64)>,
+) -> ResolvedPathPaint {
+    match def {
+        GradientDef::Linear(g) => {
+            let stops = resolve_raw_stops(&g.stops, current);
+            if g.user_space {
+                let m = mul_svg_affine(tx, g.transform);
+                ResolvedPathPaint::Standard(SvgPaint::Linear(SvgLinearGradient {
+                    units: ViewportTransform::IDENTITY,
+                    start: apply_affine(m, g.x1, g.y1),
+                    end: apply_affine(m, g.x2, g.y2),
+                    stops,
+                    linear_rgb: false,
+                    spread: g.spread,
+                }))
+            } else {
+                let (bx, by, bw, bh) = bbox.unwrap_or((0.0, 0.0, 1.0, 1.0));
+                let p0 = apply_affine(g.transform, g.x1, g.y1);
+                let p1 = apply_affine(g.transform, g.x2, g.y2);
+                ResolvedPathPaint::Standard(SvgPaint::Linear(SvgLinearGradient {
+                    units: ViewportTransform {
+                        scale_x: bw,
+                        scale_y: bh,
+                        translate_x: bx,
+                        translate_y: by,
+                    },
+                    start: p0,
+                    end: p1,
+                    stops,
+                    linear_rgb: false,
+                    spread: g.spread,
+                }))
+            }
+        }
+        GradientDef::Radial(g) => {
+            let stops = resolve_raw_stops(&g.stops, current);
+            let (cx, cy, rx, ry) = if g.user_space {
+                let m = mul_svg_affine(tx, g.transform);
+                let [cx, cy] = apply_affine(m, g.cx, g.cy);
+                let rx = g.r * m[0].hypot(m[1]);
+                let ry = g.r * m[2].hypot(m[3]);
+                (cx, cy, rx, ry)
+            } else {
+                let (bx, by, bw, bh) = bbox.unwrap_or((0.0, 0.0, 1.0, 1.0));
+                let [ux, uy] = apply_affine(g.transform, g.cx, g.cy);
+                let rx = g.r * g.transform[0].hypot(g.transform[1]) * bw;
+                let ry = g.r * g.transform[2].hypot(g.transform[3]) * bh;
+                (bx + ux * bw, by + uy * bh, rx, ry)
+            };
+            ResolvedPathPaint::Radial(SvgRadialGradient {
+                cx,
+                cy,
+                rx,
+                ry,
+                stops,
+                spread: g.spread,
+            })
+        }
+    }
+}
+
 fn resolve_paint(
     raw: Option<&str>,
     is_fill: bool,
     state: &DrawState,
-    grads: &HashMap<&str, SvgLinearGradient>,
-) -> Option<SvgPaint> {
+    grads: &HashMap<&str, GradientDef>,
+    tx: [f64; 6],
+    bbox: Option<(f64, f64, f64, f64)>,
+) -> Option<ResolvedPathPaint> {
     let val = match raw {
-        None => return is_fill.then_some(SvgPaint::Solid(Rgba::BLACK)),
+        None => {
+            return is_fill.then_some(ResolvedPathPaint::Standard(SvgPaint::Solid(Rgba::BLACK)));
+        }
         Some(v) => v.trim(),
     };
     if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("transparent") {
@@ -1226,9 +1560,13 @@ fn resolve_paint(
     }
     if let Some(rest) = val.strip_prefix("url(").and_then(|s| s.strip_suffix(')')) {
         let id = rest.trim().trim_matches(['"', '\'']).strip_prefix('#')?;
-        return grads.get(id).cloned().map(SvgPaint::Linear);
+        return grads
+            .get(id)
+            .map(|def| resolve_gradient_def(def, state.current_color, tx, bbox));
     }
-    parse_svg_color(val, state.current_color).map(SvgPaint::Solid)
+    parse_svg_color(val, state.current_color)
+        .map(SvgPaint::Solid)
+        .map(ResolvedPathPaint::Standard)
 }
 
 fn parse_svg_color(raw: &str, current: Rgba) -> Option<Rgba> {
@@ -1386,11 +1724,72 @@ mod tests {
         };
         assert_eq!(grad.stops.len(), 2);
         assert!((grad.end[1] - 1.0).abs() < 1e-6);
+        // Default `gradientUnits="objectBoundingBox"` scales across the 50x50 shape at (10,20).
+        assert!((grad.units.translate_x - 10.0).abs() < 1e-6);
+        assert!((grad.units.translate_y - 20.0).abs() < 1e-6);
+        assert!((grad.units.scale_x - 50.0).abs() < 1e-6);
+        assert!((grad.units.scale_y - 50.0).abs() < 1e-6);
         // `width="100%"` inside 100x100 symbol viewBox => rect extends to 100.0.
         assert!(path_draw.ops.iter().any(|op| matches!(
             op,
             SvgPathOp::LineTo([x, y]) if (*x - 100.0).abs() < 1e-6 && (*y - 100.0).abs() < 1e-6
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn radial_gradient_currentcolor_and_inline_style_resolve_in_viewport_coords()
+    -> Result<(), String> {
+        // Spec: SVG 2 §6 (inline `style`), §13.2.2–§13.2.3 (`radialGradient`, `currentColor`, `userSpaceOnUse`).
+        let stop0 = SvgNode::new(
+            "stop",
+            &[
+                ("offset", "0%"),
+                ("style", "stop-color: currentColor; stop-opacity: 0.5"),
+            ],
+            &[],
+        );
+        let stop1 = SvgNode::new(
+            "stop",
+            &[("offset", "100%"), ("stop-color", "#0000ff")],
+            &[],
+        );
+        let r_stops = [stop0, stop1];
+        let rad = SvgNode::new(
+            "radialGradient",
+            &[("id", "rg"), ("cx", "50%"), ("cy", "50%"), ("r", "50%")],
+            &r_stops,
+        );
+        let def_children = [rad];
+        let defs = SvgNode::new("defs", &[], &def_children);
+        let rect = SvgNode::new(
+            "rect",
+            &[
+                ("x", "10"),
+                ("y", "20"),
+                ("width", "100"),
+                ("height", "60"),
+                ("style", "fill: url(#rg); opacity: 0.8"),
+            ],
+            &[],
+        );
+        let root_children = [defs, rect];
+        let svg = SvgNode::new("svg", &[("viewBox", "0 0 200 100")], &root_children);
+        let draws = collect_svg_node_draws(&svg, 200.0, 100.0, Rgba::new(0.0, 1.0, 0.0, 1.0));
+        assert_eq!(draws.len(), 1);
+        let SvgDraw::Path(path_draw) = &draws[0] else {
+            return Err("expected SvgDraw::Path".to_owned());
+        };
+        let Some((rg, _, opacity)) = &path_draw.radial_fill else {
+            return Err("expected radial gradient fill".to_owned());
+        };
+        assert!((*opacity - 0.8).abs() < 1e-6);
+        assert!((rg.cx - 60.0).abs() < 1e-6);
+        assert!((rg.cy - 50.0).abs() < 1e-6);
+        assert!((rg.rx - 50.0).abs() < 1e-6);
+        assert!((rg.ry - 30.0).abs() < 1e-6);
+        assert!((rg.stops[0].1.g - 1.0).abs() < 1e-6);
+        assert!((rg.stops[0].1.a - 0.5).abs() < 1e-6);
         Ok(())
     }
 }

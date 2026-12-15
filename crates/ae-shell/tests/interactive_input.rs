@@ -461,6 +461,148 @@ fn tick_runs_timers_and_animation_frames_once_each() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn inline_anchor_link_is_clickable_and_reports_bounds() -> TestResult {
+    let html = "<!doctype html><html><body style=\"margin:0;font-size:16px\">\
+                <p>Read the <a id=\"inline-link\" href=\"/docs/guide\">documentation guide</a> now.</p>\
+                </body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 480,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://inline.test/home",
+        html,
+    )?;
+    let (vx, vy, href, text) = browser
+        .visible_link_center("documentation guide")?
+        .ok_or_else(|| failure("inline anchor was not found as visible clickable link"))?;
+    assert_eq!(href, "https://inline.test/docs/guide");
+    assert_eq!(text, "documentation guide");
+    let outcome = browser.click_at(vx, vy)?;
+    assert_eq!(outcome.hit.element_id.as_deref(), Some("inline-link"));
+    assert_eq!(
+        outcome.navigation,
+        Some(ClickNavigation::Load(
+            "https://inline.test/docs/guide".to_owned()
+        ))
+    );
+    let slot = browser
+        .with_root_document(|doc| doc.get_element_by_id("inline-link"))?
+        .map_err(failure)?
+        .ok_or_else(|| failure("inline-link missing"))?;
+    let bounds = browser
+        .node_bounds_in_root(slot)?
+        .ok_or_else(|| failure("inline-link bounds missing"))?;
+    assert!(bounds.width > 20.0 && bounds.height > 8.0, "{bounds:?}");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn scroll_to_and_back_navigation_restore_scroll_and_sync_hit_testing() -> TestResult {
+    let page_a = "<!doctype html><html><body style=\"margin:0\">\
+                  <div style=\"height:400px\">Top spacer</div>\
+                  <a id=\"lower-link\" href=\"https://scroll.test/b\" \
+                     style=\"display:block;width:240px;height:40px\">Go to B</a>\
+                  <div style=\"height:900px\">Bottom spacer</div>\
+                  </body></html>";
+    let page_b = "<!doctype html><html><body style=\"margin:0\">\
+                  <a id=\"top-b\" href=\"https://scroll.test/c\" \
+                     style=\"display:block;width:240px;height:40px\">Top of B</a>\
+                  </body></html>";
+    let mut browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 400,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://scroll.test/a",
+        page_a,
+    )?;
+    let root = browser.root_frame();
+    browser.scroll_to(0, 380)?;
+    assert_eq!(browser.frame_scroll(root)?, (0, 380));
+    // Lower link sits at document y=400..440 -> viewport y=20..60 after scroll_to(0, 380).
+    let hit_a = browser.click_at(40.0, 35.0)?;
+    assert_eq!(hit_a.hit.element_id.as_deref(), Some("lower-link"));
+
+    // Navigate to B: scroll resets to 0 so top-b at y=0..40 is hit-testable at viewport y=20.
+    browser.navigate_root("https://scroll.test/b", page_b)?;
+    assert_eq!(browser.frame_scroll(root)?, (0, 0));
+    let hit_b = browser.click_at(40.0, 20.0)?;
+    assert_eq!(hit_b.hit.element_id.as_deref(), Some("top-b"));
+
+    // Go back to A: scroll restores to (0, 380) and lower-link is hit-testable at viewport y=35.
+    let (restored, _, _) = browser.go_back()?;
+    assert!(restored, "page A should restore from BFCache");
+    assert_eq!(browser.frame_scroll(root)?, (0, 380));
+    let hit_after_back = browser.click_at(40.0, 35.0)?;
+    assert_eq!(hit_after_back.hit.element_id.as_deref(), Some("lower-link"));
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn visible_text_skips_script_style_and_hidden_subtrees() -> TestResult {
+    let html = "<!doctype html><html><head><title>SecretTitle</title>\
+                <style>.hidden{content:'SecretStyle'}</style></head><body>\
+                <script>var secretScript = 1;</script>\
+                <div hidden>SecretHidden</div>\
+                <main><h1>Public Heading</h1><p>Visible content</p></main>\
+                </body></html>";
+    let browser = InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 320,
+            height: 240,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://visible.test/",
+        html,
+    )?;
+    let text = browser.visible_text()?;
+    assert!(text.contains("Public Heading"), "{text}");
+    assert!(text.contains("Visible content"), "{text}");
+    assert!(!text.contains("SecretTitle"), "{text}");
+    assert!(!text.contains("SecretStyle"), "{text}");
+    assert!(!text.contains("secretScript"), "{text}");
+    assert!(!text.contains("SecretHidden"), "{text}");
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn external_stylesheet_layout_controls_hit_testing() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("ae-ext-css-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("layout.css"),
+        "body { margin: 0; } #moved { display: block; margin-top: 120px; width: 180px; height: 40px; }",
+    )?;
+    let page_path = dir.join("index.html");
+    let html = "<!doctype html><html><head><link rel=\"stylesheet\" href=\"layout.css\"></head>\
+                <body><a id=\"moved\" href=\"target.html\">Moved Link</a></body></html>";
+    std::fs::write(&page_path, html)?;
+    let url = format!("file://{}", page_path.display());
+    let mut browser = InteractiveBrowser::open_with_base(
+        HostSurface::Headless {
+            width: 400,
+            height: 300,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        &url,
+        html,
+        Some(dir.clone()),
+    )?;
+    // External stylesheet moves #moved down to y=120..160.
+    let outcome = browser.click_at(30.0, 135.0)?;
+    assert_eq!(outcome.hit.element_id.as_deref(), Some("moved"));
+    let _ = std::fs::remove_dir_all(&dir);
+    browser.shutdown()?;
+    Ok(())
+}
+
 fn failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(error.to_string()))
 }

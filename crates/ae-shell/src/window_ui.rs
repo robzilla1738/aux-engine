@@ -7,22 +7,29 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use ae_appkit::{Appearance, EventDisposition, KeyCode, Modifiers, MouseButton, RichEvent, Window};
+use ae_appkit::{
+    Appearance, ContentPoint, EventDisposition, KeyCode, Modifiers, MouseButton, RichEvent, Window,
+    classify_key_code,
+};
 use ae_base::NodeSlot;
 use ae_embed::sdk::HostSurface;
 use ae_raster::Image;
 use ae_shell::clipboard;
 use ae_shell::window_chrome::{
     CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, FindBarState, OmniboxAction,
-    OmniboxEditState, SecurityKind, ThemeMode, about_page_html, badge_char_for_url,
+    OmniboxEditState, SecurityKind, ThemeMode, about_page_html, address_rect, badge_char_for_url,
     chrome_html_scaled, compute_tab_strip_layout, crash_page_html, error_page_html, hit_test_state,
     new_tab_html, paint_chrome_overlays, paint_overlay_scrollbar, resolve_omnibox_input,
     scrollbar_offset_for_click, truncate,
 };
 use ae_shell::{ClickNavigation, InteractiveBrowser, ProcessLauncher, locate_renderer_binary};
+use ae_shell_headless::net_loader::FetchedDocument;
 use ae_shell_headless::render::SharedSubresourceCache;
+
+use crate::window_journey::{self, JourneyStep};
 
 const DEFAULT_WIDTH: u32 = 1120;
 const DEFAULT_HEIGHT: u32 = 760;
@@ -49,6 +56,7 @@ pub(crate) struct WindowLaunchConfig {
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
     pub(crate) theme: Option<ThemeMode>,
+    pub(crate) script: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,11 +74,20 @@ struct CachedPage {
     dpr_bits: u64,
 }
 
+struct PendingNavigation {
+    url: String,
+    rx: mpsc::Receiver<Result<FetchedDocument, String>>,
+    started: Instant,
+    last_spinner_tick: Instant,
+}
+
 struct Tab {
     browser: InteractiveBrowser,
     url: String,
     /// Original URL requested when showing an error/crash page (`Reload` target).
     pending_reload_url: Option<String>,
+    /// In-flight background HTTP(S) document fetch (cancellable via Stop / Escape).
+    pending_nav: Option<PendingNavigation>,
     base_dir: Option<PathBuf>,
     loading: bool,
     crashed: bool,
@@ -122,7 +139,10 @@ impl Tab {
 struct Counters {
     refused_chars: u64,
     navigations: u64,
+    navigations_stopped: u64,
     navigation_failures: Vec<String>,
+    journey_steps: u64,
+    journey_log: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,7 +361,25 @@ impl Session {
     fn present(&mut self, window: &mut Window) -> Result<(), String> {
         self.sync_window_title(window);
         let page_h_pts = self.page_height_pts();
-        let page = self.ensure_active_page()?;
+        let page = match self.ensure_active_page() {
+            Ok(frame) => frame,
+            Err(err) if self.active().pending_reload_url.is_none() => {
+                let failed_url = self.active().url.clone();
+                self.show_error_page(&failed_url, &err);
+                self.sync_window_title(window);
+                self.ensure_active_page()?
+            }
+            Err(err) => return Err(err),
+        };
+        let root = self.active().browser.root_frame();
+        if let Ok(cur_scroll) = self.active().browser.frame_scroll(root)
+            && cur_scroll != page.scroll
+        {
+            let _ = self
+                .active_mut()
+                .browser
+                .sync_root_scroll(page.scroll.0, page.scroll.1);
+        }
         let zoom = f64::from(self.active().zoom_percent) / 100.0;
         self.content_height.set(page.content_height * zoom);
         self.animated.set(page.has_active_animations);
@@ -406,6 +444,7 @@ impl Session {
             browser,
             url: "about:newtab".to_owned(),
             pending_reload_url: None,
+            pending_nav: None,
             base_dir: None,
             loading: false,
             crashed: false,
@@ -465,6 +504,7 @@ impl Session {
             browser,
             url: "about:newtab".to_owned(),
             pending_reload_url: None,
+            pending_nav: None,
             base_dir: closed.base_dir,
             loading: false,
             crashed: false,
@@ -537,19 +577,47 @@ impl Session {
                 .unwrap_or_else(|| self.active().url.clone());
             return self.load_url_in_active(&reload_target, window);
         }
+        self.active_mut().pending_nav = None;
+        self.find_matches = FindMatches::default();
         if matches!(url, "about:newtab" | "about:aux" | "about:blank") {
             let canonical = if url == "about:blank" {
                 "about:newtab"
             } else {
                 url
             };
+            self.active_mut().loading = false;
+            self.loading_progress = None;
             self.load_internal_page(canonical)?;
             self.focus = InputFocus::Page;
             self.status.clear();
             return self.present(window);
         }
 
-        // Present immediate loading indicator before synchronous network fetch.
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let (tx, rx) = mpsc::channel();
+            let target = url.to_owned();
+            std::thread::spawn(move || {
+                let res = ae_shell_headless::net_loader::fetch_document(&target)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(res);
+            });
+            let now = Instant::now();
+            let tab = self.active_mut();
+            tab.pending_nav = Some(PendingNavigation {
+                url: url.to_owned(),
+                rx,
+                started: now,
+                last_spinner_tick: now,
+            });
+            tab.loading = true;
+            self.loading_progress = Some(0.24);
+            self.focus = InputFocus::Page;
+            self.status.clear();
+            return self.present(window);
+        }
+
+        // Local file navigation stays synchronous and immediate.
         self.active_mut().loading = true;
         self.loading_progress = Some(0.28);
         self.focus = InputFocus::Page;
@@ -564,6 +632,91 @@ impl Session {
                 self.recover_into_crash_page(url, &err);
             } else {
                 self.show_error_page(url, &err);
+            }
+        }
+        self.present(window)
+    }
+
+    fn stop_active_load(&mut self, window: &mut Window) -> Result<(), String> {
+        let tab = self.active_mut();
+        if !tab.loading && tab.pending_nav.is_none() {
+            return Ok(());
+        }
+        tab.pending_nav = None;
+        tab.loading = false;
+        self.loading_progress = None;
+        "Stopped loading".clone_into(&mut self.status);
+        self.counters.navigations_stopped = self.counters.navigations_stopped.saturating_add(1);
+        self.present(window)
+    }
+
+    fn poll_pending_navigation(&mut self, window: &mut Window) -> Result<(), String> {
+        let outcome = {
+            let Some(pending) = self.active_mut().pending_nav.as_mut() else {
+                return Ok(());
+            };
+            match pending.rx.try_recv() {
+                Ok(result) => Some((pending.url.clone(), result)),
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    pending.url.clone(),
+                    Err("network worker exited unexpectedly".to_owned()),
+                )),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if pending.last_spinner_tick.elapsed() >= Duration::from_millis(120) {
+                        pending.last_spinner_tick = Instant::now();
+                        let elapsed = pending.started.elapsed().as_secs_f64();
+                        let progress = (0.24 + elapsed * 0.08).min(0.86);
+                        self.spinner_phase = (self.spinner_phase + 0.55) % std::f32::consts::TAU;
+                        self.loading_progress = Some(progress);
+                        let _ = self.present(window);
+                    }
+                    return Ok(());
+                }
+            }
+        };
+
+        let Some((requested_url, result)) = outcome else {
+            return Ok(());
+        };
+        {
+            let tab = self.active_mut();
+            tab.pending_nav = None;
+            tab.loading = false;
+        }
+        self.loading_progress = None;
+        self.find_matches = FindMatches::default();
+        match result {
+            Ok(fetched) => {
+                let commit_res = {
+                    let tab = self.active_mut();
+                    tab.browser
+                        .navigate_root(&fetched.final_url, &fetched.html)
+                        .map_err(|error| error.to_string())
+                };
+                match commit_res {
+                    Ok(_) => {
+                        let tab = self.active_mut();
+                        tab.url = tab.browser.current_url();
+                        tab.pending_reload_url = None;
+                        tab.base_dir = base_dir_for_url(&tab.url);
+                        tab.crashed = false;
+                        tab.invalidate_cache();
+                        self.counters.navigations = self.counters.navigations.saturating_add(1);
+                    }
+                    Err(err) => {
+                        if err.contains("kernel")
+                            || err.contains("channel")
+                            || err.contains("renderer")
+                        {
+                            self.recover_into_crash_page(&requested_url, &err);
+                        } else {
+                            self.show_error_page(&requested_url, &err);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.show_error_page(&requested_url, &err);
             }
         }
         self.present(window)
@@ -598,12 +751,21 @@ impl Session {
     }
 
     fn go_back(&mut self, window: &mut Window) -> Result<(), String> {
+        {
+            let tab = self.active_mut();
+            tab.pending_nav = None;
+            tab.loading = false;
+        }
+        self.loading_progress = None;
+        self.find_matches = FindMatches::default();
         let tab = self.active_mut();
         match tab.browser.go_back() {
             Ok(_) => {
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
+                tab.base_dir = base_dir_for_url(&tab.url);
                 tab.crashed = false;
+                let _ = tab.browser.set_root_selection(None);
                 tab.invalidate_cache();
                 self.status.clear();
             }
@@ -613,12 +775,21 @@ impl Session {
     }
 
     fn go_forward(&mut self, window: &mut Window) -> Result<(), String> {
+        {
+            let tab = self.active_mut();
+            tab.pending_nav = None;
+            tab.loading = false;
+        }
+        self.loading_progress = None;
+        self.find_matches = FindMatches::default();
         let tab = self.active_mut();
         match tab.browser.go_forward() {
             Ok(_) => {
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
+                tab.base_dir = base_dir_for_url(&tab.url);
                 tab.crashed = false;
+                let _ = tab.browser.set_root_selection(None);
                 tab.invalidate_cache();
                 self.status.clear();
             }
@@ -630,6 +801,7 @@ impl Session {
     fn reload(&mut self, bypass_cache: bool, window: &mut Window) -> Result<(), String> {
         if bypass_cache {
             self.active().subresource_cache.clear();
+            self.active().browser.clear_stylesheet_cache();
         }
         let url = self
             .active()
@@ -678,6 +850,21 @@ impl Session {
         };
         let target = hits.get(next_idx).copied();
         let _ = self.active_mut().browser.set_root_selection(target);
+        if let Some((slot, _, _)) = target
+            && let Ok(Some(bounds)) = self.active().browser.node_bounds_in_root(slot)
+        {
+            let root = self.active().browser.root_frame();
+            let (sx, sy) = self.active().browser.frame_scroll(root).unwrap_or((0, 0));
+            let page_h = f64::from(self.page_height_pts());
+            let top = f64::from(bounds.y);
+            let bottom = top + f64::from(bounds.height);
+            let view_top = f64::from(sy);
+            if top < view_top || bottom > view_top + page_h {
+                #[allow(clippy::cast_possible_truncation)]
+                let target_y = (top - page_h * 0.35).max(0.0).round() as i32;
+                let _ = self.active_mut().browser.sync_root_scroll(sx, target_y);
+            }
+        }
         self.find_matches = FindMatches {
             hits,
             current: next_idx,
@@ -768,7 +955,13 @@ impl Session {
             ChromeHit::Forward if self.active().browser.history().can_go_forward() => {
                 self.go_forward(window)
             }
-            ChromeHit::Reload => self.reload(false, window),
+            ChromeHit::Reload => {
+                if self.active().loading {
+                    self.stop_active_load(window)
+                } else {
+                    self.reload(false, window)
+                }
+            }
             ChromeHit::SecurityBadge => {
                 SecurityKind::from_url(&self.active().url)
                     .summary_note()
@@ -1132,6 +1325,7 @@ impl Session {
         window: &mut Window,
     ) -> Result<(), String> {
         match key_code {
+            KeyCode::Escape if self.active().loading => return self.stop_active_load(window),
             KeyCode::Escape if self.find_open => {
                 self.find_open = false;
                 self.find_matches = FindMatches::default();
@@ -1416,6 +1610,19 @@ fn collect_text_matches(
     let mut matches = Vec::new();
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
+        if let Ok(1) = document.node_type(slot) {
+            if document.attribute(slot, "hidden").ok().flatten().is_some() {
+                continue;
+            }
+            if let Ok(name) = document.element_local_name(slot)
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "head" | "title" | "script" | "style" | "noscript" | "template"
+                )
+            {
+                continue;
+            }
+        }
         if let Ok(3) = document.node_type(slot)
             && let Ok(raw) = document.character_data(slot)
         {
@@ -1498,18 +1705,15 @@ fn new_browser(
     width: u32,
     page_height: u32,
 ) -> Result<InteractiveBrowser, String> {
-    let mut browser = InteractiveBrowser::open_with_base(
+    InteractiveBrowser::open_for_window(
         HostSurface::MacOS { layer_id: 0 },
         launcher.clone(),
         url,
         html,
         base_dir,
+        (width, page_height),
     )
-    .map_err(|error| error.to_string())?;
-    browser
-        .resize_root_frame(width, page_height)
-        .map_err(|error| error.to_string())?;
-    Ok(browser)
+    .map_err(|error| error.to_string())
 }
 
 fn open_initial_tabs(
@@ -1538,6 +1742,7 @@ fn open_initial_tabs(
                     browser,
                     url,
                     pending_reload_url: None,
+                    pending_nav: None,
                     base_dir,
                     loading: false,
                     crashed: false,
@@ -1561,6 +1766,7 @@ fn open_initial_tabs(
                     browser,
                     url: final_url,
                     pending_reload_url: pending_reload,
+                    pending_nav: None,
                     base_dir: None,
                     loading: false,
                     crashed: false,
@@ -1577,6 +1783,7 @@ fn open_initial_tabs(
                     browser,
                     url: "about:newtab".to_owned(),
                     pending_reload_url: None,
+                    pending_nav: None,
                     base_dir: None,
                     loading: false,
                     crashed: false,
@@ -1674,11 +1881,478 @@ fn build_session(
     }
 }
 
+struct JourneyRunner {
+    steps: Vec<JourneyStep>,
+    index: usize,
+    wait_started: Option<Instant>,
+    saved_scroll_y: Option<i32>,
+}
+
+impl JourneyRunner {
+    fn new(steps: Vec<JourneyStep>) -> Self {
+        Self {
+            steps,
+            index: 0,
+            wait_started: None,
+            saved_scroll_y: None,
+        }
+    }
+
+    fn step(
+        &mut self,
+        session: &mut Session,
+        handle: &mut Window,
+        pending_scroll: &PendingScroll,
+    ) -> Result<(), String> {
+        let Some(step) = self.steps.get(self.index).cloned() else {
+            return Ok(());
+        };
+        match step {
+            JourneyStep::WaitIdle { .. }
+            | JourneyStep::WaitLoading { .. }
+            | JourneyStep::WaitMs(_) => self.step_wait(&step, session),
+            JourneyStep::ClickOmnibox
+            | JourneyStep::ClickBack
+            | JourneyStep::ClickForward
+            | JourneyStep::ClickReloadOrStop
+            | JourneyStep::TypeText(_)
+            | JourneyStep::PressKey { .. }
+            | JourneyStep::ScrollDown(_)
+            | JourneyStep::ScrollUp(_)
+            | JourneyStep::ClickLink(_) => self.step_input(step, session, handle, pending_scroll),
+            JourneyStep::SaveScroll
+            | JourneyStep::AssertScrollGt(_)
+            | JourneyStep::AssertScrollNear { .. }
+            | JourneyStep::AssertScrollRestored { .. } => self.step_scroll_assert(&step, session),
+            JourneyStep::AssertUrl(_)
+            | JourneyStep::AssertTitle(_)
+            | JourneyStep::AssertText(_)
+            | JourneyStep::AssertFindMatchesGt(_)
+            | JourneyStep::AssertStopped
+            | JourneyStep::AssertErrorPage
+            | JourneyStep::AssertNoErrorPage => self.step_state_assert(&step, session),
+            JourneyStep::Screenshot(path) => {
+                capture_native_screenshot(handle, &path)?;
+                self.advance(session, &format!("screenshot:{}", path.display()));
+                Ok(())
+            }
+            JourneyStep::Close => {
+                self.advance(session, "close");
+                session.should_close = true;
+                let _ = handle.request_close();
+                Ok(())
+            }
+        }
+    }
+
+    fn step_wait(&mut self, step: &JourneyStep, session: &mut Session) -> Result<(), String> {
+        match *step {
+            JourneyStep::WaitIdle { timeout_ms } => {
+                if !session.active().loading {
+                    self.wait_started = None;
+                    self.advance(session, "wait_idle:ok");
+                    return Ok(());
+                }
+                let started = *self.wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() >= Duration::from_millis(timeout_ms) {
+                    return Err(format!(
+                        "journey step {} timed out waiting for idle after {timeout_ms}ms (url={})",
+                        self.index + 1,
+                        session.active().url
+                    ));
+                }
+            }
+            JourneyStep::WaitLoading { timeout_ms } => {
+                if session.active().loading {
+                    self.wait_started = None;
+                    self.advance(session, "wait_loading:ok");
+                    return Ok(());
+                }
+                let started = *self.wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() >= Duration::from_millis(timeout_ms) {
+                    return Err(format!(
+                        "journey step {} timed out waiting for loading state after {timeout_ms}ms",
+                        self.index + 1
+                    ));
+                }
+            }
+            JourneyStep::WaitMs(ms) => {
+                let started = *self.wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() >= Duration::from_millis(ms) {
+                    self.wait_started = None;
+                    self.advance(session, &format!("wait_ms:{ms}"));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn step_input(
+        &mut self,
+        step: JourneyStep,
+        session: &mut Session,
+        handle: &mut Window,
+        pending_scroll: &PendingScroll,
+    ) -> Result<(), String> {
+        let total_h = f64::from(session.height);
+        let chrome_h = session.chrome_height_pts();
+        match step {
+            JourneyStep::ClickOmnibox => {
+                let (ax, ay, aw, ah) = address_rect(f64::from(session.width));
+                dispatch_click(
+                    session,
+                    handle,
+                    pending_scroll,
+                    ax + aw * 0.5,
+                    ay + ah * 0.5,
+                    total_h,
+                )?;
+                self.advance(session, "click_omnibox");
+            }
+            JourneyStep::ClickBack => {
+                dispatch_click(session, handle, pending_scroll, 26.0, 58.0, total_h)?;
+                self.advance(session, "click_back");
+            }
+            JourneyStep::ClickForward => {
+                dispatch_click(session, handle, pending_scroll, 58.0, 58.0, total_h)?;
+                self.advance(session, "click_forward");
+            }
+            JourneyStep::ClickReloadOrStop => {
+                dispatch_click(session, handle, pending_scroll, 90.0, 58.0, total_h)?;
+                self.advance(session, "click_reload_or_stop");
+            }
+            JourneyStep::TypeText(text) => {
+                dispatch_type_text(session, handle, pending_scroll, &text)?;
+                self.advance(session, &format!("type:{}", truncate(&text, 48)));
+            }
+            JourneyStep::PressKey {
+                text,
+                unmodified,
+                key_code,
+                modifiers,
+            } => {
+                let event = RichEvent::KeyDown {
+                    text,
+                    unmodified,
+                    key_code,
+                    modifiers,
+                };
+                let _ = handle_rich_event(session, event, handle, pending_scroll)?;
+                self.advance(session, &format!("key:{key_code:?}"));
+            }
+            JourneyStep::ScrollDown(px) | JourneyStep::ScrollUp(px) => {
+                let is_down = matches!(step, JourneyStep::ScrollDown(_));
+                let dy = if is_down { -px } else { px };
+                let point = css_to_content_point(
+                    f64::from(session.width) * 0.5,
+                    chrome_h + f64::from(session.page_height_pts()) * 0.5,
+                    total_h,
+                );
+                let _ = handle_rich_event(
+                    session,
+                    RichEvent::ScrollWheel {
+                        point,
+                        dx: 0.0,
+                        dy,
+                        modifiers: Modifiers::NONE,
+                    },
+                    handle,
+                    pending_scroll,
+                )?;
+                let label = if is_down { "scroll_down" } else { "scroll_up" };
+                self.advance(session, &format!("{label}:{px}"));
+            }
+            JourneyStep::ClickLink(query) => {
+                let note = dispatch_click_link(session, handle, pending_scroll, &query)?;
+                self.advance(session, &note);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn step_scroll_assert(
+        &mut self,
+        step: &JourneyStep,
+        session: &mut Session,
+    ) -> Result<(), String> {
+        let root = session.active().browser.root_frame();
+        let (_, sy) = session
+            .active()
+            .browser
+            .frame_scroll(root)
+            .map_err(|err| err.to_string())?;
+        match *step {
+            JourneyStep::SaveScroll => {
+                self.saved_scroll_y = Some(sy);
+                self.advance(session, &format!("save_scroll:{sy}"));
+            }
+            JourneyStep::AssertScrollGt(min_y) => {
+                if sy <= min_y {
+                    return Err(format!(
+                        "assert_scroll_gt failed: scroll_y={sy} is not > {min_y}"
+                    ));
+                }
+                self.advance(session, &format!("assert_scroll_gt:{sy}>{min_y}"));
+            }
+            JourneyStep::AssertScrollNear { target, tolerance } => {
+                if (sy - target).abs() > tolerance {
+                    return Err(format!(
+                        "assert_scroll_near failed: scroll_y={sy}, expected {target}±{tolerance}"
+                    ));
+                }
+                self.advance(session, &format!("assert_scroll_near:{sy}~={target}"));
+            }
+            JourneyStep::AssertScrollRestored { tolerance } => {
+                let saved = self
+                    .saved_scroll_y
+                    .ok_or_else(|| "assert_scroll_restored called before save_scroll".to_owned())?;
+                if (sy - saved).abs() > tolerance {
+                    return Err(format!(
+                        "assert_scroll_restored failed: scroll_y={sy}, expected saved={saved}±{tolerance}"
+                    ));
+                }
+                self.advance(session, &format!("assert_scroll_restored:{sy}~={saved}"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn step_state_assert(
+        &mut self,
+        step: &JourneyStep,
+        session: &mut Session,
+    ) -> Result<(), String> {
+        match step {
+            JourneyStep::AssertUrl(needle) => {
+                let actual = &session.active().url;
+                if !contains_ignore_case(actual, needle) {
+                    return Err(format!(
+                        "assert_url failed: expected {needle:?} in {actual:?}"
+                    ));
+                }
+                self.advance(session, &format!("assert_url:{actual}"));
+            }
+            JourneyStep::AssertTitle(needle) => {
+                let actual = session.active().title();
+                if !contains_ignore_case(&actual, needle) {
+                    return Err(format!(
+                        "assert_title failed: expected {needle:?} in {actual:?}"
+                    ));
+                }
+                self.advance(session, &format!("assert_title:{}", truncate(&actual, 40)));
+            }
+            JourneyStep::AssertText(needle) => {
+                let text = session
+                    .active()
+                    .browser
+                    .visible_text()
+                    .map_err(|err| err.to_string())?;
+                if !contains_ignore_case(&text, needle) {
+                    return Err(format!(
+                        "assert_text failed: expected {needle:?} in visible text (len={}, sample={:?})",
+                        text.len(),
+                        truncate(&text, 160)
+                    ));
+                }
+                self.advance(session, &format!("assert_text:{needle}"));
+            }
+            JourneyStep::AssertFindMatchesGt(min_count) => {
+                let count = session.find_matches.hits.len();
+                if count <= *min_count {
+                    return Err(format!(
+                        "assert_find_matches_gt failed: matches={count} is not > {min_count} (query={:?})",
+                        session.find_query
+                    ));
+                }
+                self.advance(session, &format!("assert_find_matches:{count}>{min_count}"));
+            }
+            JourneyStep::AssertStopped => {
+                if session.counters.navigations_stopped == 0 || session.active().loading {
+                    return Err(format!(
+                        "assert_stopped failed: stopped={}, loading={}",
+                        session.counters.navigations_stopped,
+                        session.active().loading
+                    ));
+                }
+                self.advance(
+                    session,
+                    &format!("assert_stopped:{}", session.counters.navigations_stopped),
+                );
+            }
+            JourneyStep::AssertErrorPage => {
+                let text = session
+                    .active()
+                    .browser
+                    .visible_text()
+                    .map_err(|err| err.to_string())?;
+                if session.active().pending_reload_url.is_none()
+                    || !text.contains("This page could not be loaded")
+                {
+                    return Err(format!(
+                        "assert_error_page failed: pending_reload={:?}, text={:?}",
+                        session.active().pending_reload_url,
+                        truncate(&text, 120)
+                    ));
+                }
+                self.advance(session, "assert_error_page:ok");
+            }
+            JourneyStep::AssertNoErrorPage => {
+                if session.active().pending_reload_url.is_some() || session.active().crashed {
+                    return Err(format!(
+                        "assert_no_error_page failed: url={}, crashed={}, status={:?}",
+                        session.active().url,
+                        session.active().crashed,
+                        session.status
+                    ));
+                }
+                self.advance(session, "assert_no_error_page:ok");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, session: &mut Session, note: &str) {
+        self.index = self.index.saturating_add(1);
+        session.counters.journey_steps = session.counters.journey_steps.saturating_add(1);
+        session.counters.journey_log.push(note.to_owned());
+    }
+}
+
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .to_ascii_lowercase()
+        .contains(&needle.to_ascii_lowercase())
+}
+
+fn dispatch_type_text(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+    text: &str,
+) -> Result<(), String> {
+    for ch in text.chars() {
+        let s = ch.to_string();
+        let event = RichEvent::KeyDown {
+            key_code: classify_key_code(&s, &s),
+            text: s.clone(),
+            unmodified: s,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = handle_rich_event(session, event, handle, pending_scroll)?;
+    }
+    Ok(())
+}
+
+fn dispatch_click_link(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+    query: &str,
+) -> Result<String, String> {
+    let target = session
+        .active()
+        .browser
+        .visible_link_center(query)
+        .map_err(|err| format!("click_link {query:?} layout failed: {err}"))?;
+    let Some((vx, vy, href, text)) = target else {
+        return Err(format!(
+            "click_link {query:?} found no visible clickable link on {}",
+            session.active().url
+        ));
+    };
+    let zoom = f64::from(session.active().zoom_percent) / 100.0;
+    let total_h = f64::from(session.height);
+    let chrome_h = session.chrome_height_pts();
+    dispatch_click(
+        session,
+        handle,
+        pending_scroll,
+        f64::from(vx) * zoom,
+        chrome_h + f64::from(vy) * zoom,
+        total_h,
+    )?;
+    Ok(format!(
+        "click_link:{}->{}",
+        truncate(&text, 30),
+        truncate(&href, 48)
+    ))
+}
+
+fn capture_native_screenshot(handle: &Window, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let wid = handle.window_number().map_err(|err| err.to_string())?;
+    if wid == 0 {
+        return Err("screenshot failed: NSWindow windowNumber was 0".to_owned());
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &wid.to_string()])
+        .arg(path)
+        .status()
+        .map_err(|err| format!("screencapture spawn failed: {err}"))?;
+    if !status.success() {
+        return Err(format!(
+            "screencapture failed with {status} for {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn css_to_content_point(x: f64, y: f64, total_h: f64) -> ContentPoint {
+    ContentPoint { x, y: total_h - y }
+}
+
+fn dispatch_click(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+    x: f64,
+    y: f64,
+    total_h: f64,
+) -> Result<(), String> {
+    let point = css_to_content_point(x, y, total_h);
+    let _ = handle_rich_event(
+        session,
+        RichEvent::MouseDown {
+            point,
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers: Modifiers::NONE,
+        },
+        handle,
+        pending_scroll,
+    )?;
+    let _ = handle_rich_event(
+        session,
+        RichEvent::MouseUp {
+            point,
+            button: MouseButton::Left,
+            modifiers: Modifiers::NONE,
+        },
+        handle,
+        pending_scroll,
+    )?;
+    Ok(())
+}
+
 /// Runs the native macOS browser window until closed or `timeout_ms` elapses.
 ///
 /// # Errors
 /// Missing renderer binary, unreadable local target, or `AppKit` failure.
 pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
+    let journey_steps = match &config.script {
+        Some(path) => Some(window_journey::load_script(path)?),
+        None => None,
+    };
     let launcher = ProcessLauncher::SandboxedRenderer(
         locate_renderer_binary().map_err(|error| error.to_string())?,
     );
@@ -1714,6 +2388,7 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
 
     let pending_scroll: PendingScroll = Rc::new(Cell::new(None));
     let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let journey = Rc::new(RefCell::new(journey_steps.map(JourneyRunner::new)));
     let started = Instant::now();
 
     let mut handle = window.clone();
@@ -1741,15 +2416,26 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
     let idle_session = Rc::clone(&session);
     let idle_scroll = Rc::clone(&pending_scroll);
     let idle_error = Rc::clone(&error);
+    let idle_journey = Rc::clone(&journey);
     let mut idle = move || {
         let Ok(mut session) = idle_session.try_borrow_mut() else {
             return;
         };
-        if let Err(problem) = idle_tick(&mut session, &mut idle_handle, started, &idle_scroll)
-            && let Ok(mut slot) = idle_error.try_borrow_mut()
-            && slot.is_none()
-        {
-            *slot = Some(problem);
+        let mut runner = idle_journey.borrow_mut();
+        if let Err(problem) = idle_tick(
+            &mut session,
+            &mut idle_handle,
+            started,
+            &idle_scroll,
+            runner.as_mut(),
+        ) {
+            if let Ok(mut slot) = idle_error.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(problem);
+            }
+            session.should_close = true;
+            let _ = idle_handle.request_close();
         }
     };
 
@@ -1880,9 +2566,17 @@ fn idle_tick(
     handle: &mut Window,
     started: Instant,
     pending_scroll: &PendingScroll,
+    journey: Option<&mut JourneyRunner>,
 ) -> Result<(), String> {
     if session.should_close {
         return Ok(());
+    }
+    session.poll_pending_navigation(handle)?;
+    if let Some(runner) = journey {
+        runner.step(session, handle, pending_scroll)?;
+        if session.should_close {
+            return Ok(());
+        }
     }
     let now_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let ticked = session.active_mut().browser.tick(now_ms).unwrap_or(false);
@@ -1921,7 +2615,7 @@ fn format_receipt(
         .sum();
     let script_errors: usize = session.tabs.iter().map(Tab::script_errors).sum();
     let title = session.active().title();
-    [
+    let mut lines = vec![
         format!(
             "window=created {}x{} title={title} chrome={CHROME_HEIGHT}",
             session.width, session.height
@@ -1935,12 +2629,23 @@ fn format_receipt(
         format!("resizes={}", pump_receipt.resizes),
         format!("typed_refused={}", session.counters.refused_chars),
         format!("navigations={}", session.counters.navigations),
+        format!(
+            "navigations_stopped={}",
+            session.counters.navigations_stopped
+        ),
         format!("navigation_failure={failures}"),
         format!("scripts_executed={scripts}"),
         format!("script_errors={script_errors}"),
         format!("backing_scale={backing_scale}"),
-    ]
-    .join("\n")
+    ];
+    if session.counters.journey_steps > 0 {
+        lines.push(format!("journey_steps={}", session.counters.journey_steps));
+        lines.push(format!(
+            "journey_log={}",
+            session.counters.journey_log.join(" | ")
+        ));
+    }
+    lines.join("\n")
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -2059,6 +2764,23 @@ mod tests {
         assert_eq!(cache, cloned);
         cloned.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn collect_text_matches_skips_script_style_head_and_hidden() -> TestResult {
+        let mut document = ae_dom::Document::new()?;
+        document.set_document_html(
+            "<!doctype html><html><head><title>needle</title>\
+             <style>.needle{color:red}</style></head><body>\
+             <script>var needle = 1;</script>\
+             <noscript>needle</noscript>\
+             <div hidden>needle</div>\
+             <p>Visible needle one</p><p>Another NEEDLE two</p>\
+             </body></html>",
+        )?;
+        let hits = super::collect_text_matches(&document, "needle");
+        assert_eq!(hits.len(), 2, "only visible body occurrences should match");
+        Ok(())
     }
 
     #[test]

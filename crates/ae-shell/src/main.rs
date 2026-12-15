@@ -42,11 +42,13 @@ use ae_embed::{ABI_VERSION, EmbedError};
 use ae_shell::{ProcessLauncher, locate_renderer_binary, replay_canonical_journey};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod window_journey;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod window_ui;
 
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
                      eval <expression> | snapshot <html-file> | \
-                     window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] | \
+                     window [<html-file|url>...] [--timeout-ms N] [--width N] [--height N] [--theme light|dark] [--script <path>] | \
                      replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] [--json]]";
 
 fn main() -> ExitCode {
@@ -454,6 +456,8 @@ struct WindowArgs {
     height: Option<u32>,
     /// Optional forced light/dark appearance.
     theme: Option<WindowThemeArg>,
+    /// Optional native-input journey script file.
+    script: Option<PathBuf>,
 }
 
 fn take_flag_value(
@@ -498,6 +502,7 @@ fn parse_window_args(
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut theme: Option<WindowThemeArg> = None;
+    let mut script: Option<PathBuf> = None;
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
         let text = raw
@@ -528,6 +533,10 @@ fn parse_window_args(
             theme = Some(parse_window_theme(&take_flag_value("--theme", &mut iter)?)?);
         } else if let Some(value) = text.strip_prefix("--theme=") {
             theme = Some(parse_window_theme(value)?);
+        } else if text == "--script" {
+            script = Some(PathBuf::from(take_flag_value("--script", &mut iter)?));
+        } else if let Some(value) = text.strip_prefix("--script=") {
+            script = Some(PathBuf::from(value));
         } else if text.starts_with("-psn_") {
             // Ignore macOS LaunchServices process serial number when launched as an app.
         } else if text.starts_with('-') {
@@ -542,6 +551,7 @@ fn parse_window_args(
         width,
         height,
         theme,
+        script,
     })
 }
 
@@ -608,6 +618,7 @@ fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             width: parsed.width,
             height: parsed.height,
             theme,
+            script: parsed.script,
         };
         window_ui::run(&config)
     }
@@ -619,6 +630,7 @@ fn command_window(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             parsed.width,
             parsed.height,
             parsed.theme,
+            &parsed.script,
         );
         Err("native window unsupported here; use replay/headless".to_owned())
     }
@@ -923,11 +935,13 @@ mod tests {
             OsString::from("--height"),
             OsString::from("760"),
             OsString::from("--theme=light"),
+            OsString::from("--script=journey.txt"),
             OsString::from("-psn_0_12345"),
         ])?;
         assert_eq!(themed.width, Some(420));
         assert_eq!(themed.height, Some(760));
         assert_eq!(themed.theme, Some(super::WindowThemeArg::Light));
+        assert_eq!(themed.script, Some(std::path::PathBuf::from("journey.txt")));
         assert!(parse_window_args([OsString::from("--theme=sepia")]).is_err());
         assert!(parse_window_args([OsString::from("--width=50")]).is_err());
         assert!(super::is_app_bundle_exe(std::path::Path::new(

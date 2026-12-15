@@ -3487,6 +3487,9 @@ mod tests {
         assert!(parse_wast("(assert_return (invoke \"x\") (f32.const 0x1p128))").is_err());
     }
 
+    // `AeWasmExecutor` compiles and runs W^X `PROT_EXEC` pages (`ae_codegen::wx`),
+    // which Miri does not support.
+    #[cfg(not(miri))]
     fn run_annotation_script(source: &str) -> Result<WastRunReport, WastError> {
         let directives = parse_wast(source)?;
         Ok(run_wast_directives(&directives, &AeWasmExecutor::new()))
@@ -3538,6 +3541,7 @@ mod tests {
     /// `test/custom/custom/custom_annot.wast` from the pinned wasm spec
     /// revision. Spec: Custom Annotation Syntax for the Wasm Text Format
     /// §Details.
+    #[cfg(not(miri))]
     const CUSTOM_ANNOTATION_SCRIPT: &str = r#"
 (module
   (type $t (func))
@@ -3601,6 +3605,7 @@ mod tests {
   "misplaced @custom annotation")
 "#;
 
+    #[cfg(not(miri))]
     #[test]
     fn checks_custom_annotation_directives_end_to_end() -> Result<(), WastError> {
         let report = run_annotation_script(CUSTOM_ANNOTATION_SCRIPT)?;
@@ -3616,6 +3621,7 @@ mod tests {
     /// `test/custom/name/name_annot.wast` from the pinned wasm spec revision.
     /// Spec: Custom Annotation Syntax for the Wasm Text Format §Extend the
     /// Appendix on the Custom Sections (name section annotations).
+    #[cfg(not(miri))]
     const NAME_ANNOTATION_SCRIPT: &str = r#"
 (module (@name "Modül"))
 (module $moduel (@name "Modül"))
@@ -3640,6 +3646,7 @@ mod tests {
 )
 "#;
 
+    #[cfg(not(miri))]
     #[test]
     fn checks_name_annotation_directives_end_to_end() -> Result<(), WastError> {
         let report = run_annotation_script(NAME_ANNOTATION_SCRIPT)?;
@@ -3655,6 +3662,7 @@ mod tests {
     /// Code metadata annotations attach to the instruction that follows them.
     /// Spec: Code Metadata §Text Format and the Branch Hinting proposal
     /// §Annotations.
+    #[cfg(not(miri))]
     const BRANCH_HINT_ANNOTATION_SCRIPT: &str = r#"
 (module
   (func (export "nested") (param i32) (result i32)
@@ -3693,6 +3701,7 @@ mod tests {
   "@metadata.code.branch_hint annotation: invalid placement")
 "#;
 
+    #[cfg(not(miri))]
     #[test]
     fn checks_branch_hint_annotation_directives_end_to_end() -> Result<(), WastError> {
         let report = run_annotation_script(BRANCH_HINT_ANNOTATION_SCRIPT)?;
@@ -3705,6 +3714,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn unknown_annotations_remain_whitespace_equivalent() -> Result<(), WastError> {
         // Excerpt from `test/core/annotations.wast`: unknown ids are

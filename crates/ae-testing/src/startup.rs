@@ -246,6 +246,8 @@ mod tests {
         }));
     }
 
+    // Requires `ae_gc::cage` (`mmap` with `PROT_NONE`), which Miri does not support.
+    #[cfg(not(miri))]
     #[test]
     fn cold_start_sample_completes_with_a_real_first_paint() -> Result<(), StartupError> {
         let sample = sample_cold_start()?;

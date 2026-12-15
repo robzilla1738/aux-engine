@@ -4,12 +4,12 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T05:35:00Z",
+  "updated_utc": "2026-12-15T07:38:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "cf0c2c2a7",
+        "commit": "580c9769e",
         "workspace_suites": 219,
         "workspace_passed": 4184,
         "workspace_failed": 0,
@@ -19,19 +19,19 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "Re-verifying after merging preview/compat-lab 27a4aa07a"
+        "note": "580c9769e passed; verifying combined merge 73f0c40fd (runtime-net 9cc24516c + render-eng 64fe009d3)"
       },
       "github_actions": {
-        "ci_run_id": 49458202045,
-        "perf_lab_run_id": 49458201999,
+        "ci_run_id": 49484664139,
+        "perf_lab_run_id": 49484664255,
+        "commit": "cf0c2c2a7",
         "verify_macos_arm64": "success",
         "verify_linux_x86_64": "success",
-        "verify_linux_arm64": "success",
+        "verify_linux_arm64": "in_progress",
         "corpora_oracles_macos_arm64": "success",
         "corpora_oracles_linux_x86_64": "success",
         "perf_lab": "success",
-        "miri_strict_provenance": "failure",
-        "miri_failure_detail": "ae-testing perf::harness_tests::changed_operation_count_aborts_the_run hits unsupported PROT_NONE mmap in ae_gc::cage::CageMapping::reserve"
+        "miri_strict_provenance": "success"
       },
       "miri_strict_provenance_ci": {
         "status": "pass",
@@ -220,8 +220,8 @@
         "stress_500_op_crashes": 0
       },
       "framework_integration_bundles": {
-        "status": "pending",
-        "note": "Pinned production React/Vue/Svelte tests pending preview/runtime-net"
+        "status": "in_progress",
+        "note": "spa_frameworks 6/6 + Test262 1,320/1,320 verified in preview/runtime-net 9cc24516c (merged); Wave 2 real-site compat sweep pending @compat-lab"
       }
     },
     "native_application_and_packaging": {

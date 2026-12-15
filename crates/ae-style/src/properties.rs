@@ -703,6 +703,8 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         "touch-action" => (Structural, structural),
         "scroll-behavior" => (Keywords(&["auto", "smooth"]), full),
         "color-scheme" => (Structural, structural),
+        // Spec: CSS Compositing 1 §3.1 — `isolation: auto | isolate`.
+        "isolation" => (Keywords(&["auto", "isolate"]), full),
         "forced-color-adjust" => (Keywords(&["auto", "none"]), full),
         "image-rendering" => (
             Keywords(&["auto", "crisp-edges", "pixelated", "smooth"]),
@@ -1479,6 +1481,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "touch-action",
     "scroll-behavior",
     "color-scheme",
+    "isolation",
     "forced-color-adjust",
     "image-rendering",
     "speak",

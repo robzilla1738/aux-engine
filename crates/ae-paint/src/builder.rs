@@ -677,7 +677,14 @@ impl Recorder<'_> {
             None
         };
         let is_fixed_or_sticky = matches!(position, Some(PositionKind::FixedOrSticky));
-        let creates_sc = creates_effect_sc || z_index.is_some() || is_fixed_or_sticky;
+        // Spec: CSS Compositing 1 §3.1 — `isolation: isolate` establishes a stacking context.
+        let is_isolated = matches!(
+            style.get("isolation"),
+            Some(ae_style::computed::PropertyValue::Keyword(kw))
+                if kw.eq_ignore_ascii_case("isolate")
+        );
+        let creates_sc =
+            creates_effect_sc || z_index.is_some() || is_fixed_or_sticky || is_isolated;
         let order = self.element_tree_order(node, slot);
         if creates_sc {
             let parent_sc = self.active_sc;

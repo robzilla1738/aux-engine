@@ -1835,7 +1835,7 @@ pub fn paint_overlay_scrollbar(
 
 /// Builds the restrained, engine-rendered Aux Engine New Tab Page (`about:newtab`).
 #[must_use]
-pub fn new_tab_html(theme: ThemeMode, commit: &str) -> String {
+pub fn new_tab_html(theme: ThemeMode, _commit: &str) -> String {
     let (bg, card_bg, card_hover_border, input_bg, text, muted, pill_bg, pill_text, accent) =
         match theme {
             ThemeMode::Light => (
@@ -1894,7 +1894,6 @@ pub fn new_tab_html(theme: ThemeMode, commit: &str) -> String {
              color:{muted};white-space:nowrap\">{sub}</div></a>",
         );
     }
-    let commit_esc = escape_html(commit);
     format!(
         "<!doctype html><html><head><title>New Tab</title><style>\
          *{{box-sizing:border-box}}\
@@ -1923,7 +1922,7 @@ pub fn new_tab_html(theme: ThemeMode, commit: &str) -> String {
            <div style=\"margin-right:-12px\">{cards}</div>\
            <div style=\"margin-top:22px;padding-top:16px;border-top:1px solid {card_hover_border};\
            font-size:11.5px;color:{muted};line-height:1.6\">\
-             Clean-room Rust web engine ({commit_esc}) · Strict site isolation · Experimental public preview\
+             Independent Rust web engine · Experimental research preview — not for sensitive browsing\
            </div>\
          </div></body></html>"
     )

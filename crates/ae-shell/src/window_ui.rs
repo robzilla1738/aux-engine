@@ -137,6 +137,13 @@ enum InputFocus {
     FindBar,
 }
 
+#[derive(Debug, Clone)]
+struct CachedChrome {
+    state: ChromeState,
+    dpr_bits: u64,
+    image: Image,
+}
+
 #[derive(Debug, Default)]
 struct FindMatches {
     hits: Vec<(NodeSlot, u32, u32)>,
@@ -165,6 +172,7 @@ struct Session {
     loading_progress: Option<f64>,
     spinner_phase: f32,
     counters: Counters,
+    cached_chrome: Option<CachedChrome>,
     content_height: Cell<f64>,
     animated: Cell<bool>,
     last_anim_present: Instant,
@@ -293,8 +301,15 @@ impl Session {
         Ok(frame)
     }
 
-    fn chrome_image(&self, state: &ChromeState) -> Result<Image, String> {
+    fn chrome_image(&mut self, state: &ChromeState) -> Result<Image, String> {
         let dpr = self.dpr;
+        let dpr_bits = dpr.to_bits();
+        if let Some(cached) = &self.cached_chrome
+            && cached.dpr_bits == dpr_bits
+            && &cached.state == state
+        {
+            return Ok(cached.image.clone());
+        }
         let html = chrome_html_scaled(state, dpr);
         let mut options = ae_shell_headless::render::RenderOptions::new(state.width * dpr);
         options.viewport_height = state.total_height() * dpr;
@@ -307,6 +322,11 @@ impl Session {
         let mut img = Image::new(decoded.width(), decoded.height(), decoded.rgba().to_vec())
             .map_err(|error| error.to_string())?;
         paint_chrome_overlays(&mut img, state, dpr);
+        self.cached_chrome = Some(CachedChrome {
+            state: state.clone(),
+            dpr_bits,
+            image: img.clone(),
+        });
         Ok(img)
     }
 
@@ -1273,11 +1293,32 @@ fn composite_retina(
     let tw = u32_to_f32(target_w);
     let th = u32_to_f32(target_page_h);
     let chrome_rows = usize::try_from(chrome.height).unwrap_or(0);
+    let sw_usize = usize::try_from(page.width).unwrap_or(0);
+    let src_row_bytes = sw_usize * 4;
     if page.width == target_w && page.height == target_page_h {
         let page_bytes = row_bytes * usize::try_from(target_page_h).unwrap_or(0);
         let dst_end = chrome_bytes + page_bytes;
         if dst_end <= pixels.len() && page.pixels.len() >= page_bytes {
             pixels[chrome_bytes..dst_end].copy_from_slice(&page.pixels[..page_bytes]);
+        }
+    } else if page.width.saturating_mul(2) == target_w
+        && page.height.saturating_mul(2) == target_page_h
+        && page.pixels.len() >= src_row_bytes * usize::try_from(page.height).unwrap_or(0)
+    {
+        for sy in 0..usize::try_from(page.height).unwrap_or(0) {
+            let src_row = &page.pixels[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+            let dst_y0 = chrome_rows + sy * 2;
+            let row0_start = dst_y0 * row_bytes;
+            let row1_start = row0_start + row_bytes;
+            {
+                let dst0 = &mut pixels[row0_start..row0_start + row_bytes];
+                for (sx, px) in src_row.as_chunks::<4>().0.iter().enumerate() {
+                    let dx = sx * 8;
+                    dst0[dx..dx + 4].copy_from_slice(px);
+                    dst0[dx + 4..dx + 8].copy_from_slice(px);
+                }
+            }
+            pixels.copy_within(row0_start..row0_start + row_bytes, row1_start);
         }
     } else {
         for dy in 0..target_page_h {
@@ -1567,6 +1608,7 @@ fn build_session(
         loading_progress: None,
         spinner_phase: 0.0,
         counters: Counters::default(),
+        cached_chrome: None,
         content_height: Cell::new(0.0),
         animated: Cell::new(false),
         last_anim_present: Instant::now(),

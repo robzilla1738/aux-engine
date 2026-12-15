@@ -314,10 +314,7 @@ impl LayoutCache {
             return None;
         }
         let node_id = self.node_id(element)?;
-        let block_basis = env
-            .metrics
-            .content_height
-            .or(env.ctx.constraint.percentage_block_basis);
+        let block_basis = env.child_height_basis();
         Some(LayoutKey {
             node_id,
             role: request.role as u8,

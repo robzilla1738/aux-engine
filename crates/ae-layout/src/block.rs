@@ -1236,10 +1236,7 @@ pub(crate) fn layout_column(
         available_inline: content_width,
         available_block: env.metrics.content_height,
         percentage_inline_basis: content_width,
-        percentage_block_basis: env
-            .metrics
-            .content_height
-            .or(env.ctx.constraint.percentage_block_basis),
+        percentage_block_basis: env.child_height_basis(),
         bfc_inline_offset: 0.0,
         bfc_block_offset: 0.0,
         fragmentainer_block_size: fragmentainer,
@@ -1519,17 +1516,18 @@ impl BoxEnv<'_> {
     /// Spec: CSS 2.2 §9.2.1.1, §10.1, §10.5 and §10.7. An in-flow
     /// percentage height uses its containing block's definite content
     /// height. Only anonymous wrappers pass the enclosing basis through.
-    fn child_height_basis(&self) -> Option<f64> {
-        if self.ctx.role == Role::Anonymous {
-            return self.ctx.constraint.percentage_block_basis;
-        }
-        let height = self.metrics.content_height?;
-        let capped = self
-            .metrics
-            .max_height
-            .map_or(height, |max| height.min(max));
-        Some(capped.max(self.metrics.min_height))
+    pub(crate) fn child_height_basis(&self) -> Option<f64> {
+        child_height_basis_of(self.ctx, self.metrics)
     }
+}
+
+fn child_height_basis_of(ctx: &BlockContext<'_>, metrics: &BoxMetrics) -> Option<f64> {
+    if ctx.role == Role::Anonymous {
+        return ctx.constraint.percentage_block_basis;
+    }
+    let height = metrics.content_height?;
+    let capped = metrics.max_height.map_or(height, |max| height.min(max));
+    Some(capped.max(metrics.min_height))
 }
 
 /// WHATWG HTML §15.3.12. A rendered legend establishes its own formatting
@@ -2833,7 +2831,7 @@ fn place_float_at(
         fonts: ctx.fonts,
         inherited: &child_inherited,
         cb_width: metrics.solved.content,
-        percentage_block: ctx.constraint.percentage_block_basis,
+        percentage_block: child_height_basis_of(ctx, metrics),
         content_left,
         content_right: content_left + metrics.solved.content,
         y0: bfc_origin.1 + state.cursor,
@@ -4937,10 +4935,7 @@ pub(crate) fn layout_in_context_adopted(
         available_inline: env.metrics.solved.content,
         available_block: env.metrics.content_height,
         percentage_inline_basis: request.percentage_inline_basis,
-        percentage_block_basis: env
-            .metrics
-            .content_height
-            .or(env.ctx.constraint.percentage_block_basis),
+        percentage_block_basis: env.child_height_basis(),
         bfc_inline_offset: 0.0,
         bfc_block_offset: 0.0,
         fragmentainer_block_size: None,
@@ -5208,6 +5203,11 @@ pub(crate) fn flow_content_intrinsic_cached(
     Ok(size)
 }
 
+/// Computes `(min, max)` outer margin-box inline intrinsic contributions.
+///
+/// Spec: CSS Sizing 3 §5.2 & CSS 2.2 §10.4 — applies explicit `width`
+/// (definite or intrinsic keyword) and clamps both contributions against
+/// `max-width` and `min-width` (`min-width` wins over `max-width`).
 pub(crate) fn margin_box_intrinsic_cached(
     element: &ElementNode<'_>,
     used: &UsedStyle,
@@ -5216,18 +5216,86 @@ pub(crate) fn margin_box_intrinsic_cached(
     cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
     let extra = horizontal_margin_box_extra(used);
-    if let Some(content) = definite_content_width(used, None) {
-        let outer = content + extra;
-        return Ok((outer, outer));
-    }
-    let (min, max) = crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?;
-    Ok((min + extra, max + extra))
+    let (min, max) = content_box_intrinsic_contribution(element, used, fonts, inherited, cache)?;
+    Ok(((min + extra).max(0.0), (max + extra).max(0.0)))
 }
 
-pub(crate) fn definite_content_width(used: &UsedStyle, basis: Option<f64>) -> Option<f64> {
-    let spec = resolve_specified(&used.width, used.font_size, used.root_font_size, basis);
-    let pad_basis = basis.unwrap_or(0.0);
-    let extra = used.border.horizontal()
+/// Computes `(min, max)` content-box inline intrinsic contributions after
+/// applying `width`, `min-width`, and `max-width`.
+///
+/// Spec: CSS Sizing 3 §5.2 & CSS 2.2 §10.4.
+pub(crate) fn content_box_intrinsic_contribution(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+    cache: Option<&LayoutCache>,
+) -> Result<(f64, f64), LayoutError> {
+    let mut cached_inner = None;
+    let mut inner = || -> Result<(f64, f64), LayoutError> {
+        if let Some(pair) = cached_inner {
+            return Ok(pair);
+        }
+        let pair = crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?;
+        cached_inner = Some(pair);
+        Ok(pair)
+    };
+    let (mut min, mut max) = if let Some(content) = definite_content_width(used, None) {
+        (content, content)
+    } else {
+        let (lo, hi) = inner()?;
+        match used.width {
+            Specified::MinContent => (lo, lo),
+            Specified::MaxContent => (hi, hi),
+            Specified::Auto | Specified::None | Specified::FitContent | Specified::Length(_) => {
+                (lo, hi)
+            }
+        }
+    };
+    let (min_bound, max_bound) = resolve_intrinsic_inline_bounds(used, &mut inner)?;
+    if let Some(max_w) = max_bound {
+        min = min.min(max_w);
+        max = max.min(max_w);
+    }
+    min = min.max(min_bound);
+    max = max.max(min_bound).max(min);
+    Ok((min.max(0.0), max.max(0.0)))
+}
+
+/// Resolves `(min_bound, max_bound)` in content-box pixels for intrinsic sizing.
+///
+/// Spec: CSS Sizing 3 §5.2.1 — unresolved percentage bounds behave as `0`
+/// (`min-width`) or `none` (`max-width`) during intrinsic contribution sizing.
+pub(crate) fn resolve_intrinsic_inline_bounds(
+    used: &UsedStyle,
+    inner: &mut impl FnMut() -> Result<(f64, f64), LayoutError>,
+) -> Result<(f64, Option<f64>), LayoutError> {
+    let pad_border = horizontal_border_padding(used, 0.0);
+    let min_bound = match &used.min_width {
+        Specified::MinContent => inner()?.0.max(0.0),
+        Specified::MaxContent | Specified::FitContent => inner()?.1.max(0.0),
+        Specified::Length(_) => {
+            let spec =
+                resolve_specified(&used.min_width, used.font_size, used.root_font_size, None);
+            content_width_spec(spec, used.box_sizing, pad_border).unwrap_or(0.0)
+        }
+        Specified::Auto | Specified::None => 0.0,
+    };
+    let max_bound = match &used.max_width {
+        Specified::MinContent => Some(inner()?.0.max(0.0)),
+        Specified::MaxContent | Specified::FitContent => Some(inner()?.1.max(0.0)),
+        Specified::Length(_) => {
+            let spec =
+                resolve_specified(&used.max_width, used.font_size, used.root_font_size, None);
+            content_width_spec(spec, used.box_sizing, pad_border)
+        }
+        Specified::Auto | Specified::None => None,
+    };
+    Ok((min_bound, max_bound))
+}
+
+fn horizontal_border_padding(used: &UsedStyle, pad_basis: f64) -> f64 {
+    used.border.horizontal()
         + padding_px(
             &used.padding.left,
             used.font_size,
@@ -5239,7 +5307,13 @@ pub(crate) fn definite_content_width(used: &UsedStyle, basis: Option<f64>) -> Op
             used.font_size,
             used.root_font_size,
             pad_basis,
-        );
+        )
+}
+
+pub(crate) fn definite_content_width(used: &UsedStyle, basis: Option<f64>) -> Option<f64> {
+    let spec = resolve_specified(&used.width, used.font_size, used.root_font_size, basis);
+    let pad_basis = basis.unwrap_or(0.0);
+    let extra = horizontal_border_padding(used, pad_basis);
     if let Some(width) = content_width_spec(spec, used.box_sizing, extra) {
         return Some(width);
     }

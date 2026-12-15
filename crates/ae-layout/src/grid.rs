@@ -1731,8 +1731,11 @@ fn element_contribution(
 
 /// Computes `(min, max)` outer inline-axis contribution of a grid item.
 ///
-/// Spec: CSS Grid 1 §6.6 & §11.5 — a scroll container (`overflow` `hidden`/`scroll`/`auto`)
-/// with `min-width: auto` has automatic minimum contribution 0 instead of content min.
+/// Spec: CSS Grid 1 §6.6 & §11.5 and CSS Sizing 3 §5.2 — a scroll container
+/// (`overflow` `hidden`/`scroll`/`auto`) with `min-width: auto` has automatic
+/// minimum contribution 0 instead of content min; explicit `width`,
+/// `min-width`, and `max-width` (definite or intrinsic keywords) clamp both
+/// contributions in content-box space.
 fn grid_item_inline_contribution(
     element: &ElementNode<'_>,
     used: &UsedStyle,
@@ -1740,15 +1743,39 @@ fn grid_item_inline_contribution(
     inherited: &crate::used::Inherited,
     cache: Option<&LayoutCache>,
 ) -> Result<(f64, f64), LayoutError> {
+    let mut cached_inner = None;
+    let mut inner = || -> Result<(f64, f64), LayoutError> {
+        if let Some(pair) = cached_inner {
+            return Ok(pair);
+        }
+        let pair = crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?;
+        cached_inner = Some(pair);
+        Ok(pair)
+    };
     let (raw_min, raw_max) = if let Some(content) = block::definite_content_width(used, None) {
         (content, content)
     } else {
-        crate::flex::inline_intrinsic_cached(element, fonts, inherited, cache)?
+        let (lo, hi) = inner()?;
+        match used.width {
+            used::Specified::MinContent => (lo, lo),
+            used::Specified::MaxContent => (hi, hi),
+            used::Specified::Auto
+            | used::Specified::None
+            | used::Specified::FitContent
+            | used::Specified::Length(_) => (lo, hi),
+        }
     };
     let scroll_zero = matches!(used.min_width, used::Specified::Auto)
         && crate::flex::establishes_scroll_container(element.style);
-    let min = clamp_inline(if scroll_zero { 0.0 } else { raw_min }, used);
-    let max = clamp_inline(raw_max, used).max(min);
+    let (min_bound, max_bound) = block::resolve_intrinsic_inline_bounds(used, &mut inner)?;
+    let mut min = if scroll_zero { 0.0 } else { raw_min };
+    let mut max = raw_max;
+    if let Some(max_w) = max_bound {
+        min = min.min(max_w);
+        max = max.min(max_w);
+    }
+    min = min.max(min_bound).max(0.0);
+    max = max.max(min_bound).max(min).max(0.0);
     Ok(outer_inline(used, min, max))
 }
 
@@ -2221,19 +2248,6 @@ fn block_outer(
         },
     )?;
     Ok((laid.fragment.rect.height + margin).max(0.0))
-}
-
-fn clamp_inline(content: f64, used: &UsedStyle) -> f64 {
-    let font = used.font_size;
-    let root = used.root_font_size;
-    let min = match used::resolve_specified(&used.min_width, font, root, None) {
-        used::SpecifiedPx::Px(value) => value.max(0.0),
-        used::SpecifiedPx::Auto | used::SpecifiedPx::None => 0.0,
-    };
-    match used::resolve_specified(&used.max_width, font, root, None) {
-        used::SpecifiedPx::Px(max) => content.max(0.0).clamp(min, max.max(min)),
-        used::SpecifiedPx::Auto | used::SpecifiedPx::None => content.max(min),
-    }
 }
 
 fn outer_inline(used: &UsedStyle, min: f64, max: f64) -> (f64, f64) {

@@ -615,7 +615,7 @@ fn flex_item_base_and_min<'a>(
     } else {
         ctx.main_limit
     };
-    let intrinsic = flex_basis_intrinsic(element.style);
+    let intrinsic = flex_basis_intrinsic(element.style).or_else(|| specified_intrinsic(main_spec));
     let definite_main = definite_content(main_spec, used, main_extra, main_basis);
     let mut measured_inline_intrinsic = None;
     let mut inline_intrinsic = || -> Result<(f64, f64), LayoutError> {
@@ -644,12 +644,30 @@ fn flex_item_base_and_min<'a>(
     } else {
         (&used.min_height, &used.max_height)
     };
-    let max = definite_content(maximum, used, main_extra, main_basis);
+    // Spec: CSS Sizing 3 §4.1 & CSS Flexbox Level 1 §4.5 — resolve intrinsic
+    // keywords (`min-content` / `max-content` / `fit-content`) on row-axis
+    // `min-width` and `max-width` bounds as well as definite lengths.
+    let max = resolve_main_bound(
+        maximum,
+        row,
+        used,
+        main_extra,
+        main_basis,
+        &mut inline_intrinsic,
+    )?;
+    let explicit_min = resolve_main_bound(
+        minimum,
+        row,
+        used,
+        main_extra,
+        main_basis,
+        &mut inline_intrinsic,
+    )?;
     // Spec: CSS Flexbox Level 1 §4.5 (Automatic Minimum Size of Flex Items).
     // A scroll container has automatic minimum size 0; otherwise an `auto`
     // minimum size resolves along the main axis (inline for row, block height
     // for column), capped by the item's specified main size and max size.
-    let min = match definite_content(minimum, used, main_extra, main_basis) {
+    let min = match explicit_min {
         Some(value) => value,
         None if establishes_scroll_container(element.style) => 0.0,
         None => {
@@ -670,6 +688,38 @@ fn flex_item_base_and_min<'a>(
         }
     };
     Ok((base, min, max))
+}
+
+fn specified_intrinsic(spec: &Specified) -> Option<Intrinsic> {
+    match spec {
+        Specified::MinContent => Some(Intrinsic::MinContent),
+        Specified::MaxContent => Some(Intrinsic::MaxContent),
+        Specified::FitContent => Some(Intrinsic::FitContent),
+        Specified::Auto | Specified::None | Specified::Length(_) => None,
+    }
+}
+
+fn resolve_main_bound(
+    spec: &Specified,
+    row: bool,
+    used: &UsedStyle,
+    main_extra: f64,
+    main_basis: Option<f64>,
+    inline_intrinsic: &mut impl FnMut() -> Result<(f64, f64), LayoutError>,
+) -> Result<Option<f64>, LayoutError> {
+    if row {
+        match spec {
+            Specified::MinContent => return Ok(Some(inline_intrinsic()?.0.max(0.0))),
+            Specified::MaxContent => return Ok(Some(inline_intrinsic()?.1.max(0.0))),
+            Specified::FitContent => {
+                let (lo, hi) = inline_intrinsic()?;
+                let avail = main_basis.map_or(hi, |basis| (basis - main_extra).max(0.0));
+                return Ok(Some(lo.max(avail.min(hi.max(lo))).max(0.0)));
+            }
+            Specified::Auto | Specified::None | Specified::Length(_) => {}
+        }
+    }
+    Ok(definite_content(spec, used, main_extra, main_basis))
 }
 
 fn flex_item<'a>(

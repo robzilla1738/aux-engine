@@ -219,6 +219,14 @@ impl<'gc> Interp<'gc> {
             }
             return self.dom_add_listener_for(PERF_TARGET_KEY, false, type_arg, callback, options);
         }
+        if let Some(key) = self.mql_event_target_key(this)? {
+            if arg_count < 2 {
+                return Err(self.type_error(&format!(
+                    "2 arguments required, but only {arg_count} present"
+                )));
+            }
+            return self.dom_add_listener_for(&key, false, type_arg, callback, options);
+        }
         if arg_count < 2 {
             return Err(self.type_error(&format!(
                 "2 arguments required, but only {arg_count} present"
@@ -258,6 +266,14 @@ impl<'gc> Interp<'gc> {
             }
             return self.dom_remove_listener_for(PERF_TARGET_KEY, type_arg, callback, options);
         }
+        if let Some(key) = self.mql_event_target_key(this)? {
+            if arg_count < 2 {
+                return Err(self.type_error(&format!(
+                    "2 arguments required, but only {arg_count} present"
+                )));
+            }
+            return self.dom_remove_listener_for(&key, type_arg, callback, options);
+        }
         if arg_count < 2 {
             return Err(self.type_error(&format!(
                 "2 arguments required, but only {arg_count} present"
@@ -292,6 +308,12 @@ impl<'gc> Interp<'gc> {
                 return Err(self.type_error("1 argument required, but only 0 present"));
             }
             return self.dom_dispatch_path(event, &[PERF_TARGET_KEY.to_owned()]);
+        }
+        if let Some(key) = self.mql_event_target_key(this)? {
+            if arg_count == 0 {
+                return Err(self.type_error("1 argument required, but only 0 present"));
+            }
+            return self.dom_dispatch_path(event, &[key]);
         }
         if arg_count == 0 {
             return Err(self.type_error("1 argument required, but only 0 present"));

@@ -106,7 +106,8 @@ const N_CSS_ESCAPE: u32 = N_CSSOM_BASE + 3;
 const N_WINDOW_MATCH_MEDIA: u32 = N_CSSOM_BASE + 4;
 const N_MQL_MEDIA: u32 = N_CSSOM_BASE + 5;
 const N_MQL_MATCHES: u32 = N_CSSOM_BASE + 6;
-const N_MQL_NOOP: u32 = N_CSSOM_BASE + 7;
+const N_MQL_ADD_LISTENER: u32 = N_CSSOM_BASE + 67;
+const N_MQL_REMOVE_LISTENER: u32 = N_CSSOM_BASE + 68;
 /// `new CSSStyleSheet(options)` constructor native id.
 pub(crate) const N_CSS_STYLE_SHEET_CTOR: u32 = N_CSSOM_BASE + 8;
 const N_SHEET_CSS_RULES: u32 = N_CSSOM_BASE + 9;
@@ -167,7 +168,7 @@ const N_ELEMENT_GET_ANIMATIONS: u32 = N_CSSOM_BASE + 63;
 const N_SVG_GET_NUMBER_OF_CHARS: u32 = N_CSSOM_BASE + 64;
 const N_SVG_GET_START_POS_OF_CHAR: u32 = N_CSSOM_BASE + 65;
 const N_SET_POINTER_POSITION: u32 = N_CSSOM_BASE + 66;
-const N_CSSOM_END: u32 = N_SET_POINTER_POSITION;
+const N_CSSOM_END: u32 = N_MQL_REMOVE_LISTENER;
 
 /// Whether `id` belongs to the CSSOM native range.
 pub(crate) fn owns(id: u32) -> bool {
@@ -221,8 +222,15 @@ pub(crate) fn install_globals<'gc>(
     let mql_proto = new_proto(scope, env.event_target_proto)?;
     def_rw_accessor(scope, mql_proto, "media", N_MQL_MEDIA, None, fp)?;
     def_rw_accessor(scope, mql_proto, "matches", N_MQL_MATCHES, None, fp)?;
-    def_method(scope, mql_proto, "addListener", 1, N_MQL_NOOP, fp)?;
-    def_method(scope, mql_proto, "removeListener", 1, N_MQL_NOOP, fp)?;
+    def_method(scope, mql_proto, "addListener", 1, N_MQL_ADD_LISTENER, fp)?;
+    def_method(
+        scope,
+        mql_proto,
+        "removeListener",
+        1,
+        N_MQL_REMOVE_LISTENER,
+        fp,
+    )?;
     let mql_ctor = make_illegal_interface(
         scope,
         "MediaQueryList",
@@ -1299,7 +1307,8 @@ pub(crate) fn call<'gc>(
         N_WINDOW_MATCH_MEDIA => vm.window_match_media(args),
         N_MQL_MEDIA => vm.mql_media(this),
         N_MQL_MATCHES => vm.mql_matches(this),
-        N_MQL_NOOP => Ok(Val::undef()),
+        N_MQL_ADD_LISTENER => vm.mql_legacy_listener(this, args, true),
+        N_MQL_REMOVE_LISTENER => vm.mql_legacy_listener(this, args, false),
         N_CSS_STYLE_SHEET_CTOR => vm.css_style_sheet_ctor(arg(0), new_target, construct),
         N_SHEET_CSS_RULES => vm.sheet_css_rules(this),
         N_SHEET_INSERT_RULE => vm.sheet_insert_rule(this, args),
@@ -2747,16 +2756,57 @@ impl<'gc> Interp<'gc> {
             )))
         };
         let proto = self.cssom_proto(PROTO_MQL)?;
+        let key = self.dom_event_target_allocate_key()?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
             cell.proto = token.field(proto);
             BRAND_MQL.clone_into(&mut cell.name);
             cell.text = normalized;
+            cell.keys.push(key.clone());
             cell
         })?;
         let obj = Val::from_cell(cell);
+        let cache = self.dom_cache_value()?;
+        self.set_str(cache, &key, obj, true)?;
         self.set_str(obj, "onchange", Val::null(), false)?;
         Ok(obj)
+    }
+
+    /// Returns the listener-registry key when `this` is a `MediaQueryList`.
+    pub(crate) fn mql_event_target_key(&self, this: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Ok(None);
+        };
+        if self.kind(cell)? != KIND_ORDINARY {
+            return Ok(None);
+        }
+        let obj = self.scope.get(cell).map_err(fail_gc)?;
+        if obj.name != BRAND_MQL {
+            return Ok(None);
+        }
+        Ok(obj.keys.first().cloned())
+    }
+
+    /// Legacy `MediaQueryList.addListener` / `removeListener` (CSSOM View §4.2).
+    fn mql_legacy_listener(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+        add: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.require_mql_cell(this)?;
+        let Some(&callback) = args.first() else {
+            return Ok(Val::undef());
+        };
+        if self.is_nullish(callback) {
+            return Ok(Val::undef());
+        }
+        let event_type = self.new_string("change")?;
+        if add {
+            self.dom_event_target_add_listener(this, event_type, callback, Val::undef(), 2)
+        } else {
+            self.dom_event_target_remove_listener(this, event_type, callback, Val::undef(), 2)
+        }
     }
 
     fn require_mql_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {

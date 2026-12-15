@@ -927,16 +927,24 @@ impl H2Connection {
         }
         let increment = i32::try_from(byte_count).map_err(|_| H2Error::FlowControlViolation)?;
         self.connection_local_window = self.connection_local_window.saturating_add(increment);
-        if let Some(stream) = self.streams.get_mut(&stream_id) {
-            stream.local_window = stream.local_window.saturating_add(increment);
-        }
         self.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, byte_count.to_be_bytes().to_vec());
-        self.queue_frame(
-            FRAME_WINDOW_UPDATE,
-            0,
-            stream_id,
-            byte_count.to_be_bytes().to_vec(),
-        );
+        // RFC 9113 §5.1 / §6.9: only emit a stream-level WINDOW_UPDATE while
+        // the stream can still receive DATA; sending it after END_STREAM on a
+        // closed stream causes strict peers to tear down the connection.
+        if let Some(stream) = self.streams.get_mut(&stream_id)
+            && !matches!(
+                stream.state,
+                StreamState::Closed | StreamState::HalfClosedRemote
+            )
+        {
+            stream.local_window = stream.local_window.saturating_add(increment);
+            self.queue_frame(
+                FRAME_WINDOW_UPDATE,
+                0,
+                stream_id,
+                byte_count.to_be_bytes().to_vec(),
+            );
+        }
         Ok(())
     }
 
@@ -1835,6 +1843,49 @@ mod tests {
         // Length 16385 (0x004001) exceeds the default 16384 maximum.
         let over = [0x00, 0x40, 0x01, FRAME_CONTINUATION, 0x00, 0, 0, 0, 1];
         assert_eq!(server.receive(&over), Err(H2Error::FrameTooLarge));
+        Ok(())
+    }
+
+    #[test]
+    fn release_incoming_data_skips_stream_window_update_when_half_closed_remote()
+    -> Result<(), H2Error> {
+        // RFC 9113 §5.1 / §6.9: once the peer sends END_STREAM (HalfClosedRemote),
+        // emitting stream-level WINDOW_UPDATE is wasted or rejected as a protocol error.
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let sid = client.start_stream(
+            request_headers("GET", "https", "example.com", "/", None),
+            true,
+        )?;
+        drop(client.take_output());
+
+        let mut enc = HpackEncoder::new(4096);
+        let mut wire = H2Frame::new(FRAME_SETTINGS, 0, 0, vec![])?.serialize();
+        let resp_hdrs = vec![HpackField::new(b":status".to_vec(), b"200".to_vec())];
+        wire.extend(H2Frame::new(FRAME_HEADERS, 0x4, sid, enc.encode(&resp_hdrs))?.serialize());
+        // Final DATA frame with END_STREAM (0x1) transitions stream to Closed.
+        wire.extend(H2Frame::new(FRAME_DATA, 0x1, sid, vec![b'a'; 128])?.serialize());
+        drop(client.receive(&wire)?);
+        drop(client.take_output());
+
+        client.release_incoming_data(sid, 128)?;
+        let output = client.take_output();
+        // Connection-level WINDOW_UPDATE (stream_id == 0) must still be emitted,
+        // while stream-level WINDOW_UPDATE (stream_id == sid) must NOT be emitted.
+        let mut decoder = H2FrameDecoder::new(16_384);
+        let frames = decoder.push(&output)?;
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_type == FRAME_WINDOW_UPDATE && f.stream_id == 0),
+            "expected connection-level WINDOW_UPDATE on stream 0, got {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.frame_type == FRAME_WINDOW_UPDATE && f.stream_id == sid),
+            "must not emit stream-level WINDOW_UPDATE on closed/half-closed stream {sid}"
+        );
         Ok(())
     }
 }

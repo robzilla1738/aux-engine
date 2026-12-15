@@ -212,7 +212,14 @@ impl<'gc> Interp<'gc> {
         receiver: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if self.is_nullish(obj) {
-            return Err(self.type_error("Cannot read properties of null or undefined"));
+            let label = match &key {
+                PKey::Str(name) => name.clone(),
+                PKey::Index(idx) => idx.to_string(),
+                PKey::Sym(_) => "Symbol".to_owned(),
+            };
+            return Err(self.type_error(&format!(
+                "Cannot read properties of null or undefined (reading '{label}')"
+            )));
         }
         if let Some(text) = self.primitive_string(obj)? {
             if is_length(&key) {
@@ -329,7 +336,14 @@ impl<'gc> Interp<'gc> {
         strict: bool,
     ) -> Result<(), Fail<'gc>> {
         if self.is_nullish(obj) {
-            return Err(self.type_error("Cannot set properties of null or undefined"));
+            let label = match &key {
+                PKey::Str(name) => name.clone(),
+                PKey::Index(idx) => idx.to_string(),
+                PKey::Sym(_) => "Symbol".to_owned(),
+            };
+            return Err(self.type_error(&format!(
+                "Cannot set properties of null or undefined (setting '{label}')"
+            )));
         }
         if !self.is_object(obj)? {
             // PutValue on a property reference with a primitive base boxes the
@@ -4245,6 +4259,72 @@ impl<'gc> Interp<'gc> {
         })
     }
 
+    fn uncallable_hint_for_reg(&self, reg: u32) -> Option<String> {
+        let frame = self.frames.last()?;
+        let func = self
+            .program
+            .functions
+            .get(crate::value::u32_as_usize(frame.func))?;
+        let end = frame.pc.min(func.ops.len());
+        let start = end.saturating_sub(24);
+        let mut tracked = reg;
+        let mut key_reg: Option<u32> = None;
+        for op in func.ops[start..end].iter().rev() {
+            if let Some(kreg) = key_reg {
+                if let ae_js_bytecode::Op::LoadConst { dst, idx } = *op
+                    && dst == kreg
+                    && let Some(ae_js_bytecode::Constant::String(text)) =
+                        self.program.constants.get(crate::value::u32_as_usize(idx))
+                {
+                    return Some(text.clone());
+                }
+                continue;
+            }
+            match *op {
+                ae_js_bytecode::Op::Move { dst, src } if dst == tracked => {
+                    tracked = src;
+                }
+                ae_js_bytecode::Op::GetProp { dst, key, .. }
+                | ae_js_bytecode::Op::GetPropMemo { dst, key, .. }
+                    if dst == tracked =>
+                {
+                    key_reg = Some(key);
+                }
+                ae_js_bytecode::Op::GetName { dst, name }
+                | ae_js_bytecode::Op::GetNameRef { dst, name, .. }
+                    if dst == tracked =>
+                {
+                    if let Some(ae_js_bytecode::Constant::String(text)) =
+                        self.program.constants.get(crate::value::u32_as_usize(name))
+                    {
+                        return Some(text.clone());
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn uncallable_fail(&mut self, callee: Val<'gc>, hint: Option<String>) -> Fail<'gc> {
+        let kind = if callee.cell.is_some() {
+            "non-callable value"
+        } else if self.is_undefined(callee) {
+            "undefined"
+        } else if self.is_null(callee) {
+            "null"
+        } else {
+            "primitive"
+        };
+        match hint {
+            Some(name) => self.type_error(&format!(
+                "Value is not a function ({kind} reading '{name}')"
+            )),
+            None => self.type_error(&format!("Value is not a function ({kind})")),
+        }
+    }
+
     pub(crate) fn op_call(
         &mut self,
         dst: u32,
@@ -4262,7 +4342,7 @@ impl<'gc> Interp<'gc> {
         let direct_eval = mode == CALL_EVAL;
         let construct = mode == CALL_NEW;
         let new_target = if construct { callee_val } else { Val::undef() };
-        let _invoked = self.launch(
+        match self.launch(
             callee_val,
             this,
             args,
@@ -4270,8 +4350,22 @@ impl<'gc> Interp<'gc> {
             construct,
             dst,
             direct_eval,
-        )?;
-        Ok(())
+        ) {
+            Err(fail)
+                if !self.is_callable(callee_val).unwrap_or(true)
+                    && callee_val
+                        .cell
+                        .is_none_or(|c| !matches!(self.kind(c), Ok(KIND_PROXY | KIND_HTMLDDA))) =>
+            {
+                let _ = fail;
+                let hint = self.uncallable_hint_for_reg(callee);
+                Err(self.uncallable_fail(callee_val, hint))
+            }
+            other => {
+                let _invoked = other?;
+                Ok(())
+            }
+        }
     }
 
     /// Identifier call. A `with` binding supplies that object as `this`;
@@ -4286,8 +4380,21 @@ impl<'gc> Interp<'gc> {
         };
         let callee = self.read_found(name, found)?;
         let args = self.take_args()?;
-        let _invoked = self.launch(callee, this, args, Val::undef(), false, dst, false)?;
-        Ok(())
+        match self.launch(callee, this, args, Val::undef(), false, dst, false) {
+            Err(fail)
+                if !self.is_callable(callee).unwrap_or(true)
+                    && callee
+                        .cell
+                        .is_none_or(|c| !matches!(self.kind(c), Ok(KIND_PROXY | KIND_HTMLDDA))) =>
+            {
+                let _ = fail;
+                Err(self.uncallable_fail(callee, Some(name.to_owned())))
+            }
+            other => {
+                let _invoked = other?;
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn call_value(

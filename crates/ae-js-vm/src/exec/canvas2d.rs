@@ -19,7 +19,10 @@ use crate::native::{
     N_CANVAS_PUT_IMAGE_DATA, N_CANVAS_WIDTH, N_CANVAS_WIDTH_SET, N_IMAGE_DATA_CTOR,
     apply_new_target,
 };
-use crate::{CanvasFill, CanvasPut, value};
+use crate::{
+    CanvasBlend, CanvasDrawImage, CanvasFill, CanvasLineCap, CanvasLineJoin, CanvasPathOp,
+    CanvasPathPaint, CanvasPut, CanvasStroke, value,
+};
 
 /// Cache key of `CanvasRenderingContext2D.prototype` on the DOM handle cache.
 pub(crate) const CONTEXT_PROTO_KEY: &str = "canvas.2d.proto";
@@ -46,9 +49,126 @@ const MAX_IMAGE_DATA_EDGE: u64 = 4096;
 /// Largest `ImageData` allocation in bytes.
 const MAX_IMAGE_DATA_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(crate) const N_CANVAS_EXT_BASE: u32 = 2610;
+pub(crate) const N_CANVAS_CANVAS: u32 = 2610;
+pub(crate) const N_CANVAS_STROKE_STYLE: u32 = 2611;
+pub(crate) const N_CANVAS_STROKE_STYLE_SET: u32 = 2612;
+pub(crate) const N_CANVAS_LINE_WIDTH: u32 = 2613;
+pub(crate) const N_CANVAS_LINE_WIDTH_SET: u32 = 2614;
+pub(crate) const N_CANVAS_LINE_CAP: u32 = 2615;
+pub(crate) const N_CANVAS_LINE_CAP_SET: u32 = 2616;
+pub(crate) const N_CANVAS_LINE_JOIN: u32 = 2617;
+pub(crate) const N_CANVAS_LINE_JOIN_SET: u32 = 2618;
+pub(crate) const N_CANVAS_MITER_LIMIT: u32 = 2619;
+pub(crate) const N_CANVAS_MITER_LIMIT_SET: u32 = 2620;
+pub(crate) const N_CANVAS_GLOBAL_ALPHA: u32 = 2621;
+pub(crate) const N_CANVAS_GLOBAL_ALPHA_SET: u32 = 2622;
+pub(crate) const N_CANVAS_COMPOSITE_OP: u32 = 2623;
+pub(crate) const N_CANVAS_COMPOSITE_OP_SET: u32 = 2624;
+pub(crate) const N_CANVAS_SHADOW_BLUR: u32 = 2625;
+pub(crate) const N_CANVAS_SHADOW_BLUR_SET: u32 = 2626;
+pub(crate) const N_CANVAS_SHADOW_COLOR: u32 = 2627;
+pub(crate) const N_CANVAS_SHADOW_COLOR_SET: u32 = 2628;
+pub(crate) const N_CANVAS_SHADOW_OFFSET_X: u32 = 2629;
+pub(crate) const N_CANVAS_SHADOW_OFFSET_X_SET: u32 = 2630;
+pub(crate) const N_CANVAS_SHADOW_OFFSET_Y: u32 = 2631;
+pub(crate) const N_CANVAS_SHADOW_OFFSET_Y_SET: u32 = 2632;
+pub(crate) const N_CANVAS_LINE_DASH_OFFSET: u32 = 2633;
+pub(crate) const N_CANVAS_LINE_DASH_OFFSET_SET: u32 = 2634;
+pub(crate) const N_CANVAS_FONT: u32 = 2635;
+pub(crate) const N_CANVAS_FONT_SET: u32 = 2636;
+pub(crate) const N_CANVAS_SAVE: u32 = 2637;
+pub(crate) const N_CANVAS_RESTORE: u32 = 2638;
+pub(crate) const N_CANVAS_RESET: u32 = 2639;
+pub(crate) const N_CANVAS_SCALE: u32 = 2640;
+pub(crate) const N_CANVAS_ROTATE: u32 = 2641;
+pub(crate) const N_CANVAS_TRANSLATE: u32 = 2642;
+pub(crate) const N_CANVAS_TRANSFORM: u32 = 2643;
+pub(crate) const N_CANVAS_SET_TRANSFORM: u32 = 2644;
+pub(crate) const N_CANVAS_RESET_TRANSFORM: u32 = 2645;
+pub(crate) const N_CANVAS_GET_TRANSFORM: u32 = 2646;
+pub(crate) const N_CANVAS_BEGIN_PATH: u32 = 2647;
+pub(crate) const N_CANVAS_CLOSE_PATH: u32 = 2648;
+pub(crate) const N_CANVAS_MOVE_TO: u32 = 2649;
+pub(crate) const N_CANVAS_LINE_TO: u32 = 2650;
+pub(crate) const N_CANVAS_QUAD_TO: u32 = 2651;
+pub(crate) const N_CANVAS_BEZIER_TO: u32 = 2652;
+pub(crate) const N_CANVAS_ARC: u32 = 2653;
+pub(crate) const N_CANVAS_ARC_TO: u32 = 2654;
+pub(crate) const N_CANVAS_ELLIPSE: u32 = 2655;
+pub(crate) const N_CANVAS_RECT: u32 = 2656;
+pub(crate) const N_CANVAS_ROUND_RECT: u32 = 2657;
+pub(crate) const N_CANVAS_FILL: u32 = 2658;
+pub(crate) const N_CANVAS_STROKE: u32 = 2659;
+pub(crate) const N_CANVAS_STROKE_RECT: u32 = 2660;
+pub(crate) const N_CANVAS_CLIP: u32 = 2661;
+pub(crate) const N_CANVAS_DRAW_IMAGE: u32 = 2662;
+pub(crate) const N_CANVAS_SET_LINE_DASH: u32 = 2663;
+pub(crate) const N_CANVAS_GET_LINE_DASH: u32 = 2664;
+pub(crate) const N_CANVAS_FILL_TEXT: u32 = 2665;
+pub(crate) const N_CANVAS_STROKE_TEXT: u32 = 2666;
+pub(crate) const N_CANVAS_MEASURE_TEXT: u32 = 2667;
+pub(crate) const N_CANVAS_EXT_LAST: u32 = N_CANVAS_MEASURE_TEXT;
+
+const _: () = assert!(N_CANVAS_EXT_LAST < crate::native::N_RAF_REQUEST);
+
+#[derive(Debug, Clone)]
+struct CanvasSaved {
+    transform: [f64; 6],
+    fill_style: String,
+    stroke_style: String,
+    line_width: f64,
+    line_cap: CanvasLineCap,
+    line_join: CanvasLineJoin,
+    miter_limit: f64,
+    global_alpha: f64,
+    blend: CanvasBlend,
+    shadow_blur: f64,
+    shadow_color: String,
+    shadow_offset_x: f64,
+    shadow_offset_y: f64,
+    line_dash: Vec<f64>,
+    line_dash_offset: f64,
+    font: String,
+}
+
+impl Default for CanvasSaved {
+    fn default() -> Self {
+        Self {
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            fill_style: DEFAULT_FILL.to_owned(),
+            stroke_style: DEFAULT_FILL.to_owned(),
+            line_width: 1.0,
+            line_cap: CanvasLineCap::Butt,
+            line_join: CanvasLineJoin::Miter,
+            miter_limit: 10.0,
+            global_alpha: 1.0,
+            blend: CanvasBlend::SourceOver,
+            shadow_blur: 0.0,
+            shadow_color: "rgba(0, 0, 0, 0)".to_owned(),
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            line_dash: Vec::new(),
+            line_dash_offset: 0.0,
+            font: "10px sans-serif".to_owned(),
+        }
+    }
+}
+
+/// Persistent per-context Canvas 2D state kept on [`crate::Realm`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Canvas2dState {
+    current: CanvasSaved,
+    stack: Vec<CanvasSaved>,
+    path: Vec<CanvasPathOp>,
+    last_point: Option<[f64; 2]>,
+    subpath_start: Option<[f64; 2]>,
+}
+
 /// Whether `id` is a canvas or `ImageData` native.
 pub(crate) fn owns(id: u32) -> bool {
     (N_CANVAS_GET_CONTEXT..=N_IMAGE_DATA_CTOR).contains(&id)
+        || (N_CANVAS_EXT_BASE..=N_CANVAS_EXT_LAST).contains(&id)
 }
 
 /// Dispatches canvas natives.
@@ -76,6 +196,163 @@ pub(crate) fn call<'gc>(
         N_CANVAS_CREATE_IMAGE_DATA => vm.canvas_create_image_data(this, args),
         N_CANVAS_PUT_IMAGE_DATA => vm.canvas_put_image_data(this, args),
         N_IMAGE_DATA_CTOR => vm.image_data_constructor(args, new_target, construct),
+        N_CANVAS_CANVAS => {
+            let cell = vm.context_cell(this)?;
+            let element = vm.context_element(cell)?;
+            vm.dom_wrap(element)
+        }
+        N_CANVAS_STROKE_STYLE => vm.canvas_stroke_style(this),
+        N_CANVAS_STROKE_STYLE_SET => vm.canvas_set_stroke_style(this, arg_at(0)),
+        N_CANVAS_LINE_WIDTH => {
+            let el = vm.ctx_element_checked(this)?;
+            Ok(Val::number(vm.c2d_state(el).current.line_width))
+        }
+        N_CANVAS_LINE_WIDTH_SET => vm.canvas_set_line_width(this, arg_at(0)),
+        N_CANVAS_LINE_CAP => {
+            let el = vm.ctx_element_checked(this)?;
+            let s = match vm.c2d_state(el).current.line_cap {
+                CanvasLineCap::Butt => "butt",
+                CanvasLineCap::Round => "round",
+                CanvasLineCap::Square => "square",
+            };
+            vm.new_string(s)
+        }
+        N_CANVAS_LINE_CAP_SET => vm.canvas_set_line_cap(this, arg_at(0)),
+        N_CANVAS_LINE_JOIN => {
+            let el = vm.ctx_element_checked(this)?;
+            let s = match vm.c2d_state(el).current.line_join {
+                CanvasLineJoin::Miter => "miter",
+                CanvasLineJoin::Round => "round",
+                CanvasLineJoin::Bevel => "bevel",
+            };
+            vm.new_string(s)
+        }
+        N_CANVAS_LINE_JOIN_SET => vm.canvas_set_line_join(this, arg_at(0)),
+        N_CANVAS_MITER_LIMIT => {
+            let el = vm.ctx_element_checked(this)?;
+            Ok(Val::number(vm.c2d_state(el).current.miter_limit))
+        }
+        N_CANVAS_MITER_LIMIT_SET => vm.canvas_set_positive_f64(this, arg_at(0), |s, v| {
+            s.current.miter_limit = v;
+        }),
+        N_CANVAS_GLOBAL_ALPHA => {
+            let el = vm.ctx_element_checked(this)?;
+            Ok(Val::number(vm.c2d_state(el).current.global_alpha))
+        }
+        N_CANVAS_GLOBAL_ALPHA_SET => vm.canvas_set_global_alpha(this, arg_at(0)),
+        N_CANVAS_COMPOSITE_OP => {
+            let el = vm.ctx_element_checked(this)?;
+            let s = match vm.c2d_state(el).current.blend {
+                CanvasBlend::SourceOver => "source-over",
+                CanvasBlend::Lighter => "lighter",
+                CanvasBlend::Copy => "copy",
+                CanvasBlend::DestinationOver => "destination-over",
+                CanvasBlend::SourceAtop => "source-atop",
+                CanvasBlend::DestinationOut => "destination-out",
+            };
+            vm.new_string(s)
+        }
+        N_CANVAS_COMPOSITE_OP_SET => vm.canvas_set_composite_op(this, arg_at(0)),
+        N_CANVAS_SHADOW_BLUR => {
+            let el = vm.ctx_element_checked(this)?;
+            Ok(Val::number(vm.c2d_state(el).current.shadow_blur))
+        }
+        N_CANVAS_SHADOW_BLUR_SET => vm.canvas_set_nonneg_f64(this, arg_at(0), |s, v| {
+            s.current.shadow_blur = v;
+        }),
+        N_CANVAS_SHADOW_COLOR => {
+            let el = vm.ctx_element_checked(this)?;
+            let c = vm.c2d_state(el).current.shadow_color.clone();
+            vm.new_string(&c)
+        }
+        N_CANVAS_SHADOW_COLOR_SET => vm.canvas_set_shadow_color(this, arg_at(0)),
+        N_CANVAS_SHADOW_OFFSET_X => {
+            let el = vm.ctx_element_checked(this)?;
+            Ok(Val::number(vm.c2d_state(el).current.shadow_offset_x))
+        }
+        N_CANVAS_SHADOW_OFFSET_X_SET => vm.canvas_set_finite_f64(this, arg_at(0), |s, v| {
+            s.current.shadow_offset_x = v;
+        }),
+        N_CANVAS_SHADOW_OFFSET_Y => {
+            let el = vm.ctx_element_checked(this)?;
+            Ok(Val::number(vm.c2d_state(el).current.shadow_offset_y))
+        }
+        N_CANVAS_SHADOW_OFFSET_Y_SET => vm.canvas_set_finite_f64(this, arg_at(0), |s, v| {
+            s.current.shadow_offset_y = v;
+        }),
+        N_CANVAS_LINE_DASH_OFFSET => {
+            let el = vm.ctx_element_checked(this)?;
+            Ok(Val::number(vm.c2d_state(el).current.line_dash_offset))
+        }
+        N_CANVAS_LINE_DASH_OFFSET_SET => vm.canvas_set_finite_f64(this, arg_at(0), |s, v| {
+            s.current.line_dash_offset = v;
+        }),
+        N_CANVAS_FONT => {
+            let el = vm.ctx_element_checked(this)?;
+            let f = vm.c2d_state(el).current.font.clone();
+            vm.new_string(&f)
+        }
+        N_CANVAS_FONT_SET => {
+            let el = vm.ctx_element_checked(this)?;
+            let text = vm.to_string(arg_at(0))?;
+            vm.c2d_state(el).current.font = text;
+            Ok(Val::undef())
+        }
+        N_CANVAS_SAVE => vm.canvas_save(this),
+        N_CANVAS_RESTORE => vm.canvas_restore(this),
+        N_CANVAS_RESET => vm.canvas_reset(this),
+        N_CANVAS_SCALE => vm.canvas_scale(this, args),
+        N_CANVAS_ROTATE => vm.canvas_rotate(this, args),
+        N_CANVAS_TRANSLATE => vm.canvas_translate(this, args),
+        N_CANVAS_TRANSFORM => vm.canvas_transform(this, args),
+        N_CANVAS_SET_TRANSFORM => vm.canvas_set_transform(this, args),
+        N_CANVAS_RESET_TRANSFORM => {
+            let el = vm.ctx_element_checked(this)?;
+            vm.c2d_state(el).current.transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            Ok(Val::undef())
+        }
+        N_CANVAS_GET_TRANSFORM => vm.canvas_get_transform(this),
+        N_CANVAS_BEGIN_PATH => {
+            let el = vm.ctx_element_checked(this)?;
+            let state = vm.c2d_state(el);
+            state.path.clear();
+            state.last_point = None;
+            state.subpath_start = None;
+            Ok(Val::undef())
+        }
+        N_CANVAS_CLOSE_PATH => {
+            let el = vm.ctx_element_checked(this)?;
+            let state = vm.c2d_state(el);
+            if let Some(start) = state.subpath_start {
+                state.path.push(CanvasPathOp::Close);
+                state.last_point = Some(start);
+            }
+            Ok(Val::undef())
+        }
+        N_CANVAS_MOVE_TO => vm.canvas_move_to(this, args),
+        N_CANVAS_LINE_TO => vm.canvas_line_to(this, args),
+        N_CANVAS_QUAD_TO => vm.canvas_quad_to(this, args),
+        N_CANVAS_BEZIER_TO => vm.canvas_bezier_to(this, args),
+        N_CANVAS_ARC => vm.canvas_arc(this, args),
+        N_CANVAS_ARC_TO => vm.canvas_arc_to(this, args),
+        N_CANVAS_ELLIPSE => vm.canvas_ellipse(this, args),
+        N_CANVAS_RECT => vm.canvas_rect(this, args),
+        N_CANVAS_ROUND_RECT => vm.canvas_round_rect(this, args),
+        N_CANVAS_FILL => vm.canvas_fill_path_op(this, args),
+        N_CANVAS_STROKE => vm.canvas_stroke_path_op(this),
+        N_CANVAS_STROKE_RECT => vm.canvas_stroke_rect(this, args),
+        N_CANVAS_CLIP => {
+            let _ = vm.context_cell(this)?;
+            Ok(Val::undef())
+        }
+        N_CANVAS_DRAW_IMAGE => vm.canvas_draw_image_op(this, args),
+        N_CANVAS_SET_LINE_DASH => vm.canvas_set_line_dash(this, arg_at(0)),
+        N_CANVAS_GET_LINE_DASH => vm.canvas_get_line_dash(this),
+        N_CANVAS_FILL_TEXT | N_CANVAS_STROKE_TEXT => {
+            let _ = vm.context_cell(this)?;
+            Ok(Val::undef())
+        }
+        N_CANVAS_MEASURE_TEXT => vm.canvas_measure_text(this, args),
         _ => Err(host(format!("unknown canvas native {id}"))),
     }
 }
@@ -199,6 +476,11 @@ impl<'gc> Interp<'gc> {
 
     fn canvas_fill_style(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.context_cell(this)?;
+        let element = self.context_element(cell)?;
+        if let Some(state) = self.canvas2d.get(&element) {
+            let style = state.current.fill_style.clone();
+            return self.new_string(&style);
+        }
         let style = self.scope.get(cell).map_err(fail_gc)?.name.clone();
         self.new_string(&style)
     }
@@ -218,6 +500,11 @@ impl<'gc> Interp<'gc> {
         if parse_color(&style).is_err() {
             return Ok(Val::undef());
         }
+        let element = self.context_element(cell)?;
+        self.c2d_state(element)
+            .current
+            .fill_style
+            .clone_from(&style);
         self.scope
             .mutate_cell(cell, |cell, _| cell.name = style)
             .map_err(fail_gc)?;
@@ -243,27 +530,93 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         let display_p3 = self.context_is_display_p3(cell)?;
-        let style = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let fallback_style = self.scope.get(cell).map_err(fail_gc)?.name.clone();
         let element = self.context_element(cell)?;
         let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
         let bitmap_height = self.bitmap_axis(element, "height", DEFAULT_HEIGHT)?;
+        let (transform, style, alpha, blend) = {
+            let st = self.c2d_state(element);
+            if st.current.fill_style == DEFAULT_FILL && fallback_style != DEFAULT_FILL {
+                st.current.fill_style = fallback_style;
+            }
+            (
+                st.current.transform,
+                st.current.fill_style.clone(),
+                st.current.global_alpha,
+                st.current.blend,
+            )
+        };
+        let identity = transform == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        if identity
+            && (alpha - 1.0).abs() <= f64::EPSILON
+            && (clear || blend == CanvasBlend::SourceOver)
+        {
+            let color = if clear {
+                [0, 0, 0, 0]
+            } else {
+                resolve_fill(&style, display_p3)
+            };
+            self.dom_host_call(|host| {
+                host.canvas_fill_rect(
+                    element,
+                    CanvasFill {
+                        bitmap_width,
+                        bitmap_height,
+                        display_p3,
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                    },
+                )
+            })?;
+            return Ok(Val::undef());
+        }
         let color = if clear {
             [0, 0, 0, 0]
         } else {
             resolve_fill(&style, display_p3)
         };
+        let eff_blend = if clear { CanvasBlend::Copy } else { blend };
+        let eff_alpha = if clear { 1.0 } else { alpha };
+        let corners = [
+            transform_pt(transform, x, y),
+            transform_pt(transform, x + w, y),
+            transform_pt(transform, x + w, y + h),
+            transform_pt(transform, x, y + h),
+        ];
+        let commands = [
+            CanvasPathOp::MoveTo {
+                x: corners[0][0],
+                y: corners[0][1],
+            },
+            CanvasPathOp::LineTo {
+                x: corners[1][0],
+                y: corners[1][1],
+            },
+            CanvasPathOp::LineTo {
+                x: corners[2][0],
+                y: corners[2][1],
+            },
+            CanvasPathOp::LineTo {
+                x: corners[3][0],
+                y: corners[3][1],
+            },
+            CanvasPathOp::Close,
+        ];
         self.dom_host_call(|host| {
-            host.canvas_fill_rect(
+            host.canvas_fill_path(
                 element,
-                CanvasFill {
+                &CanvasPathPaint {
                     bitmap_width,
                     bitmap_height,
                     display_p3,
-                    x,
-                    y,
-                    width: w,
-                    height: h,
+                    commands: &commands,
                     color,
+                    alpha: eff_alpha,
+                    blend: eff_blend,
+                    even_odd: false,
                 },
             )
         })?;
@@ -695,6 +1048,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn reset_fill_style(&mut self, element: u64) -> Result<(), Fail<'gc>> {
+        self.canvas2d.remove(&element);
         let cache = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
@@ -711,6 +1065,921 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         Ok(())
     }
+
+    fn ctx_element_checked(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let cell = self.context_cell(this)?;
+        self.context_element(cell)
+    }
+
+    fn c2d_state(&mut self, element: u64) -> &mut Canvas2dState {
+        self.canvas2d.entry(element).or_default()
+    }
+
+    fn canvas_stroke_style(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let s = self.c2d_state(element).current.stroke_style.clone();
+        self.new_string(&s)
+    }
+
+    fn canvas_set_stroke_style(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        if self.is_object(value)? {
+            return Ok(Val::undef());
+        }
+        let style = self.to_string(value)?;
+        if parse_color(&style).is_err() {
+            return Ok(Val::undef());
+        }
+        self.c2d_state(element).current.stroke_style = style;
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_line_width(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let v = self.to_number(value)?;
+        if v.is_finite() && v > 0.0 {
+            self.c2d_state(element).current.line_width = v;
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_positive_f64(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        apply: fn(&mut Canvas2dState, f64),
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let v = self.to_number(value)?;
+        if v.is_finite() && v > 0.0 {
+            apply(self.c2d_state(element), v);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_nonneg_f64(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        apply: fn(&mut Canvas2dState, f64),
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let v = self.to_number(value)?;
+        if v.is_finite() && v >= 0.0 {
+            apply(self.c2d_state(element), v);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_finite_f64(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        apply: fn(&mut Canvas2dState, f64),
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let v = self.to_number(value)?;
+        if v.is_finite() {
+            apply(self.c2d_state(element), v);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_line_cap(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let s = self.to_string(value)?;
+        let cap = match s.as_str() {
+            "butt" => CanvasLineCap::Butt,
+            "round" => CanvasLineCap::Round,
+            "square" => CanvasLineCap::Square,
+            _ => return Ok(Val::undef()),
+        };
+        self.c2d_state(element).current.line_cap = cap;
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_line_join(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let s = self.to_string(value)?;
+        let join = match s.as_str() {
+            "miter" => CanvasLineJoin::Miter,
+            "round" => CanvasLineJoin::Round,
+            "bevel" => CanvasLineJoin::Bevel,
+            _ => return Ok(Val::undef()),
+        };
+        self.c2d_state(element).current.line_join = join;
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_global_alpha(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let v = self.to_number(value)?;
+        if v.is_finite() && (0.0..=1.0).contains(&v) {
+            self.c2d_state(element).current.global_alpha = v;
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_composite_op(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let s = self.to_string(value)?;
+        let blend = match s.as_str() {
+            "source-over" => CanvasBlend::SourceOver,
+            "lighter" => CanvasBlend::Lighter,
+            "copy" => CanvasBlend::Copy,
+            "destination-over" => CanvasBlend::DestinationOver,
+            "source-atop" => CanvasBlend::SourceAtop,
+            "destination-out" => CanvasBlend::DestinationOut,
+            _ => return Ok(Val::undef()),
+        };
+        self.c2d_state(element).current.blend = blend;
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_shadow_color(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let style = self.to_string(value)?;
+        if parse_color(&style).is_ok() {
+            self.c2d_state(element).current.shadow_color = style;
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_save(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.context_cell(this)?;
+        let element = self.context_element(cell)?;
+        let fill_cell_name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let st = self.c2d_state(element);
+        if st.current.fill_style == DEFAULT_FILL && fill_cell_name != DEFAULT_FILL {
+            st.current.fill_style = fill_cell_name;
+        }
+        let snapshot = st.current.clone();
+        st.stack.push(snapshot);
+        Ok(Val::undef())
+    }
+
+    fn canvas_restore(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.context_cell(this)?;
+        let element = self.context_element(cell)?;
+        let restored = self.c2d_state(element).stack.pop();
+        if let Some(saved) = restored {
+            let fill = saved.fill_style.clone();
+            self.c2d_state(element).current = saved;
+            self.scope
+                .mutate_cell(cell, |c, _| c.name = fill)
+                .map_err(fail_gc)?;
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_reset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let _ = self.dom_host_call(|host| host.canvas_clear(element));
+        let _ = self.reset_fill_style(element);
+        Ok(Val::undef())
+    }
+
+    fn canvas_scale(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let sx = self.to_number(arg(args, 0))?;
+        let sy = self.to_number(arg(args, 1))?;
+        if sx.is_finite() && sy.is_finite() {
+            let cur = &mut self.c2d_state(element).current.transform;
+            *cur = mul_affine(*cur, [sx, 0.0, 0.0, sy, 0.0, 0.0]);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_rotate(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let angle = self.to_number(arg(args, 0))?;
+        if angle.is_finite() {
+            let (s, c) = angle.sin_cos();
+            let cur = &mut self.c2d_state(element).current.transform;
+            *cur = mul_affine(*cur, [c, s, -s, c, 0.0, 0.0]);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_translate(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let tx = self.to_number(arg(args, 0))?;
+        let ty = self.to_number(arg(args, 1))?;
+        if tx.is_finite() && ty.is_finite() {
+            let cur = &mut self.c2d_state(element).current.transform;
+            *cur = mul_affine(*cur, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_transform(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let Some(m) = self.read_matrix_6(args)? else {
+            return Ok(Val::undef());
+        };
+        let cur = &mut self.c2d_state(element).current.transform;
+        *cur = mul_affine(*cur, m);
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_transform(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        if args.is_empty() {
+            self.c2d_state(element).current.transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            return Ok(Val::undef());
+        }
+        if args.len() == 1 && self.is_object(arg(args, 0))? {
+            let obj = arg(args, 0);
+            let a = self.num_field_or(obj, "a", 1.0)?;
+            let b = self.num_field_or(obj, "b", 0.0)?;
+            let c = self.num_field_or(obj, "c", 0.0)?;
+            let d = self.num_field_or(obj, "d", 1.0)?;
+            let e = self.num_field_or(obj, "e", 0.0)?;
+            let f = self.num_field_or(obj, "f", 0.0)?;
+            if [a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
+                self.c2d_state(element).current.transform = [a, b, c, d, e, f];
+            }
+            return Ok(Val::undef());
+        }
+        if let Some(m) = self.read_matrix_6(args)? {
+            self.c2d_state(element).current.transform = m;
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_get_transform(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let [a, b, c, d, e, f] = self.c2d_state(element).current.transform;
+        let obj = self.new_object()?;
+        for (k, v) in [("a", a), ("b", b), ("c", c), ("d", d), ("e", e), ("f", f)] {
+            self.create_data_str(obj, k, Val::number(v))?;
+        }
+        Ok(obj)
+    }
+
+    fn read_matrix_6(&mut self, args: &[Val<'gc>]) -> Result<Option<[f64; 6]>, Fail<'gc>> {
+        if args.len() < 6 {
+            return Err(self.type_error("transform requires 6 arguments"));
+        }
+        let m = [
+            self.to_number(arg(args, 0))?,
+            self.to_number(arg(args, 1))?,
+            self.to_number(arg(args, 2))?,
+            self.to_number(arg(args, 3))?,
+            self.to_number(arg(args, 4))?,
+            self.to_number(arg(args, 5))?,
+        ];
+        Ok(m.iter().all(|v| v.is_finite()).then_some(m))
+    }
+
+    fn num_field_or(&mut self, obj: Val<'gc>, name: &str, default: f64) -> Result<f64, Fail<'gc>> {
+        let val = self.get_str(obj, name)?;
+        if self.is_undefined(val) {
+            Ok(default)
+        } else {
+            self.to_number(val)
+        }
+    }
+
+    fn canvas_move_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let x = self.to_number(arg(args, 0))?;
+        let y = self.to_number(arg(args, 1))?;
+        if x.is_finite() && y.is_finite() {
+            let st = self.c2d_state(element);
+            let pt = transform_pt(st.current.transform, x, y);
+            st.path.push(CanvasPathOp::MoveTo { x: pt[0], y: pt[1] });
+            st.last_point = Some(pt);
+            st.subpath_start = Some(pt);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_line_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let x = self.to_number(arg(args, 0))?;
+        let y = self.to_number(arg(args, 1))?;
+        if x.is_finite() && y.is_finite() {
+            let st = self.c2d_state(element);
+            let pt = transform_pt(st.current.transform, x, y);
+            if st.path.is_empty() {
+                st.path.push(CanvasPathOp::MoveTo { x: pt[0], y: pt[1] });
+                st.subpath_start = Some(pt);
+            } else {
+                st.path.push(CanvasPathOp::LineTo { x: pt[0], y: pt[1] });
+            }
+            st.last_point = Some(pt);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_quad_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let cpx = self.to_number(arg(args, 0))?;
+        let cpy = self.to_number(arg(args, 1))?;
+        let x = self.to_number(arg(args, 2))?;
+        let y = self.to_number(arg(args, 3))?;
+        if [cpx, cpy, x, y].iter().all(|v| v.is_finite()) {
+            let st = self.c2d_state(element);
+            let cp = transform_pt(st.current.transform, cpx, cpy);
+            let pt = transform_pt(st.current.transform, x, y);
+            if st.path.is_empty() {
+                st.path.push(CanvasPathOp::MoveTo { x: cp[0], y: cp[1] });
+                st.subpath_start = Some(cp);
+            }
+            st.path.push(CanvasPathOp::QuadTo {
+                cx: cp[0],
+                cy: cp[1],
+                x: pt[0],
+                y: pt[1],
+            });
+            st.last_point = Some(pt);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_bezier_to(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let cp1x = self.to_number(arg(args, 0))?;
+        let cp1y = self.to_number(arg(args, 1))?;
+        let cp2x = self.to_number(arg(args, 2))?;
+        let cp2y = self.to_number(arg(args, 3))?;
+        let x = self.to_number(arg(args, 4))?;
+        let y = self.to_number(arg(args, 5))?;
+        if [cp1x, cp1y, cp2x, cp2y, x, y].iter().all(|v| v.is_finite()) {
+            let st = self.c2d_state(element);
+            let cp1 = transform_pt(st.current.transform, cp1x, cp1y);
+            let cp2 = transform_pt(st.current.transform, cp2x, cp2y);
+            let pt = transform_pt(st.current.transform, x, y);
+            if st.path.is_empty() {
+                st.path.push(CanvasPathOp::MoveTo {
+                    x: cp1[0],
+                    y: cp1[1],
+                });
+                st.subpath_start = Some(cp1);
+            }
+            st.path.push(CanvasPathOp::CubicTo {
+                c1x: cp1[0],
+                c1y: cp1[1],
+                c2x: cp2[0],
+                c2y: cp2[1],
+                x: pt[0],
+                y: pt[1],
+            });
+            st.last_point = Some(pt);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_arc(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let cx = self.to_number(arg(args, 0))?;
+        let cy = self.to_number(arg(args, 1))?;
+        let r = self.to_number(arg(args, 2))?;
+        let start = self.to_number(arg(args, 3))?;
+        let end = self.to_number(arg(args, 4))?;
+        let ccw = self.to_boolean(arg(args, 5));
+        if r < 0.0 {
+            return Err(self.dom_exception("IndexSizeError", "arc radius must be non-negative"));
+        }
+        if ![cx, cy, r, start, end].iter().all(|v| v.is_finite()) {
+            return Ok(Val::undef());
+        }
+        self.push_ellipse_arc(element, cx, cy, r, r, 0.0, start, end, ccw?);
+        Ok(Val::undef())
+    }
+
+    fn canvas_ellipse(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let cx = self.to_number(arg(args, 0))?;
+        let cy = self.to_number(arg(args, 1))?;
+        let rx = self.to_number(arg(args, 2))?;
+        let ry = self.to_number(arg(args, 3))?;
+        let rot = self.to_number(arg(args, 4))?;
+        let start = self.to_number(arg(args, 5))?;
+        let end = self.to_number(arg(args, 6))?;
+        let ccw = self.to_boolean(arg(args, 7));
+        if rx < 0.0 || ry < 0.0 {
+            return Err(self.dom_exception("IndexSizeError", "ellipse radii must be non-negative"));
+        }
+        if ![cx, cy, rx, ry, rot, start, end]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Ok(Val::undef());
+        }
+        self.push_ellipse_arc(element, cx, cy, rx, ry, rot, start, end, ccw?);
+        Ok(Val::undef())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_ellipse_arc(
+        &mut self,
+        element: u64,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rot: f64,
+        start: f64,
+        end: f64,
+        ccw: bool,
+    ) {
+        let tau = std::f64::consts::TAU;
+        let mut sweep = end - start;
+        if ccw {
+            if sweep <= -tau {
+                sweep = -tau;
+            } else {
+                while sweep > 0.0 {
+                    sweep -= tau;
+                }
+                if sweep == 0.0 && (end - start).abs() >= tau {
+                    sweep = -tau;
+                }
+            }
+        } else if sweep >= tau {
+            sweep = tau;
+        } else {
+            while sweep < 0.0 {
+                sweep += tau;
+            }
+            if sweep == 0.0 && (end - start).abs() >= tau {
+                sweep = tau;
+            }
+        }
+
+        let segments = ((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).clamp(1, 8);
+        let step = sweep / f64::from(u32::try_from(segments).unwrap_or(1));
+        let (sin_r, cos_r) = rot.sin_cos();
+        let ellipse_pt = |theta: f64| -> [f64; 2] {
+            let (st, ct) = theta.sin_cos();
+            let lx = rx * ct;
+            let ly = ry * st;
+            [cx + lx * cos_r - ly * sin_r, cy + lx * sin_r + ly * cos_r]
+        };
+        let ellipse_tan = |theta: f64| -> [f64; 2] {
+            let (st, ct) = theta.sin_cos();
+            let dx = -rx * st;
+            let dy = ry * ct;
+            [dx * cos_r - dy * sin_r, dx * sin_r + dy * cos_r]
+        };
+
+        let st = self.c2d_state(element);
+        let ctm = st.current.transform;
+        let p0 = transform_pt(ctm, ellipse_pt(start)[0], ellipse_pt(start)[1]);
+        if st.path.is_empty() {
+            st.path.push(CanvasPathOp::MoveTo { x: p0[0], y: p0[1] });
+            st.subpath_start = Some(p0);
+        } else {
+            st.path.push(CanvasPathOp::LineTo { x: p0[0], y: p0[1] });
+        }
+
+        let kappa = (4.0 / 3.0) * (step / 4.0).tan();
+        for idx in 0..segments {
+            let t0 = start + f64::from(u32::try_from(idx).unwrap_or(0)) * step;
+            let t1 = t0 + step;
+            let u0 = ellipse_pt(t0);
+            let u1 = ellipse_pt(t1);
+            let d0 = ellipse_tan(t0);
+            let d1 = ellipse_tan(t1);
+            let cp1 = transform_pt(ctm, u0[0] + kappa * d0[0], u0[1] + kappa * d0[1]);
+            let cp2 = transform_pt(ctm, u1[0] - kappa * d1[0], u1[1] - kappa * d1[1]);
+            let end_pt = transform_pt(ctm, u1[0], u1[1]);
+            st.path.push(CanvasPathOp::CubicTo {
+                c1x: cp1[0],
+                c1y: cp1[1],
+                c2x: cp2[0],
+                c2y: cp2[1],
+                x: end_pt[0],
+                y: end_pt[1],
+            });
+            st.last_point = Some(end_pt);
+        }
+    }
+
+    fn canvas_arc_to(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let x1 = self.to_number(arg(args, 0))?;
+        let y1 = self.to_number(arg(args, 1))?;
+        let x2 = self.to_number(arg(args, 2))?;
+        let y2 = self.to_number(arg(args, 3))?;
+        let r = self.to_number(arg(args, 4))?;
+        if r < 0.0 {
+            return Err(self.dom_exception("IndexSizeError", "arcTo radius must be non-negative"));
+        }
+        if [x1, y1, x2, y2, r].iter().all(|v| v.is_finite()) {
+            let st = self.c2d_state(element);
+            let p1 = transform_pt(st.current.transform, x1, y1);
+            st.path.push(CanvasPathOp::LineTo { x: p1[0], y: p1[1] });
+            st.last_point = Some(p1);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_rect(&mut self, this: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let x = self.to_number(arg(args, 0))?;
+        let y = self.to_number(arg(args, 1))?;
+        let w = self.to_number(arg(args, 2))?;
+        let h = self.to_number(arg(args, 3))?;
+        if [x, y, w, h].iter().all(|v| v.is_finite()) {
+            let st = self.c2d_state(element);
+            let ctm = st.current.transform;
+            let p0 = transform_pt(ctm, x, y);
+            let p1 = transform_pt(ctm, x + w, y);
+            let p2 = transform_pt(ctm, x + w, y + h);
+            let p3 = transform_pt(ctm, x, y + h);
+            st.path.push(CanvasPathOp::MoveTo { x: p0[0], y: p0[1] });
+            st.path.push(CanvasPathOp::LineTo { x: p1[0], y: p1[1] });
+            st.path.push(CanvasPathOp::LineTo { x: p2[0], y: p2[1] });
+            st.path.push(CanvasPathOp::LineTo { x: p3[0], y: p3[1] });
+            st.path.push(CanvasPathOp::Close);
+            st.subpath_start = Some(p0);
+            st.last_point = Some(p0);
+        }
+        Ok(Val::undef())
+    }
+
+    fn canvas_round_rect(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.canvas_rect(this, args)
+    }
+
+    fn canvas_fill_path_op(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.context_cell(this)?;
+        let display_p3 = self.context_is_display_p3(cell)?;
+        let element = self.context_element(cell)?;
+        let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
+        let bitmap_height = self.bitmap_axis(element, "height", DEFAULT_HEIGHT)?;
+        let even_odd = if let Some(first) = args.first().copied()
+            && !self.is_undefined(first)
+        {
+            self.to_string(first)? == "evenodd"
+        } else {
+            false
+        };
+        let fallback = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let (commands, color, alpha, blend) = {
+            let st = self.c2d_state(element);
+            if st.current.fill_style == DEFAULT_FILL && fallback != DEFAULT_FILL {
+                st.current.fill_style = fallback;
+            }
+            (
+                st.path.clone(),
+                resolve_fill(&st.current.fill_style, display_p3),
+                st.current.global_alpha,
+                st.current.blend,
+            )
+        };
+        if commands.is_empty() {
+            return Ok(Val::undef());
+        }
+        self.dom_host_call(|host| {
+            host.canvas_fill_path(
+                element,
+                &CanvasPathPaint {
+                    bitmap_width,
+                    bitmap_height,
+                    display_p3,
+                    commands: &commands,
+                    color,
+                    alpha,
+                    blend,
+                    even_odd,
+                },
+            )
+        })?;
+        Ok(Val::undef())
+    }
+
+    fn canvas_stroke_path_op(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.context_cell(this)?;
+        let display_p3 = self.context_is_display_p3(cell)?;
+        let element = self.context_element(cell)?;
+        let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
+        let bitmap_height = self.bitmap_axis(element, "height", DEFAULT_HEIGHT)?;
+        let (commands, color, alpha, blend, stroke) = {
+            let st = self.c2d_state(element);
+            let [a, b, c, d, _, _] = st.current.transform;
+            let scale = f64::midpoint((a * a + b * b).sqrt(), (c * c + d * d).sqrt());
+            let width = st.current.line_width * scale.max(1e-6);
+            (
+                st.path.clone(),
+                resolve_fill(&st.current.stroke_style, display_p3),
+                st.current.global_alpha,
+                st.current.blend,
+                CanvasStroke {
+                    width,
+                    cap: st.current.line_cap,
+                    join: st.current.line_join,
+                    miter_limit: st.current.miter_limit,
+                },
+            )
+        };
+        if commands.is_empty() {
+            return Ok(Val::undef());
+        }
+        self.dom_host_call(|host| {
+            host.canvas_stroke_path(
+                element,
+                &CanvasPathPaint {
+                    bitmap_width,
+                    bitmap_height,
+                    display_p3,
+                    commands: &commands,
+                    color,
+                    alpha,
+                    blend,
+                    even_odd: false,
+                },
+                stroke,
+            )
+        })?;
+        Ok(Val::undef())
+    }
+
+    fn canvas_stroke_rect(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.context_cell(this)?;
+        let display_p3 = self.context_is_display_p3(cell)?;
+        let element = self.context_element(cell)?;
+        let x = self.to_number(arg(args, 0))?;
+        let y = self.to_number(arg(args, 1))?;
+        let w = self.to_number(arg(args, 2))?;
+        let h = self.to_number(arg(args, 3))?;
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+            return Ok(Val::undef());
+        }
+        let bitmap_width = self.bitmap_axis(element, "width", DEFAULT_WIDTH)?;
+        let bitmap_height = self.bitmap_axis(element, "height", DEFAULT_HEIGHT)?;
+        let (ctm, color, alpha, blend, stroke) = {
+            let st = self.c2d_state(element);
+            let [a, b, c, d, _, _] = st.current.transform;
+            let scale = f64::midpoint((a * a + b * b).sqrt(), (c * c + d * d).sqrt());
+            (
+                st.current.transform,
+                resolve_fill(&st.current.stroke_style, display_p3),
+                st.current.global_alpha,
+                st.current.blend,
+                CanvasStroke {
+                    width: st.current.line_width * scale.max(1e-6),
+                    cap: st.current.line_cap,
+                    join: st.current.line_join,
+                    miter_limit: st.current.miter_limit,
+                },
+            )
+        };
+        let p0 = transform_pt(ctm, x, y);
+        let p1 = transform_pt(ctm, x + w, y);
+        let p2 = transform_pt(ctm, x + w, y + h);
+        let p3 = transform_pt(ctm, x, y + h);
+        let commands = [
+            CanvasPathOp::MoveTo { x: p0[0], y: p0[1] },
+            CanvasPathOp::LineTo { x: p1[0], y: p1[1] },
+            CanvasPathOp::LineTo { x: p2[0], y: p2[1] },
+            CanvasPathOp::LineTo { x: p3[0], y: p3[1] },
+            CanvasPathOp::Close,
+        ];
+        self.dom_host_call(|host| {
+            host.canvas_stroke_path(
+                element,
+                &CanvasPathPaint {
+                    bitmap_width,
+                    bitmap_height,
+                    display_p3,
+                    commands: &commands,
+                    color,
+                    alpha,
+                    blend,
+                    even_odd: false,
+                },
+                stroke,
+            )
+        })?;
+        Ok(Val::undef())
+    }
+
+    fn canvas_draw_image_op(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if args.len() < 3 {
+            return Err(self.type_error("drawImage requires at least 3 arguments"));
+        }
+        let cell = self.context_cell(this)?;
+        let display_p3 = self.context_is_display_p3(cell)?;
+        let dst_element = self.context_element(cell)?;
+        let src_handle = self.dom_element_handle(arg(args, 0))?;
+        let src_name = self.dom_host_call(|host| host.local_name(src_handle))?;
+        let src_ns = self.dom_host_call(|host| host.namespace_uri(src_handle))?;
+        if src_ns.as_deref() != Some(HTML_NAMESPACE) || src_name != "canvas" {
+            return Ok(Val::undef());
+        }
+        let src_w = self.bitmap_axis(src_handle, "width", DEFAULT_WIDTH)?;
+        let src_h = self.bitmap_axis(src_handle, "height", DEFAULT_HEIGHT)?;
+        let dst_w = self.bitmap_axis(dst_element, "width", DEFAULT_WIDTH)?;
+        let dst_h = self.bitmap_axis(dst_element, "height", DEFAULT_HEIGHT)?;
+        let (sx, sy, sw, sh, dx, dy, dw, dh) = match args.len() {
+            3 | 4 => (
+                0.0,
+                0.0,
+                f64::from(src_w),
+                f64::from(src_h),
+                self.to_number(arg(args, 1))?,
+                self.to_number(arg(args, 2))?,
+                f64::from(src_w),
+                f64::from(src_h),
+            ),
+            5..=8 => (
+                0.0,
+                0.0,
+                f64::from(src_w),
+                f64::from(src_h),
+                self.to_number(arg(args, 1))?,
+                self.to_number(arg(args, 2))?,
+                self.to_number(arg(args, 3))?,
+                self.to_number(arg(args, 4))?,
+            ),
+            _ => (
+                self.to_number(arg(args, 1))?,
+                self.to_number(arg(args, 2))?,
+                self.to_number(arg(args, 3))?,
+                self.to_number(arg(args, 4))?,
+                self.to_number(arg(args, 5))?,
+                self.to_number(arg(args, 6))?,
+                self.to_number(arg(args, 7))?,
+                self.to_number(arg(args, 8))?,
+            ),
+        };
+        if ![sx, sy, sw, sh, dx, dy, dw, dh]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Ok(Val::undef());
+        }
+        if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+            return Ok(Val::undef());
+        }
+        let (transform, alpha, blend) = {
+            let st = self.c2d_state(dst_element);
+            (
+                st.current.transform,
+                st.current.global_alpha,
+                st.current.blend,
+            )
+        };
+        self.dom_host_call(|host| {
+            host.canvas_draw_image(
+                dst_element,
+                src_handle,
+                CanvasDrawImage {
+                    dst_width: dst_w,
+                    dst_height: dst_h,
+                    display_p3,
+                    src_width: src_w,
+                    src_height: src_h,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    transform,
+                    alpha,
+                    blend,
+                },
+            )
+        })?;
+        Ok(Val::undef())
+    }
+
+    fn canvas_set_line_dash(
+        &mut self,
+        this: Val<'gc>,
+        segments: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        if !self.is_object(segments)? {
+            return Err(self.type_error("setLineDash requires a sequence"));
+        }
+        let len_val = self.get_str(segments, "length")?;
+        let len = value::to_uint32(self.to_number(len_val)?).min(1024);
+        let mut dashes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        for i in 0..len {
+            let v = self.get(segments, PKey::Index(i), segments)?;
+            let n = self.to_number(v)?;
+            if !n.is_finite() || n < 0.0 {
+                return Ok(Val::undef());
+            }
+            dashes.push(n);
+        }
+        if dashes.len() % 2 == 1 {
+            let dup = dashes.clone();
+            dashes.extend(dup);
+        }
+        self.c2d_state(element).current.line_dash = dashes;
+        Ok(Val::undef())
+    }
+
+    fn canvas_get_line_dash(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.ctx_element_checked(this)?;
+        let dashes = self.c2d_state(element).current.line_dash.clone();
+        let arr = self.new_array()?;
+        for (i, d) in dashes.iter().enumerate() {
+            let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            self.create_data_index(arr, idx, Val::number(*d))?;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        self.set_length(arr, dashes.len() as f64)?;
+        Ok(arr)
+    }
+
+    fn canvas_measure_text(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let _ = self.ctx_element_checked(this)?;
+        let text = self.to_string(arg(args, 0))?;
+        let metrics = self.new_object()?;
+        #[allow(clippy::cast_precision_loss)]
+        let width = (text.chars().count() as f64) * 6.0;
+        self.create_data_str(metrics, "width", Val::number(width))?;
+        Ok(metrics)
+    }
+}
+
+fn transform_pt(m: [f64; 6], x: f64, y: f64) -> [f64; 2] {
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+}
+
+fn mul_affine(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
+    [
+        lhs[0] * rhs[0] + lhs[2] * rhs[1],
+        lhs[1] * rhs[0] + lhs[3] * rhs[1],
+        lhs[0] * rhs[2] + lhs[2] * rhs[3],
+        lhs[1] * rhs[2] + lhs[3] * rhs[3],
+        lhs[0] * rhs[4] + lhs[2] * rhs[5] + lhs[4],
+        lhs[1] * rhs[4] + lhs[3] * rhs[5] + lhs[5],
+    ]
 }
 
 fn arg<'gc>(args: &[Val<'gc>], index: usize) -> Val<'gc> {

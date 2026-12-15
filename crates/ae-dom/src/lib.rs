@@ -38,7 +38,10 @@ mod popover;
 mod slots;
 mod types;
 
-pub use canvas::{CanvasBitmap, CanvasColorSpace, CanvasFill, CanvasPutPixels};
+pub use canvas::{
+    CanvasBitmap, CanvasBlendMode, CanvasColorSpace, CanvasDrawImage, CanvasFill, CanvasLineCap,
+    CanvasLineJoin, CanvasPathCommand, CanvasPathPaint, CanvasPutPixels, CanvasStrokeStyle,
+};
 pub use dialog::dialog_command_valid;
 pub use document::{
     ActiveCssAnimation, ActiveDisplayTransition, ActiveOpacityTransition, ActivePropertyTransition,

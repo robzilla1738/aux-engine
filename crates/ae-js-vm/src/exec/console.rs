@@ -275,7 +275,7 @@ impl<'gc> Interp<'gc> {
     /// `%s` uses the value's display text, so a `Symbol` prints as
     /// `Symbol(desc)` instead of throwing `TypeError` as `ToString` would.
     /// `%d`/`%i`/`%f` do throw for a `Symbol`, per Console Standard §2.2.
-    fn console_format(&mut self, args: &[Val<'gc>]) -> Result<String, Fail<'gc>> {
+    pub(super) fn console_format(&mut self, args: &[Val<'gc>]) -> Result<String, Fail<'gc>> {
         let Some(first) = args.first().copied() else {
             // Chrome and Firefox report an empty line for `console.log()`.
             return Ok(String::new());
@@ -658,7 +658,7 @@ impl<'gc> Interp<'gc> {
         self.to_string(label)
     }
 
-    fn console_emit(&mut self, level: ConsoleLevel, text: String) {
+    pub(super) fn console_emit(&mut self, level: ConsoleLevel, text: String) {
         let Some(host) = self.console_host.as_mut() else {
             // No embedder sink: the record has nowhere to go, exactly like a
             // console whose output stream is closed.

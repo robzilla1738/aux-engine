@@ -293,7 +293,7 @@ pub fn parse_request_head_limited(
         return Err(Http1Error::InvalidRequestToken);
     }
 
-    let headers = parse_header_lines(lines, max_fields)?;
+    let headers = parse_header_lines(lines, max_header_bytes, max_fields)?;
     Ok(Some((
         RequestHead {
             method,
@@ -363,7 +363,7 @@ pub fn parse_response_head_limited(
     }
     let reason = bytes_to_utf8(reason_bytes)?;
 
-    let headers = parse_header_lines(lines, max_fields)?;
+    let headers = parse_header_lines(lines, max_header_bytes, max_fields)?;
     Ok(Some((
         ResponseHead {
             version,
@@ -427,7 +427,11 @@ fn bytes_to_utf8(bytes: &[u8]) -> Result<String, Http1Error> {
         .map_err(|_| Http1Error::InvalidStartLine)
 }
 
-fn parse_header_lines<'a, I>(lines: I, max_fields: usize) -> Result<Headers, Http1Error>
+fn parse_header_lines<'a, I>(
+    lines: I,
+    max_header_bytes: usize,
+    max_fields: usize,
+) -> Result<Headers, Http1Error>
 where
     I: Iterator<Item = &'a [u8]>,
 {
@@ -436,7 +440,7 @@ where
         if raw.is_empty() {
             continue;
         }
-        if raw.len() > 8192 {
+        if raw.len() > max_header_bytes {
             return Err(Http1Error::HeaderTooLarge);
         }
         if raw
@@ -676,8 +680,11 @@ impl ChunkedDecoder {
                     return Ok(true);
                 }
                 let mut trailer_lines = vec![line.as_slice()];
-                let parsed =
-                    parse_header_lines(trailer_lines.drain(..), DEFAULT_MAX_HEADER_FIELDS)?;
+                let parsed = parse_header_lines(
+                    trailer_lines.drain(..),
+                    DEFAULT_MAX_HEADER_BYTES,
+                    DEFAULT_MAX_HEADER_FIELDS,
+                )?;
                 if let Some((name, value)) = parsed.iter().next() {
                     if is_prohibited_trailer_field(name.as_str())
                         || self.trailers.len() >= DEFAULT_MAX_HEADER_FIELDS
@@ -1345,6 +1352,16 @@ mod tests {
         let r2 = read_response_from(&mut reader, "GET", 1024)?;
         assert_eq!(r1.body, b"hello");
         assert_eq!(r2.body, b"hi");
+        Ok(())
+    }
+
+    #[test]
+    fn large_single_header_within_section_limit_parses() -> Result<(), Http1Error> {
+        let long_csp = "default-src 'self'; ".repeat(600); // > 8192 bytes, < 64 KiB
+        let raw = format!("HTTP/1.1 200 OK\r\nContent-Security-Policy: {long_csp}\r\n\r\n");
+        let parsed = parse_response_head(raw.as_bytes())?.ok_or(Http1Error::InvalidHeaderLine)?;
+        assert_eq!(parsed.0.status, 200);
+        assert!(parsed.0.headers.get("content-security-policy").is_some());
         Ok(())
     }
 }

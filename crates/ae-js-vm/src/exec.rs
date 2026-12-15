@@ -133,6 +133,8 @@ pub struct Realm {
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
     performance: perf_api::PerformanceClock,
+    /// Persistent per-canvas 2D drawing state keyed by canvas element handle.
+    canvas2d: std::collections::BTreeMap<u64, canvas2d::Canvas2dState>,
     /// Loop-OSR compiler, counters, and report (SPEC.md §14). Moved into the
     /// interpreter for one epoch and back out, so the report outlives `eval`.
     jit: jit::JitState,
@@ -267,6 +269,7 @@ impl Realm {
             script_referrer: String::new(),
             instruction_fuel: u64::MAX,
             performance: perf_api::PerformanceClock::process(),
+            canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
         })
     }
@@ -908,6 +911,7 @@ impl Realm {
         let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
         let performance = self.performance.clone();
+        let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut jit = Some(std::mem::take(&mut self.jit));
         let packed = self.heap.mutate(|scope| {
             let mut vm = Interp::boot(
@@ -930,6 +934,7 @@ impl Realm {
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
             vm.performance = performance;
+            vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
             let result = run(&mut vm);
             let program = std::mem::replace(
@@ -954,6 +959,7 @@ impl Realm {
                 vm.dom_host.take(),
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
+                vm.canvas2d,
                 vm.jit,
             ))
         });
@@ -972,6 +978,7 @@ impl Realm {
                 dom,
                 loader,
                 byte_loader,
+                canvas2d_out,
                 jit,
             )) => {
                 self.program = program;
@@ -986,6 +993,7 @@ impl Realm {
                 self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
+                self.canvas2d = canvas2d_out;
                 self.jit = jit;
                 result
             }
@@ -996,6 +1004,7 @@ impl Realm {
                 self.dom_host = dom_host;
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
+                self.canvas2d = canvas2d.unwrap_or_default();
                 self.jit = jit.unwrap_or_default();
                 Err(error)
             }
@@ -2008,6 +2017,7 @@ pub(crate) struct Interp<'gc> {
     /// The realm's clock for `performance.now()`/`timeOrigin`. Rebuilt from
     /// the owning [`Realm`] on every eval; the source is shared, not restarted.
     pub(crate) performance: perf_api::PerformanceClock,
+    pub(crate) canvas2d: std::collections::BTreeMap<u64, canvas2d::Canvas2dState>,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
     pub(crate) fetch_host: Option<Box<dyn FetchHost>>,
     /// The embedder console sink for the active evaluation.

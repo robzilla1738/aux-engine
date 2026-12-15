@@ -134,6 +134,8 @@ use ae_text::TextError;
 use ae_text::{Face, FontQuery, FontSet, OutlineCommand};
 use ae_xml::{XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
+pub use crate::net_loader::SharedSubresourceCache;
+
 /// Default layout viewport width in CSS pixels for [`RenderOptions`].
 pub const DEFAULT_VIEWPORT_WIDTH: f64 = 1024.0;
 
@@ -229,6 +231,8 @@ pub struct RenderOptions {
     /// snapshot. The CLI render sets 2 s; the interactive window does not (it
     /// re-renders on input anyway).
     pub animation_pump_budget: Option<std::time::Duration>,
+    /// Optional cross-repaint subresource cache for HTTP/HTTPS renders.
+    pub subresource_cache: Option<SharedSubresourceCache>,
 }
 
 impl RenderOptions {
@@ -247,6 +251,7 @@ impl RenderOptions {
             scroll: None,
             network: NetworkPolicy::default(),
             animation_pump_budget: None,
+            subresource_cache: None,
         }
     }
 
@@ -269,6 +274,7 @@ impl RenderOptions {
             scroll: None,
             network: NetworkPolicy::default(),
             animation_pump_budget: None,
+            subresource_cache: None,
         }
     }
 }
@@ -297,6 +303,10 @@ pub struct RenderedPage {
     /// Each entry is the reference and the reason it was not decoded. The
     /// page does not substitute a blank image or an empty stylesheet.
     pub resource_errors: Vec<ResourceFailure>,
+    /// Display text of script exceptions or host errors during page load.
+    pub script_error_messages: Vec<String>,
+    /// Console messages emitted during page execution (`console.error`, etc.).
+    pub console_messages: Vec<String>,
 }
 
 /// Counters from one pipeline run.
@@ -494,6 +504,9 @@ fn load_page_images(
     document: &Document,
     styles: &ae_render_tree::StyleMap,
     loader: Option<&dyn PageLoader>,
+    mut cache: Option<
+        &mut std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
+    >,
 ) -> Result<PageImages, DomError> {
     let mut pixels: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>> =
         std::collections::HashMap::new();
@@ -506,7 +519,16 @@ fn load_page_images(
     if let Some(loader) = loader {
         let mut hrefs = img_references(document)?;
         hrefs.extend(style_image_references(styles));
-        loader.prefetch(&hrefs);
+        if let Some(cached) = cache.as_deref() {
+            hrefs.retain(|raw| {
+                loader
+                    .resolve_key(raw)
+                    .is_none_or(|key| !cached.contains_key(&key))
+            });
+        }
+        if !hrefs.is_empty() {
+            loader.prefetch(&hrefs);
+        }
     }
     // Key URLs by their resolved absolute form so layout, paint, and the
     // `background-image` resolver all name one decode. A missing loader or a
@@ -515,11 +537,18 @@ fn load_page_images(
         let loader = loader?;
         let key = loader.resolve_key(raw)?;
         if !pixels.contains_key(&key) {
-            let bytes = loader.read_bytes(raw)?;
-            let (width, height, rgba) = decode_image_bytes(&bytes)?;
-            let image =
-                std::sync::Arc::new(ae_raster::scene::Image::new(width, height, rgba).ok()?);
-            pixels.insert(key.clone(), image);
+            if let Some(image) = cache.as_deref().and_then(|c| c.get(&key)).cloned() {
+                pixels.insert(key.clone(), image);
+            } else {
+                let bytes = loader.read_bytes(raw)?;
+                let (width, height, rgba) = decode_image_bytes(&bytes)?;
+                let image =
+                    std::sync::Arc::new(ae_raster::scene::Image::new(width, height, rgba).ok()?);
+                if let Some(cached) = cache.as_deref_mut() {
+                    cached.insert(key.clone(), std::sync::Arc::clone(&image));
+                }
+                pixels.insert(key.clone(), image);
+            }
         }
         Some(key)
     };
@@ -706,11 +735,7 @@ fn collect_img_urls(
 /// Returns [`RenderError`] if parsing, resource loading, layout, paint
 /// lowering, rasterization or PNG encoding rejects the page.
 pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let view = Rc::new(PageView {
-        options: base.clone(),
-        opened: RefCell::new(open_loader(base)?),
-        frames: RefCell::new(HashMap::new()),
-    });
+    let view = Rc::new(PageView::new(base.clone(), open_loader(base)?));
     render_html_with(html, base, &view)
 }
 
@@ -833,9 +858,10 @@ impl OpenedLoader {
 
 fn open_loader(base: &RenderOptions) -> Result<OpenedLoader, RenderError> {
     if let Some(url) = &base.document_url {
-        return Ok(OpenedLoader::Net(Box::new(NetLoader::open(
+        return Ok(OpenedLoader::Net(Box::new(NetLoader::open_with(
             url,
             base.network,
+            base.subresource_cache.clone(),
         )?)));
     }
     if base.document_dir.is_some() || base.server_root.is_some() {
@@ -859,12 +885,37 @@ struct LoadedFrame {
     nested_frames: HashMap<NodeSlot, LoadedFrame>,
 }
 
+type FontSetKey = (
+    bool,
+    Vec<(Option<String>, Vec<UnicodeRange>, Vec<FontFaceSource>)>,
+);
+
+type CachedFontSet = (FontSetKey, Arc<FontSet>, usize, usize);
+
+#[derive(Default)]
+struct PageRenderCaches {
+    decoded_images: HashMap<String, Arc<ae_raster::scene::Image>>,
+    font_set: Option<CachedFontSet>,
+}
+
 /// CSSOM and paint share one loader. A classic script releases the loader
 /// before executing, so a synchronous layout can resolve the same resources.
 struct PageView {
     options: RenderOptions,
     opened: RefCell<OpenedLoader>,
     frames: RefCell<HashMap<NodeSlot, LoadedFrame>>,
+    caches: RefCell<PageRenderCaches>,
+}
+
+impl PageView {
+    fn new(options: RenderOptions, opened: OpenedLoader) -> Self {
+        Self {
+            options,
+            opened: RefCell::new(opened),
+            frames: RefCell::new(HashMap::new()),
+            caches: RefCell::new(PageRenderCaches::default()),
+        }
+    }
 }
 
 impl DocumentView for PageView {
@@ -891,9 +942,19 @@ impl DocumentView for PageView {
             .frames
             .try_borrow()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
-        layout_page_with_frames(document, &self.options, opened.as_page(), &frames)
-            .map(|page| (page.cascade.styles, page.laid.fragment_tree.root))
-            .map_err(|error| DomHostError::Host(error.to_string()))
+        let mut caches = self
+            .caches
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        layout_page_with_frames(
+            document,
+            &self.options,
+            opened.as_page(),
+            &frames,
+            Some(&mut caches),
+        )
+        .map(|page| (page.cascade.styles, page.laid.fragment_tree.root))
+        .map_err(|error| DomHostError::Host(error.to_string()))
     }
 }
 
@@ -1348,11 +1409,7 @@ fn sync_nested_frames(
         let mut child_base = base.clone();
         child_base.document_dir.clone_from(&sub.document_dir);
         child_base.document_url.clone_from(&sub.document_url);
-        let child_view = Rc::new(PageView {
-            options: child_base.clone(),
-            opened: RefCell::new(open_loader(&child_base)?),
-            frames: RefCell::new(HashMap::new()),
-        });
+        let child_view = Rc::new(PageView::new(child_base.clone(), open_loader(&child_base)?));
         let (mut child_loop, _) =
             prepare_document_loop(&sub.html, &child_base, &child_view, depth + 1)?;
         let Some(child_doc) = child_loop.window().document_ref() else {
@@ -1427,6 +1484,12 @@ fn render_prepared_document(
     base: &RenderOptions,
     view: &Rc<PageView>,
 ) -> Result<RenderedPage, RenderError> {
+    let console_messages: Vec<String> = event_loop
+        .window()
+        .console_records()
+        .into_iter()
+        .map(|record| format!("{:?}: {}", record.level, record.text))
+        .collect();
     let document = event_loop.window().document().ok_or(RenderError::Script(
         ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
     ))?;
@@ -1435,6 +1498,8 @@ fn render_prepared_document(
         render_document_with_frames(&document, base, view.opened.borrow_mut().as_page(), &frames)?;
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
+    page.script_error_messages.clone_from(&scripts.errors);
+    page.console_messages = console_messages;
     page.diagnostics.reftest_wait = has_reftest_wait_class(&document)?;
     Ok(page)
 }
@@ -1651,11 +1716,7 @@ fn document_load_error(error: ae_runtime::RuntimeError) -> RenderError {
 /// Returns [`RenderError::Xml`] when the document is not well-formed, and the
 /// same later-stage errors as [`render_html`].
 pub fn render_xhtml(xhtml: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let view = Rc::new(PageView {
-        options: base.clone(),
-        opened: RefCell::new(open_loader(base)?),
-        frames: RefCell::new(HashMap::new()),
-    });
+    let view = Rc::new(PageView::new(base.clone(), open_loader(base)?));
     render_xhtml_with(xhtml, base, &view)
 }
 
@@ -1687,6 +1748,7 @@ fn layout_with_clamped_scroll(
     mut loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
 ) -> Result<(PageLayout, Option<(i32, i32)>), RenderError> {
+    let mut caches = PageRenderCaches::default();
     let layout = layout_page_with_frames(
         document,
         base,
@@ -1694,6 +1756,7 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
+        Some(&mut caches),
     )?;
     let requested = base.scroll;
     let clamped =
@@ -1710,6 +1773,7 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
+        Some(&mut caches),
     )?;
     Ok((layout, clamped))
 }
@@ -1917,6 +1981,7 @@ fn layout_page_with_frames(
     base: &RenderOptions,
     mut loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
+    caches: Option<&mut PageRenderCaches>,
 ) -> Result<PageLayout, RenderError> {
     if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
         return Err(RenderError::Encode(format!(
@@ -1933,13 +1998,17 @@ fn layout_page_with_frames(
             .map(|loader| &mut **loader as &mut dyn PageLoader),
     )?;
     let page_loader = loader.as_deref();
+    let (font_cache, image_cache) = match caches {
+        Some(caches) => (Some(&mut caches.font_set), Some(&mut caches.decoded_images)),
+        None => (None, None),
+    };
     let (fonts, font_faces_installed, font_faces_skipped) =
-        assemble_fonts(base.system_fonts, &cascade.sheets, page_loader)?;
+        assemble_fonts(base.system_fonts, &cascade.sheets, page_loader, font_cache)?;
     // Raster images are decoded once up front (applying any ICC profile):
     // layout takes intrinsic sizes, paint takes shared pixels, and anything
     // unloadable keeps the typed refusal it always produced.
-    let mut image_store =
-        load_page_images(document, &cascade.styles, page_loader).map_err(RenderError::Html)?;
+    let mut image_store = load_page_images(document, &cascade.styles, page_loader, image_cache)
+        .map_err(RenderError::Html)?;
     for &slot in frames.keys() {
         if document.is_connected(slot).unwrap_or(false)
             && !image_store.intrinsic.contains_key(&slot)
@@ -2211,6 +2280,8 @@ fn render_document_with_frames(
         layout_root,
         diagnostics,
         resource_errors,
+        script_error_messages: Vec::new(),
+        console_messages: Vec::new(),
     })
 }
 
@@ -2219,11 +2290,36 @@ fn render_document_with_frames(
 /// Spec: CSS Fonts Level 4 §4.1–§4.3 and §5.2. The user-agent face stays at
 /// index 0 so an unmatched family still falls back to it. An authored face is
 /// appended, and ties keep the earlier face.
+fn font_set_key(system_fonts: bool, sheets: &[Arc<Stylesheet>]) -> FontSetKey {
+    let mut faces = Vec::new();
+    for sheet in sheets {
+        for rule in &sheet.font_faces {
+            let descriptors = rule.parse_descriptors();
+            if descriptors.is_valid() {
+                faces.push((
+                    descriptors.family,
+                    descriptors.unicode_ranges,
+                    descriptors.sources,
+                ));
+            }
+        }
+    }
+    (system_fonts, faces)
+}
+
 fn assemble_fonts(
     system_fonts: bool,
     sheets: &[Arc<Stylesheet>],
     loader: Option<&dyn PageLoader>,
+    cache: Option<&mut Option<CachedFontSet>>,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
+    let key = cache.as_ref().map(|_| font_set_key(system_fonts, sheets));
+    if let (Some(cache), Some(key)) = (cache.as_deref(), key.as_ref())
+        && let Some((cached_key, fonts, installed, skipped)) = cache
+        && cached_key == key
+    {
+        return Ok((Arc::clone(fonts), *installed, *skipped));
+    }
     let builtin = FontSet::builtin().map_err(RenderError::Font)?;
     let mut fonts = if system_fonts && !system_faces().is_empty() {
         let mut set = FontSet::new(system_faces().to_vec());
@@ -2239,7 +2335,11 @@ fn assemble_fonts(
     let (installed, skipped) = loader.map_or((0, 0), |loader| {
         install_authored_faces(&mut fonts, sheets, loader)
     });
-    Ok((Arc::new(fonts), installed, skipped))
+    let fonts = Arc::new(fonts);
+    if let (Some(cache), Some(key)) = (cache, key) {
+        *cache = Some((key, Arc::clone(&fonts), installed, skipped));
+    }
+    Ok((fonts, installed, skipped))
 }
 
 /// Loads each valid `@font-face` whose `src` this renderer can read.
@@ -3393,8 +3493,6 @@ mod tests {
     /// the final label and an advanced CSS animation.
     #[test]
     fn animation_frame_loop_paints_final_text_without_per_frame_restyle() -> TestResult {
-        use std::cell::RefCell;
-        use std::collections::HashMap;
         use std::rc::Rc;
         use std::time::{Duration, Instant};
 
@@ -3402,11 +3500,7 @@ mod tests {
 
         let html = animation_loop_page();
         let base = options(1024.0);
-        let view = Rc::new(PageView {
-            options: base.clone(),
-            opened: RefCell::new(open_loader(&base)?),
-            frames: RefCell::new(HashMap::new()),
-        });
+        let view = Rc::new(PageView::new(base.clone(), open_loader(&base)?));
 
         let started = Instant::now();
         let (mut event_loop, scripts) = prepare_document_loop(&html, &base, &view, 0)?;

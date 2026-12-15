@@ -2012,4 +2012,83 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn runtime_exposes_match_media_events_anchor_utils_scroll_name_and_canvas2d() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        let out = window.eval(
+            "var mql = matchMedia('(min-width: 1px)'); \
+             var mqlEvents = []; \
+             var cb = function (e) { mqlEvents.push(e.type + ':' + (e.currentTarget === mql)); }; \
+             mql.addEventListener('change', cb); \
+             mql.dispatchEvent(new Event('change')); \
+             mql.removeEventListener('change', cb); \
+             mql.dispatchEvent(new Event('change')); \
+             var legacy = 0; \
+             var legacyCb = function () { legacy += 1; }; \
+             mql.addListener(legacyCb); \
+             mql.dispatchEvent(new Event('change')); \
+             mql.removeListener(legacyCb); \
+             mql.dispatchEvent(new Event('change')); \
+             var a = document.createElement('a'); \
+             a.setAttribute('href', 'https://example.com:8443/docs/page?q=1#sec'); \
+             var anchorOut = [a.origin, a.protocol, a.hostname, a.port, a.pathname, a.search, a.hash, a.toString()].join('|'); \
+             var named = document.createElement('input'); \
+             named.setAttribute('name', 'token'); \
+             document.body.appendChild(named); \
+             var nameCountBefore = document.getElementsByName('token').length; \
+             named.setAttribute('name', 'other'); \
+             var nameCountAfter = document.getElementsByName('token').length; \
+             scrollTo(12, 48); \
+             scrollBy(3, 2); \
+             var scrollOut = [scrollX, scrollY, pageXOffset, pageYOffset].join(','); \
+             var c1 = document.createElement('canvas'); \
+             c1.width = 16; c1.height = 16; \
+             var ctx1 = c1.getContext('2d'); \
+             ctx1.save(); \
+             ctx1.translate(2, 2); \
+             ctx1.strokeStyle = '#ff0000'; \
+             ctx1.lineWidth = 4; \
+             ctx1.lineCap = 'round'; \
+             ctx1.beginPath(); \
+             ctx1.moveTo(0, 4); \
+             ctx1.lineTo(10, 4); \
+             ctx1.stroke(); \
+             ctx1.restore(); \
+             var c2 = document.createElement('canvas'); \
+             c2.width = 16; c2.height = 16; \
+             var ctx2 = c2.getContext('2d'); \
+             ctx2.globalCompositeOperation = 'lighter'; \
+             ctx2.drawImage(c1, 0, 0); \
+             var px = ctx2.getImageData(6, 6, 1, 1).data; \
+             [mqlEvents.join(',') + ':' + legacy, anchorOut, nameCountBefore + '->' + nameCountAfter, scrollOut, px[0] + ',' + px[3]].join(' || ')",
+        )?;
+        assert_eq!(
+            out.value,
+            "change:true:1 || https://example.com:8443|https:|example.com|8443|/docs/page|?q=1|#sec|https://example.com:8443/docs/page?q=1#sec || 1->0 || 15,50,15,50 || 255,255"
+        );
+        // Canvas 2D state persists across evals on the same element.
+        assert_eq!(
+            window
+                .eval("ctx1.getTransform().a + ',' + ctx1.getTransform().e")?
+                .value,
+            "1,0"
+        );
+        // Spec: WHATWG HTML §8.1.7.3 reportError dispatches cancelable 'error' ErrorEvent.
+        let reported = window.eval(
+            "var errs = []; \
+             function onErr(ev) { \
+                 errs.push(ev.type + ':' + ev.cancelable + ':' + ev.error); \
+                 if (ev.error === 'handled') ev.preventDefault(); \
+             } \
+             window.addEventListener('error', onErr); \
+             reportError('handled'); \
+             reportError('unhandled'); \
+             window.removeEventListener('error', onErr); \
+             errs.join('|')",
+        )?;
+        assert_eq!(reported.value, "error:true:handled|error:true:unhandled");
+        Ok(())
+    }
 }

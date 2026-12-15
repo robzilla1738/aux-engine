@@ -883,12 +883,68 @@ impl HttpClient {
         deadline: Option<Instant>,
     ) -> Result<(FetchResponse, NegotiatedProtocol, Option<PooledConnection>), ClientError> {
         let pooled = self.pool.take(key).map(|conn| conn.0);
-        match pooled {
-            Some(PooledConnectionInner::H2 {
-                transport,
-                connection,
-            }) => {
-                let result = self.h2_round_trip(
+        if let Some(conn) = pooled {
+            let attempt = match conn {
+                PooledConnectionInner::H2 {
+                    transport,
+                    connection,
+                } => self
+                    .h2_round_trip(
+                        transport,
+                        connection,
+                        authority,
+                        target,
+                        request,
+                        cookie_header.as_deref(),
+                        deadline,
+                    )
+                    .map(|(response, reusable)| {
+                        (
+                            response,
+                            NegotiatedProtocol::Http2,
+                            reusable.map(|(transport, connection)| {
+                                PooledConnection(PooledConnectionInner::H2 {
+                                    transport,
+                                    connection,
+                                })
+                            }),
+                        )
+                    }),
+                PooledConnectionInner::H1 { transport } => self
+                    .h1_round_trip(
+                        transport,
+                        authority,
+                        target,
+                        request,
+                        cookie_header.as_deref(),
+                        deadline,
+                    )
+                    .map(|(response, transport)| {
+                        (
+                            response,
+                            NegotiatedProtocol::Http11,
+                            transport.map(|transport| {
+                                PooledConnection(PooledConnectionInner::H1 { transport })
+                            }),
+                        )
+                    }),
+            };
+            match attempt {
+                Ok(ok) => return Ok(ok),
+                // RFC 9112 §6.3.1: retry idempotent requests once on a fresh
+                // connection if the peer closed an idle pooled socket.
+                Err(err)
+                    if is_idempotent_method(&request.method)
+                        && is_stale_pooled_error(&err)
+                        && check_deadline(deadline).is_ok() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let (transport, protocol) = self.dial(key, host, authority, port, secure, deadline)?;
+        match protocol {
+            NegotiatedProtocol::Http2 => {
+                let connection = Box::new(H2Connection::new(H2Role::Client));
+                let (response, reusable) = self.h2_round_trip(
                     transport,
                     connection,
                     authority,
@@ -896,84 +952,33 @@ impl HttpClient {
                     request,
                     cookie_header.as_deref(),
                     deadline,
-                );
-                match result {
-                    Ok((response, transport, connection)) => Ok((
-                        response,
-                        NegotiatedProtocol::Http2,
-                        Some(PooledConnection(PooledConnectionInner::H2 {
+                )?;
+                Ok((
+                    response,
+                    NegotiatedProtocol::Http2,
+                    reusable.map(|(transport, connection)| {
+                        PooledConnection(PooledConnectionInner::H2 {
                             transport,
                             connection,
-                        })),
-                    )),
-                    Err(err) => Err(err), // connection dropped on protocol error
-                }
+                        })
+                    }),
+                ))
             }
-            Some(PooledConnectionInner::H1 { transport }) => {
-                match self.h1_round_trip(
+            NegotiatedProtocol::Http11 => {
+                let (response, transport) = self.h1_round_trip(
                     transport,
                     authority,
                     target,
                     request,
                     cookie_header.as_deref(),
                     deadline,
-                ) {
-                    Ok((response, transport)) => Ok((
-                        response,
-                        NegotiatedProtocol::Http11,
-                        transport.map(|transport| {
-                            PooledConnection(PooledConnectionInner::H1 { transport })
-                        }),
-                    )),
-                    Err(err) => Err(err),
-                }
-            }
-            None => {
-                let (transport, protocol) =
-                    self.dial(key, host, authority, port, secure, deadline)?;
-                match protocol {
-                    NegotiatedProtocol::Http2 => {
-                        let connection = Box::new(H2Connection::new(H2Role::Client));
-                        let result = self.h2_round_trip(
-                            transport,
-                            connection,
-                            authority,
-                            target,
-                            request,
-                            cookie_header.as_deref(),
-                            deadline,
-                        );
-                        result.map(|(response, transport, connection)| {
-                            (
-                                response,
-                                NegotiatedProtocol::Http2,
-                                Some(PooledConnection(PooledConnectionInner::H2 {
-                                    transport,
-                                    connection,
-                                })),
-                            )
-                        })
-                    }
-                    NegotiatedProtocol::Http11 => {
-                        match self.h1_round_trip(
-                            transport,
-                            authority,
-                            target,
-                            request,
-                            cookie_header.as_deref(),
-                            deadline,
-                        ) {
-                            Ok((response, transport)) => Ok((
-                                response,
-                                NegotiatedProtocol::Http11,
-                                transport.map(|transport| {
-                                    PooledConnection(PooledConnectionInner::H1 { transport })
-                                }),
-                            )),
-                            Err(err) => Err(err),
-                        }
-                    }
-                }
+                )?;
+                Ok((
+                    response,
+                    NegotiatedProtocol::Http11,
+                    transport
+                        .map(|transport| PooledConnection(PooledConnectionInner::H1 { transport })),
+                ))
             }
         }
     }
@@ -1051,13 +1056,19 @@ impl HttpClient {
                 "resolve {address}: no address"
             )));
         }
+        let count = resolved.len();
         let mut last_error = None;
-        for candidate in resolved {
-            let budget = stage_budget(self.timeouts.connect, deadline)?;
+        for (idx, candidate) in resolved.into_iter().enumerate() {
+            let remaining = count.saturating_sub(idx);
+            let mut budget = stage_budget(self.timeouts.connect, deadline)?;
+            if remaining > 1 {
+                let per_addr = budget / u32::try_from(remaining).unwrap_or(1);
+                budget = budget.min(Duration::from_secs(3).max(per_addr));
+            }
             match TcpStream::connect_timeout(&candidate, budget) {
                 Ok(stream) => return Ok(stream),
                 Err(error) => {
-                    if io_expired(&error) {
+                    if io_expired(&error) && (remaining == 1 || check_deadline(deadline).is_err()) {
                         return Err(ClientError::Timeout(TimeoutStage::Connect));
                     }
                     last_error = Some(error);
@@ -1166,14 +1177,15 @@ impl HttpClient {
 
     /// Pumps one H2 request/response over the connection state machine.
     /// Processes one batch of H2 events for `stream_id`, folding status, headers, and
-    /// body into the accumulators. Returns true when the response stream ended.
+    /// body into the accumulators.
     fn process_h2_response_events(
         events: &[H2Event],
         stream_id: u32,
         status: &mut u16,
         headers: &mut Headers,
         body: &mut Vec<u8>,
-    ) -> bool {
+        goaway: &mut bool,
+    ) -> Result<bool, ClientError> {
         let mut done = false;
         for event in events {
             match event {
@@ -1183,17 +1195,32 @@ impl HttpClient {
                     end_stream,
                     ..
                 } if *id == stream_id => {
+                    let mut block_status = 0u16;
+                    let mut block_headers = Headers::new();
                     for field in fields {
                         if field.name == b":status" {
-                            *status = std::str::from_utf8(&field.value)
+                            block_status = std::str::from_utf8(&field.value)
                                 .unwrap_or("0")
                                 .parse()
                                 .unwrap_or(0);
                         } else if field.name.first() != Some(&b':') {
-                            drop(headers.append_str(
+                            drop(block_headers.append_str(
                                 std::str::from_utf8(&field.name).unwrap_or_default(),
                                 std::str::from_utf8(&field.value).unwrap_or_default(),
                             ));
+                        }
+                    }
+                    // RFC 9113 §8.1: skip informational 1xx blocks so they do
+                    // not overwrite final response headers or complete the stream.
+                    if (100..200).contains(&block_status) {
+                        continue;
+                    }
+                    if block_status != 0 {
+                        *status = block_status;
+                    }
+                    for (name, value) in block_headers.iter() {
+                        if let Some(v) = value.as_str() {
+                            drop(headers.append_str(name.as_str(), v));
                         }
                     }
                     if *end_stream {
@@ -1206,17 +1233,34 @@ impl HttpClient {
                     end_stream,
                     ..
                 } if *id == stream_id => {
+                    if body.len().saturating_add(data.len()) > MAX_DECODED_BODY_BYTES {
+                        return Err(ClientError::Transport(
+                            "h2 response body exceeds limit".to_owned(),
+                        ));
+                    }
                     body.extend_from_slice(data);
                     if *end_stream {
                         done = true;
                     }
                 }
+                H2Event::StreamReset {
+                    stream_id: id,
+                    error_code,
+                } if *id == stream_id => {
+                    return Err(ClientError::Transport(format!(
+                        "h2 stream {id} reset ({error_code})"
+                    )));
+                }
+                H2Event::GoAway { .. } => {
+                    *goaway = true;
+                }
                 _ => {}
             }
         }
-        done
+        Ok(done)
     }
 
+    #[allow(clippy::type_complexity)]
     fn h2_round_trip(
         &self,
         mut transport: Transport,
@@ -1226,7 +1270,7 @@ impl HttpClient {
         request: &FetchRequest,
         cookie_header: Option<&str>,
         deadline: Option<Instant>,
-    ) -> Result<(FetchResponse, Transport, Box<H2Connection>), ClientError> {
+    ) -> Result<(FetchResponse, Option<(Transport, Box<H2Connection>)>), ClientError> {
         let scheme = if matches!(transport, Transport::Tls(_)) {
             "https"
         } else {
@@ -1291,8 +1335,9 @@ impl HttpClient {
         let mut status = 0u16;
         let mut headers = Headers::new();
         let mut body = Vec::new();
+        let mut goaway = false;
         let mut buf = [0u8; 16_384];
-        for _ in 0..1000 {
+        loop {
             let (read_budget, write_budget) = stage_budgets(self.timeouts, deadline)?;
             transport.set_timeouts(read_budget, write_budget);
             let n = transport
@@ -1318,12 +1363,6 @@ impl HttpClient {
                 connection
                     .release_incoming_data(stream_id, consumed)
                     .map_err(ClientError::Http2)?;
-                let updates = connection.take_output();
-                if !updates.is_empty() {
-                    transport
-                        .write_all(&updates)
-                        .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
-                }
             }
             let done = Self::process_h2_response_events(
                 &events,
@@ -1331,10 +1370,19 @@ impl HttpClient {
                 &mut status,
                 &mut headers,
                 &mut body,
-            );
+                &mut goaway,
+            )?;
+            let out = connection.take_output();
+            if !out.is_empty() && (!done || !goaway) {
+                let _ = transport.write_all(&out);
+                let _ = transport.flush();
+            }
             if done {
-                // The stream is complete; trailing WINDOW_UPDATEs for a closed stream
-                // need not be transmitted (RFC 9113 §6.9 permits discarding them).
+                let reusable = if goaway {
+                    None
+                } else {
+                    Some((transport, connection))
+                };
                 return Ok((
                     FetchResponse {
                         url: String::new(),
@@ -1346,23 +1394,10 @@ impl HttpClient {
                         from_cache: false,
                         redirected: false,
                     },
-                    transport,
-                    connection,
+                    reusable,
                 ));
             }
-            let out = connection.take_output();
-            if !out.is_empty() {
-                transport
-                    .write_all(&out)
-                    .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
-                transport
-                    .flush()
-                    .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
-            }
         }
-        Err(ClientError::Transport(
-            "h2 response did not complete".to_owned(),
-        ))
     }
 }
 
@@ -1387,6 +1422,20 @@ impl Read for TransportReadAdapter {
 
 fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn is_idempotent_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+    )
+}
+
+fn is_stale_pooled_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Transport(_) | ClientError::Http1(crate::http1::Http1Error::UnexpectedEof)
+    )
 }
 
 /// Fails when the whole-fetch budget has already expired.
@@ -2111,6 +2160,153 @@ mod fetch_client_tests {
             http.fetch(&err_req),
             Err(ClientError::Transport(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn h2_response_events_skip_1xx_and_track_goaway_and_stream_reset() -> TestResult<()> {
+        use crate::hpack::HpackField;
+        use crate::{H2Event, Headers};
+
+        let mut status = 0u16;
+        let mut headers = Headers::new();
+        let mut body = Vec::new();
+        let mut goaway = false;
+
+        let early_and_final = vec![
+            H2Event::Headers {
+                stream_id: 1,
+                fields: vec![
+                    HpackField::new(b":status".to_vec(), b"103".to_vec()),
+                    HpackField::new(b"link".to_vec(), b"</app.css>; rel=preload".to_vec()),
+                ],
+                end_stream: false,
+                trailers: false,
+            },
+            H2Event::Headers {
+                stream_id: 1,
+                fields: vec![
+                    HpackField::new(b":status".to_vec(), b"200".to_vec()),
+                    HpackField::new(b"content-type".to_vec(), b"text/html".to_vec()),
+                ],
+                end_stream: false,
+                trailers: false,
+            },
+            H2Event::Data {
+                stream_id: 1,
+                data: b"ok".to_vec(),
+                wire_len: 2,
+                end_stream: true,
+            },
+            H2Event::GoAway {
+                last_stream_id: 1,
+                error_code: 0,
+                debug: Vec::new(),
+            },
+        ];
+        let done = HttpClient::process_h2_response_events(
+            &early_and_final,
+            1,
+            &mut status,
+            &mut headers,
+            &mut body,
+            &mut goaway,
+        )?;
+        assert!(done);
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("content-type").and_then(|v| v.as_str()),
+            Some("text/html")
+        );
+        assert!(
+            headers.get("link").is_none(),
+            "103 Early Hints headers must not pollute final response headers"
+        );
+        assert_eq!(body, b"ok");
+        assert!(goaway);
+
+        let reset = vec![H2Event::StreamReset {
+            stream_id: 3,
+            error_code: 0x8,
+        }];
+        let err = HttpClient::process_h2_response_events(
+            &reset,
+            3,
+            &mut status,
+            &mut headers,
+            &mut body,
+            &mut goaway,
+        );
+        assert!(matches!(err, Err(ClientError::Transport(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_idle_eof_retries_idempotent_get_once_on_fresh_connection() -> TestResult<()> {
+        use crate::Headers;
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::thread;
+        // First response keeps connection alive, then server immediately closes
+        // it on the second accept without sending bytes (simulating server idle
+        // close race), and serves 200 on the third accept.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || -> TestResult<()> {
+            // Connection 1: serve /one, then close after reading /two (EOF race).
+            {
+                let (mut socket, _) = listener.accept()?;
+                let mut reader = crate::http1::Http1Reader::new(socket.try_clone()?);
+                let _head = reader.read_request_head()?;
+                let mut headers = Headers::new();
+                drop(headers.append_str("content-length", "3"));
+                let mut wire = crate::http1::serialize_response_head(&crate::http1::ResponseHead {
+                    version: crate::http1::HttpVersion::Http11,
+                    status: 200,
+                    reason: "OK".to_owned(),
+                    headers,
+                });
+                wire.extend_from_slice(b"one");
+                socket.write_all(&wire)?;
+                socket.flush()?;
+                // Wait for client's second request on this pooled socket, then drop without replying.
+                let _second = reader.read_request_head();
+            }
+            // Connection 2 (fresh dial after retry): serve /two.
+            {
+                let (mut socket, _) = listener.accept()?;
+                let mut reader = crate::http1::Http1Reader::new(socket.try_clone()?);
+                let _head = reader.read_request_head()?;
+                let mut headers = Headers::new();
+                drop(headers.append_str("content-length", "3"));
+                let mut wire = crate::http1::serialize_response_head(&crate::http1::ResponseHead {
+                    version: crate::http1::HttpVersion::Http11,
+                    status: 200,
+                    reason: "OK".to_owned(),
+                    headers,
+                });
+                wire.extend_from_slice(b"two");
+                socket.write_all(&wire)?;
+                socket.flush()?;
+            }
+            Ok(())
+        });
+
+        let mut http = client()?;
+        let r1 = http.fetch(&FetchRequest::get(
+            &format!("http://127.0.0.1:{}/one", addr.port()),
+            partition()?,
+        ))?;
+        assert_eq!(r1.body, b"one");
+        let r2 = http.fetch(&FetchRequest::get(
+            &format!("http://127.0.0.1:{}/two", addr.port()),
+            partition()?,
+        ))?;
+        assert_eq!(r2.body, b"two");
+        server
+            .join()
+            .map_err(|_| "server thread panicked")?
+            .map_err(|e| format!("server error: {e}"))?;
         Ok(())
     }
 }

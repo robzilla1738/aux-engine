@@ -183,54 +183,44 @@ pub(super) fn media_environment((width, height): (f64, f64)) -> MediaEnvironment
     }
 }
 
-pub(super) fn unretargeted_element_from_point(
-    view: &dyn DocumentView,
-    document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
+pub(super) fn unretargeted_elements_from_point_in(
+    styles: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
     x: f64,
     y: f64,
-) -> Result<Option<NodeSlot>, DomHostError> {
-    Ok(
-        unretargeted_elements_from_point(view, document, sheet_overrides, adopted_sheets, x, y)?
-            .first()
-            .copied(),
-    )
-}
-
-/// All unretargeted elements at the point, topmost first. The fragment walk
-/// is bottom-to-top paint order for this layout tree; reversing it preserves
-/// the same top element as `elementFromPoint` and exposes the rest of the
-/// stack for `elementsFromPoint`.
-pub(super) fn unretargeted_elements_from_point(
-    view: &dyn DocumentView,
-    document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
-    x: f64,
-    y: f64,
-) -> Result<Vec<NodeSlot>, DomHostError> {
-    if !in_viewport(view.viewport(), x, y) {
-        return Ok(Vec::new());
+) -> Vec<NodeSlot> {
+    if !in_viewport(viewport, x, y) {
+        return Vec::new();
     }
-    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut hits = Vec::new();
-    visit(&root, x, y, &styles, &mut hits);
+    visit(root, x, y, styles, &mut hits);
     hits.reverse();
     hits.dedup();
-    Ok(hits)
+    hits
 }
 
-pub(super) fn element_from_point(
-    view: &dyn DocumentView,
+pub(super) fn unretargeted_element_from_point_in(
+    styles: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
+    x: f64,
+    y: f64,
+) -> Option<NodeSlot> {
+    unretargeted_elements_from_point_in(styles, root, viewport, x, y)
+        .first()
+        .copied()
+}
+
+pub(super) fn element_from_point_in(
+    styles: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
     document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, DomHostError> {
-    let hit =
-        unretargeted_element_from_point(view, document, sheet_overrides, adopted_sheets, x, y)?;
+    let hit = unretargeted_element_from_point_in(styles, root, viewport, x, y);
     // CSSOM View §5 and WHATWG DOM §2.9. A document hit must never
     // expose a node inside a shadow root, even if the root is open.
     hit.map(|node| document.retarget(node, document.root()))
@@ -238,19 +228,15 @@ pub(super) fn element_from_point(
         .map_err(dom_host_error)
 }
 
-/// CSSOM View §5 `Document.elementsFromPoint(x, y)`. Every hit is retargeted
-/// into the document tree before duplicates are removed, so a shadow host and
-/// its descendants cannot expose shadow-internal identity through this list.
-pub(super) fn elements_from_point(
-    view: &dyn DocumentView,
+pub(super) fn elements_from_point_in(
+    styles: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
     document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
     x: f64,
     y: f64,
 ) -> Result<Vec<NodeSlot>, DomHostError> {
-    let hits =
-        unretargeted_elements_from_point(view, document, sheet_overrides, adopted_sheets, x, y)?;
+    let hits = unretargeted_elements_from_point_in(styles, root, viewport, x, y);
     let mut out = Vec::new();
     for hit in hits {
         let retargeted = document
@@ -263,32 +249,27 @@ pub(super) fn elements_from_point(
     Ok(out)
 }
 
-/// CSSOM View §6. Snapshot all fragments in content order (including CSS 2D
-/// transforms along the fragment ancestry) before deriving the bounding box.
-pub(super) fn boxes(
-    view: &dyn DocumentView,
+pub(super) fn boxes_in(
+    styles: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
     document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
     element: NodeSlot,
 ) -> Result<Vec<PhysicalRect>, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(Vec::new());
     }
-    let viewport = view.viewport();
-    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
-    let root_font_px = root_font_size_px(document, &styles, viewport);
+    let root_font_px = root_font_size_px(document, styles, viewport);
     let mut boxes = Vec::new();
-    collect_element_boxes_transformed(&root, &styles, element, viewport, root_font_px, &mut boxes);
+    collect_element_boxes_transformed(root, styles, element, viewport, root_font_px, &mut boxes);
     Ok(boxes)
 }
 
-/// CSSOM View §7 (`client*`, `scroll*`) and Resize Observer 1 §3 untransformed box metrics.
-pub(super) fn box_metrics(
-    view: &dyn DocumentView,
+pub(super) fn box_metrics_in(
+    styles: &StyleMap,
+    root: &Fragment,
+    viewport: (f64, f64),
     document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
     element: NodeSlot,
 ) -> Result<LayoutBoxMetrics, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
@@ -300,8 +281,6 @@ pub(super) fn box_metrics(
         .element_namespace(element)
         .map_err(dom_host_error)?
         == Namespace::Svg;
-    let viewport = view.viewport();
-    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let Some(style) = styles.style(element) else {
         return Ok(LayoutBoxMetrics {
             is_root_element,
@@ -309,7 +288,7 @@ pub(super) fn box_metrics(
             ..LayoutBoxMetrics::EMPTY
         });
     };
-    if is_boxless_display(style) || has_display_none_ancestor(document, &styles, element) {
+    if is_boxless_display(style) || has_display_none_ancestor(document, styles, element) {
         return Ok(LayoutBoxMetrics {
             is_root_element,
             is_svg,
@@ -318,8 +297,8 @@ pub(super) fn box_metrics(
     }
     Ok(compute_box_metrics(
         document,
-        &styles,
-        &root,
+        styles,
+        root,
         element,
         style,
         is_root_element,
@@ -328,22 +307,19 @@ pub(super) fn box_metrics(
     ))
 }
 
-/// Intersection Observer §3.2.2 containing-block chain check and intermediate overflow clip.
-pub(super) fn intersection_clip_rect(
-    view: &dyn DocumentView,
+pub(super) fn intersection_clip_rect_in(
+    styles: &StyleMap,
+    frag_root: &Fragment,
+    viewport: (f64, f64),
     document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
     root_opt: Option<NodeSlot>,
     target: NodeSlot,
 ) -> Result<Option<ClientRect>, DomHostError> {
     if !document.is_connected(target).map_err(dom_host_error)? {
         return Ok(None);
     }
-    let viewport = view.viewport();
-    let (styles, frag_root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     if styles.style(target).is_none_or(|s| is_boxless_display(s))
-        || has_display_none_ancestor(document, &styles, target)
+        || has_display_none_ancestor(document, styles, target)
     {
         return Ok(None);
     }
@@ -353,18 +329,18 @@ pub(super) fn intersection_clip_rect(
         Some(slot) => {
             if !document.is_connected(slot).map_err(dom_host_error)?
                 || styles.style(slot).is_none_or(|s| is_boxless_display(s))
-                || has_display_none_ancestor(document, &styles, slot)
+                || has_display_none_ancestor(document, styles, slot)
             {
                 return Ok(None);
             }
             Some(slot)
         }
     };
-    let root_font_px = root_font_size_px(document, &styles, viewport);
+    let root_font_px = root_font_size_px(document, styles, viewport);
     walk_intersection_clip(
         document,
-        &styles,
-        &frag_root,
+        styles,
+        frag_root,
         target,
         stop_root,
         viewport,
@@ -373,18 +349,14 @@ pub(super) fn intersection_clip_rect(
     .map_err(dom_host_error)
 }
 
-/// CSSOM §7.2. Resolve against the latest cascade on each property read.
-pub(super) fn display(
-    view: &dyn DocumentView,
+pub(super) fn display_in(
+    styles: &StyleMap,
     document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
     element: NodeSlot,
 ) -> Result<String, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(String::new());
     }
-    let styles = view.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let Some(style) = styles.style(element) else {
         return Ok(String::new());
     };
@@ -397,27 +369,23 @@ pub(super) fn display(
     }
 }
 
-/// CSSOM View §7. Position uses the first fragment, size uses the bounds
-/// of all the principal box's fragments, including zero-width fragments.
-pub(super) fn offsets(
-    view: &dyn DocumentView,
+pub(super) fn offsets_in(
+    styles: &StyleMap,
+    root: &Fragment,
     document: &Document,
-    sheet_overrides: &HashMap<NodeSlot, String>,
-    adopted_sheets: &AdoptedSheetMap,
     element: NodeSlot,
 ) -> Result<ElementOffsets, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(ElementOffsets::EMPTY);
     }
-    let (styles, root) = view.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
     let mut boxes = Vec::new();
-    collect_element_boxes(&root, &styles, element, &mut boxes);
+    collect_element_boxes(root, styles, element, &mut boxes);
     let Some(first) = boxes.first() else {
         return Ok(ElementOffsets::EMPTY);
     };
     let mut rect = bounds(*first, boxes.iter().skip(1));
     let body = super::body_of(document).map_err(dom_host_error)?;
-    let parent = offset_parent(document, &styles, &root, element, body).map_err(dom_host_error)?;
+    let parent = offset_parent(document, styles, root, element, body).map_err(dom_host_error)?;
     let (left, top) = parent.map_or((0.0, 0.0), Fragment::padding_origin);
     rect.x = if Some(element) == body {
         0.0

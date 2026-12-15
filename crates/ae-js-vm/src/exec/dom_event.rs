@@ -1943,14 +1943,23 @@ impl<'gc> Interp<'gc> {
     /// recent value is retained at `web.dom.lastError[0]`. This is the same
     /// choice `ae_dom::DispatchOutcome` makes for listener effects: an
     /// invocation is recorded, not rethrown into the dispatcher.
-    fn dom_record_listener_error(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+    pub(super) fn dom_record_listener_error(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let _ = self.dom_report_error(value)?;
+        Ok(())
+    }
+
+    /// Reports `value` via `ErrorEvent("error")` on `Window`, returning `true`
+    /// when default error reporting was not canceled by `preventDefault()`.
+    pub(super) fn dom_report_error(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let mut uncanceled = true;
         self.with_native_roots(|vm| {
             let val_root = vm.root_native(value);
-            let root = vm
+            if let Ok(root) = vm
                 .scope
                 .handle_from_named_root::<JsCell>(DOM_LAST_ERROR_ROOT)
-                .map_err(fail_gc)?;
-            vm.set_str(Val::from_cell(root), "0", val_root.get(vm), true)?;
+            {
+                vm.set_str(Val::from_cell(root), "0", val_root.get(vm), true)?;
+            }
             let Ok(cache) = vm.dom_cache_value() else {
                 return Ok(());
             };
@@ -2004,10 +2013,12 @@ impl<'gc> Interp<'gc> {
                 vm.dom_ui_store(cell, H_LINENO, Val::number(0.0))?;
                 vm.dom_ui_store(cell, H_COLNO, Val::number(0.0))?;
                 vm.dom_ui_store(cell, H_ERROR, val_root.get(vm))?;
-                let _ = vm.dom_dispatch_path_host_trusted(
+                if let Ok(not_canceled) = vm.dom_dispatch_path_host_trusted(
                     err_ev_root.get(vm),
                     &[WINDOW_TARGET_KEY.to_owned()],
-                );
+                ) {
+                    uncanceled = vm.as_bool(not_canceled) != Some(false);
+                }
                 Ok(())
             })();
             let _ = vm.set_str(
@@ -2018,7 +2029,8 @@ impl<'gc> Interp<'gc> {
             );
             let _ = report_res;
             Ok(())
-        })
+        })?;
+        Ok(uncanceled)
     }
 
     /// The hidden map of compiled `on<type>` content attributes.

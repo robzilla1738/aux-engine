@@ -14,14 +14,17 @@ use crate::native::{
     N_DOM_OFFSET_PARENT, N_DOM_OFFSET_TOP, N_DOM_OFFSET_WIDTH, N_DOM_RECT_LIST_ITEM,
     N_DOM_RECT_LIST_LENGTH, N_DOM_SCROLL_HEIGHT, N_DOM_SCROLL_LEFT, N_DOM_SCROLL_LEFT_SET,
     N_DOM_SCROLL_TOP, N_DOM_SCROLL_TOP_SET, N_DOM_SCROLL_WIDTH, N_WINDOW_INNER_HEIGHT,
-    N_WINDOW_INNER_WIDTH,
+    N_WINDOW_INNER_WIDTH, N_WINDOW_SCROLL, N_WINDOW_SCROLL_BY, N_WINDOW_SCROLL_X,
+    N_WINDOW_SCROLL_Y,
 };
 
 /// Whether `id` is a hit-testing native.
 pub(crate) fn owns(id: u32) -> bool {
     matches!(
         id,
-        N_DOM_ELEMENT_FROM_POINT..=N_WINDOW_INNER_HEIGHT | N_DOM_CLIENT_TOP..=N_DOM_SCROLL_LEFT_SET
+        N_DOM_ELEMENT_FROM_POINT..=N_WINDOW_INNER_HEIGHT
+            | N_DOM_CLIENT_TOP..=N_DOM_SCROLL_LEFT_SET
+            | N_WINDOW_SCROLL_X..=N_WINDOW_SCROLL_BY
     )
 }
 
@@ -38,6 +41,10 @@ pub(crate) fn call<'gc>(
         N_DOM_ELEMENTS_FROM_POINT => vm.elements_from_point(this, arg(0), arg(1)),
         N_WINDOW_INNER_WIDTH => vm.window_viewport_dimension(true),
         N_WINDOW_INNER_HEIGHT => vm.window_viewport_dimension(false),
+        N_WINDOW_SCROLL_X => vm.window_scroll_get(true),
+        N_WINDOW_SCROLL_Y => vm.window_scroll_get(false),
+        N_WINDOW_SCROLL => vm.window_scroll_apply(args, false),
+        N_WINDOW_SCROLL_BY => vm.window_scroll_apply(args, true),
         N_DOM_GET_BOUNDING_CLIENT_RECT => vm.bounding_client_rect(this),
         N_DOM_GET_CLIENT_RECTS => vm.client_rect_list(this),
         N_DOM_RECT_LIST_LENGTH => vm.rect_list_length(this).map(Val::number),
@@ -240,6 +247,71 @@ impl<'gc> Interp<'gc> {
         } else {
             viewport_height
         }))
+    }
+
+    fn window_scroll_get(&mut self, horizontal: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        let cache = self.dom_cache_value()?;
+        let key = if horizontal {
+            "\0winScrollX"
+        } else {
+            "\0winScrollY"
+        };
+        let raw = self.get_str(cache, key)?;
+        let value = if self.is_undefined(raw) {
+            0.0
+        } else {
+            self.to_number(raw)?
+        };
+        Ok(Val::number(value))
+    }
+
+    /// `Window.scroll` / `scrollTo` / `scrollBy` (CSSOM View §4.4).
+    fn window_scroll_apply(
+        &mut self,
+        args: &[Val<'gc>],
+        relative: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (mut next_x, mut next_y) = if relative {
+            let cur_x = self.window_scroll_get(true)?;
+            let cur_y = self.window_scroll_get(false)?;
+            (self.to_number(cur_x)?, self.to_number(cur_y)?)
+        } else {
+            (0.0, 0.0)
+        };
+        let first = args.first().copied().unwrap_or_else(Val::undef);
+        if args.len() == 1 && self.is_object(first)? {
+            let left = self.get_str(first, "left")?;
+            let top = self.get_str(first, "top")?;
+            if !self.is_undefined(left) {
+                let v = self.to_number(left)?;
+                if v.is_finite() {
+                    next_x = if relative { next_x + v } else { v };
+                }
+            }
+            if !self.is_undefined(top) {
+                let v = self.to_number(top)?;
+                if v.is_finite() {
+                    next_y = if relative { next_y + v } else { v };
+                }
+            }
+        } else if args.len() >= 2 {
+            let x = self.to_number(first)?;
+            let y = self.to_number(args[1])?;
+            if x.is_finite() {
+                next_x = if relative { next_x + x } else { x };
+            }
+            if y.is_finite() {
+                next_y = if relative { next_y + y } else { y };
+            }
+        } else if !self.is_undefined(first) && !self.is_null(first) {
+            return Err(self.type_error("Invalid scroll options"));
+        }
+        next_x = next_x.max(0.0);
+        next_y = next_y.max(0.0);
+        let cache = self.dom_cache_value()?;
+        self.set_str(cache, "\0winScrollX", Val::number(next_x), true)?;
+        self.set_str(cache, "\0winScrollY", Val::number(next_y), true)?;
+        Ok(Val::undef())
     }
 
     /// `Element.getBoundingClientRect()`, CSSOM View §6.

@@ -99,12 +99,6 @@ const CANVAS_INTRINSIC_WIDTH: f64 = 300.0;
 /// Default canvas bitmap height, in CSS pixels. WHATWG HTML, the `canvas` element.
 const CANVAS_INTRINSIC_HEIGHT: f64 = 150.0;
 
-/// A soft wrap opportunity this formatter does not represent yet.
-///
-/// Spec: WHATWG HTML (the `wbr` element). `br` is a forced break and is laid out.
-/// Keeping `wbr` as an empty inline would silently drop the opportunity.
-const SOFT_BREAK_ELEMENTS: [&str; 1] = ["wbr"];
-
 /// Why a document could not be projected onto a layout arena, or laid out from one.
 #[derive(Debug)]
 pub enum LayoutTreeError {
@@ -514,6 +508,11 @@ impl Builder<'_> {
             && self.images.get(&slot).is_none()
         {
             return self.unloaded_frame(slot, &name, &style);
+        }
+        if html && name == "wbr" {
+            // Spec: WHATWG HTML §4.5.28 and §15.3.2 (`wbr { content: '\200B'; }`):
+            // represent a soft line-break opportunity as U+200B ZERO WIDTH SPACE.
+            return Ok(self.generated_element(slot, name, style, "\u{200B}".to_owned()));
         }
         if html {
             reject_unsupported_element(&name)?;
@@ -1332,6 +1331,17 @@ impl Builder<'_> {
                     }
                     return self.append_children(slot, Some(&style), children);
                 }
+                // Spec: WHATWG HTML §4.5.28 & §15.3.2 (`wbr` is an inline soft
+                // wrap opportunity equivalent to U+200B ZERO WIDTH SPACE).
+                if is_html_element(self.document, slot)?
+                    && self.document.element_local_name(slot)? == "wbr"
+                    && style
+                        .get("display")
+                        .is_none_or(|v| matches!(v, PropertyValue::Keyword(k) if k == "inline"))
+                {
+                    Self::push_text_data(slot, "\u{200B}", text_parent, children);
+                    return Ok(());
+                }
                 children.push(OwnedNode::Element(self.element(slot, style)?));
             }
             3 => self.text(slot, text_parent, children)?,
@@ -1353,8 +1363,18 @@ impl Builder<'_> {
         children: &mut Vec<OwnedNode>,
     ) -> Result<(), LayoutTreeError> {
         let data = self.document.character_data(slot)?;
+        Self::push_text_data(slot, data, text_parent, children);
+        Ok(())
+    }
+
+    fn push_text_data(
+        slot: NodeSlot,
+        data: &str,
+        text_parent: Option<(NodeSlot, &ComputedStyle)>,
+        children: &mut Vec<OwnedNode>,
+    ) {
         if data.is_empty() {
-            return Ok(());
+            return;
         }
         if let Some(OwnedNode::Text(run)) = children.last_mut()
             && run
@@ -1364,7 +1384,7 @@ impl Builder<'_> {
             && run.inline.as_ref().map(|(node, _)| *node) == text_parent.map(|(node, _)| node)
         {
             run.data.push_str(data);
-            return Ok(());
+            return;
         }
         let inline = text_parent.map(|(node, style)| {
             let mut inline_style = anonymous_style(style, "inline");
@@ -1377,7 +1397,6 @@ impl Builder<'_> {
             data: data.to_owned(),
             inline,
         }));
-        Ok(())
     }
 }
 
@@ -2365,9 +2384,6 @@ fn is_display_none(style: &ComputedStyle) -> bool {
 /// Rejects elements that need a formatter this milestone does not have.
 fn reject_unsupported_element(name: &str) -> Result<(), LayoutTreeError> {
     if REPLACED_ELEMENTS.contains(&name) {
-        return Err(unsupported("element", name));
-    }
-    if SOFT_BREAK_ELEMENTS.contains(&name) {
         return Err(unsupported("element", name));
     }
     Ok(())

@@ -661,6 +661,19 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn module_outcome(&mut self) -> Result<EvalOutcome, VmError> {
+        self.module_outcome_inner(false)
+    }
+
+    /// Completes a page `<script type="module">` evaluation.
+    ///
+    /// Spec: WHATWG HTML §8.1.6.4 ("execute a module script"): a module with
+    /// top-level `await` whose evaluation promise is still pending settles
+    /// asynchronously on future event-loop turns rather than throwing.
+    pub(crate) fn page_module_outcome(&mut self) -> Result<EvalOutcome, VmError> {
+        self.module_outcome_inner(true)
+    }
+
+    fn module_outcome_inner(&mut self, allow_pending: bool) -> Result<EvalOutcome, VmError> {
         let entry = self.module_entry;
         let promise = self
             .module_progress
@@ -671,8 +684,11 @@ impl<'gc> Interp<'gc> {
             .get(entry)
             .and_then(|module| module.error);
         let value = if let Some(promise) = promise {
-            match self.async_evaluation_value(promise) {
-                Ok(value) => value,
+            match self.async_evaluation_state(promise) {
+                Ok(Some(Ok(value))) => value,
+                Ok(Some(Err(reason))) => return Err(self.fail_to_vm(Fail::Throw(reason))),
+                Ok(None) if allow_pending => Val::undef(),
+                Ok(None) => return Err(self.fail_to_vm(host("module evaluation did not settle"))),
                 Err(fail) => return Err(self.fail_to_vm(fail)),
             }
         } else if let Some(error) = error {
@@ -727,8 +743,10 @@ impl<'gc> Interp<'gc> {
             return Err(self.fail_to_vm(fail));
         }
         let value = if let Some(promise) = async_val.and_then(|v| v.cell) {
-            match self.async_evaluation_value(promise) {
-                Ok(value) => value,
+            match self.async_evaluation_state(promise) {
+                Ok(Some(Ok(value))) => value,
+                Ok(Some(Err(reason))) => return Err(self.fail_to_vm(Fail::Throw(reason))),
+                Ok(None) => return Err(self.fail_to_vm(host("module evaluation did not settle"))),
                 Err(fail) => return Err(self.fail_to_vm(fail)),
             }
         } else {

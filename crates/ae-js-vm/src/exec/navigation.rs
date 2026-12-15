@@ -102,6 +102,11 @@ pub(crate) fn call<'gc>(
         N_WINDOW_LOCATION_GET => vm.nav_window_or_doc_location(this),
         N_WINDOW_LOCATION_SET => {
             let loc = vm.nav_window_or_doc_location(this)?;
+            // Spec: WHATWG HTML §7.3.1 (`[PutForwards=href]` on nullable
+            // `Document.location`): assigning when `location` is `null` is a no-op.
+            if vm.is_null(loc) {
+                return Ok(Val::undef());
+            }
             vm.location_navigate(loc, arg(0), false, args.len())
         }
         N_WINDOW_HISTORY_GET => vm.nav_window_history(this),

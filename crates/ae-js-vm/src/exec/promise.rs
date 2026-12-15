@@ -2410,11 +2410,23 @@ impl<'gc> Interp<'gc> {
         module: u32,
         promise: Gc<'gc, JsCell>,
     ) -> Result<(), Fail<'gc>> {
-        let fulfill = self.module_reaction(N_MODULE_EVAL_FULFILLED, module, promise)?;
-        let reject = self.module_reaction(N_MODULE_EVAL_REJECTED, module, promise)?;
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(Val::from_cell(promise), fulfill, reject, capability)
+        self.with_native_roots(|vm| {
+            let promise_root = vm.root_cell(promise);
+            let fulfill =
+                vm.module_reaction(N_MODULE_EVAL_FULFILLED, module, promise_root.get(vm))?;
+            let fulfill_root = vm.root_native(fulfill);
+            let reject =
+                vm.module_reaction(N_MODULE_EVAL_REJECTED, module, promise_root.get(vm))?;
+            let reject_root = vm.root_native(reject);
+            let intrinsic = Val::from_cell(vm.promise_ctor);
+            let capability = vm.new_promise_capability(intrinsic)?;
+            vm.perform_promise_then(
+                Val::from_cell(promise_root.get(vm)),
+                fulfill_root.get(vm),
+                reject_root.get(vm),
+                capability,
+            )
+        })
     }
 
     fn module_reaction(
@@ -2458,10 +2470,11 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    pub(crate) fn async_evaluation_value(
+    /// Settlement state of an async module evaluation promise.
+    pub(crate) fn async_evaluation_state(
         &mut self,
         promise: Gc<'gc, JsCell>,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
+    ) -> Result<Option<Result<Val<'gc>, Val<'gc>>>, Fail<'gc>> {
         let (state, imm, raw) = {
             let cell = self.scope.get(promise).map_err(fail_gc)?;
             (
@@ -2472,40 +2485,53 @@ impl<'gc> Interp<'gc> {
         };
         let value = self.value_from_parts(imm, raw)?;
         if state == PROMISE_FULFILLED {
-            return Ok(value);
+            return Ok(Some(Ok(value)));
         }
         if state == PROMISE_REJECTED {
-            return Err(Fail::Throw(value));
+            return Ok(Some(Err(value)));
         }
-        Err(host("module evaluation did not settle"))
+        Ok(None)
     }
 
     pub(crate) fn op_await(&mut self, dst: u32, src: u32) -> Result<(), Fail<'gc>> {
-        let value = self.read_reg(src)?;
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let promise = self.promise_resolve_op(intrinsic, value)?;
-        let continuation = self.capture_async_frame(dst)?;
-        let fulfill = self.native_promise_function(N_ASYNC_RESUME_FULFILL, 1, continuation)?;
-        let reject = self.native_promise_function(N_ASYNC_RESUME_REJECT, 1, continuation)?;
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(promise, fulfill, reject, capability)?;
-        self.finish_async_suspend()
+        self.await_with_reject_handler(dst, src, N_ASYNC_RESUME_REJECT)
     }
 
     /// `op_await` variant for async disposal results: identical suspension
     /// except the rejection continuation merges the failure into the
     /// finally frame's pending completion instead of raising it.
     pub(crate) fn op_await_dispose(&mut self, dst: u32, src: u32) -> Result<(), Fail<'gc>> {
-        let value = self.read_reg(src)?;
-        let intrinsic = Val::from_cell(self.promise_ctor);
-        let promise = self.promise_resolve_op(intrinsic, value)?;
-        let continuation = self.capture_async_frame(dst)?;
-        let fulfill = self.native_promise_function(N_ASYNC_RESUME_FULFILL, 1, continuation)?;
-        let reject =
-            self.native_promise_function(crate::native::N_DISPOSE_AWAIT_REJECT, 1, continuation)?;
-        let capability = self.new_promise_capability(intrinsic)?;
-        self.perform_promise_then(promise, fulfill, reject, capability)?;
-        self.finish_async_suspend()
+        self.await_with_reject_handler(dst, src, crate::native::N_DISPOSE_AWAIT_REJECT)
+    }
+
+    fn await_with_reject_handler(
+        &mut self,
+        dst: u32,
+        src: u32,
+        reject_native_id: u32,
+    ) -> Result<(), Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let value = vm.read_reg(src)?;
+            let intrinsic = Val::from_cell(vm.promise_ctor);
+            let promise = vm.promise_resolve_op(intrinsic, value)?;
+            let promise_root = vm.root_native(promise);
+            let continuation = vm.capture_async_frame(dst)?;
+            let cont_root = vm.root_cell(continuation);
+            let fulfill =
+                vm.native_promise_function(N_ASYNC_RESUME_FULFILL, 1, cont_root.get(vm))?;
+            let fulfill_root = vm.root_native(fulfill);
+            let reject = vm.native_promise_function(reject_native_id, 1, cont_root.get(vm))?;
+            let reject_root = vm.root_native(reject);
+            let intrinsic = Val::from_cell(vm.promise_ctor);
+            let capability = vm.new_promise_capability(intrinsic)?;
+            vm.perform_promise_then(
+                promise_root.get(vm),
+                fulfill_root.get(vm),
+                reject_root.get(vm),
+                capability,
+            )?;
+            vm.finish_async_suspend()
+        })
     }
 
     pub(crate) fn capture_async_frame(

@@ -1447,7 +1447,7 @@ impl<'gc> Interp<'gc> {
             Ok(())
         })();
         match ran {
-            Ok(()) => self.module_outcome(),
+            Ok(()) => self.page_module_outcome(),
             Err(fail) => Err(self.fail_to_vm(fail)),
         }
     }

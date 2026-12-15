@@ -23,3 +23,28 @@ basename as the expected outcome and validate the classifier separately.
 For a single snapshot, use
 `target/debug/ae-shell-headless render page.html out.png --width 800 --height 600 --report out.json`.
 Supplying a height selects a fixed viewport. Omit it to capture the document.
+
+## Live-site compatibility lab (`live-lab.ts`)
+
+Run the pinned 100-site differential benchmark (`evidence/compat-lab/corpus-100.json`)
+comparing `ae-shell-headless` against Chrome for Testing at desktop (`1280x800`) and
+narrow (`390x844`) viewports:
+
+```sh
+CARGO_TARGET_DIR=/Volumes/1TB/aux-engine/target-compat-lab \
+TMPDIR=/Volumes/1TB/aux-engine/target-compat-lab/tmp \
+node tools/compat/live-lab.ts --priority-only --label baseline-priority-20
+```
+
+Flags:
+- `--priority-only`: run only the 20 priority sites.
+- `--sites id1,id2`: run a comma-separated subset of site IDs or URLs.
+- `--out-dir <dir>`: output directory for screenshots, heatmaps, and `dashboard.html` (defaults under `$CARGO_TARGET_DIR/runs/<label>`).
+- `--save-evidence <path.json>`: write compact telemetry/metrics summary JSON (without binary PNGs) into `evidence/compat-lab/`.
+- `--timeout-ms <ms>`: per-render timeout budget (default `35000`).
+- `--concurrency <n>`: concurrent site workers (`1`–`8`, default `3`).
+
+Scoring separates network availability, bot challenges/auth walls, meaningful rendering
+(rejecting blank/single-color/logo-only/zero-text/consent-only canvases), visual
+fidelity (SSIM, edge similarity, quadrant coverage, color histogram, MAE), and
+interactive usability while keeping all 100 sites in the denominator.

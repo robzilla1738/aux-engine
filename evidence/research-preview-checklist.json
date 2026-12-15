@@ -4,7 +4,7 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T07:59:00Z",
+  "updated_utc": "2026-12-15T08:00:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
@@ -19,7 +19,7 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "c694e432c passed and pushed to origin/main; re-verifying after merging preview/compat-lab 131f6b27d"
+        "note": "c694e432c passed and pushed to origin/main; re-verifying after merging compat-lab 131f6b27d + shell-ui a63bad400"
       },
       "github_actions": {
         "ci_run_id": 49484664139,
@@ -257,18 +257,22 @@
       "native_application": {
         "status": "merged",
         "source_branch": "preview/shell-ui",
-        "source_commit": "ff0d0b232",
+        "source_commit": "a63bad400",
         "bundle_id": "dev.auxengine.preview",
         "app_name": "Aux Engine Preview.app",
         "standalone_verified": true,
         "backing_scale": 2,
         "nsmenu_bar": true,
-        "reliability_500_op_stress": "pass"
+        "shared_subresource_cache_per_tab": true,
+        "reliability_500_op_stress": "pass",
+        "window_max_rss_mb": 188.1,
+        "scheduled_refresh_hz": 120,
+        "missed_deadlines": 0
       },
       "dmg": {
         "status": "verified_script",
         "source_branch": "preview/shell-ui",
-        "source_commit": "ff0d0b232",
+        "source_commit": "a63bad400",
         "script": "packaging/macos/build-dmg.sh",
         "verify_script": "packaging/macos/verify-standalone.sh",
         "final_release_artifact": "pending_end_of_mission_build"

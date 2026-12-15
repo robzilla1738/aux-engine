@@ -8,9 +8,11 @@ import {
   asBoolean,
   asNumber,
   asObject,
+  asString,
   optionalNumber,
   optionalString,
   parseJsonValue,
+  type JsonObject,
 } from "./json-schema.ts";
 
 export interface AuxTelemetry {
@@ -22,9 +24,12 @@ export interface AuxTelemetry {
   pngBytes: number;
   scriptsExecuted: number;
   scriptErrors: number;
+  scriptErrorMessages: string[];
+  consoleMessages: string[];
   reftestWait: boolean;
   resourceFailures: number;
   resourceTimeouts: number;
+  resourceErrorMessages: string[];
   stylesheets: number;
   inertStylesheets: number;
   resolvedElements: number;
@@ -77,9 +82,12 @@ function emptyTelemetry(): AuxTelemetry {
     pngBytes: 0,
     scriptsExecuted: 0,
     scriptErrors: 0,
+    scriptErrorMessages: [],
+    consoleMessages: [],
     reftestWait: false,
     resourceFailures: 0,
     resourceTimeouts: 0,
+    resourceErrorMessages: [],
     stylesheets: 0,
     inertStylesheets: 0,
     resolvedElements: 0,
@@ -91,6 +99,17 @@ function emptyTelemetry(): AuxTelemetry {
     sceneCommands: 0,
     unsupportedSvgElements: 0,
   };
+}
+
+function readStringList(obj: JsonObject, key: string, maxItems: number): string[] {
+  const val = obj[key];
+  if (!Array.isArray(val)) return [];
+  const out: string[] = [];
+  for (const item of val) {
+    if (out.length >= maxItems) break;
+    out.push(asString(item, `${key}[]`).slice(0, 220));
+  }
+  return out;
 }
 
 function parseAuxReport(path: string): AuxTelemetry | null {
@@ -106,9 +125,12 @@ function parseAuxReport(path: string): AuxTelemetry | null {
   out.pngBytes = optionalNumber(parsed, "png_bytes", 0);
   out.scriptsExecuted = optionalNumber(parsed, "scripts_executed", 0);
   out.scriptErrors = optionalNumber(parsed, "script_errors", 0);
+  out.scriptErrorMessages = readStringList(parsed, "script_error_messages", 10);
+  out.consoleMessages = readStringList(parsed, "console_messages", 10);
   out.reftestWait = parsed.reftest_wait === undefined ? false : asBoolean(parsed.reftest_wait, "reftest_wait");
   out.resourceFailures = optionalNumber(parsed, "resource_failures", 0);
   out.resourceTimeouts = optionalNumber(parsed, "resource_timeouts", 0);
+  out.resourceErrorMessages = readStringList(parsed, "resource_error_messages", 10);
   out.stylesheets = optionalNumber(parsed, "stylesheets", 0);
   out.inertStylesheets = optionalNumber(parsed, "inert_stylesheets", 0);
   out.resolvedElements = optionalNumber(parsed, "resolved_elements", 0);

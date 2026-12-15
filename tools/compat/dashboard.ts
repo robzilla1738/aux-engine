@@ -177,6 +177,7 @@ function renderViewportCard(
         <span><b>Chrome words:</b> ${vp.chrome.wordCount} · <b>Chrome JS err:</b> ${vp.chrome.jsExceptions.length} · <b>Chrome failed res:</b> ${vp.chrome.failedResources.length}</span>
         ${tel ? `<span><b>Aux:</b> sheets=${tel.stylesheets} (inert=${tel.inertStylesheets}), scripts=${tel.scriptsExecuted} (err=${tel.scriptErrors}), glyphRuns=${tel.glyphRuns}, displayItems=${tel.displayItems}, resFail=${tel.resourceFailures}, svgSkip=${tel.unsupportedSvgElements}, droppedOOF=${tel.droppedOutOfFlow}</span>` : ""}
       </div>
+      ${tel && (tel.scriptErrorMessages.length > 0 || tel.resourceErrorMessages.length > 0) ? `<div class="err-list">${tel.scriptErrorMessages.slice(0, 3).map((m) => `<div><b>JS err:</b> <code>${escapeHtml(m)}</code></div>`).join("")}${tel.resourceErrorMessages.slice(0, 3).map((m) => `<div><b>Res err:</b> <code>${escapeHtml(m)}</code></div>`).join("")}</div>` : ""}
       <div class="repro"><code>${escapeHtml(vp.aux.reproCommand)}</code></div>
     </div>
   `;

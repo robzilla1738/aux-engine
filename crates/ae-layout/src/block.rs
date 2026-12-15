@@ -1085,6 +1085,18 @@ fn resolve_padding_edges(style: &UsedStyle, basis: f64) -> Edges<f64> {
     }
 }
 
+/// Resolves a CSS sizing bound (`min-*`/`max-*`) into content-box pixels,
+/// honoring `box-sizing: border-box` (CSS Box Sizing 3 §3).
+fn resolve_content_bound(
+    spec: &Specified,
+    style: &UsedStyle,
+    basis: Option<f64>,
+    extra: f64,
+) -> Option<f64> {
+    let px = resolve_specified(spec, style.font_size, style.root_font_size, basis);
+    content_width_spec(px, style.box_sizing, extra)
+}
+
 fn solve_box(
     style: &UsedStyle,
     ctx: &BlockContext<'_>,
@@ -1102,11 +1114,9 @@ fn solve_box(
         .forced_content_height
         .map(|height| height.max(0.0))
         .or_else(|| content_width_spec(height_spec, style.box_sizing, vertical_extra));
-    let mut min_height = match resolve_specified(&style.min_height, font, root, block_basis) {
-        SpecifiedPx::Px(value) => value.max(0.0),
-        SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
-    };
-    let max_height = resolve_specified(&style.max_height, font, root, block_basis).px();
+    let mut min_height =
+        resolve_content_bound(&style.min_height, style, block_basis, vertical_extra).unwrap_or(0.0);
+    let max_height = resolve_content_bound(&style.max_height, style, block_basis, vertical_extra);
     let margin_left = margin_px(&style.margin.left, font, root, basis);
     let margin_right = margin_px(&style.margin.right, font, root, basis);
     let specified = resolve_specified(&style.width, font, root, Some(basis));
@@ -1139,19 +1149,16 @@ fn solve_box(
         max_content,
         available_intrinsic,
     )
-    .unwrap_or_else(
-        || match resolve_specified(&style.min_width, font, root, Some(basis)) {
-            SpecifiedPx::Px(value) => value.max(0.0),
-            SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
-        },
-    );
+    .unwrap_or_else(|| {
+        resolve_content_bound(&style.min_width, style, Some(basis), extra).unwrap_or(0.0)
+    });
     let max_width = resolve_intrinsic_spec(
         &style.max_width,
         min_content,
         max_content,
         available_intrinsic,
     )
-    .or_else(|| resolve_specified(&style.max_width, font, root, Some(basis)).px());
+    .or_else(|| resolve_content_bound(&style.max_width, style, Some(basis), extra));
     // Spec: CSS 2.2 §10.3.3 — over-constrained horizontal margins depend on the
     // *containing block's* `direction`, not the element's own `direction`.
     let cb_ltr = if ctx.role == Role::Root {

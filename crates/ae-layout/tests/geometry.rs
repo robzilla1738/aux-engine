@@ -15791,5 +15791,87 @@ fn nested_inline_absolute_with_auto_top_uses_padding_top_and_line_y() -> Result<
         abs2.rect.y,
         140.0,
     )?;
+
+    // Also verify a leading inline-level `position: absolute` inside an empty
+    // inline container (e.g. `<picture><img style="position:absolute"></picture>`)
+    // with no preceding text still records its static `y` at `padding-top`.
+    let root_leading_inline_abs = element(
+        &root_style,
+        vec![Node::Element(element(
+            &inline_style,
+            vec![Node::Element(element(&inline_abs_style, Vec::new()))],
+        ))],
+    );
+    let laid3 = layout(
+        &root_leading_inline_abs,
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let abs3 = find_box(&laid3.fragment_tree.root, 40.0, 20.0)?;
+    near(
+        "leading nested inline abs x at content edge",
+        abs3.rect.x,
+        0.0,
+    )?;
+    near(
+        "leading nested inline abs y respects padding-top",
+        abs3.rect.y,
+        140.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn border_box_applies_to_min_and_max_width_and_height() -> Result<(), String> {
+    // Spec: CSS Box Sizing 3 §3 — `box-sizing: border-box` includes padding and
+    // border in `min-height`, `max-height`, `min-width`, and `max-width`.
+    let root_style = styles(&[("display", "block"), ("width", "500px")]);
+    let hero_style = styles(&[
+        ("display", "flex"),
+        ("box-sizing", "border-box"),
+        ("width", "100%"),
+        ("min-height", "692px"),
+        ("padding-top", "56px"),
+        ("padding-bottom", "63px"),
+    ]);
+    let card_style = styles(&[
+        ("display", "block"),
+        ("box-sizing", "border-box"),
+        ("max-width", "200px"),
+        ("min-width", "120px"),
+        ("max-height", "80px"),
+        ("padding-left", "20px"),
+        ("padding-right", "20px"),
+        ("padding-top", "15px"),
+        ("padding-bottom", "15px"),
+        ("border-top-width", "5px"),
+        ("border-bottom-width", "5px"),
+        ("border-top-style", "solid"),
+        ("border-bottom-style", "solid"),
+        ("height", "200px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&hero_style, Vec::new())),
+            Node::Element(element(&card_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(500.0))
+        .map_err(|err| err.to_string())?;
+    let hero = &laid.fragment_tree.root.children[0];
+    let card = &laid.fragment_tree.root.children[1];
+    near("border-box min-height stays 692px", hero.rect.height, 692.0)?;
+    near(
+        "border-box max-width caps border box at 200px",
+        card.rect.width,
+        200.0,
+    )?;
+    near(
+        "border-box max-height caps border box at 80px",
+        card.rect.height,
+        80.0,
+    )?;
     Ok(())
 }

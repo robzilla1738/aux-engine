@@ -9,9 +9,9 @@
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "0edd49fd4",
-        "workspace_suites": 218,
-        "workspace_passed": 4183,
+        "commit": "cf0c2c2a7",
+        "workspace_suites": 219,
+        "workspace_passed": 4184,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
@@ -19,7 +19,7 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "Re-verifying after merging preview/miri-ae-testing b9b563ef3 and preview/shell-ui ff0d0b232"
+        "note": "Re-verifying after merging preview/compat-lab 27a4aa07a"
       },
       "github_actions": {
         "ci_run_id": 49458202045,
@@ -33,15 +33,16 @@
         "miri_strict_provenance": "failure",
         "miri_failure_detail": "ae-testing perf::harness_tests::changed_operation_count_aborts_the_run hits unsupported PROT_NONE mmap in ae_gc::cage::CageMapping::reserve"
       },
-      "miri_strict_provenance_local": {
+      "miri_strict_provenance_ci": {
         "status": "pass",
+        "ci_run_id": 49484664139,
         "source_branch": "preview/miri-ae-testing",
         "merged_commit": "b9b563ef3",
         "ae_base_passed": 4,
         "ae_ipc_schema_passed": 4,
         "ae_testing_miri_passed": 117,
         "xtask_miri_passed": 5,
-        "note": "GH Actions re-run pending push to origin/main"
+        "note": "Miri Strict Provenance job passed on GH Actions for cf0c2c2a7"
       },
       "security_review": {
         "status": "pending",
@@ -97,6 +98,26 @@
       }
     },
     "real_world_compatibility": {
+      "wave1_priority_20": {
+        "status": "measured",
+        "source_branch": "preview/compat-lab",
+        "source_commit": "27a4aa07a",
+        "report": "evidence/compat-lab/wave1-priority-20-2026-12-15.json",
+        "perf_rss_report": "evidence/compat-lab/perf-rss-wave1-2026-12-15.json",
+        "total_sites": 20,
+        "meaningful_renders_desktop": 15,
+        "meaningful_renders_narrow": 14,
+        "meaningful_renders_both": 14,
+        "recognizably_correct_desktop": 4,
+        "recognizably_correct_narrow": 6,
+        "recognizably_correct_both": 2,
+        "interaction_ready_desktop": 6,
+        "mean_visual_fidelity_desktop": 43.4,
+        "mean_visual_fidelity_narrow": 44.8,
+        "strong_priority_website_results": 0,
+        "crashes": 0,
+        "timeouts": 1
+      },
       "priority_20_baseline": {
         "status": "measured",
         "source_branch": "preview/compat-lab",

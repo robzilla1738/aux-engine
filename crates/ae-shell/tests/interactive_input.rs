@@ -647,6 +647,8 @@ fn visible_same_origin_link_and_text_input_targeting() -> TestResult {
     let html = "<!doctype html><html><body style=\"margin:0;font-size:16px\">\
                 <a href=\"https://external.other/out\">External</a> \
                 <a href=\"/download/app.dmg\">Download</a> \
+                <a href=\"/onboarding?flow=creator_signup\">Start</a> \
+                <a href=\"/?lang=en\">English</a> \
                 <a id=\"safe\" href=\"/docs/overview\">Overview</a>\
                 <div><input id=\"search\" type=\"search\" value=\"\"></div>\
                 </body></html>";
@@ -927,10 +929,16 @@ fn click_honors_programmatic_location_navigation_without_reloading_stateful_push
         ))
     );
 
-    // 3. Stateful history.pushState({ page: 2 }, ...) must not force a full document reload.
+    // 3. Stateful history.pushState({ page: 2 }, ...) must not force a full document reload,
+    //    and `sync_root_spa_url` updates the displayed URL to the pushed same-origin path.
     let spa = browser.click_at(40.0, 100.0)?;
     assert!(!spa.activated);
     assert_eq!(spa.navigation, None);
+    assert_eq!(
+        browser.sync_root_spa_url().as_deref(),
+        Some("https://repo.example/spa-2")
+    );
+    assert_eq!(browser.current_url(), "https://repo.example/spa-2");
 
     browser.shutdown()?;
     Ok(())

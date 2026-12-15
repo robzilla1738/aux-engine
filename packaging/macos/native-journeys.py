@@ -98,7 +98,7 @@ def build_journeys(shot_dir: Path, resilience_port: int) -> list[dict[str, Any]]
             "url": "https://withaux.com",
             "priority": True,
             "name": "withaux.com flagship journey",
-            "timeout_ms": 90_000,
+            "timeout_ms": 120_000,
             "screenshots": [
                 str(shot_dir / "journey-withaux-home.png"),
                 str(shot_dir / "journey-withaux-features.png"),

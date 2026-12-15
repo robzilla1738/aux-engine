@@ -1596,13 +1596,19 @@ fn render_address_content(
 ) -> String {
     if state.editing {
         if state.address.is_empty() {
+            let prompt = if max_chars < 30 {
+                "Search or URL"
+            } else {
+                "Search or enter website name"
+            };
             return format!(
-                "<span style=\"color:{}\">Search or enter website name</span>\
-                 <span style=\"display:inline-block;width:{cw}px;height:{ch}px;\
-                 background:{brand};vertical-align:middle\"></span>",
+                "<span style=\"display:inline-block;width:{cw}px;height:{ch}px;\
+                 background:{brand};vertical-align:middle;margin-right:{gap}px\"></span>\
+                 <span style=\"color:{}\">{prompt}</span>",
                 pal.text_muted,
                 cw = (1.5 * dpr).max(1.5),
                 ch = px(15.0, dpr),
+                gap = px(1.0, dpr),
                 brand = pal.brand,
             );
         }

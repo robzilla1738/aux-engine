@@ -1189,9 +1189,331 @@ fn expand_background(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>
         emit_background(declaration, &BackgroundPaint::Image(trimmed), out);
         return;
     }
-    // Unparsed multi-layer/multi-component backgrounds stay a single shorthand.
-    // Dropping them would erase a value this engine does not fully parse yet.
+    if let Some(layers) = parse_background_layers(trimmed) {
+        emit_background_layers(declaration, &layers, out);
+        return;
+    }
+    // Unparsed exotic background shorthands stay intact when not deferred.
     out.push(declaration.clone());
+}
+
+struct ParsedBackgroundLayer {
+    image: Vec<ComponentValue>,
+    position: Vec<ComponentValue>,
+    size: Vec<ComponentValue>,
+    repeat: Vec<ComponentValue>,
+    attachment: Vec<ComponentValue>,
+    origin: Vec<ComponentValue>,
+    clip: Vec<ComponentValue>,
+    color: Option<Vec<ComponentValue>>,
+}
+
+/// Parses a CSS Backgrounds 3 §3.10 multi-layer `background` shorthand.
+///
+/// Spec: CSS Backgrounds 3 §3.10 — `<bg-layer># , <final-bg-layer>`.
+/// `<'background-color'>` is permitted only on the final layer.
+fn parse_background_layers(trimmed: &[ComponentValue]) -> Option<Vec<ParsedBackgroundLayer>> {
+    let raw_layers = ae_css::parser::split_top_level_commas(trimmed);
+    if raw_layers.is_empty() {
+        return None;
+    }
+    let last_idx = raw_layers.len() - 1;
+    let mut parsed = Vec::with_capacity(raw_layers.len());
+    for (idx, raw_layer) in raw_layers.iter().enumerate() {
+        parsed.push(parse_single_background_layer(raw_layer, idx == last_idx)?);
+    }
+    Some(parsed)
+}
+
+fn is_bg_image_component(cv: &ComponentValue) -> bool {
+    match cv {
+        ComponentValue::PreservedToken(Token::Url(_)) => true,
+        ComponentValue::PreservedToken(Token::Ident(ident)) => ident.eq_ignore_ascii_case("none"),
+        ComponentValue::Function { name, .. } => {
+            let lower = name.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "url" | "image" | "image-set" | "cross-fade" | "-webkit-cross-fade" | "element"
+            ) || lower.ends_with("gradient")
+        }
+        _ => false,
+    }
+}
+
+fn is_bg_position_token(cv: &ComponentValue) -> bool {
+    if matches!(
+        cv,
+        ComponentValue::PreservedToken(Token::Ident(kw))
+            if kw.eq_ignore_ascii_case("left")
+                || kw.eq_ignore_ascii_case("right")
+                || kw.eq_ignore_ascii_case("top")
+                || kw.eq_ignore_ascii_case("bottom")
+                || kw.eq_ignore_ascii_case("center")
+    ) {
+        return true;
+    }
+    ae_css::values::LengthPercentage::parse(std::slice::from_ref(cv)).is_ok()
+}
+
+fn is_bg_size_length_or_auto(cv: &ComponentValue) -> bool {
+    is_ident(std::slice::from_ref(cv), "auto")
+        || ae_css::values::LengthPercentage::parse(std::slice::from_ref(cv)).is_ok()
+}
+
+fn is_bg_repeat_word(cv: &ComponentValue) -> bool {
+    matches!(
+        cv,
+        ComponentValue::PreservedToken(Token::Ident(kw))
+            if kw.eq_ignore_ascii_case("repeat")
+                || kw.eq_ignore_ascii_case("space")
+                || kw.eq_ignore_ascii_case("round")
+                || kw.eq_ignore_ascii_case("no-repeat")
+    )
+}
+
+fn push_spaced(out: &mut Vec<ComponentValue>, item: &ComponentValue) {
+    if !out.is_empty() {
+        out.push(ComponentValue::PreservedToken(Token::Whitespace));
+    }
+    out.push(item.clone());
+}
+
+fn parse_bg_position_and_size(
+    items: &[&ComponentValue],
+    i: &mut usize,
+) -> Option<(Vec<ComponentValue>, Option<Vec<ComponentValue>>)> {
+    let mut pos = Vec::new();
+    let mut count = 0_usize;
+    while *i < items.len() && count < 4 && is_bg_position_token(items[*i]) {
+        push_spaced(&mut pos, items[*i]);
+        *i += 1;
+        count += 1;
+    }
+    let mut size = None;
+    if matches!(
+        items.get(*i),
+        Some(ComponentValue::PreservedToken(Token::Delim('/')))
+    ) {
+        *i += 1;
+        let first_sz = *items.get(*i)?;
+        let mut sz = Vec::new();
+        if matches!(
+            first_sz,
+            ComponentValue::PreservedToken(Token::Ident(kw))
+                if kw.eq_ignore_ascii_case("cover") || kw.eq_ignore_ascii_case("contain")
+        ) {
+            sz.push(first_sz.clone());
+            *i += 1;
+        } else if is_bg_size_length_or_auto(first_sz) {
+            sz.push(first_sz.clone());
+            *i += 1;
+            if let Some(&second_sz) = items.get(*i)
+                && is_bg_size_length_or_auto(second_sz)
+            {
+                push_spaced(&mut sz, second_sz);
+                *i += 1;
+            }
+        } else {
+            return None;
+        }
+        size = Some(sz);
+    }
+    Some((pos, size))
+}
+
+fn resolve_bg_origin_clip(
+    boxes: &[ComponentValue],
+) -> Option<(Vec<ComponentValue>, Vec<ComponentValue>)> {
+    match boxes {
+        [] => Some((
+            parse_component_values_str("padding-box"),
+            parse_component_values_str("border-box"),
+        )),
+        [one] => {
+            if is_ident(std::slice::from_ref(one), "text") {
+                Some((parse_component_values_str("padding-box"), vec![one.clone()]))
+            } else {
+                Some((vec![one.clone()], vec![one.clone()]))
+            }
+        }
+        [first, second] => {
+            if is_ident(std::slice::from_ref(first), "text") {
+                return None;
+            }
+            Some((vec![first.clone()], vec![second.clone()]))
+        }
+        _ => None,
+    }
+}
+
+fn parse_single_background_layer(
+    layer: &[ComponentValue],
+    is_final: bool,
+) -> Option<ParsedBackgroundLayer> {
+    let items: Vec<&ComponentValue> = layer
+        .iter()
+        .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut image: Option<Vec<ComponentValue>> = None;
+    let mut position: Option<Vec<ComponentValue>> = None;
+    let mut size: Option<Vec<ComponentValue>> = None;
+    let mut repeat: Option<Vec<ComponentValue>> = None;
+    let mut attachment: Option<Vec<ComponentValue>> = None;
+    let mut boxes: Vec<ComponentValue> = Vec::new();
+    let mut color: Option<Vec<ComponentValue>> = None;
+
+    let mut i = 0_usize;
+    while i < items.len() {
+        let cur = items[i];
+        if is_bg_image_component(cur) {
+            if image.is_some() {
+                return None;
+            }
+            image = Some(vec![cur.clone()]);
+            i += 1;
+        } else if matches!(
+            cur,
+            ComponentValue::PreservedToken(Token::Ident(kw))
+                if kw.eq_ignore_ascii_case("scroll")
+                    || kw.eq_ignore_ascii_case("fixed")
+                    || kw.eq_ignore_ascii_case("local")
+        ) {
+            if attachment.is_some() {
+                return None;
+            }
+            attachment = Some(vec![cur.clone()]);
+            i += 1;
+        } else if matches!(
+            cur,
+            ComponentValue::PreservedToken(Token::Ident(kw))
+                if kw.eq_ignore_ascii_case("repeat-x") || kw.eq_ignore_ascii_case("repeat-y")
+        ) {
+            if repeat.is_some() {
+                return None;
+            }
+            repeat = Some(vec![cur.clone()]);
+            i += 1;
+        } else if is_bg_repeat_word(cur) {
+            if repeat.is_some() {
+                return None;
+            }
+            let mut rep = vec![cur.clone()];
+            i += 1;
+            if i < items.len() && is_bg_repeat_word(items[i]) {
+                push_spaced(&mut rep, items[i]);
+                i += 1;
+            }
+            repeat = Some(rep);
+        } else if matches!(
+            cur,
+            ComponentValue::PreservedToken(Token::Ident(kw))
+                if kw.eq_ignore_ascii_case("border-box")
+                    || kw.eq_ignore_ascii_case("padding-box")
+                    || kw.eq_ignore_ascii_case("content-box")
+                    || kw.eq_ignore_ascii_case("text")
+        ) {
+            if boxes.len() >= 2 {
+                return None;
+            }
+            boxes.push(cur.clone());
+            i += 1;
+        } else if is_bg_position_token(cur) {
+            if position.is_some() {
+                return None;
+            }
+            let (pos, sz) = parse_bg_position_and_size(&items, &mut i)?;
+            position = Some(pos);
+            if let Some(sz) = sz {
+                size = Some(sz);
+            }
+        } else if is_final
+            && color.is_none()
+            && parse_color_from_values(std::slice::from_ref(cur)).is_ok()
+        {
+            color = Some(vec![cur.clone()]);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+
+    let (origin, clip) = resolve_bg_origin_clip(&boxes)?;
+    Some(ParsedBackgroundLayer {
+        image: image.unwrap_or_else(|| parse_component_values_str("none")),
+        position: position.unwrap_or_else(|| parse_component_values_str("0% 0%")),
+        size: size.unwrap_or_else(|| parse_component_values_str("auto")),
+        repeat: repeat.unwrap_or_else(|| parse_component_values_str("repeat")),
+        attachment: attachment.unwrap_or_else(|| parse_component_values_str("scroll")),
+        origin,
+        clip,
+        color,
+    })
+}
+
+fn join_layer_tokens<'a>(
+    layers: &'a [ParsedBackgroundLayer],
+    pick: impl Fn(&'a ParsedBackgroundLayer) -> &'a [ComponentValue],
+) -> Vec<ComponentValue> {
+    let mut out = Vec::new();
+    for (idx, layer) in layers.iter().enumerate() {
+        if idx > 0 {
+            out.push(ComponentValue::PreservedToken(Token::Comma));
+            out.push(ComponentValue::PreservedToken(Token::Whitespace));
+        }
+        out.extend_from_slice(pick(layer));
+    }
+    out
+}
+
+fn emit_background_layers(
+    declaration: &RawDeclaration,
+    layers: &[ParsedBackgroundLayer],
+    out: &mut Vec<RawDeclaration>,
+) {
+    let color = layers
+        .last()
+        .and_then(|l| l.color.clone())
+        .unwrap_or_else(|| parse_component_values_str("transparent"));
+    let pairs: [(&str, Vec<ComponentValue>); 8] = [
+        ("background-image", join_layer_tokens(layers, |l| &l.image)),
+        (
+            "background-position",
+            join_layer_tokens(layers, |l| &l.position),
+        ),
+        ("background-size", join_layer_tokens(layers, |l| &l.size)),
+        (
+            "background-repeat",
+            join_layer_tokens(layers, |l| &l.repeat),
+        ),
+        (
+            "background-attachment",
+            join_layer_tokens(layers, |l| &l.attachment),
+        ),
+        (
+            "background-origin",
+            join_layer_tokens(layers, |l| &l.origin),
+        ),
+        ("background-clip", join_layer_tokens(layers, |l| &l.clip)),
+        ("background-color", color),
+    ];
+    let expanded: Vec<RawDeclaration> = pairs
+        .into_iter()
+        .map(|(name, value)| RawDeclaration {
+            name: name.to_owned(),
+            value,
+            important: declaration.important,
+        })
+        .collect();
+    if expanded
+        .iter()
+        .all(|decl| crate::properties::validate_declaration_value(&decl.name, &decl.value))
+    {
+        out.extend(expanded);
+    }
 }
 
 /// Spec: CSS Backgrounds 3 §3.10 & CSS Values 4 §4.3 (`<position>`). Recognizes
@@ -2337,5 +2659,59 @@ mod tests {
         let deferred = expand_shorthands(&[decl("container", "var(--c)", false)]);
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].name, "container");
+    }
+
+    #[test]
+    fn multi_layer_background_shorthand_expands_into_all_longhands() {
+        // Spec: CSS Backgrounds 3 §3.10 — multi-layer `background` shorthand expands
+        // cleanly into all 8 longhands (including after `var()` substitution).
+        let multi = expand_shorthands(&[decl(
+            "background",
+            "radial-gradient(80% 60% at 100% 0%, #ffffff1f 0%, transparent 70%), linear-gradient(150deg, #f46a25 0%, #b33200 100%)",
+            false,
+        )]);
+        assert_eq!(multi.len(), BACKGROUND_LONGHANDS.len());
+        let by_name = |n: &str| {
+            multi
+                .iter()
+                .find(|d| d.name == n)
+                .map(|d| ae_css::parser::serialize_component_values(&d.value))
+        };
+        assert!(
+            by_name("background-image")
+                .is_some_and(|v| v.contains("radial-gradient") && v.contains("linear-gradient"))
+        );
+        assert_eq!(by_name("background-color").as_deref(), Some("transparent"));
+        assert_eq!(
+            by_name("background-repeat").as_deref(),
+            Some("repeat, repeat")
+        );
+
+        let full = expand_shorthands(&[decl(
+            "background",
+            "url(hero.png) no-repeat center / cover padding-box border-box #112233",
+            false,
+        )]);
+        assert_eq!(full.len(), BACKGROUND_LONGHANDS.len());
+        let full_by = |n: &str| {
+            full.iter()
+                .find(|d| d.name == n)
+                .map(|d| ae_css::parser::serialize_component_values(&d.value))
+        };
+        assert_eq!(full_by("background-repeat").as_deref(), Some("no-repeat"));
+        assert_eq!(full_by("background-position").as_deref(), Some("center"));
+        assert_eq!(full_by("background-size").as_deref(), Some("cover"));
+        assert_eq!(full_by("background-origin").as_deref(), Some("padding-box"));
+        assert_eq!(full_by("background-clip").as_deref(), Some("border-box"));
+        assert_eq!(full_by("background-color").as_deref(), Some("#112233"));
+
+        // Color on a non-final layer is invalid per CSS Backgrounds 3 §3.10 and must not expand.
+        let bad = expand_shorthands(&[decl(
+            "background",
+            "red, linear-gradient(blue, green)",
+            false,
+        )]);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].name, "background");
     }
 }

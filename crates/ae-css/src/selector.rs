@@ -568,7 +568,9 @@ impl ComplexSelector {
             }
         }
         for simple in &subject.simples {
-            if let SimpleSelector::Attribute(attr) = simple {
+            if let SimpleSelector::Attribute(attr) = simple
+                && attr.namespace.is_none()
+            {
                 return SelectorKey::Attribute(attr.name.clone());
             }
         }

@@ -1185,44 +1185,71 @@ impl RuleIndex {
         self.len == 0
     }
 
-    /// Collects candidate rule indices for `element` (deduplicated, unsorted).
+    /// Collects candidate rule indices for `element` (deduplicated, sorted).
     ///
     /// Every bucket the element could possibly match is queried; missing entries in selective
     /// buckets imply non-candidates are skipped. Universal rules are always candidates.
     #[must_use]
     pub fn candidates<E: Element>(&self, element: &E) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::with_capacity(self.universal.len() + 16);
+        let mut out = Vec::new();
+        self.candidates_into(element, &mut out);
+        out
+    }
+
+    /// Reuses `out` to collect deduplicated, sorted candidate rule indices for `element`.
+    pub fn candidates_into<E: Element>(&self, element: &E, out: &mut Vec<usize>) {
+        out.clear();
+        if self.len == 0 {
+            return;
+        }
         out.extend_from_slice(&self.universal);
-        if let Some(id) = element.id()
-            && let Some(indices) = self.by_id.get(&id.to_ascii_lowercase())
+        if !self.by_id.is_empty()
+            && let Some(id) = element.id()
+            && let Some(indices) = get_ascii_lowercase(&self.by_id, &id)
         {
             out.extend_from_slice(indices);
         }
-        if let Some(classes) = element.class_attr() {
+        if !self.by_class.is_empty()
+            && let Some(classes) = element.class_attr()
+        {
             for class in classes.split_ascii_whitespace() {
-                if let Some(indices) = self.by_class.get(&class.to_ascii_lowercase()) {
+                if let Some(indices) = get_ascii_lowercase(&self.by_class, class) {
                     out.extend_from_slice(indices);
                 }
             }
         }
-        if let Some(indices) = self
-            .by_type
-            .get(element.tag_name().to_ascii_lowercase().as_str())
+        if !self.by_type.is_empty()
+            && let Some(indices) = get_ascii_lowercase(&self.by_type, &element.tag_name())
         {
             out.extend_from_slice(indices);
         }
-        // Attribute and pseudo buckets cannot be probed without knowing which attributes the
-        // selector needs; conservatively include all rules in those buckets. They remain far
-        // smaller than the universal set in real sheets.
-        for indices in self.by_attribute.values() {
-            out.extend_from_slice(indices);
+        if !self.by_attribute.is_empty() {
+            let is_html = element.namespace() == "http://www.w3.org/1999/xhtml";
+            for (attr_name, indices) in &self.by_attribute {
+                let present = element.attribute(attr_name).is_some()
+                    || (is_html
+                        && attr_name.bytes().any(|b| b.is_ascii_uppercase())
+                        && element.attribute(&attr_name.to_ascii_lowercase()).is_some());
+                if present {
+                    out.extend_from_slice(indices);
+                }
+            }
         }
         for indices in self.by_pseudo.values() {
             out.extend_from_slice(indices);
         }
-        out.sort_unstable();
-        out.dedup();
-        out
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+}
+
+fn get_ascii_lowercase<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
+    if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        map.get(&key.to_ascii_lowercase())
+    } else {
+        map.get(key)
     }
 }
 

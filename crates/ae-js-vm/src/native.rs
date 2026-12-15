@@ -451,6 +451,25 @@ pub(crate) const N_DOM_HTML_NONCE: u32 = 24_023;
 pub(crate) const N_DOM_HTML_NONCE_SET: u32 = 24_024;
 /// `Node.compareDocumentPosition(other)` (WHATWG DOM §4.4).
 pub(crate) const N_DOM_COMPARE_DOCUMENT_POSITION: u32 = 24_025;
+/// `HTMLLinkElement`/`HTMLAnchorElement` reflected attributes (WHATWG HTML §4.2.4, §4.5.1).
+pub(crate) const N_DOM_HREFLANG: u32 = 24_026;
+pub(crate) const N_DOM_HREFLANG_SET: u32 = 24_027;
+pub(crate) const N_DOM_REL: u32 = 24_028;
+pub(crate) const N_DOM_REL_SET: u32 = 24_029;
+pub(crate) const N_DOM_MEDIA: u32 = 24_030;
+pub(crate) const N_DOM_MEDIA_SET: u32 = 24_031;
+pub(crate) const N_DOM_CROSS_ORIGIN: u32 = 24_032;
+pub(crate) const N_DOM_CROSS_ORIGIN_SET: u32 = 24_033;
+pub(crate) const N_DOM_INTEGRITY: u32 = 24_034;
+pub(crate) const N_DOM_INTEGRITY_SET: u32 = 24_035;
+pub(crate) const N_DOM_REFERRER_POLICY: u32 = 24_036;
+pub(crate) const N_DOM_REFERRER_POLICY_SET: u32 = 24_037;
+pub(crate) const N_DOM_DOWNLOAD: u32 = 24_038;
+pub(crate) const N_DOM_DOWNLOAD_SET: u32 = 24_039;
+pub(crate) const N_DOM_PING: u32 = 24_040;
+pub(crate) const N_DOM_PING_SET: u32 = 24_041;
+pub(crate) const N_DOM_LINK_AS: u32 = 24_042;
+pub(crate) const N_DOM_LINK_AS_SET: u32 = 24_043;
 /// `Element.relList` getter (WHATWG HTML §4.6).
 pub(crate) const N_DOM_REL_LIST: u32 = 3170;
 /// `Element.sizes` getter (WHATWG HTML §4.6).
@@ -6288,6 +6307,24 @@ pub(crate) fn call<'gc>(
         N_DOM_HTML_ACCESS_KEY_SET => vm.dom_html_reflected_attr_set(this, "accesskey", arg(0)),
         N_DOM_HTML_NONCE => vm.dom_html_nonce_get(this),
         N_DOM_HTML_NONCE_SET => vm.dom_html_reflected_attr_set(this, "nonce", arg(0)),
+        N_DOM_HREFLANG => vm.dom_html_reflected_attr_get(this, "hreflang"),
+        N_DOM_HREFLANG_SET => vm.dom_html_reflected_attr_set(this, "hreflang", arg(0)),
+        N_DOM_REL => vm.dom_html_reflected_attr_get(this, "rel"),
+        N_DOM_REL_SET => vm.dom_html_reflected_attr_set(this, "rel", arg(0)),
+        N_DOM_MEDIA => vm.dom_html_reflected_attr_get(this, "media"),
+        N_DOM_MEDIA_SET => vm.dom_html_reflected_attr_set(this, "media", arg(0)),
+        N_DOM_CROSS_ORIGIN => vm.dom_html_nullable_attr_get(this, "crossorigin"),
+        N_DOM_CROSS_ORIGIN_SET => vm.dom_html_nullable_attr_set(this, "crossorigin", arg(0)),
+        N_DOM_INTEGRITY => vm.dom_html_reflected_attr_get(this, "integrity"),
+        N_DOM_INTEGRITY_SET => vm.dom_html_reflected_attr_set(this, "integrity", arg(0)),
+        N_DOM_REFERRER_POLICY => vm.dom_html_reflected_attr_get(this, "referrerpolicy"),
+        N_DOM_REFERRER_POLICY_SET => vm.dom_html_reflected_attr_set(this, "referrerpolicy", arg(0)),
+        N_DOM_DOWNLOAD => vm.dom_html_reflected_attr_get(this, "download"),
+        N_DOM_DOWNLOAD_SET => vm.dom_html_reflected_attr_set(this, "download", arg(0)),
+        N_DOM_PING => vm.dom_html_reflected_attr_get(this, "ping"),
+        N_DOM_PING_SET => vm.dom_html_reflected_attr_set(this, "ping", arg(0)),
+        N_DOM_LINK_AS => vm.dom_html_reflected_attr_get(this, "as"),
+        N_DOM_LINK_AS_SET => vm.dom_html_reflected_attr_set(this, "as", arg(0)),
         N_DOM_HEAD => vm.dom_document_head(this),
         N_DOM_DOCUMENT_CTOR => vm.dom_document_constructor(new_target, construct),
         N_DOM_URL => vm.dom_document_url(this),
@@ -15030,6 +15067,19 @@ pub(crate) fn install_dom(
             N_DOM_HTML_ACCESS_KEY_SET,
         ),
         ("nonce", N_DOM_HTML_NONCE, N_DOM_HTML_NONCE_SET),
+        ("hreflang", N_DOM_HREFLANG, N_DOM_HREFLANG_SET),
+        ("rel", N_DOM_REL, N_DOM_REL_SET),
+        ("media", N_DOM_MEDIA, N_DOM_MEDIA_SET),
+        ("crossOrigin", N_DOM_CROSS_ORIGIN, N_DOM_CROSS_ORIGIN_SET),
+        ("integrity", N_DOM_INTEGRITY, N_DOM_INTEGRITY_SET),
+        (
+            "referrerPolicy",
+            N_DOM_REFERRER_POLICY,
+            N_DOM_REFERRER_POLICY_SET,
+        ),
+        ("download", N_DOM_DOWNLOAD, N_DOM_DOWNLOAD_SET),
+        ("ping", N_DOM_PING, N_DOM_PING_SET),
+        ("as", N_DOM_LINK_AS, N_DOM_LINK_AS_SET),
     ] {
         let getter = make_fn(scope, &format!("get {key}"), 0, id, function_proto, false)?;
         let setter = make_fn(

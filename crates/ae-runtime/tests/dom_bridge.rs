@@ -2907,3 +2907,83 @@ fn frozen_string_prototype_retains_methods_and_custom_objects_across_gc() -> Tes
     );
     Ok(())
 }
+
+/// Spec: CSSOM §6.7.2 (`'transform' in el.style` / empty string default for
+/// supported CSS properties), WHATWG DOM §5.6 (multi-document live `Range`),
+/// and WHATWG HTML §4.2.4 / §4.5.1 (`HTMLLinkElement`/`HTMLAnchorElement`
+/// reflected properties `hreflang`, `rel`, `media`, `crossOrigin`, `integrity`,
+/// `referrerPolicy`, `download`, `ping`, `as`).
+#[test]
+fn css_style_in_operator_multi_doc_range_and_link_reflected_attrs() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    assert_eq!(
+        loop_host
+            .window()
+            .eval(
+                "(function () {
+                   // CSSOM §6.7.2: supported CSS properties are present on style
+                   // declarations and read as '' when unset; unknown names are absent.
+                   var div = document.createElement('div');
+                   var styleOk = ('transform' in div.style) === true
+                     && div.style.transform === ''
+                     && ('perspective' in div.style) === true
+                     && ('opacity' in div.style) === true
+                     && ('backgroundColor' in div.style) === true
+                     && ('notARealCssProp' in div.style) === false
+                     && div.style.notARealCssProp === undefined
+                     && ('msTransform' in div.style) === false;
+
+                   // WHATWG DOM §5.6: Range created on or re-rooted to a secondary
+                   // document dispatches to that document and enforces WrongDocument.
+                   var doc2 = document.implementation.createHTMLDocument('sub');
+                   doc2.body.textContent = 'hello-sub';
+                   var r1 = doc2.createRange();
+                   r1.selectNode(doc2.body);
+                   var frag = r1.cloneContents();
+                   var r2 = document.createRange();
+                   r2.selectNode(doc2.body);
+                   var wrongDoc = false;
+                   try { r2.comparePoint(document.body, 0); } catch (e) { wrongDoc = e.name === 'WrongDocumentError'; }
+                   var rangeOk = r1.startContainer === doc2.documentElement
+                     && r1.toString() === 'hello-sub'
+                     && frag.textContent === 'hello-sub'
+                     && r2.startContainer === doc2.documentElement
+                     && r2.intersectsNode(document.body) === false
+                     && wrongDoc;
+
+                   // WHATWG HTML §4.2.4 & §4.5.1: reflected link & anchor attributes.
+                   var link = document.createElement('link');
+                   link.setAttribute('rel', 'alternate');
+                   link.setAttribute('hreflang', 'en-US');
+                   link.setAttribute('media', 'screen');
+                   link.setAttribute('as', 'style');
+                   link.setAttribute('integrity', 'sha256-abc');
+                   link.setAttribute('referrerpolicy', 'no-referrer');
+                   var corsDefault = link.crossOrigin === null;
+                   link.crossOrigin = 'anonymous';
+                   var corsSet = link.crossOrigin === 'anonymous' && link.getAttribute('crossorigin') === 'anonymous';
+                   link.crossOrigin = null;
+                   var corsCleared = link.crossOrigin === null && !link.hasAttribute('crossorigin');
+                   var a = document.createElement('a');
+                   a.download = 'report.pdf';
+                   a.ping = 'https://example.test/ping';
+                   var linkOk = link.hreflang === 'en-US'
+                     && link.hreflang.split('-')[1] === 'US'
+                     && link.rel === 'alternate'
+                     && link.media === 'screen'
+                     && link.as === 'style'
+                     && link.integrity === 'sha256-abc'
+                     && link.referrerPolicy === 'no-referrer'
+                     && corsDefault && corsSet && corsCleared
+                     && a.download === 'report.pdf' && a.getAttribute('download') === 'report.pdf'
+                     && a.ping === 'https://example.test/ping';
+
+                   return [styleOk, rangeOk, linkOk].join(',');
+                 })()"
+            )?
+            .value,
+        "true,true,true"
+    );
+    Ok(())
+}

@@ -293,6 +293,12 @@ pub struct RuntimeDomHost {
     /// the opaque observer handle; the identifier itself is not representation-
     /// stable across documents, so the host owns the mapping.
     observers: Vec<ObserverId>,
+    /// Live `Range` handles mapped to `(document_index, LiveRangeId)` so ranges
+    /// created on secondary documents (e.g. `createHTMLDocument`) or moved
+    /// across documents (WHATWG DOM §5.6) dispatch to their owning tree.
+    ranges: std::collections::HashMap<u64, (usize, LiveRangeId)>,
+    /// Monotonic counter for opaque host range handles.
+    next_range_handle: u64,
     /// Shared eager-restyle hint with the window that owns this host.
     style: StyleInvalidation,
 }
@@ -341,12 +347,60 @@ impl RuntimeDomHost {
                 focused: None,
                 selection_backwards: false,
                 observers: Vec::new(),
+                ranges: std::collections::HashMap::new(),
+                next_range_handle: 0,
                 // No style pass has run for this tree yet: the first rendering
                 // opportunity must build so transitions can be discovered.
                 style: StyleInvalidation::default(),
             },
             document,
         ))
+    }
+
+    /// Registers a live range belonging to `doc_index` under an opaque handle.
+    fn register_range(&mut self, doc_index: usize, live_id: LiveRangeId) -> u64 {
+        self.next_range_handle = self.next_range_handle.wrapping_add(1).max(1);
+        let handle = self.next_range_handle;
+        self.ranges.insert(handle, (doc_index, live_id));
+        handle
+    }
+
+    /// Resolves an opaque range handle to its owning document index and id.
+    fn lookup_range(&self, range: u64) -> Result<(usize, LiveRangeId), DomHostError> {
+        self.ranges
+            .get(&range)
+            .copied()
+            .ok_or_else(|| dom_host_error(DomError::NotFound))
+    }
+
+    /// Executes a range boundary-setting operation against `node`, atomically
+    /// re-rooting the live range into `node`'s document when it targets a
+    /// different document tree (WHATWG DOM §5.6).
+    fn with_range_on_node<T>(
+        &mut self,
+        range: u64,
+        node: u64,
+        op: impl FnOnce(&mut Document, LiveRangeId, NodeSlot) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        let (old_doc, old_id) = self.lookup_range(range)?;
+        let (target_doc, target_slot) = unpack(node);
+        if old_doc == target_doc {
+            return self.with_at(old_doc, |tree| op(tree, old_id, target_slot));
+        }
+        let (new_id, value) = self.with_at(target_doc, |tree| {
+            let root = tree.root();
+            let new_id = tree.create_range(root, 0, root, 0)?;
+            match op(tree, new_id, target_slot) {
+                Ok(value) => Ok((new_id, value)),
+                Err(err) => {
+                    let _ = tree.release_range(new_id);
+                    Err(err)
+                }
+            }
+        })?;
+        let _ = self.with_at(old_doc, |tree| tree.release_range(old_id));
+        self.ranges.insert(range, (target_doc, new_id));
+        Ok(value)
     }
 
     /// Creates the realm host around an already parsed XML document.
@@ -382,6 +436,8 @@ impl RuntimeDomHost {
                 focused: None,
                 selection_backwards: false,
                 observers: Vec::new(),
+                ranges: std::collections::HashMap::new(),
+                next_range_handle: 0,
                 style: StyleInvalidation::default(),
             },
             document,
@@ -2387,87 +2443,116 @@ impl DomHost for RuntimeDomHost {
     fn create_range(&mut self, document: u64) -> Result<u64, DomHostError> {
         let index = unpack(document).0;
         let root = slot_of(document);
-        self.with_at(index, |tree| tree.create_range(root, 0, root, 0))
-            .map(LiveRangeId::packed)
+        let live_id = self.with_at(index, |tree| tree.create_range(root, 0, root, 0))?;
+        Ok(self.register_range(index, live_id))
     }
 
     fn range_release(&mut self, range: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.release_range(range_id(range)))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.with_at(doc_index, |tree| tree.release_range(live_id))?;
+        self.ranges.remove(&range);
+        Ok(())
     }
 
     fn range_start_container(&mut self, range: u64) -> Result<u64, DomHostError> {
-        self.read(|tree| {
-            tree.range(range_id(range))
-                .map(|value| pack(value.start().node))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| {
+            tree.range(live_id)
+                .map(|value| pack_in(doc_index, value.start().node))
         })
     }
 
     fn range_start_offset(&mut self, range: u64) -> Result<u32, DomHostError> {
-        self.read(|tree| {
-            tree.range(range_id(range))
-                .map(|value| value.start().offset)
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| {
+            tree.range(live_id).map(|value| value.start().offset)
         })
     }
 
     fn range_end_container(&mut self, range: u64) -> Result<u64, DomHostError> {
-        self.read(|tree| {
-            tree.range(range_id(range))
-                .map(|value| pack(value.end().node))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| {
+            tree.range(live_id)
+                .map(|value| pack_in(doc_index, value.end().node))
         })
     }
 
     fn range_end_offset(&mut self, range: u64) -> Result<u32, DomHostError> {
-        self.read(|tree| tree.range(range_id(range)).map(|value| value.end().offset))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| {
+            tree.range(live_id).map(|value| value.end().offset)
+        })
     }
 
     fn range_collapsed(&mut self, range: u64) -> Result<bool, DomHostError> {
-        self.read(|tree| tree.range(range_id(range)).map(Range::is_collapsed))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| {
+            tree.range(live_id).map(Range::is_collapsed)
+        })
     }
 
     fn range_common_ancestor(&mut self, range: u64) -> Result<u64, DomHostError> {
-        self.read(|tree| tree.range_common_ancestor(range_id(range)))
-            .map(pack)
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| tree.range_common_ancestor(live_id))
+            .map(|slot| pack_in(doc_index, slot))
     }
 
     fn range_set_start(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_start(range_id(range), slot_of(node), offset))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_set_start(live_id, slot, offset)
+        })
     }
 
     fn range_set_end(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_end(range_id(range), slot_of(node), offset))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_set_end(live_id, slot, offset)
+        })
     }
 
     fn range_set_start_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_start_before(range_id(range), slot_of(node)))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_set_start_before(live_id, slot)
+        })
     }
 
     fn range_set_start_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_start_after(range_id(range), slot_of(node)))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_set_start_after(live_id, slot)
+        })
     }
 
     fn range_set_end_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_end_before(range_id(range), slot_of(node)))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_set_end_before(live_id, slot)
+        })
     }
 
     fn range_set_end_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_end_after(range_id(range), slot_of(node)))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_set_end_after(live_id, slot)
+        })
     }
 
     fn range_collapse(&mut self, range: u64, to_start: bool) -> Result<(), DomHostError> {
+        let (doc_index, live_id) = self.lookup_range(range)?;
         let to = if to_start {
             CollapseTo::Start
         } else {
             CollapseTo::End
         };
-        self.with(|tree| tree.range_collapse(range_id(range), to))
+        self.with_at(doc_index, |tree| tree.range_collapse(live_id, to))
     }
 
     fn range_select_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_select_node(range_id(range), slot_of(node)))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_select_node(live_id, slot)
+        })
     }
 
     fn range_select_node_contents(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_select_node_contents(range_id(range), slot_of(node)))
+        self.with_range_on_node(range, node, |tree, live_id, slot| {
+            tree.range_select_node_contents(live_id, slot)
+        })
     }
 
     fn range_compare_point(
@@ -2476,8 +2561,15 @@ impl DomHost for RuntimeDomHost {
         node: u64,
         offset: u32,
     ) -> Result<i8, DomHostError> {
-        self.read(|tree| tree.range_compare_point(range_id(range), slot_of(node), offset))
-            .map(ordering_code)
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, slot) = unpack(node);
+        if doc_index != node_doc {
+            return Err(dom_host_error(DomError::WrongDocument));
+        }
+        self.read_at(doc_index, |tree| {
+            tree.range_compare_point(live_id, slot, offset)
+        })
+        .map(ordering_code)
     }
 
     fn range_compare_boundary_points(
@@ -2487,44 +2579,73 @@ impl DomHost for RuntimeDomHost {
         source: u64,
     ) -> Result<i8, DomHostError> {
         let how = CompareHow::try_from(how).map_err(dom_host_error)?;
-        self.read(|tree| {
-            let source = tree.range(range_id(source))?;
-            tree.range_compare_boundary_points(range_id(range), how, &source)
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (source_doc, source_id) = self.lookup_range(source)?;
+        if doc_index != source_doc {
+            return Err(dom_host_error(DomError::WrongDocument));
+        }
+        self.read_at(doc_index, |tree| {
+            let source = tree.range(source_id)?;
+            tree.range_compare_boundary_points(live_id, how, &source)
         })
         .map(ordering_code)
     }
 
     fn range_clone_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
-        self.with(|tree| tree.range_clone_contents(range_id(range)))
-            .map(pack)
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.with_at(doc_index, |tree| tree.range_clone_contents(live_id))
+            .map(|slot| pack_in(doc_index, slot))
     }
 
     fn range_delete_contents(&mut self, range: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_delete_contents(range_id(range)))?;
-        self.style.mark_dirty();
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.with_at(doc_index, |tree| tree.range_delete_contents(live_id))?;
+        if doc_index == 0 {
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
     fn range_extract_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
-        let extracted = self.with(|tree| tree.range_extract_contents(range_id(range)))?;
-        self.style.mark_dirty();
-        Ok(pack(extracted))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let extracted = self.with_at(doc_index, |tree| tree.range_extract_contents(live_id))?;
+        if doc_index == 0 {
+            self.style.mark_dirty();
+        }
+        Ok(pack_in(doc_index, extracted))
     }
 
     fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_insert_node(range_id(range), slot_of(node)))?;
-        self.style.mark_dirty();
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, slot) = unpack(node);
+        if doc_index != node_doc {
+            return Err(dom_host_error(DomError::WrongDocument));
+        }
+        self.with_at(doc_index, |tree| tree.range_insert_node(live_id, slot))?;
+        if doc_index == 0 {
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
     fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_surround_contents(range_id(range), slot_of(new_parent)))?;
-        self.style.mark_dirty();
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, slot) = unpack(new_parent);
+        if doc_index != node_doc {
+            return Err(dom_host_error(DomError::WrongDocument));
+        }
+        self.with_at(doc_index, |tree| {
+            tree.range_surround_contents(live_id, slot)
+        })?;
+        if doc_index == 0 {
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
     fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError> {
-        self.read(|tree| tree.range_to_string(range_id(range)))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| tree.range_to_string(live_id))
     }
 
     fn range_is_point_in_range(
@@ -2533,20 +2654,34 @@ impl DomHost for RuntimeDomHost {
         node: u64,
         offset: u32,
     ) -> Result<bool, DomHostError> {
-        self.read(|tree| tree.range_is_point_in_range(range_id(range), slot_of(node), offset))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, slot) = unpack(node);
+        if doc_index != node_doc {
+            return Ok(false);
+        }
+        self.read_at(doc_index, |tree| {
+            tree.range_is_point_in_range(live_id, slot, offset)
+        })
     }
 
     fn range_intersects_node(&mut self, range: u64, node: u64) -> Result<bool, DomHostError> {
-        self.read(|tree| tree.range_intersects_node(range_id(range), slot_of(node)))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let (node_doc, slot) = unpack(node);
+        if doc_index != node_doc {
+            return Ok(false);
+        }
+        self.read_at(doc_index, |tree| tree.range_intersects_node(live_id, slot))
     }
 
     fn range_clone(&mut self, range: u64) -> Result<u64, DomHostError> {
-        self.with(|tree| tree.range_clone(range_id(range)))
-            .map(LiveRangeId::packed)
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        let cloned = self.with_at(doc_index, |tree| tree.range_clone(live_id))?;
+        Ok(self.register_range(doc_index, cloned))
     }
 
     fn range_detach(&mut self, range: u64) -> Result<(), DomHostError> {
-        self.read(|tree| tree.range_detach(range_id(range)))
+        let (doc_index, live_id) = self.lookup_range(range)?;
+        self.read_at(doc_index, |tree| tree.range_detach(live_id))
     }
     fn attach_shadow(
         &mut self,
@@ -3499,6 +3634,10 @@ impl DomHost for RuntimeDomHost {
         ae_style::supports_declaration_text(property, value)
     }
 
+    fn css_property_is_supported(&mut self, property: &str) -> bool {
+        !property.starts_with("--") && ae_style::properties::is_known_property(property)
+    }
+
     fn media_query_matches(&mut self, query: &str) -> (String, bool) {
         let tokens = ae_css::parser::parse_component_values_str(query);
         let list = ae_css::media::parse_media_query_list(&tokens);
@@ -3603,10 +3742,6 @@ fn slot_assignment_name(mode: SlotAssignmentMode) -> &'static str {
 }
 
 /// Unpacks the opaque live-range handle the VM passes back verbatim.
-fn range_id(handle: u64) -> LiveRangeId {
-    LiveRangeId::unpacked(handle)
-}
-
 /// The spec's -1/0/1 comparison result (WHATWG DOM §5.6).
 fn ordering_code(ordering: std::cmp::Ordering) -> i8 {
     match ordering {

@@ -2275,6 +2275,12 @@ pub trait DomHost {
         ae_css::parser::parse_declaration_list(&source).len() == 1
     }
 
+    /// Whether `property` (canonical ASCII-lowercase CSS property name) is a
+    /// supported CSS property exposed on `CSSStyleDeclaration` (CSSOM §6.7.2).
+    fn css_property_is_supported(&mut self, _property: &str) -> bool {
+        false
+    }
+
     /// `Window.matchMedia(query)` (CSSOM View §4.2): returns `(serialized_media, matches)`.
     fn media_query_matches(&mut self, query: &str) -> (String, bool) {
         let tokens = ae_css::parser::parse_component_values_str(query);

@@ -21,7 +21,7 @@ use ae_runtime::dom::stylesheets::{
 };
 use ae_shell_headless::render::{RenderOptions, render_live_document_view};
 use ae_style::PropertyValue;
-use ae_text::{Face, FontQuery, FontSet};
+use ae_text::FontSet;
 use ae_url::Url;
 
 use super::InteractionError;
@@ -190,43 +190,45 @@ pub(super) struct LaidDocument {
     pub tree: FragmentTree,
 }
 
-fn system_faces() -> &'static [Face] {
-    static FACES: OnceLock<Vec<Face>> = OnceLock::new();
-    FACES.get_or_init(|| {
-        let mut faces = Vec::new();
-        if let Ok(system) = ae_text::discover_system_fonts() {
-            for family in ["sans-serif", "serif", "monospace"] {
-                for weight in [400_u16, 700_u16] {
-                    for italic in [false, true] {
-                        let query = FontQuery {
-                            families: vec![family.to_owned()],
-                            weight,
-                            italic,
-                            ..Default::default()
-                        };
-                        if let Ok(face) = ae_text::load_matching_face(&system, &query) {
-                            faces.push(face);
-                        }
-                    }
-                }
+fn cached_system_font_set() -> Option<Arc<FontSet>> {
+    static SET: OnceLock<Option<Arc<FontSet>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let builtin = FontSet::builtin().ok()?;
+        let faces = ae_text::discover_system_fonts()
+            .map(|system| ae_text::load_standard_system_faces(&system))
+            .unwrap_or_default();
+        if faces.is_empty() {
+            return Some(Arc::new(builtin));
+        }
+        let mut set = FontSet::new(faces);
+        for idx in 0..builtin.len() {
+            if let Some(face) = builtin.get(idx) {
+                set.push(face.clone());
             }
         }
-        faces
+        Some(Arc::new(set))
     })
+    .clone()
+}
+
+fn cached_builtin_font_set() -> Result<Arc<FontSet>, InteractionError> {
+    static SET: OnceLock<Option<Arc<FontSet>>> = OnceLock::new();
+    if let Some(set) = SET
+        .get_or_init(|| FontSet::builtin().ok().map(Arc::new))
+        .clone()
+    {
+        return Ok(set);
+    }
+    FontSet::builtin()
+        .map(Arc::new)
+        .map_err(|err| InteractionError::Render(err.to_string()))
 }
 
 fn build_font_set(system_fonts: bool) -> Result<Arc<FontSet>, InteractionError> {
-    let builtin = FontSet::builtin().map_err(|err| InteractionError::Render(err.to_string()))?;
-    if !system_fonts || system_faces().is_empty() {
-        return Ok(Arc::new(builtin));
+    if system_fonts && let Some(set) = cached_system_font_set() {
+        return Ok(set);
     }
-    let mut set = FontSet::new(system_faces().to_vec());
-    for idx in 0..builtin.len() {
-        if let Some(face) = builtin.get(idx) {
-            set.push(face.clone());
-        }
-    }
-    Ok(Arc::new(set))
+    cached_builtin_font_set()
 }
 
 struct ShellStylesheetLoader<'a> {
@@ -346,19 +348,63 @@ pub(super) fn layout_live_document(
         animation_time_ms: document.transition_time_ms(),
         ..ScopedBuildOptions::default()
     };
-    let styles =
+    let mut styles =
         RenderTree::build_scoped_with_options(document, &sheets, &shadow_sheets, &media, options)
             .map_err(|err| InteractionError::Render(err.to_string()))?;
     let fonts = build_font_set(context.system_fonts)?;
-    let arena = LayoutArena::build(document, &styles, fonts)
+    let arena = LayoutArena::build(document, &styles, Arc::clone(&fonts))
         .map_err(|err| InteractionError::Render(err.to_string()))?;
-    let laid = arena
-        .layout(&ConstraintSpace::horizontal(viewport_width))
+    let constraint = ConstraintSpace::horizontal(viewport_width);
+    let mut laid = arena
+        .layout(&constraint)
         .map_err(|err| InteractionError::Render(err.to_string()))?;
+    // Spec: CSS Conditional Rules 5 §5 — when layout establishes query
+    // containers, re-cascade with measured container boxes so `@container`
+    // visibility/layout matches the painted frame during hit-testing.
+    if !laid.query_containers.is_empty() {
+        let root = arena.root();
+        let mut container_boxes = HashMap::with_capacity(laid.query_containers.len());
+        for qc in &laid.query_containers {
+            if let Some(slot) = resolve_container_slot(&root, &qc.path) {
+                container_boxes.insert(slot, qc.size.clone());
+            }
+        }
+        if !container_boxes.is_empty() {
+            let cq_options = ScopedBuildOptions {
+                container_boxes,
+                animation_time_ms: document.transition_time_ms(),
+                ..ScopedBuildOptions::default()
+            };
+            styles = RenderTree::build_scoped_with_options(
+                document,
+                &sheets,
+                &shadow_sheets,
+                &media,
+                cq_options,
+            )
+            .map_err(|err| InteractionError::Render(err.to_string()))?;
+            let second_arena = LayoutArena::build(document, &styles, fonts)
+                .map_err(|err| InteractionError::Render(err.to_string()))?;
+            laid = second_arena
+                .layout(&constraint)
+                .map_err(|err| InteractionError::Render(err.to_string()))?;
+        }
+    }
     Ok(LaidDocument {
         styles,
         tree: laid.fragment_tree,
     })
+}
+
+fn resolve_container_slot(root: &ae_layout::ElementNode<'_>, path: &[usize]) -> Option<NodeSlot> {
+    let mut current = root;
+    for &idx in path {
+        match current.children.get(idx)? {
+            ae_layout::Node::Element(el) => current = el,
+            ae_layout::Node::Text(_) => return None,
+        }
+    }
+    current.node
 }
 
 pub(super) fn hit_test_element(
@@ -367,9 +413,8 @@ pub(super) fn hit_test_element(
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, InteractionError> {
-    let mut best: Option<(i32, NodeSlot)> = None;
-    visit_hit(&laid.tree.root, x, y, &laid.styles, 0, &mut best);
-    best.map(|(_, slot)| document.retarget(slot, document.root()))
+    let hit = hit_test_stacking_context(&laid.tree.root, document, x, y, &laid.styles, true);
+    hit.map(|slot| document.retarget(slot, document.root()))
         .transpose()
         .map_err(InteractionError::Dom)
 }
@@ -611,29 +656,161 @@ fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result
 /// skips `pointer-events: none` and `visibility: hidden`/`collapse` nodes, and
 /// tracks effective `z-index` so higher-layer fixed/sticky headers win over
 /// later normal-flow content (CSS 2.2 §9.9.1, §11.2, CSSOM View §10).
-fn visit_hit(
-    fragment: &Fragment,
+/// Resolves pointer hit-testing within one CSS stacking context rooted at
+/// `root`, honoring CSS 2.2 §9.9.1 (local `z-index` stacking contexts),
+/// CSS 2.2 §E.2 (painting order: negative-z < background < blocks < floats <
+/// inline < positioned/auto < positive-z), CSS Overflow 3 §3.1 (`overflow:
+/// hidden | clip`), and CSS UI 4 §5.1 / CSS 2.2 §11.2 (`pointer-events`,
+/// `visibility`).
+fn hit_test_stacking_context(
+    root: &Fragment,
+    document: &Document,
     x: f64,
     y: f64,
     styles: &StyleMap,
-    inherited_z: i32,
-    best: &mut Option<(i32, NodeSlot)>,
+    is_document_root: bool,
+) -> Option<NodeSlot> {
+    if !is_document_root
+        && let Some(node) = root.node
+        && !is_viewport_overflow_element(document, node)
+        && clipped_by_overflow(styles, node, root.rect, x, y)
+    {
+        return None;
+    }
+    let mut best: Option<((i32, u8), NodeSlot)> = None;
+    // The stacking context root's own border box paints at layer (0, 0) —
+    // above its negative-z descendants (`z < 0` in CSS 2.2 §E.2 step 2? Wait:
+    // step 1 is background of root, step 2 is negative-z children, step 3 is
+    // normal blocks — using (-1, 0) for root border box lets negative-z stay
+    // behind normal flow while still allowing a non-negative child to beat the
+    // root's own box cleanly).
+    if let Some(node) = hit_target_node(root)
+        && rect_contains(root.rect, x, y)
+        && !is_pointer_events_none(styles, node)
+        && !is_visibility_hidden(styles, node)
+    {
+        best = Some(((i32::MIN, 0), node));
+    }
+    for child in &root.children {
+        visit_in_stacking_context(child, document, x, y, styles, 0, &mut best);
+    }
+    best.map(|(_, slot)| slot)
+}
+
+fn visit_in_stacking_context(
+    fragment: &Fragment,
+    document: &Document,
+    x: f64,
+    y: f64,
+    styles: &StyleMap,
+    inherited_rank: u8,
+    best: &mut Option<((i32, u8), NodeSlot)>,
 ) {
-    let effective_z = fragment
+    if let Some(node) = fragment.node
+        && !is_viewport_overflow_element(document, node)
+        && clipped_by_overflow(styles, node, fragment.rect, x, y)
+    {
+        return;
+    }
+    if let Some(node) = fragment.node
+        && let Some(sc_order) = child_stacking_context_order(styles, node)
+    {
+        if let Some(hit) = hit_test_stacking_context(fragment, document, x, y, styles, false)
+            && best.is_none_or(|(cur, _)| sc_order >= cur)
+        {
+            *best = Some((sc_order, hit));
+        }
+        return;
+    }
+    let own_rank = if fragment
         .node
-        .and_then(|node| explicit_z_index(styles, node))
-        .unwrap_or(inherited_z);
+        .is_some_and(|node| is_positioned(styles, node))
+    {
+        3
+    } else {
+        match fragment.kind {
+            FragmentKind::Float { .. } => 1,
+            FragmentKind::InlineBlock | FragmentKind::Text => 2,
+            _ => 0,
+        }
+    };
+    let effective_rank = inherited_rank.max(own_rank);
     if let Some(node) = hit_target_node(fragment)
         && rect_contains(fragment.rect, x, y)
         && !is_pointer_events_none(styles, node)
         && !is_visibility_hidden(styles, node)
-        && best.is_none_or(|(cur_z, _)| effective_z >= cur_z)
     {
-        *best = Some((effective_z, node));
+        let order = (0, effective_rank);
+        if best.is_none_or(|(cur, _)| order >= cur) {
+            *best = Some((order, node));
+        }
     }
     for child in &fragment.children {
-        visit_hit(child, x, y, styles, effective_z, best);
+        visit_in_stacking_context(child, document, x, y, styles, effective_rank, best);
     }
+}
+
+/// Returns `Some((z_index, layer_rank))` when `node` establishes a CSS
+/// stacking context (CSS 2.2 §9.9.1, CSS Compositing 1 §3.1).
+fn child_stacking_context_order(styles: &StyleMap, node: NodeSlot) -> Option<(i32, u8)> {
+    let positioned = is_positioned(styles, node);
+    if positioned && let Some(z) = explicit_z_index(styles, node) {
+        return Some((z, 3));
+    }
+    let style = styles.style(node)?;
+    if let Some(PropertyValue::Keyword(kw)) = style.get("isolation")
+        && kw.eq_ignore_ascii_case("isolate")
+    {
+        return Some((0, if positioned { 3 } else { 0 }));
+    }
+    None
+}
+
+fn is_viewport_overflow_element(document: &Document, node: NodeSlot) -> bool {
+    document
+        .element_local_name(node)
+        .is_ok_and(|name| name.eq_ignore_ascii_case("html") || name.eq_ignore_ascii_case("body"))
+}
+
+fn is_positioned(styles: &StyleMap, node: NodeSlot) -> bool {
+    styles
+        .style(node)
+        .and_then(|style| style.get("position"))
+        .is_some_and(|val| {
+            matches!(
+                val,
+                PropertyValue::Keyword(kw)
+                    if kw.eq_ignore_ascii_case("relative")
+                        || kw.eq_ignore_ascii_case("absolute")
+                        || kw.eq_ignore_ascii_case("fixed")
+                        || kw.eq_ignore_ascii_case("sticky")
+            )
+        })
+}
+
+fn is_clip_keyword(val: &PropertyValue) -> bool {
+    matches!(
+        val,
+        PropertyValue::Keyword(kw)
+            if kw.eq_ignore_ascii_case("hidden") || kw.eq_ignore_ascii_case("clip")
+    )
+}
+
+fn clipped_by_overflow(
+    styles: &StyleMap,
+    node: NodeSlot,
+    rect: PhysicalRect,
+    x: f64,
+    y: f64,
+) -> bool {
+    let Some(style) = styles.style(node) else {
+        return false;
+    };
+    let clip_all = style.get("overflow").is_some_and(is_clip_keyword);
+    let clip_x = clip_all || style.get("overflow-x").is_some_and(is_clip_keyword);
+    let clip_y = clip_all || style.get("overflow-y").is_some_and(is_clip_keyword);
+    (clip_x && (x < rect.x || x >= rect.x + rect.width))
+        || (clip_y && (y < rect.y || y >= rect.y + rect.height))
 }
 
 fn explicit_z_index(styles: &StyleMap, node: NodeSlot) -> Option<i32> {
@@ -642,6 +819,18 @@ fn explicit_z_index(styles: &StyleMap, node: NodeSlot) -> Option<i32> {
         #[allow(clippy::cast_possible_truncation)]
         PropertyValue::Number(n) if n.is_finite() => {
             Some(n.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+        }
+        PropertyValue::Tokens(tokens) => {
+            let trimmed = ae_css::parser::trim_whitespace_slice(tokens);
+            match trimmed {
+                [
+                    ae_css::ComponentValue::PreservedToken(ae_css::Token::Number {
+                        int_value: Some(value),
+                        ..
+                    }),
+                ] => i32::try_from(*value).ok(),
+                _ => None,
+            }
         }
         _ => None,
     }

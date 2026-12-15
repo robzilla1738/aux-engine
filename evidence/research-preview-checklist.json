@@ -9,9 +9,9 @@
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "dbebc2e93",
+        "commit": "0edd49fd4",
         "workspace_suites": 218,
-        "workspace_passed": 4169,
+        "workspace_passed": 4183,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
@@ -19,7 +19,7 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "Re-verifying after merging preview/render-eng 65cd9728a"
+        "note": "Re-verifying after merging preview/miri-ae-testing b9b563ef3 and preview/shell-ui ff0d0b232"
       },
       "github_actions": {
         "ci_run_id": 49458202045,
@@ -32,6 +32,16 @@
         "perf_lab": "success",
         "miri_strict_provenance": "failure",
         "miri_failure_detail": "ae-testing perf::harness_tests::changed_operation_count_aborts_the_run hits unsupported PROT_NONE mmap in ae_gc::cage::CageMapping::reserve"
+      },
+      "miri_strict_provenance_local": {
+        "status": "pass",
+        "source_branch": "preview/miri-ae-testing",
+        "merged_commit": "b9b563ef3",
+        "ae_base_passed": 4,
+        "ae_ipc_schema_passed": 4,
+        "ae_testing_miri_passed": 117,
+        "xtask_miri_passed": 5,
+        "note": "GH Actions re-run pending push to origin/main"
       },
       "security_review": {
         "status": "pending",
@@ -204,16 +214,18 @@
       "native_application": {
         "status": "merged",
         "source_branch": "preview/shell-ui",
-        "source_commit": "9a9d3cad1",
+        "source_commit": "ff0d0b232",
         "bundle_id": "dev.auxengine.preview",
         "app_name": "Aux Engine Preview.app",
         "standalone_verified": true,
-        "backing_scale": 2
+        "backing_scale": 2,
+        "nsmenu_bar": true,
+        "reliability_500_op_stress": "pass"
       },
       "dmg": {
         "status": "verified_script",
         "source_branch": "preview/shell-ui",
-        "source_commit": "9a9d3cad1",
+        "source_commit": "ff0d0b232",
         "script": "packaging/macos/build-dmg.sh",
         "verify_script": "packaging/macos/verify-standalone.sh",
         "final_release_artifact": "pending_end_of_mission_build"

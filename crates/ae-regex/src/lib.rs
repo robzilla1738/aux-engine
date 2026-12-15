@@ -1001,6 +1001,21 @@ mod astral_search_probe {
         Ok(())
     }
 
+    #[test]
+    fn unicode_class_escape_allows_escaped_hyphen_only_inside_class() -> Result<(), RegexError> {
+        // Spec: ECMA-262 §22.2.1 `ClassEscape[+UnicodeMode] :: -`.
+        assert_eq!(
+            matched(r"^[a-z\-]+$", "u", "foo-bar")?.as_deref(),
+            Some("foo-bar")
+        );
+        assert_eq!(matched(r"[\-]", "u", "-")?.as_deref(), Some("-"));
+        assert!(
+            RegExp::compile(r"\-", "u").is_err(),
+            "escaped hyphen outside a character class remains an invalid escape in /u"
+        );
+        Ok(())
+    }
+
     fn matched(pattern: &str, flags: &str, text: &str) -> Result<Option<String>, RegexError> {
         let re = RegExp::compile(pattern, flags)?;
         Ok(re.exec(text, 0)?.and_then(|found| {

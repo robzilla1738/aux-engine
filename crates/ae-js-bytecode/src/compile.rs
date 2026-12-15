@@ -72,7 +72,7 @@ type DecorCtx<'a> = (
 /// Returns [`CompileError`] for a statement or expression that cannot be lowered.
 /// The compiler does not skip statements.
 pub fn compile_script(script: &Script) -> Result<Program, CompileError> {
-    compile_script_with_super(script, false, false, false, false)
+    Ok(compile_script_parts(script, false, false, false, false, &[], false)?.0)
 }
 
 /// Compiles eval source with the direct caller's `super` availability.
@@ -121,6 +121,7 @@ pub fn compile_script_eval(
         no_arguments,
         new_target_allowed,
         private_names,
+        true,
     )?
     .0)
 }
@@ -132,6 +133,7 @@ fn compile_script_parts(
     no_arguments: bool,
     new_target_allowed: bool,
     private_names: &[(String, String)],
+    in_eval: bool,
 ) -> Result<(Program, u32), CompileError> {
     // ECMA-262 §14.3.3 early error: using declarations require an enclosing
     // Block, loop, or function body — the bare Script statement list is not
@@ -155,6 +157,7 @@ fn compile_script_parts(
         allows_super: allow_super_property,
         allows_super_call: allow_super_call,
         no_arguments,
+        in_eval,
         ..Compiler::default()
     };
     if !private_names.is_empty() {
@@ -229,7 +232,7 @@ pub fn compile_module(script: &Script) -> Result<CompiledModule, CompileError> {
     if !script.module {
         return Err(err("compile_module requires a module goal script"));
     }
-    let (program, eval_pc) = compile_script_parts(script, false, false, false, false, &[])?;
+    let (program, eval_pc) = compile_script_parts(script, false, false, false, false, &[], false)?;
     Ok(CompiledModule { program, eval_pc })
 }
 
@@ -789,6 +792,10 @@ struct Compiler {
     /// Bytecode index where module evaluation begins. Instantiation
     /// (declarations and hoisted functions) is everything before it.
     module_eval_pc: Option<u32>,
+    /// Number of enclosing `with` statements around the current compile point.
+    with_depth: u32,
+    /// True when compiling `eval` code that may execute inside a caller's `with`.
+    in_eval: bool,
 }
 
 struct UsingFrame {
@@ -1457,7 +1464,10 @@ impl Compiler {
                 let obj = self.compile_expr(object)?;
                 self.emit(Op::EnterWith { obj });
                 self.env_depth += 1;
-                self.compile_stmt(body)?;
+                self.with_depth += 1;
+                let res = self.compile_stmt(body);
+                self.with_depth -= 1;
+                res?;
                 self.leave();
                 Ok(())
             }
@@ -6143,10 +6153,29 @@ impl Compiler {
         } else {
             None
         };
-        // An identifier call resolves once. Compiling the name first would
-        // read the binding, then `CallName` would read it again.
+        // Spec: ECMA-262 §13.3.6.1 (`EvaluateCall`) and §13.3.11 (Tagged
+        // Templates): the callee identifier reference and `GetValue(ref)` must
+        // be evaluated before arguments or template substitutions, so calls
+        // like `e(e = 0)` invoke the pre-assignment callee and side-effectful
+        // arguments cannot mutate the callee binding or run before an
+        // undeclared-callee `ReferenceError`. `Op::CallName` defers lookup
+        // until after `emit_args` (required for `WithBaseObject` and used by
+        // JIT leaf inlining), so only defer when an enclosing `with` (or direct
+        // `eval`) may exist or every argument/substitution is side-effect-free.
+        let may_have_with = self.with_depth > 0 || self.in_eval;
+        let has_effectful_pre_call_exprs = match links.first() {
+            Some(Link::Call { args, .. }) => !args
+                .iter()
+                .all(|arg| matches!(arg, ae_js_syntax::Arg::Expr(e) if expr_is_call_arg_pure(e))),
+            Some(Link::Template { parts }) => parts.iter().any(|p| match p {
+                ae_js_syntax::TemplatePart::Expr(expr) => !expr_is_call_arg_pure(expr),
+                ae_js_syntax::TemplatePart::Text { .. } => false,
+            }),
+            _ => false,
+        };
         let defer_name = ident_name.is_some()
             && !eval_reference
+            && (may_have_with || !has_effectful_pre_call_exprs)
             && matches!(
                 links.first(),
                 Some(
@@ -6548,6 +6577,29 @@ enum Link<'a> {
     Template {
         parts: &'a [ae_js_syntax::TemplatePart],
     },
+}
+
+/// True when evaluating `expr` as an argument to a bare-identifier call cannot
+/// mutate any binding, invoke user code, or trigger observable side effects
+/// before the callee binding is resolved (ECMA-262 §13.3.6.1).
+fn expr_is_call_arg_pure(expr: &Expr) -> bool {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::BigInt(_)
+        | Expr::String { .. }
+        | Expr::Ident(_)
+        | Expr::This => true,
+        Expr::Paren(inner) => expr_is_call_arg_pure(inner),
+        Expr::Unary { op, argument } => {
+            !matches!(op, ae_js_syntax::UnaryOp::Delete) && expr_is_call_arg_pure(argument)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_is_call_arg_pure(left) && expr_is_call_arg_pure(right)
+        }
+        _ => false,
+    }
 }
 
 fn peel(expr: &Expr) -> &Expr {

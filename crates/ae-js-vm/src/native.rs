@@ -5152,6 +5152,9 @@ pub(crate) fn call<'gc>(
         id if crate::exec::html_globals::owns(id) => {
             crate::exec::html_globals::call(vm, id, this, args, new_target, construct)
         }
+        id if crate::exec::web_platform::owns(id) => {
+            crate::exec::web_platform::call(vm, id, this, args, new_target, construct)
+        }
         id if crate::exec::streams_blob::owns(id) => {
             crate::exec::streams_blob::call(vm, id, callee, this, args, new_target, construct)
         }
@@ -6214,8 +6217,8 @@ pub(crate) fn call<'gc>(
         N_FONT_SET_READY => vm.font_set_ready(this),
         N_FONT_SET_SIZE => vm.font_set_size(this),
         N_FONT_SET_STATUS => vm.font_set_status(this),
-        N_FONT_SET_HAS => vm.font_set_has(this),
-        N_FONT_SET_FOR_EACH => vm.font_set_for_each(this, arg(0)),
+        N_FONT_SET_HAS => vm.font_set_has(this, arg(0)),
+        N_FONT_SET_FOR_EACH => vm.font_set_for_each(this, arg(0), arg(1)),
         N_FONT_SET_VALUES => vm.font_set_iter(this, "values"),
         N_FONT_SET_KEYS => vm.font_set_iter(this, "keys"),
         N_FONT_SET_ENTRIES => vm.font_set_iter(this, "entries"),
@@ -19006,6 +19009,17 @@ pub(crate) fn install_dom(
         function_proto,
         event_proto,
         event_ctor,
+    )?;
+    crate::exec::web_platform::install(
+        scope,
+        global,
+        cache,
+        object_proto,
+        string_proto,
+        function_proto,
+        event_target_proto,
+        document_ctor,
+        font_set_proto,
     )?;
     Ok(InstalledDom {
         document: scope.root(document)?,

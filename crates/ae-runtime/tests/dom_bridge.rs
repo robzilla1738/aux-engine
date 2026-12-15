@@ -2393,3 +2393,111 @@ fn page_module_top_level_await_survives_gc_and_settles_via_timer()
     assert_eq!(event_loop.window().eval("window.afterAwait")?.value, "done");
     Ok(())
 }
+
+/// Spec: ECMA-262 §13.3.6.1 (`EvaluateCall`) & §13.3.11 (Tagged Templates).
+/// Callee binding must be resolved before effectful arguments (e.g. esbuild's
+/// `__esm` helper `e(e = 0)`).
+#[test]
+fn callee_evaluates_before_effectful_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    let mut window = WindowProxy::new()?;
+    assert_eq!(
+        window
+            .eval(
+                "(function () { \
+                   var esm = (e, t) => () => (e && (t = e(e = 0)), t); \
+                   var init = esm(() => 42); \
+                   var first = init(); \
+                   var second = init(); \
+                   var side = 0; \
+                   var refBeforeArg = false; \
+                   try { __ae_undeclared_callee(side = 1); } catch (err) { refBeforeArg = err.name === 'ReferenceError' && side === 0; } \
+                   var tag = (parts, val) => parts[0] + ':' + val; \
+                   var tagged = tag`v${tag = 0}`; \
+                   return first === 42 && second === 42 && refBeforeArg && tagged === 'v:0' && tag === 0; \
+                 })()"
+            )?
+            .value,
+        "true"
+    );
+    Ok(())
+}
+
+/// Spec: CSSOM View §4/§4.2, WHATWG HTML §3.1.1/§7.3.1/§9.4.3, CSS Font Loading 3 §2.1/§3.1,
+/// Geometry Interfaces 1 §3, Performance Timeline §3, WHATWG Encoding §8.5–§8.6.
+#[test]
+fn web_platform_globals_screen_dpr_post_message_font_face_dom_matrix_and_text_streams()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    event_loop.window().install_dom()?;
+    event_loop
+        .window()
+        .set_url_base("https://app.example.test/index.html")?;
+
+    assert_eq!(
+        event_loop
+            .window()
+            .eval(
+                "(function () { \
+                   var okScreen = typeof screen === 'object' && screen.width > 0 && screen.height > 0 \
+                     && screen.colorDepth === 24 && screen.orientation.angle === 0; \
+                   var okWin = devicePixelRatio === 1 && frames === window && parent === window \
+                     && top === window && length === 0 && document instanceof HTMLDocument; \
+                   var ff = new FontFace('Inter', 'url(/inter.woff2)', { weight: '600' }); \
+                   document.fonts.add(ff); \
+                   var okFont = ff.family === 'Inter' && ff.weight === '600' && ff.status === 'unloaded' \
+                     && document.fonts.size === 1 && document.fonts.has(ff); \
+                   ff.load(); \
+                   okFont = okFont && ff.status === 'loaded'; \
+                   document.fonts.delete(ff); \
+                   okFont = okFont && document.fonts.size === 0; \
+                   var po = new PerformanceObserver(function () {}); \
+                   po.observe({ entryTypes: ['mark'] }); \
+                   var okPerf = Array.isArray(PerformanceObserver.supportedEntryTypes) && po.takeRecords().length === 0; \
+                   po.disconnect(); \
+                   var m = new DOMMatrix('translate(10px, 20px) scale(2)'); \
+                   var pt = m.transformPoint({ x: 3, y: 4 }); \
+                   var inv = m.inverse().transformPoint(pt); \
+                   var okMatrix = m.is2D && m.a === 2 && m.d === 2 && m.e === 10 && m.f === 20 \
+                     && pt.x === 16 && pt.y === 28 && Math.abs(inv.x - 3) < 1e-9 && Math.abs(inv.y - 4) < 1e-9 \
+                     && m.toString() === 'matrix(2, 0, 0, 2, 10, 20)' \
+                     && m.toFloat32Array().length === 16; \
+                   window.received = null; \
+                   window.addEventListener('message', function (ev) { window.received = ev.data.msg + '@' + ev.origin; }); \
+                   window.postMessage({ msg: 'hello' }, 'https://app.example.test'); \
+                   return okScreen && okWin && okFont && okPerf && okMatrix; \
+                 })()"
+            )?
+            .value,
+        "true"
+    );
+
+    event_loop.pump(4)?;
+    assert_eq!(
+        event_loop.window().eval("window.received")?.value,
+        "hello@https://app.example.test"
+    );
+
+    event_loop.window().eval(
+        "(async function () { \
+           var enc = new TextEncoderStream(); \
+           var w = enc.writable.getWriter(); \
+           var r = enc.readable.getReader(); \
+           await w.write('hi'); \
+           await w.close(); \
+           var chunk = await r.read(); \
+           var dec = new TextDecoderStream(); \
+           var dw = dec.writable.getWriter(); \
+           var dr = dec.readable.getReader(); \
+           await dw.write(chunk.value); \
+           await dw.close(); \
+           var out = await dr.read(); \
+           window.streamRoundTrip = enc.encoding + ':' + dec.encoding + ':' + out.value; \
+         })()",
+    )?;
+    event_loop.pump(4)?;
+    assert_eq!(
+        event_loop.window().eval("window.streamRoundTrip")?.value,
+        "utf-8:utf-8:hi"
+    );
+    Ok(())
+}

@@ -237,7 +237,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `Window.innerWidth` / `Window.innerHeight`, CSSOM View §4.
-    fn window_viewport_dimension(&mut self, width: bool) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn window_viewport_dimension(&mut self, width: bool) -> Result<Val<'gc>, Fail<'gc>> {
         let (viewport_width, viewport_height) = self.dom_host_call(|host| {
             let size = host.viewport_size();
             Ok::<(f64, f64), crate::DomHostError>(size)

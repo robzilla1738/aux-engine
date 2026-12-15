@@ -701,6 +701,20 @@ impl Builder<'_> {
             .and_then(ViewBox::ratio);
         let intrinsic = sizing.used_size(&ConstraintSpace::horizontal(300.0), ratio);
         let mut viewport = atomic_replaced("svg", slot, style, intrinsic.width, intrinsic.height);
+        // Spec: SVG 2 §8.12 & CSS Sizing 4 §5.1. Preserve the `viewBox`
+        // intrinsic aspect ratio when CSS leaves `aspect-ratio` automatic so
+        // responsive percentage-sized SVGs (e.g. `width="100%" height="100%"`
+        // inside a definite width and indefinite height container) transfer
+        // through the ratio instead of collapsing to 0px.
+        if let Some(r) = ratio
+            && r.is_finite()
+            && r > 0.0
+            && is_auto_size(style.get("aspect-ratio"))
+        {
+            Arc::make_mut(&mut viewport.style)
+                .properties
+                .insert("aspect-ratio".to_owned(), PropertyValue::Number(r));
+        }
         for (axis, size) in [("width", sizing.width), ("height", sizing.height)] {
             if let SvgLength::Percent(fraction) = size
                 && is_auto_size(style.get(axis))

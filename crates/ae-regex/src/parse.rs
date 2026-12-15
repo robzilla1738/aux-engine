@@ -654,6 +654,11 @@ impl Parser {
             {
                 return Ok(ClassAtom::Char(self.octal_escape()?));
             }
+            if self.flags.unicode_mode() && self.peek() == Some(u32::from('-')) {
+                // `ClassEscape[+UnicodeMode] :: -` (ECMA-262 §22.2.1).
+                self.eat();
+                return Ok(ClassAtom::Char(u32::from('-')));
+            }
             let ch = self.escape_char(true)?;
             return Ok(ClassAtom::Char(ch));
         }

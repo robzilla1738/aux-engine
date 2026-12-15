@@ -1020,6 +1020,35 @@ fn audio_projects_hidden_without_controls_and_atomic_with_controls() -> TestResu
     Ok(())
 }
 
+/// Spec: SVG 2 §8.12 & CSS Sizing 4 §5.1 — a replaced `<svg>` with a `viewBox`
+/// preserves its intrinsic aspect ratio when CSS leaves `aspect-ratio` auto.
+#[test]
+fn replaced_svg_viewbox_sets_aspect_ratio_when_css_auto() -> TestResult {
+    fn find_svg<'a>(el: &'a ae_layout::ElementNode<'a>) -> Option<&'a ae_layout::ElementNode<'a>> {
+        if el.name == "svg" {
+            return Some(el);
+        }
+        for child in &el.children {
+            if let ae_layout::Node::Element(sub) = child
+                && let Some(found) = find_svg(sub)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let (_doc, built) = arena(
+        "<html><body><div style=\"width: 200px\"><svg width=\"100%\" height=\"100%\" viewBox=\"0 0 200 100\"></svg></div></body></html>",
+    )?;
+    let root = built.root();
+    let svg = find_svg(&root).ok_or_else(|| missing("svg element"))?;
+    match svg.style.get("aspect-ratio") {
+        Some(ae_style::PropertyValue::Number(r)) => assert!(near(*r, 2.0), "got ratio {r}"),
+        other => return Err(format!("expected aspect-ratio Number(2.0), got {other:?}").into()),
+    }
+    Ok(())
+}
+
 /// Widget inputs generate an atomic box at the UA size instead of refusing.
 ///
 /// Spec: WHATWG HTML §4.10.5, §15.5.1 (checkbox and radio UA size).

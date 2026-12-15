@@ -999,6 +999,7 @@ impl DocumentView for PageView {
             opened.as_page(),
             &frames,
             Some(&mut caches),
+            false,
         )
         .map(|page| (page.cascade.styles, page.laid.fragment_tree.root))
         .map_err(|error| DomHostError::Host(error.to_string()))
@@ -1375,6 +1376,17 @@ fn pump_animation_frames(
                 break;
             }
         }
+    }
+    // Spec: CSS Animations 1 §4.9. Live budgeted renders advance the document's
+    // compositor animation timeline past typical post-load entry fade durations
+    // (1.5s) even when a script stops early on fuel or wall-clock budget.
+    // Unbudgeted runs (local WPT reftests and deterministic unit tests) keep
+    // the exact virtual clock from `RENDER_ANIMATION_STEPS`.
+    if budget.is_some()
+        && let Some(document) = event_loop.window().document()
+        && document.transition_time_ms() < 1_500.0
+    {
+        document.set_transition_time_ms(1_500.0);
     }
     pumped
 }
@@ -1989,6 +2001,7 @@ fn layout_with_clamped_scroll(
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
         Some(caches),
+        true,
     )?;
     let requested = base.scroll;
     let clamped =
@@ -2006,6 +2019,7 @@ fn layout_with_clamped_scroll(
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
         Some(caches),
+        true,
     )?;
     Ok((layout, clamped))
 }
@@ -2090,6 +2104,8 @@ fn clamp_scroll(request: (i32, i32), root: PhysicalRect, base: &RenderOptions) -
 struct Cascade {
     styles: StyleMap,
     sheets: Vec<Arc<Stylesheet>>,
+    shadow_sheets: HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+    media: MediaEnvironment,
     sheet_count: usize,
     inert_stylesheets: usize,
     inline_styles: usize,
@@ -2128,10 +2144,40 @@ fn resolve_styles(
     Ok(Cascade {
         styles,
         sheets,
+        shadow_sheets,
+        media,
         sheet_count,
         inert_stylesheets: collected.inert().len(),
         inline_styles: collected.inline().len(),
     })
+}
+
+fn has_container_queries(
+    sheets: &[Arc<Stylesheet>],
+    shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+) -> bool {
+    let check = |sheet: &Stylesheet| {
+        sheet.style_rules.iter().any(|rule| {
+            rule.conditions
+                .iter()
+                .any(|c| matches!(c, ae_css::stylesheet::RuleCondition::Container(_)))
+        })
+    };
+    sheets.iter().any(|s| check(s))
+        || shadow_sheets
+            .values()
+            .any(|list| list.iter().any(|s| check(s)))
+}
+
+fn resolve_container_slot(root: &ae_layout::ElementNode<'_>, path: &[usize]) -> Option<NodeSlot> {
+    let mut current = root;
+    for &idx in path {
+        match current.children.get(idx)? {
+            ae_layout::Node::Element(el) => current = el,
+            ae_layout::Node::Text(_) => return None,
+        }
+    }
+    current.node
 }
 
 /// Writes the UA presentation of a widget control into its computed style.
@@ -2214,6 +2260,7 @@ fn layout_page_with_frames(
     mut loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
     caches: Option<&mut PageRenderCaches>,
+    evaluate_container_queries: bool,
 ) -> Result<PageLayout, RenderError> {
     if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
         return Err(RenderError::Encode(format!(
@@ -2222,7 +2269,7 @@ fn layout_page_with_frames(
         )));
     }
 
-    let cascade = resolve_styles(
+    let mut cascade = resolve_styles(
         document,
         base,
         loader
@@ -2263,7 +2310,49 @@ fn layout_page_with_frames(
     let (scroll_x, scroll_y) = base.scroll.unwrap_or((0, 0));
     constraint.scroll_inline = f64::from(scroll_x);
     constraint.scroll_block = f64::from(scroll_y);
-    let laid = arena.layout(&constraint).map_err(RenderError::Layout)?;
+    let mut laid = arena.layout(&constraint).map_err(RenderError::Layout)?;
+    // Spec: CSS Conditional Rules 5 §5 — when layout established query
+    // containers and the document carries `@container` rules, re-cascade with
+    // the measured container sizes and re-run layout once.
+    if evaluate_container_queries
+        && !laid.query_containers.is_empty()
+        && has_container_queries(&cascade.sheets, &cascade.shadow_sheets)
+    {
+        let root = arena.root();
+        let mut container_boxes = HashMap::with_capacity(laid.query_containers.len());
+        for qc in &laid.query_containers {
+            if let Some(slot) = resolve_container_slot(&root, &qc.path) {
+                container_boxes.insert(slot, qc.size.clone());
+            }
+        }
+        if !container_boxes.is_empty() {
+            let options = ScopedBuildOptions {
+                container_boxes,
+                animation_time_ms: document.transition_time_ms(),
+                ..ScopedBuildOptions::default()
+            };
+            let mut styles = RenderTree::build_scoped_with_options(
+                document,
+                &cascade.sheets,
+                &cascade.shadow_sheets,
+                &cascade.media,
+                options,
+            )
+            .map_err(RenderError::Styles)?;
+            apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
+            cascade.styles = styles;
+            let second_arena = LayoutArena::build_with_images(
+                document,
+                &cascade.styles,
+                Arc::clone(&fonts),
+                &image_store.intrinsic,
+            )
+            .map_err(RenderError::Layout)?;
+            laid = second_arena
+                .layout(&constraint)
+                .map_err(RenderError::Layout)?;
+        }
+    }
 
     Ok(PageLayout {
         cascade,

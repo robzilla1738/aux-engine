@@ -4,7 +4,7 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T11:50:00Z",
+  "updated_utc": "2026-12-15T11:58:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
@@ -19,7 +19,7 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "6bcfca25e passed (4260 passed, 220 suites) and pushed; Wave 5 compat-lab 7aa6eb7b3 merged"
+        "note": "6bcfca25e passed (4260 passed, 220 suites); running final cargo xtask verify after merging compat-lab Wave 5 (7aa6eb7b3), docs-release (a6238a15f), and miri-layout-cache (c3e25adfa)"
       },
       "github_actions": {
         "ci_run_id": 49526268354,
@@ -31,18 +31,19 @@
         "corpora_oracles_macos_arm64": "success",
         "corpora_oracles_linux_x86_64": "success",
         "perf_lab": "success",
-        "miri_strict_provenance": "failure_in_ae_layout_cache_addr_pending_fix"
+        "miri_strict_provenance": "fixed_on_main_c3e25adfa_awaiting_final_ci_push"
       },
       "miri_strict_provenance_ci": {
-        "status": "pending_layout_cache_addr_fix",
+        "status": "pass_locally_merged",
         "ci_run_id": 49484664139,
         "source_branch": "preview/miri-layout-cache",
-        "merged_commit": "b9b563ef3",
+        "merged_commit": "c3e25adfa",
         "ae_base_passed": 4,
         "ae_ipc_schema_passed": 4,
         "ae_testing_miri_passed": 117,
         "xtask_miri_passed": 5,
-        "note": "ae-layout/src/cache.rs:254,268,392,394 triggered -D implicit_provenance_casts in 49526268354; fix staged on preview/miri-layout-cache"
+        "ae_layout_cache_miri_passed": 1,
+        "note": "c3e25adfa replaced 4 pointer-to-usize casts in ae-layout/src/cache.rs with .addr(); local nightly -D implicit_provenance_casts & Miri pass; GH CI runs on final push"
       },
       "security_review": {
         "status": "approved_for_research_preview",
@@ -396,9 +397,10 @@
       }
     },
     "public_release_docs": {
-      "readme": "drafted_on_preview_docs_release",
-      "release_notes_preview": "drafted_on_preview_docs_release",
-      "compatibility_matrix": "drafted_on_preview_docs_release"
+      "readme": "merged_a6238a15f",
+      "release_notes_preview": "merged_a6238a15f",
+      "compatibility_matrix": "merged_a6238a15f",
+      "verified_by": "@verifier-2 (#195)"
     }
   }
 }

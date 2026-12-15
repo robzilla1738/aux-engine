@@ -1,6 +1,6 @@
 # Aux Engine — Public Research Preview Release Notes
 
-> **Target Revision**: Wave 5 Release Candidate anchored on `main` (`6bcfca25e` verified engine / `b87ca40f3` Wave 5 status, `2026-12-15`).
+> **Target Revision**: Wave 5 Release Candidate on `main` (`2026-12-15`, including `7aa6eb7b3`, `c3e25adfa`, `a6238a15f`).
 
 ## Overview
 
@@ -16,7 +16,7 @@ Aux Engine (`ae-*`) is a standalone, clean-room Rust web engine built from scrat
 
 - **Tiered Memory Safety**: **44 of 54** `ae-*` crates (plus `xtask`, **45** total) enforce `#![forbid(unsafe_code)]` (Tier 0). The remaining **10** Tier 1/2 crates contain **185** individually audited `unsafe` lines (`cargo xtask ledger`: `0` violations, every block paired with a `// SAFETY:` proof; see [UNSAFE-FLOOR.md](security/UNSAFE-FLOOR.md) and [unsafe-ledger.toml](../security/unsafe-ledger.toml)).
 - **Workspace Verification**: `cargo xtask verify` passes all gates on `6bcfca25e` (**4,260 passed, 0 failed, 8 ignored** across **220** suites; `cargo-deny` clean; `oxlint` `0` warnings/errors across `37` repo files; fuzz targets check clean).
-- **Cross-Platform CI & Strict Provenance**: GitHub Actions `Verify` passes across `macOS arm64`, `Linux x86-64`, and `Linux arm64` (`49526268354`), `Perf Lab` passed 3/3 on `aec08e091` (`49523009760`), and `Miri Strict Provenance` passed on `49484664139`/`49499170296` before CI `49526268354` flagged 4 pointer-to-`usize` `.addr()` casts in `crates/ae-layout/src/cache.rs` (tracked for fix in `preview/miri-layout-cache`).
+- **Cross-Platform CI & Strict Provenance**: GitHub Actions `Verify` passes across `macOS arm64`, `Linux x86-64`, and `Linux arm64` (`49526268354`), `Perf Lab` passed 3/3 on `aec08e091` (`49523009760`), and `c3e25adfa` (`preview/miri-layout-cache`) merged the `.addr()` strict-provenance fix in `crates/ae-layout/src/cache.rs` with local nightly `-D implicit_provenance_casts` + `cargo +nightly miri test` (`ae-base` `4/4`, `ae-ipc-schema` `4/4`, `ae-testing` `117/117`, `xtask` `5/5`, `ae-layout` cache test `1/1`) verified green.
 - **Standards & Framework Conformance**:
   - **52,336 / 52,336** runnable Test262 cases pass under the Tier 0 interpreter (`100.000%`); **1,050 / 1,328** distinct native JIT passes on the 9-directory CI subset (`1,320 / 1,320` 4-tier CI Test262 ratchet with 0 regressions).
   - **673 / 678** WPT CSS reftests pass (`672` pixel-identical, `0` regressions across `css-color`, `css-display`, `css-nesting`, `css-shadow`).

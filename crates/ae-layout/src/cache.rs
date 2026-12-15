@@ -251,7 +251,7 @@ impl LayoutCache {
         style: &ComputedStyle,
         inherited: &Inherited,
     ) -> Result<Arc<UsedStyle>, LayoutError> {
-        let style_addr = std::ptr::from_ref(style) as usize;
+        let style_addr = std::ptr::from_ref(style).addr();
         if !self.persistent_styles.contains(&style_addr) {
             return Ok(Arc::new(resolve(style, inherited)?));
         }
@@ -265,7 +265,7 @@ impl LayoutCache {
     }
 
     pub(crate) fn node_id(&self, element: &ElementNode<'_>) -> Option<u32> {
-        let addr = std::ptr::from_ref(element) as usize;
+        let addr = std::ptr::from_ref(element).addr();
         self.persistent_nodes.get(&addr).copied()
     }
 
@@ -389,9 +389,9 @@ fn index_tree(
     styles: &mut FxHashSet<usize>,
     next_id: &mut u32,
 ) {
-    let addr = std::ptr::from_ref(element) as usize;
+    let addr = std::ptr::from_ref(element).addr();
     map.insert(addr, *next_id);
-    styles.insert(std::ptr::from_ref(element.style) as usize);
+    styles.insert(std::ptr::from_ref(element.style).addr());
     *next_id = next_id.saturating_add(1);
     for child in &element.children {
         if let Node::Element(nested) = child {

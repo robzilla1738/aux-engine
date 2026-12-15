@@ -41,6 +41,7 @@ Flags:
 - `--sites id1,id2`: run a comma-separated subset of site IDs or URLs.
 - `--out-dir <dir>`: output directory for screenshots, heatmaps, and `dashboard.html` (defaults under `$CARGO_TARGET_DIR/runs/<label>`).
 - `--save-evidence <path.json>`: write compact telemetry/metrics summary JSON (without binary PNGs) into `evidence/compat-lab/`.
+- `--compare <baseline.json>`: compare results against a prior baseline JSON (defaults to `evidence/compat-lab/baseline-100-2026-12-15.json` when present) and render before/after deltas in `dashboard.html`.
 - `--timeout-ms <ms>`: per-render timeout budget (default `35000`).
 - `--concurrency <n>`: concurrent site workers (`1`–`8`, default `3`).
 

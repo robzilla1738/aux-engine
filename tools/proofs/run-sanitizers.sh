@@ -16,9 +16,7 @@ job_miri() {
 
 job_miri_strict() {
   echo "==> Miri strict provenance + symbolic alignment (ae-url model)"
-  # NOTE: current nightly requires the strict-provenance feature gate; the
-  # CI miri-provenance job needs the same `-Zcrate-attr` addition (flagged
-  # to the Integrator — see N20 notes).
+  # Keep the nightly lint feature gate in sync with the CI miri-provenance job.
   MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" \
     RUSTFLAGS='-D warnings -Zcrate-attr=feature(strict_provenance_lints) -D implicit_provenance_casts' \
     cargo +nightly miri test -p ae-url --test verus_model_conformance model_ 2>&1 | tee "$SAN/miri-url-strict.log"

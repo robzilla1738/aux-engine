@@ -79,7 +79,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests (including sandboxed renderer gate)
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace --exclude ae-shell-headless
+          # Keep concurrent raster jobs out of the animation timing measurement.
+          cargo test -p ae-shell-headless -- --test-threads=1
 
       - name: Preserve prior rendering and native execution baselines
         if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'pull_request' || github.event_name == 'push')
@@ -180,7 +183,7 @@ jobs:
       - name: Run Miri on portable core crates
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
-          RUSTFLAGS: "-D warnings -D implicit_provenance_casts"
+          RUSTFLAGS: "-D warnings -Zcrate-attr=feature(strict_provenance_lints) -D implicit_provenance_casts"
         run: |
           cargo +nightly miri test -p ae-base -p ae-ipc-schema --lib
           cargo +nightly miri test -p ae-testing --lib
@@ -208,12 +211,10 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup pnpm & Node
-        uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
           node-version: "26"
-          cache: "pnpm"
 
       - name: Cache pinned corpora
         uses: actions/cache@v4

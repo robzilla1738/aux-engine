@@ -734,14 +734,18 @@ impl InteractiveBrowser {
         if let Some(submission) = submission {
             return Ok(Some(submission_navigation(submission)?));
         }
-        let href = frame
+        let link = frame
             .view
             .embed_mut()
-            .with_document_mut(|document| link_href_at(document, element))?;
-        let Some(href) = href else {
+            .with_document_mut(|document| link_target_at(document, element))?;
+        let Some((href, target)) = link else {
             return Ok(None);
         };
-        Ok(resolve_link(&frame_url, &href).map(ClickNavigation::Load))
+        Ok(resolve_click_navigation(
+            &frame_url,
+            &href,
+            target.as_deref(),
+        ))
     }
 
     /// Runs the implicit submission algorithm for the focused field
@@ -779,7 +783,8 @@ impl InteractiveBrowser {
         navigation: ClickNavigation,
     ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
         match navigation {
-            ClickNavigation::Load(url) => self.navigate_to_url(&url),
+            ClickNavigation::Load(url) | ClickNavigation::NewTab(url) => self.navigate_to_url(&url),
+            ClickNavigation::Fragment(url) => self.navigate_fragment(&url),
             ClickNavigation::Post {
                 url,
                 body,
@@ -791,6 +796,61 @@ impl InteractiveBrowser {
                 self.navigate_root(&fetched.final_url, &fetched.html)
             }
         }
+    }
+
+    /// Performs a same-document `#fragment` navigation on the root frame:
+    /// updates session history without reloading the document and scrolls the
+    /// indicated element into view (WHATWG HTML §7.4.2.2 / §7.4.6.3).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if history update, layout, or compositing fails.
+    pub fn navigate_fragment(
+        &mut self,
+        target_url: &str,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        let root = self.root_frame();
+        if target_url != self.current_url() {
+            self.refresh_active_history_snapshot()?;
+            let _ = self
+                .history
+                .navigate(target_url, NavigateDisposition::Allow)?;
+        }
+        let current = self.history.current().url;
+        self.frame_mut(root)?.url.clone_from(&current);
+        let _ = self.scroll_to_url_fragment(&current)?;
+        let pid = self.kernel.root_process()?;
+        let receipt = self.composite_frame(root)?;
+        Ok((pid, receipt))
+    }
+
+    /// Scrolls the root frame to the `#fragment` target encoded in `url`
+    /// (`id` attribute, `<a name="...">`, or top of document for empty/`#top`).
+    ///
+    /// Spec: WHATWG HTML §7.4.6.3 ("Scrolling to a fragment").
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when layout or scrolling fails.
+    pub fn scroll_to_url_fragment(&mut self, url: &str) -> Result<bool, InteractionError> {
+        let Some((_, raw_fragment)) = url.split_once('#') else {
+            self.scroll_to(0, 0)?;
+            return Ok(false);
+        };
+        let decoded = ae_url::percent_decode_str(raw_fragment);
+        if decoded.is_empty() || decoded.eq_ignore_ascii_case("top") {
+            self.scroll_to(0, 0)?;
+            return Ok(true);
+        }
+        let target_slot = self.with_root_document(|doc| find_fragment_target(doc, &decoded))??;
+        let Some(slot) = target_slot else {
+            return Ok(false);
+        };
+        if let Some(bounds) = self.node_bounds_in_root(slot)? {
+            #[allow(clippy::cast_possible_truncation)]
+            let target_y = bounds.y.max(0.0).round() as i32;
+            self.scroll_to(0, target_y)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Navigates the root frame to `url`, fetching `http`/`https` documents
@@ -876,8 +936,7 @@ impl InteractiveBrowser {
             let Some(slot) = document.focused_element() else {
                 return Err(DomError::InvalidState);
             };
-            let tag = document.element_local_name(slot)?.to_owned();
-            if matches!(tag.as_str(), "input" | "textarea") {
+            if is_text_entry_control(document, slot)? {
                 let mut value = document.control_value(slot)?;
                 value.push_str(text);
                 document.set_control_value_from_user(slot, &value)?;
@@ -918,8 +977,7 @@ impl InteractiveBrowser {
             let Some(slot) = document.focused_element() else {
                 return Err(DomError::InvalidState);
             };
-            let tag = document.element_local_name(slot)?.to_owned();
-            if matches!(tag.as_str(), "input" | "textarea") {
+            if is_text_entry_control(document, slot)? {
                 let mut value = document.control_value(slot)?;
                 if value.pop().is_none() {
                     return Ok(value);
@@ -1667,6 +1725,9 @@ impl InteractiveBrowser {
                 "root navigation aborted".to_owned(),
             )),
             HistoryOutcome::SameDocument { .. } => {
+                let current = self.history.current().url;
+                self.frame_mut(root)?.url.clone_from(&current);
+                let _ = self.scroll_to_url_fragment(&current)?;
                 let pid = self.kernel.root_process()?;
                 let receipt = self.composite_frame(root)?;
                 Ok((pid, receipt))
@@ -1719,6 +1780,9 @@ impl InteractiveBrowser {
                     },
                 );
                 let receipt = self.composite_frame(root)?;
+                if url.contains('#') {
+                    let _ = self.scroll_to_url_fragment(url);
+                }
                 Ok((new_pid, receipt))
             }
         }
@@ -1830,8 +1894,11 @@ impl InteractiveBrowser {
                 Ok((true, pid, receipt))
             }
             HistoryOutcome::SameDocument { .. } => {
+                let root = self.root_frame();
+                self.frame_mut(root)?.url.clone_from(&target_url);
+                let _ = self.scroll_to_url_fragment(&target_url)?;
                 let pid = self.kernel.root_process()?;
-                let receipt = self.composite_frame(self.root_frame())?;
+                let receipt = self.composite_frame(root)?;
                 Ok((false, pid, receipt))
             }
             HistoryOutcome::Load { url, .. } => {
@@ -2292,24 +2359,35 @@ fn submission_navigation(
     }
 }
 
-/// Resolves a link `href` against the frame URL, refused for schemes this
-/// shell does not follow and for same-document fragments (not scrolled yet).
+/// Resolves a link `href` and optional `target` against the frame URL.
+///
+/// Spec: WHATWG HTML §4.5.1 (`a`), §7.1.2 (`target="_blank"`), §7.4.2.2
+/// (same-document fragment navigation).
 ///
 /// Internal shell surfaces (`about:newtab`, `about:aux`, `about:error`,
 /// `about:crash`) may link to built-in `about:newtab`/`about:aux`/`about:reload`
 /// routes; untrusted web origins are never allowed to navigate to `about:`.
-fn resolve_link(frame_url: &str, href: &str) -> Option<String> {
+fn resolve_click_navigation(
+    frame_url: &str,
+    href: &str,
+    target_attr: Option<&str>,
+) -> Option<ClickNavigation> {
     let trimmed = href.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let open_new_tab = target_attr.is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
     if frame_url.starts_with("about:") {
         let lower = trimmed.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "about:newtab" | "about:aux" | "about:reload"
         ) {
-            return Some(lower);
+            return Some(if open_new_tab && lower != "about:reload" {
+                ClickNavigation::NewTab(lower)
+            } else {
+                ClickNavigation::Load(lower)
+            });
         }
     }
     let base = Url::parse(frame_url).ok()?;
@@ -2317,10 +2395,33 @@ fn resolve_link(frame_url: &str, href: &str) -> Option<String> {
     if !matches!(target.protocol().as_str(), "http:" | "https:" | "file:") {
         return None;
     }
-    if target.href().split('#').next() == frame_url.split('#').next() && !target.hash().is_empty() {
-        return None;
+    let resolved = target.href();
+    if open_new_tab {
+        return Some(ClickNavigation::NewTab(resolved));
     }
-    Some(target.href())
+    if resolved.split('#').next() == frame_url.split('#').next()
+        && (resolved.contains('#') || trimmed.starts_with('#'))
+    {
+        return Some(ClickNavigation::Fragment(resolved));
+    }
+    Some(ClickNavigation::Load(resolved))
+}
+
+fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
+    let tag = document.element_local_name(element)?;
+    if tag == "textarea" {
+        return Ok(true);
+    }
+    if tag != "input" {
+        return Ok(false);
+    }
+    let input_type = document
+        .attribute(element, "type")?
+        .map_or_else(|| "text".to_owned(), str::to_ascii_lowercase);
+    Ok(matches!(
+        input_type.as_str(),
+        "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
+    ))
 }
 
 /// Runs the click activation behavior for form controls at `element`.
@@ -2359,11 +2460,15 @@ fn check_radio(document: &mut Document, element: NodeSlot) -> Result<(), DomErro
     Ok(())
 }
 
-/// The nearest ancestor-or-self `a`/`area` with an `href` attribute.
+/// The nearest ancestor-or-self `a`/`area` with an `href` attribute and its
+/// optional `target` attribute.
 ///
 /// Spec: WHATWG HTML §4.5.1 (`a`), §4.8.14 (`area`). The walk stops at the
 /// document root.
-fn link_href_at(document: &Document, element: NodeSlot) -> Result<Option<String>, DomError> {
+fn link_target_at(
+    document: &Document,
+    element: NodeSlot,
+) -> Result<Option<(String, Option<String>)>, DomError> {
     let mut current = Some(element);
     let mut steps = 0_usize;
     while let Some(node) = current {
@@ -2373,12 +2478,43 @@ fn link_href_at(document: &Document, element: NodeSlot) -> Result<Option<String>
             if matches!(name, "a" | "area")
                 && let Some(href) = document.attribute(node, "href")?
             {
-                return Ok(Some(href.to_owned()));
+                let target = document.attribute(node, "target")?.map(str::to_owned);
+                return Ok(Some((href.to_owned(), target)));
             }
         }
         current = document.parent(node)?;
         if steps > 16_384 {
             return Err(DomError::InvalidState);
+        }
+    }
+    Ok(None)
+}
+
+/// Finds the indicated element for a `#fragment` per WHATWG HTML §7.4.6.3:
+/// first element with `id == decoded`, falling back to first `<a name="decoded">`.
+fn find_fragment_target(
+    document: &Document,
+    decoded_fragment: &str,
+) -> Result<Option<NodeSlot>, DomError> {
+    if let Some(by_id) = find_element_by_id(document, decoded_fragment)? {
+        return Ok(Some(by_id));
+    }
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1
+            && document.element_local_name(slot)? == "a"
+            && document.attribute(slot, "name")? == Some(decoded_fragment)
+        {
+            return Ok(Some(slot));
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
         }
     }
     Ok(None)

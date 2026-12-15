@@ -780,10 +780,20 @@ impl<'gc> Interp<'gc> {
         on_fulfilled: Val<'gc>,
         on_rejected: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let p = self.sb_promise_resolve(val)?;
-        let then_fn = self.get_str(p, "then")?;
-        let _ = self.call_value(then_fn, p, &[on_fulfilled, on_rejected], CallMode::Call)?;
-        Ok(())
+        self.with_native_roots(|vm| {
+            let ful_root = vm.root_native(on_fulfilled);
+            let rej_root = vm.root_native(on_rejected);
+            let p = vm.sb_promise_resolve(val)?;
+            let p_root = vm.root_native(p);
+            let then_fn = vm.get_str(p_root.get(vm), "then")?;
+            let _ = vm.call_value(
+                then_fn,
+                p_root.get(vm),
+                &[ful_root.get(vm), rej_root.get(vm)],
+                CallMode::Call,
+            )?;
+            Ok(())
+        })
     }
 
     fn sb_make_type_error_val(&mut self, message: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -794,10 +804,14 @@ impl<'gc> Interp<'gc> {
     }
 
     fn sb_iter_result(&mut self, value: Val<'gc>, done: bool) -> Result<Val<'gc>, Fail<'gc>> {
-        let obj = self.new_object()?;
-        self.set_str(obj, "value", value, true)?;
-        self.set_str(obj, "done", Val::bool(done), true)?;
-        Ok(obj)
+        self.with_native_roots(|vm| {
+            let val_root = vm.root_native(value);
+            let obj = vm.new_object()?;
+            let obj_root = vm.root_native(obj);
+            vm.set_str(obj_root.get(vm), "value", val_root.get(vm), true)?;
+            vm.set_str(obj_root.get(vm), "done", Val::bool(done), true)?;
+            Ok(obj_root.get(vm))
+        })
     }
 
     // --- Blob & File ---
@@ -1674,36 +1688,47 @@ impl<'gc> Interp<'gc> {
     }
 
     fn rs_ctrl_call_pull_if_needed(&mut self, ctrl: Val<'gc>) -> Result<(), Fail<'gc>> {
-        if !self.rs_should_call_pull(ctrl)? {
-            return Ok(());
-        }
-        let pulling = self.get_str(ctrl, "\0pulling")?;
-        if self.as_bool(pulling) == Some(true) {
-            self.set_str(ctrl, "\0pullAgain", Val::bool(true), true)?;
-            return Ok(());
-        }
-        self.set_str(ctrl, "\0pulling", Val::bool(true), true)?;
-        let pull_fn = self.get_str(ctrl, "\0pullAlg")?;
-        if self.is_undefined(pull_fn) {
-            self.set_str(ctrl, "\0pulling", Val::bool(false), true)?;
-            return Ok(());
-        }
-        let src = self.get_str(ctrl, "\0sourceObj")?;
-        let res = match self.call_value(pull_fn, src, &[ctrl], CallMode::Call) {
-            Ok(v) => v,
-            Err(Fail::Throw(err)) => {
-                let stream = self.get_str(ctrl, "\0stream")?;
-                self.rs_internal_error(stream, err)?;
+        self.with_native_roots(|vm| {
+            let ctrl_root = vm.root_native(ctrl);
+            if !vm.rs_should_call_pull(ctrl_root.get(vm))? {
                 return Ok(());
             }
-            Err(fail) => return Err(fail),
-        };
-        if let Some(ctrl_cell) = ctrl.cell {
-            let on_ful = self.sb_callback_fn(N_RS_PULL_FULFILLED, ctrl_cell)?;
-            let on_rej = self.sb_callback_fn(N_RS_PULL_REJECTED, ctrl_cell)?;
-            self.sb_promise_then(res, on_ful, on_rej)?;
-        }
-        Ok(())
+            let pulling = vm.get_str(ctrl_root.get(vm), "\0pulling")?;
+            if vm.as_bool(pulling) == Some(true) {
+                vm.set_str(ctrl_root.get(vm), "\0pullAgain", Val::bool(true), true)?;
+                return Ok(());
+            }
+            vm.set_str(ctrl_root.get(vm), "\0pulling", Val::bool(true), true)?;
+            let pull_fn = vm.get_str(ctrl_root.get(vm), "\0pullAlg")?;
+            if vm.is_undefined(pull_fn) {
+                vm.set_str(ctrl_root.get(vm), "\0pulling", Val::bool(false), true)?;
+                return Ok(());
+            }
+            let src = vm.get_str(ctrl_root.get(vm), "\0sourceObj")?;
+            let res = match vm.call_value(pull_fn, src, &[ctrl_root.get(vm)], CallMode::Call) {
+                Ok(v) => v,
+                Err(Fail::Throw(err)) => {
+                    let err_root = vm.root_native(err);
+                    let stream = vm.get_str(ctrl_root.get(vm), "\0stream")?;
+                    vm.rs_internal_error(stream, err_root.get(vm))?;
+                    return Ok(());
+                }
+                Err(fail) => return Err(fail),
+            };
+            let res_root = vm.root_native(res);
+            let Some(ctrl_cell) = ctrl_root.get(vm).cell else {
+                return Ok(());
+            };
+            let on_ful = vm.sb_callback_fn(N_RS_PULL_FULFILLED, ctrl_cell)?;
+            let on_ful_root = vm.root_native(on_ful);
+            let Some(ctrl_cell) = ctrl_root.get(vm).cell else {
+                return Ok(());
+            };
+            let on_rej = vm.sb_callback_fn(N_RS_PULL_REJECTED, ctrl_cell)?;
+            let on_rej_root = vm.root_native(on_rej);
+            vm.sb_promise_then(res_root.get(vm), on_ful_root.get(vm), on_rej_root.get(vm))?;
+            Ok(())
+        })
     }
 
     fn rs_on_pull_fulfilled(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1802,44 +1827,74 @@ impl<'gc> Interp<'gc> {
         stream: Val<'gc>,
         reason: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.set_str(stream, "\0disturbed", Val::bool(true), true)?;
-        let state = self.string_property(stream, "\0state")?;
-        if state == "closed" {
-            let p = self.new_async_promise()?;
-            self.async_resolve_result(p, Val::undef())?;
-            return Ok(Val::from_cell(p));
-        }
-        if state == "errored" {
-            let p = self.new_async_promise()?;
-            let err = self.get_str(stream, "\0storedError")?;
-            self.async_reject_result(p, err)?;
-            return Ok(Val::from_cell(p));
-        }
-        self.rs_internal_close(stream)?;
-        let ctrl = self.get_str(stream, "\0controller")?;
-        let fresh_q = self.new_array()?;
-        self.set_str(ctrl, "\0queue", fresh_q, true)?;
-        self.set_str(ctrl, "\0queueTotalSize", Val::number(0.0), true)?;
-
-        let out_p = self.new_async_promise()?;
-        let cancel_fn = self.get_str(ctrl, "\0cancelAlg")?;
-        if self.is_undefined(cancel_fn) {
-            self.async_resolve_result(out_p, Val::undef())?;
-            return Ok(Val::from_cell(out_p));
-        }
-        let src = self.get_str(ctrl, "\0sourceObj")?;
-        let res = match self.call_value(cancel_fn, src, &[reason], CallMode::Call) {
-            Ok(v) => v,
-            Err(Fail::Throw(err)) => {
-                self.async_reject_result(out_p, err)?;
-                return Ok(Val::from_cell(out_p));
+        self.with_native_roots(|vm| {
+            let stream_root = vm.root_native(stream);
+            let reason_root = vm.root_native(reason);
+            vm.set_str(stream_root.get(vm), "\0disturbed", Val::bool(true), true)?;
+            let state = vm.string_property(stream_root.get(vm), "\0state")?;
+            if state == "closed" {
+                let p = vm.new_async_promise()?;
+                let p_root = vm.root_native(Val::from_cell(p));
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_resolve_result(p_cell, Val::undef())?;
+                }
+                return Ok(p_root.get(vm));
             }
-            Err(fail) => return Err(fail),
-        };
-        let on_ful = self.sb_callback_fn(N_RS_CANCEL_FULFILLED, out_p)?;
-        let on_rej = self.sb_callback_fn(N_RS_CANCEL_REJECTED, out_p)?;
-        self.sb_promise_then(res, on_ful, on_rej)?;
-        Ok(Val::from_cell(out_p))
+            if state == "errored" {
+                let p = vm.new_async_promise()?;
+                let p_root = vm.root_native(Val::from_cell(p));
+                let err = vm.get_str(stream_root.get(vm), "\0storedError")?;
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_reject_result(p_cell, err)?;
+                }
+                return Ok(p_root.get(vm));
+            }
+            vm.rs_internal_close(stream_root.get(vm))?;
+            let ctrl = vm.get_str(stream_root.get(vm), "\0controller")?;
+            let ctrl_root = vm.root_native(ctrl);
+            let fresh_q = vm.new_array()?;
+            vm.set_str(ctrl_root.get(vm), "\0queue", fresh_q, true)?;
+            vm.set_str(
+                ctrl_root.get(vm),
+                "\0queueTotalSize",
+                Val::number(0.0),
+                true,
+            )?;
+
+            let out_p = vm.new_async_promise()?;
+            let out_p_root = vm.root_native(Val::from_cell(out_p));
+            let cancel_fn = vm.get_str(ctrl_root.get(vm), "\0cancelAlg")?;
+            if vm.is_undefined(cancel_fn) {
+                if let Some(p_cell) = out_p_root.get(vm).cell {
+                    vm.async_resolve_result(p_cell, Val::undef())?;
+                }
+                return Ok(out_p_root.get(vm));
+            }
+            let src = vm.get_str(ctrl_root.get(vm), "\0sourceObj")?;
+            let res = match vm.call_value(cancel_fn, src, &[reason_root.get(vm)], CallMode::Call) {
+                Ok(v) => v,
+                Err(Fail::Throw(err)) => {
+                    if let Some(p_cell) = out_p_root.get(vm).cell {
+                        vm.async_reject_result(p_cell, err)?;
+                    }
+                    return Ok(out_p_root.get(vm));
+                }
+                Err(fail) => return Err(fail),
+            };
+            let res_root = vm.root_native(res);
+            let Some(out_cell) = out_p_root.get(vm).cell else {
+                return Ok(out_p_root.get(vm));
+            };
+            let on_ful = vm.sb_callback_fn(N_RS_CANCEL_FULFILLED, out_cell)?;
+            let on_ful_root = vm.root_native(on_ful);
+            let Some(out_cell) = out_p_root.get(vm).cell else {
+                return Ok(out_p_root.get(vm));
+            };
+            let on_rej = vm.sb_callback_fn(N_RS_CANCEL_REJECTED, out_cell)?;
+            let on_rej_root = vm.root_native(on_rej);
+            vm.sb_promise_then(res_root.get(vm), on_ful_root.get(vm), on_rej_root.get(vm))?;
+            Ok(out_p_root.get(vm))
+        })
     }
 
     fn rs_on_cancel_fulfilled(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -2025,62 +2080,83 @@ impl<'gc> Interp<'gc> {
     }
 
     fn rs_reader_read(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let p = self.new_async_promise()?;
-        let Some(cell) = this.cell else {
-            let err = self.sb_make_type_error_val("Illegal invocation")?;
-            self.async_reject_result(p, err)?;
-            return Ok(Val::from_cell(p));
-        };
-        if self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_DEFAULT_READER {
-            let err = self.sb_make_type_error_val("Illegal invocation")?;
-            self.async_reject_result(p, err)?;
-            return Ok(Val::from_cell(p));
-        }
-        let stream = self.get_str(Val::from_cell(cell), "\0stream")?;
-        if self.is_undefined(stream) {
-            let err = self.sb_make_type_error_val("Reader has released its lock")?;
-            self.async_reject_result(p, err)?;
-            return Ok(Val::from_cell(p));
-        }
-        self.set_str(stream, "\0disturbed", Val::bool(true), true)?;
-        let state = self.string_property(stream, "\0state")?;
-        if state == "closed" {
-            let res = self.sb_iter_result(Val::undef(), true)?;
-            self.async_resolve_result(p, res)?;
-            return Ok(Val::from_cell(p));
-        }
-        if state == "errored" {
-            let err = self.get_str(stream, "\0storedError")?;
-            self.async_reject_result(p, err)?;
-            return Ok(Val::from_cell(p));
-        }
-        let ctrl = self.get_str(stream, "\0controller")?;
-        let queue = self.get_str(ctrl, "\0queue")?;
-        if let Some(entry) = self.rs_array_shift(queue)? {
-            let chunk = self.get_str(entry, "0")?;
-            let c_size = self.number_property(entry, "1")?;
-            let prev_total = self.number_property(ctrl, "\0queueTotalSize")?;
-            self.set_str(
-                ctrl,
-                "\0queueTotalSize",
-                Val::number((prev_total - c_size).max(0.0)),
-                true,
-            )?;
-            let close_req = self.get_str(ctrl, "\0closeRequested")?;
-            let q_empty = self.length_of_array_like(queue)? == 0.0;
-            if self.as_bool(close_req) == Some(true) && q_empty {
-                self.rs_internal_close(stream)?;
-            } else {
-                self.rs_ctrl_call_pull_if_needed(ctrl)?;
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let p = vm.new_async_promise()?;
+            let p_root = vm.root_native(Val::from_cell(p));
+            let Some(cell) = this_root.get(vm).cell else {
+                let err = vm.sb_make_type_error_val("Illegal invocation")?;
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_reject_result(p_cell, err)?;
+                }
+                return Ok(p_root.get(vm));
+            };
+            if vm.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_RS_DEFAULT_READER {
+                let err = vm.sb_make_type_error_val("Illegal invocation")?;
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_reject_result(p_cell, err)?;
+                }
+                return Ok(p_root.get(vm));
             }
-            let res = self.sb_iter_result(chunk, false)?;
-            self.async_resolve_result(p, res)?;
-            return Ok(Val::from_cell(p));
-        }
-        let reqs = self.get_str(stream, "\0readRequests")?;
-        self.array_push_val(reqs, Val::from_cell(p))?;
-        self.rs_ctrl_call_pull_if_needed(ctrl)?;
-        Ok(Val::from_cell(p))
+            let stream = vm.get_str(this_root.get(vm), "\0stream")?;
+            if vm.is_undefined(stream) {
+                let err = vm.sb_make_type_error_val("Reader has released its lock")?;
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_reject_result(p_cell, err)?;
+                }
+                return Ok(p_root.get(vm));
+            }
+            let stream_root = vm.root_native(stream);
+            vm.set_str(stream_root.get(vm), "\0disturbed", Val::bool(true), true)?;
+            let state = vm.string_property(stream_root.get(vm), "\0state")?;
+            if state == "closed" {
+                let res = vm.sb_iter_result(Val::undef(), true)?;
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_resolve_result(p_cell, res)?;
+                }
+                return Ok(p_root.get(vm));
+            }
+            if state == "errored" {
+                let err = vm.get_str(stream_root.get(vm), "\0storedError")?;
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_reject_result(p_cell, err)?;
+                }
+                return Ok(p_root.get(vm));
+            }
+            let ctrl = vm.get_str(stream_root.get(vm), "\0controller")?;
+            let ctrl_root = vm.root_native(ctrl);
+            let queue = vm.get_str(ctrl_root.get(vm), "\0queue")?;
+            let queue_root = vm.root_native(queue);
+            if let Some(entry) = vm.rs_array_shift(queue_root.get(vm))? {
+                let entry_root = vm.root_native(entry);
+                let chunk = vm.get_str(entry_root.get(vm), "0")?;
+                let chunk_root = vm.root_native(chunk);
+                let c_size = vm.number_property(entry_root.get(vm), "1")?;
+                let prev_total = vm.number_property(ctrl_root.get(vm), "\0queueTotalSize")?;
+                vm.set_str(
+                    ctrl_root.get(vm),
+                    "\0queueTotalSize",
+                    Val::number((prev_total - c_size).max(0.0)),
+                    true,
+                )?;
+                let close_req = vm.get_str(ctrl_root.get(vm), "\0closeRequested")?;
+                let q_empty = vm.length_of_array_like(queue_root.get(vm))? == 0.0;
+                if vm.as_bool(close_req) == Some(true) && q_empty {
+                    vm.rs_internal_close(stream_root.get(vm))?;
+                } else {
+                    vm.rs_ctrl_call_pull_if_needed(ctrl_root.get(vm))?;
+                }
+                let res = vm.sb_iter_result(chunk_root.get(vm), false)?;
+                if let Some(p_cell) = p_root.get(vm).cell {
+                    vm.async_resolve_result(p_cell, res)?;
+                }
+                return Ok(p_root.get(vm));
+            }
+            let reqs = vm.get_str(stream_root.get(vm), "\0readRequests")?;
+            vm.array_push_val(reqs, p_root.get(vm))?;
+            vm.rs_ctrl_call_pull_if_needed(ctrl_root.get(vm))?;
+            Ok(p_root.get(vm))
+        })
     }
 
     fn rs_reader_release_lock(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -2332,29 +2408,30 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(destination)? {
             return self.sb_reject_type_error("pipeTo destination must be a WritableStream");
         }
-        let existing_reader = self.get_str(this, "\0reader")?;
-        if !self.is_undefined(existing_reader) {
-            return self.sb_reject_type_error("ReadableStream is locked");
-        }
-        let locked_w = self.get_str(destination, "locked")?;
-        if self.to_boolean(locked_w)? {
-            return self.sb_reject_type_error("WritableStream is locked");
-        }
-        let (prevent_close, prevent_abort, prevent_cancel) = if self.is_object(options)? {
-            let pc = self.get_str(options, "preventClose")?;
-            let pa = self.get_str(options, "preventAbort")?;
-            let px = self.get_str(options, "preventCancel")?;
-            (
-                self.to_boolean(pc)?,
-                self.to_boolean(pa)?,
-                self.to_boolean(px)?,
-            )
-        } else {
-            (false, false, false)
-        };
         self.with_native_roots(|vm| {
             let this_root = vm.root_native(this);
             let dest_root = vm.root_native(destination);
+            let options_root = vm.root_native(options);
+            let existing_reader = vm.get_str(this_root.get(vm), "\0reader")?;
+            if !vm.is_undefined(existing_reader) {
+                return vm.sb_reject_type_error("ReadableStream is locked");
+            }
+            let locked_w = vm.get_str(dest_root.get(vm), "locked")?;
+            if vm.to_boolean(locked_w)? {
+                return vm.sb_reject_type_error("WritableStream is locked");
+            }
+            let (prevent_close, prevent_abort, prevent_cancel) =
+                if vm.is_object(options_root.get(vm))? {
+                    let pc = vm.get_str(options_root.get(vm), "preventClose")?;
+                    let prevent_close = vm.to_boolean(pc)?;
+                    let pa = vm.get_str(options_root.get(vm), "preventAbort")?;
+                    let prevent_abort = vm.to_boolean(pa)?;
+                    let px = vm.get_str(options_root.get(vm), "preventCancel")?;
+                    let prevent_cancel = vm.to_boolean(px)?;
+                    (prevent_close, prevent_abort, prevent_cancel)
+                } else {
+                    (false, false, false)
+                };
             let get_writer = vm.get_str(dest_root.get(vm), "getWriter")?;
             if !vm.is_callable(get_writer)? {
                 return vm.sb_reject_type_error("pipeTo destination has no getWriter method");
@@ -2398,11 +2475,22 @@ impl<'gc> Interp<'gc> {
             let state_root = vm.root_native(state);
             let reader = vm.get_str(state_root.get(vm), "reader")?;
             let read_p = vm.rs_reader_read(reader)?;
-            if let Some(state_cell) = state_root.get(vm).cell {
-                let on_ful = vm.sb_callback_fn(N_RS_PIPE_STEP_FULFILLED, state_cell)?;
-                let on_rej = vm.sb_callback_fn(N_RS_PIPE_STEP_REJECTED, state_cell)?;
-                vm.sb_promise_then(read_p, on_ful, on_rej)?;
-            }
+            let read_p_root = vm.root_native(read_p);
+            let Some(state_cell) = state_root.get(vm).cell else {
+                return Ok(());
+            };
+            let on_ful = vm.sb_callback_fn(N_RS_PIPE_STEP_FULFILLED, state_cell)?;
+            let on_ful_root = vm.root_native(on_ful);
+            let Some(state_cell) = state_root.get(vm).cell else {
+                return Ok(());
+            };
+            let on_rej = vm.sb_callback_fn(N_RS_PIPE_STEP_REJECTED, state_cell)?;
+            let on_rej_root = vm.root_native(on_rej);
+            vm.sb_promise_then(
+                read_p_root.get(vm),
+                on_ful_root.get(vm),
+                on_rej_root.get(vm),
+            )?;
             Ok(())
         })
     }
@@ -2428,9 +2516,10 @@ impl<'gc> Interp<'gc> {
         result: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.with_native_roots(|vm| {
-            let state = vm.sb_callback_target(callee)?;
-            let state_root = vm.root_native(state);
+            let callee_root = vm.root_native(callee);
             let result_root = vm.root_native(result);
+            let state = vm.sb_callback_target(callee_root.get(vm))?;
+            let state_root = vm.root_native(state);
             let done_v = vm.get_str(result_root.get(vm), "done")?;
             let done = vm.to_boolean(done_v)?;
             let writer = vm.get_str(state_root.get(vm), "writer")?;
@@ -2451,22 +2540,40 @@ impl<'gc> Interp<'gc> {
                 return Ok(Val::undef());
             }
             let chunk = vm.get_str(result_root.get(vm), "value")?;
+            let chunk_root = vm.root_native(chunk);
             let write_fn = vm.get_str(writer_root.get(vm), "write")?;
             if !vm.is_callable(write_fn)? {
                 let err = vm.sb_type_error_val("writer.write is not a function")?;
-                return vm.rs_on_pipe_write_rejected(callee, err);
+                return vm.rs_on_pipe_write_rejected(callee_root.get(vm), err);
             }
-            let write_res =
-                match vm.call_value(write_fn, writer_root.get(vm), &[chunk], CallMode::Call) {
-                    Ok(v) => v,
-                    Err(Fail::Throw(err)) => return vm.rs_on_pipe_write_rejected(callee, err),
-                    Err(fail) => return Err(fail),
-                };
-            if let Some(state_cell) = state_root.get(vm).cell {
-                let on_ful = vm.sb_callback_fn(N_RS_PIPE_WRITE_FULFILLED, state_cell)?;
-                let on_rej = vm.sb_callback_fn(N_RS_PIPE_WRITE_REJECTED, state_cell)?;
-                vm.sb_promise_then(write_res, on_ful, on_rej)?;
-            }
+            let write_res = match vm.call_value(
+                write_fn,
+                writer_root.get(vm),
+                &[chunk_root.get(vm)],
+                CallMode::Call,
+            ) {
+                Ok(v) => v,
+                Err(Fail::Throw(err)) => {
+                    return vm.rs_on_pipe_write_rejected(callee_root.get(vm), err);
+                }
+                Err(fail) => return Err(fail),
+            };
+            let write_res_root = vm.root_native(write_res);
+            let Some(state_cell) = state_root.get(vm).cell else {
+                return Ok(Val::undef());
+            };
+            let on_ful = vm.sb_callback_fn(N_RS_PIPE_WRITE_FULFILLED, state_cell)?;
+            let on_ful_root = vm.root_native(on_ful);
+            let Some(state_cell) = state_root.get(vm).cell else {
+                return Ok(Val::undef());
+            };
+            let on_rej = vm.sb_callback_fn(N_RS_PIPE_WRITE_REJECTED, state_cell)?;
+            let on_rej_root = vm.root_native(on_rej);
+            vm.sb_promise_then(
+                write_res_root.get(vm),
+                on_ful_root.get(vm),
+                on_rej_root.get(vm),
+            )?;
             Ok(Val::undef())
         })
     }
@@ -2483,9 +2590,15 @@ impl<'gc> Interp<'gc> {
             let prevent_abort = vm.get_str(state_root.get(vm), "preventAbort")?;
             if vm.as_bool(prevent_abort) != Some(true) {
                 let writer = vm.get_str(state_root.get(vm), "writer")?;
-                let abort_fn = vm.get_str(writer, "abort")?;
+                let writer_root = vm.root_native(writer);
+                let abort_fn = vm.get_str(writer_root.get(vm), "abort")?;
                 if vm.is_callable(abort_fn)? {
-                    let _ = vm.call_value(abort_fn, writer, &[reason_root.get(vm)], CallMode::Call);
+                    let _ = vm.call_value(
+                        abort_fn,
+                        writer_root.get(vm),
+                        &[reason_root.get(vm)],
+                        CallMode::Call,
+                    );
                 }
             }
             vm.rs_pipe_release_locks(state_root.get(vm))?;

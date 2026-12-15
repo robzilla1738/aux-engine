@@ -2734,3 +2734,88 @@ fn readable_stream_pipe_through_text_encoder_and_decoder_streams() -> TestResult
     assert_eq!(window.eval("window.pipeResult")?.value, "hello aux");
     Ok(())
 }
+
+/// Spec: WHATWG Streams §4.2.4 — `pipeTo` handles multi-chunk writes and
+/// write/read rejection paths cleanly under moving-GC allocation churn.
+#[test]
+fn readable_stream_pipe_to_survives_gc_churn_and_error_paths() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    loop_host.window().eval(
+        "window.gcPipeOk = 'pending';
+         window.gcPipeErr = 'pending';
+         window.gcPipeReadErr = 'pending';
+         function churn(n) { for (var i = 0; i < n; i += 1) { ({ idx: i, s: 'p-' + i }); } }
+         (async function () {
+           var src = new ReadableStream({
+             start: function (c) {
+               for (var i = 0; i < 20; i += 1) { c.enqueue('c' + i); }
+               c.close();
+             }
+           });
+           var received = [], closed = false;
+           await src.pipeTo({
+             locked: false,
+             getWriter: function () {
+               return {
+                 write: function (chunk) { churn(4000); received.push(chunk); return Promise.resolve(); },
+                 close: function () { churn(4000); closed = true; },
+                 releaseLock: function () {}
+               };
+             }
+           });
+           window.gcPipeOk = received.length + ':' + closed + ':' + received[19];
+         })();
+         (async function () {
+           var canceled = '';
+           var src = new ReadableStream({
+             start: function (c) { c.enqueue('boom'); },
+             cancel: function (r) { churn(4000); canceled = String(r); }
+           });
+           try {
+             await src.pipeTo({
+               locked: false,
+               getWriter: function () {
+                 return {
+                   write: function () { churn(4000); throw new Error('sink-fail'); },
+                   releaseLock: function () {}
+                 };
+               }
+             });
+             window.gcPipeErr = 'unexpected-ok';
+           } catch (e) { window.gcPipeErr = String(e && e.message) + '|' + canceled; }
+         })();
+         (async function () {
+           var aborted = '';
+           var src = new ReadableStream({
+             pull: function () { churn(4000); return Promise.reject(new Error('src-fail')); }
+           });
+           try {
+             await src.pipeTo({
+               locked: false,
+               getWriter: function () {
+                 return {
+                   write: function () { return Promise.resolve(); },
+                   abort: function (r) { churn(4000); aborted = String(r); },
+                   releaseLock: function () {}
+                 };
+               }
+             });
+             window.gcPipeReadErr = 'unexpected-ok';
+           } catch (e) { window.gcPipeReadErr = String(e && e.message) + '|' + aborted; }
+         })();",
+    )?;
+    assert_eq!(
+        loop_host.window().eval("window.gcPipeOk")?.value,
+        "20:true:c19"
+    );
+    assert_eq!(
+        loop_host.window().eval("window.gcPipeErr")?.value,
+        "sink-fail|Error: sink-fail"
+    );
+    assert_eq!(
+        loop_host.window().eval("window.gcPipeReadErr")?.value,
+        "src-fail|Error: src-fail"
+    );
+    Ok(())
+}

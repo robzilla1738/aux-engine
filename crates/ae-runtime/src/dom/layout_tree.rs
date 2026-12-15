@@ -2265,33 +2265,63 @@ fn atomic_replaced(
     let width_auto = is_auto_size(width_val.as_ref());
     let height_auto = is_auto_size(height_val.as_ref());
     let has_ratio = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
-    if width_auto {
-        let resolved_w = if !height_auto
-            && has_ratio
-            && let Some(h_px) = definite_px(height_val.as_ref())
-        {
-            (h_px * (width / height)).max(0.0)
-        } else {
-            width
-        };
+    if width_auto && height_auto {
         owned.properties.insert(
             "width".to_owned(),
-            PropertyValue::LengthPercentage(LengthPercentage::Length(resolved_w, LengthUnit::Px)),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
         );
-    }
-    if height_auto {
-        let resolved_h = if !width_auto
-            && has_ratio
-            && let Some(w_px) = definite_px(width_val.as_ref())
-        {
-            (w_px * (height / width)).max(0.0)
-        } else {
-            height
-        };
         owned.properties.insert(
             "height".to_owned(),
-            PropertyValue::LengthPercentage(LengthPercentage::Length(resolved_h, LengthUnit::Px)),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
         );
+    } else if width_auto {
+        if has_ratio && let Some(h_px) = definite_px(height_val.as_ref()) {
+            owned.properties.insert(
+                "width".to_owned(),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(
+                    (h_px * (width / height)).max(0.0),
+                    LengthUnit::Px,
+                )),
+            );
+        } else if has_ratio {
+            // Spec: CSS 2.2 §10.3.2 & CSS Sizing 4 §5.1 — when the opposite
+            // axis is non-`px` (e.g. `em`, `rem`, `%`), leave `width: auto`
+            // and transfer the intrinsic ratio to layout instead of snapping
+            // `width` to its unscaled intrinsic pixel size.
+            if is_auto_size(owned.properties.get("aspect-ratio")) {
+                owned.properties.insert(
+                    "aspect-ratio".to_owned(),
+                    PropertyValue::Number(width / height),
+                );
+            }
+        } else {
+            owned.properties.insert(
+                "width".to_owned(),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
+            );
+        }
+    } else if height_auto {
+        if has_ratio && let Some(w_px) = definite_px(width_val.as_ref()) {
+            owned.properties.insert(
+                "height".to_owned(),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(
+                    (w_px * (height / width)).max(0.0),
+                    LengthUnit::Px,
+                )),
+            );
+        } else if has_ratio {
+            if is_auto_size(owned.properties.get("aspect-ratio")) {
+                owned.properties.insert(
+                    "aspect-ratio".to_owned(),
+                    PropertyValue::Number(width / height),
+                );
+            }
+        } else {
+            owned.properties.insert(
+                "height".to_owned(),
+                PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
+            );
+        }
     }
     OwnedElement {
         name: name.to_owned(),

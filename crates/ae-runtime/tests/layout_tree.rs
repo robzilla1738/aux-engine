@@ -1049,6 +1049,28 @@ fn replaced_svg_viewbox_sets_aspect_ratio_when_css_auto() -> TestResult {
     Ok(())
 }
 
+/// Spec: CSS 2.2 §10.3.2 & CSS Sizing 4 §5.1 — a replaced box with a non-`px`
+/// length (`rem`/`em`/`%`) on one axis and `auto` on the other preserves its
+/// intrinsic aspect ratio instead of snapping the `auto` axis to unscaled px.
+#[test]
+fn atomic_replaced_transfers_aspect_ratio_for_non_px_single_axis() -> TestResult {
+    let (_doc, built) = arena(
+        "<html><body style=\"font-size: 16px\"><canvas width=\"400\" height=\"200\" style=\"height: 2rem; width: auto\"></canvas></body></html>",
+    )?;
+    let laid = built.layout(&ConstraintSpace::horizontal(800.0))?;
+    let mut flat = Vec::new();
+    fragments(&laid.fragment_tree.root, &mut flat);
+    assert!(
+        flat.iter()
+            .any(|f| near(f.rect.height, 32.0) && near(f.rect.width, 64.0)),
+        "expected 64x32 box (2:1 ratio at 2rem=32px), got {:?}",
+        flat.iter()
+            .map(|f| (f.rect.width, f.rect.height))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 /// Widget inputs generate an atomic box at the UA size instead of refusing.
 ///
 /// Spec: WHATWG HTML §4.10.5, §15.5.1 (checkbox and radio UA size).

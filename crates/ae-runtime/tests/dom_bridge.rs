@@ -2501,3 +2501,79 @@ fn web_platform_globals_screen_dpr_post_message_font_face_dom_matrix_and_text_st
     );
     Ok(())
 }
+
+/// Spec: ECMA-262 §15.7.14 & Aux Engine SPEC §9 — newly constructed class
+/// instances, constructor arguments, and home objects must stay GC-rooted
+/// across field initializer evaluation.
+#[test]
+fn class_field_initializers_survive_gc_during_construction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut window = WindowProxy::new()?;
+    assert_eq!(
+        window
+            .eval(
+                "(function () { \
+                   function churn(tag) { \
+                     var count = 0; \
+                     for (var i = 0; i < 1500; i++) { ({ k: tag + i }); count += 1; } \
+                     return count; \
+                   } \
+                   class Inner { \
+                     a = churn('in-a'); \
+                     b = churn('in-b'); \
+                     constructor(v) { this.v = v; } \
+                   } \
+                   class Outer { \
+                     first = churn('out-1'); \
+                     child = new Inner(99); \
+                     second = churn('out-2'); \
+                     constructor(argObj) { this.argVal = argObj.tag; } \
+                   } \
+                   var o = new Outer({ tag: 'ok' }); \
+                   return o.first === 1500 && o.second === 1500 && o.child.a === 1500 && o.child.b === 1500 && o.child.v === 99 && o.argVal === 'ok'; \
+                 })()"
+            )?
+            .value,
+        "true"
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §8.1.7.2 & §9.3 — cooperative `MessageChannel` task slices
+/// each receive their own per-task instruction budget while a single runaway
+/// callback still trips `instruction fuel exhausted`.
+#[test]
+fn cooperative_message_channel_tasks_get_per_task_fuel_while_runaway_stops()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    event_loop.window().install_dom()?;
+    event_loop.window().set_instruction_fuel(5_000);
+    event_loop.window().eval(
+        "(function () { \
+           var ch = new MessageChannel(); \
+           window.slices = 0; \
+           ch.port1.onmessage = function () { \
+             var sum = 0; \
+             for (var i = 0; i < 150; i++) { sum += i; } \
+             window.slices += 1; \
+             if (window.slices < 6) { ch.port2.postMessage(sum); } \
+           }; \
+           ch.port2.postMessage(0); \
+         })()",
+    )?;
+    event_loop.pump(4)?;
+    assert_eq!(event_loop.window().eval("window.slices")?.value, "6");
+
+    // A single runaway callback still hits the per-task fuel guard.
+    event_loop
+        .window()
+        .eval("setTimeout(function () { while (true) {} }, 0);")?;
+    let Err(err) = event_loop.pump(2) else {
+        return Err("runaway callback must exhaust fuel".into());
+    };
+    assert!(
+        err.to_string().contains("instruction fuel exhausted"),
+        "got {err}"
+    );
+    Ok(())
+}

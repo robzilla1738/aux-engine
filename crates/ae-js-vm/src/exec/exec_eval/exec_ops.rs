@@ -12531,21 +12531,36 @@ impl<'gc> Interp<'gc> {
             )?;
             return Ok(Invoke::Pushed);
         }
-        let instance = self.make_instance(new_target)?;
-        let inits = self.meta(snap.func_id)?.field_inits;
-        self.run_inits(&inits, instance, snap.env, callee)?;
-        self.push_frame(
-            snap.func_id,
-            instance,
-            false,
-            new_target,
-            args,
-            snap.env,
-            true,
-            dst,
-            callee,
-        )?;
-        Ok(Invoke::Pushed)
+        self.with_native_roots(|vm| {
+            let callee_root = vm.root_native(callee);
+            let new_target_root = vm.root_native(new_target);
+            let env_root = snap.env.map(|e| vm.root_cell(e));
+            let arg_roots: Vec<_> = args.iter().map(|&a| vm.root_native(a)).collect();
+            let instance = vm.make_instance(new_target_root.get(vm))?;
+            let instance_root = vm.root_native(instance);
+            let inits = vm.meta(snap.func_id)?.field_inits;
+            if !inits.is_empty() {
+                vm.run_inits(
+                    &inits,
+                    instance_root.get(vm),
+                    env_root.map(|r| r.get(vm)),
+                    callee_root.get(vm),
+                )?;
+            }
+            let restored_args: Vec<_> = arg_roots.into_iter().map(|r| r.get(vm)).collect();
+            vm.push_frame(
+                snap.func_id,
+                instance_root.get(vm),
+                false,
+                new_target_root.get(vm),
+                restored_args,
+                env_root.map(|r| r.get(vm)),
+                true,
+                dst,
+                callee_root.get(vm),
+            )?;
+            Ok(Invoke::Pushed)
+        })
     }
 
     pub(crate) fn construct(
@@ -12777,18 +12792,22 @@ impl<'gc> Interp<'gc> {
         arr: Val<'gc>,
         this: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let len_val = self.get_str(arr, "length")?;
-        let len = self.to_length(len_val)?;
-        let mut index: u64 = 0;
-        while (index as f64) < len {
-            let func = self.get_index64(arr, index)?;
-            if !self.is_callable(func)? {
-                return Err(self.type_error("decorator initializer must be callable"));
+        self.with_native_roots(|vm| {
+            let arr_root = vm.root_native(arr);
+            let this_root = vm.root_native(this);
+            let len_val = vm.get_str(arr_root.get(vm), "length")?;
+            let len = vm.to_length(len_val)?;
+            let mut index: u64 = 0;
+            while (index as f64) < len {
+                let func = vm.get_index64(arr_root.get(vm), index)?;
+                if !vm.is_callable(func)? {
+                    return Err(vm.type_error("decorator initializer must be callable"));
+                }
+                vm.call_value(func, this_root.get(vm), &[], CallMode::Call)?;
+                index += 1;
             }
-            self.call_value(func, this, &[], CallMode::Call)?;
-            index += 1;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn run_inits(
@@ -12798,36 +12817,45 @@ impl<'gc> Interp<'gc> {
         env: Option<Gc<'gc, JsCell>>,
         ctor: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         // ECMA-262 §15.7.14: field initializers are function objects whose
         // [[HomeObject]] is the class prototype, so `super` references inside
-        // initializers resolve against the superclass. The frame's explicit
-        // captured environment drives scoping; the closure object exists to
-        // carry the home binding for super resolution.
-        let home = if ctor.cell.is_some() {
-            self.get_str(ctor, "prototype").ok()
-        } else {
-            None
-        };
-        for id in ids {
-            let depth = self.frames.len();
-            let callee = self.make_closure(*id)?;
-            if let Some(home) = home {
-                self.set_home(callee, home)?;
+        // initializers resolve against the superclass. Root `this`, `env`, and
+        // `home` across every initializer evaluation so GC cannot sweep them.
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let env_root = env.map(|e| vm.root_cell(e));
+            let home_root = if ctor.cell.is_some() {
+                vm.get_str(ctor, "prototype")
+                    .ok()
+                    .map(|h| vm.root_native(h))
+            } else {
+                None
+            };
+            for id in ids {
+                let depth = vm.frames.len();
+                let callee = vm.make_closure(*id)?;
+                let callee_root = vm.root_native(callee);
+                if let Some(home_r) = home_root {
+                    vm.set_home(callee_root.get(vm), home_r.get(vm))?;
+                }
+                vm.push_frame(
+                    *id,
+                    this_root.get(vm),
+                    false,
+                    Val::undef(),
+                    Vec::new(),
+                    env_root.map(|r| r.get(vm)),
+                    false,
+                    NO_DST,
+                    callee_root.get(vm),
+                )?;
+                vm.run_until(depth)?;
             }
-            self.push_frame(
-                *id,
-                this,
-                false,
-                Val::undef(),
-                Vec::new(),
-                env,
-                false,
-                NO_DST,
-                callee,
-            )?;
-            self.run_until(depth)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(crate) fn push_frame(

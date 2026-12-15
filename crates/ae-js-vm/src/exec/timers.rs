@@ -264,6 +264,12 @@ impl<'gc> Interp<'gc> {
             #[allow(clippy::cast_precision_loss)]
             vm.timer_set_number(registry.get(vm), "now", now as f64)?;
             let mut outcome = TimerOutcome::default();
+            // Spec: WHATWG HTML §8.1.7.2 — each timer or MessageChannel
+            // callback is an independent macrotask. Give each task its own
+            // `task_fuel` budget while bounding cumulative instructions across
+            // one pump so an infinite zero-delay chain still terminates.
+            let task_fuel = vm.fuel;
+            let mut pump_fuel_remaining = task_fuel.saturating_mul(16);
             while outcome.fired < TIMER_PUMP_LIMIT {
                 let Some(index) = vm.timer_due_index(registry.get(vm), now)? else {
                     break;
@@ -287,6 +293,8 @@ impl<'gc> Interp<'gc> {
                 for arg_index in 0..arg_len {
                     call_args.push(vm.get_str(args, &arg_index.to_string())?);
                 }
+                let step_budget = task_fuel.min(pump_fuel_remaining);
+                vm.fuel = step_budget;
                 let this = Val::from_cell(vm.global);
                 match vm.call_value(callback, this, &call_args, CallMode::Call) {
                     Ok(_) => {}
@@ -312,6 +320,10 @@ impl<'gc> Interp<'gc> {
                 outcome.fired += 1;
                 // One task, one microtask checkpoint (WHATWG HTML §8.4).
                 vm.drain_microtasks()?;
+                if task_fuel != u64::MAX {
+                    let spent = step_budget.saturating_sub(vm.fuel);
+                    pump_fuel_remaining = pump_fuel_remaining.saturating_sub(spent);
+                }
             }
             if outcome.fired >= TIMER_PUMP_LIMIT {
                 outcome.errors.push(format!(

@@ -451,6 +451,90 @@ pub(crate) struct BindingIndex {
     names: HashMap<String, usize>,
 }
 
+/// Indexed element table boxed off [`JsCell`] so non-array cells keep their
+/// nursery footprint compact.
+#[derive(Debug, Default)]
+pub(crate) struct ElementTable {
+    map: BTreeMap<u32, Element>,
+}
+
+/// Environment binding storage boxed off [`JsCell`] so non-environment cells
+/// keep the nursery footprint compact.
+#[derive(Debug, Default)]
+pub(crate) struct EnvBindings {
+    pub list: Vec<Binding>,
+    index: Option<BindingIndex>,
+}
+
+/// Rare-kind storage boxed off [`JsCell`] so hot objects (strings, ordinary
+/// objects, arrays, functions, environments, DOM wrappers) stay compact in the
+/// nursery and skip scanning unused fields during GC.
+#[derive(Debug)]
+pub(crate) struct CellExtra {
+    /// RegExp flags source, Intl Segmenter table, or cached CSS sheet text.
+    pub flags: String,
+    /// Enumerated keys for `for-in`, iterator state, Intl slots, or DOM handles.
+    pub keys: Vec<String>,
+    /// Arrow-captured `this` bits.
+    pub captured_this_imm: u64,
+    /// Arrow-captured `this` object.
+    pub captured_this: GcField<JsCell>,
+    /// Arrow-captured `new.target` bits.
+    pub captured_target_imm: u64,
+    /// Arrow-captured `new.target` object.
+    pub captured_target: GcField<JsCell>,
+    /// Constructor function an arrow's `super()` must invoke. Lexical, so it
+    /// survives after the constructor frame is gone (ECMA-262 §13.3.7.1).
+    pub captured_ctor: GcField<JsCell>,
+    /// `[[MapData]]` in insertion order. Empty on every other kind.
+    pub entries: Vec<MapEntry>,
+    /// RegExp `lastIndex`. A data property holds whatever value was assigned
+    /// — coercion to a length happens only when a matcher reads it — so the
+    /// slot keeps the raw value (ECMA-262 §22.2.7.2 step 4).
+    pub regexp_last: Slot,
+    /// Promise `[[PromiseResult]]` (ECMA-262 §27.2).
+    pub promise_result: Slot,
+    /// Promise `[[PromiseFulfillReactions]]`, in FIFO order.
+    pub promise_fulfill_reactions: Vec<PromiseReaction>,
+    /// Promise `[[PromiseRejectReactions]]`, in FIFO order.
+    pub promise_reject_reactions: Vec<PromiseReaction>,
+    /// PromiseCapability `[[Resolve]]` storage (ECMA-262 §27.2.1.1).
+    pub capability_resolve: Slot,
+    /// PromiseCapability `[[Reject]]` storage (ECMA-262 §27.2.1.1).
+    pub capability_reject: Slot,
+    /// UTF-16 code units of a string that is not valid Unicode. Empty means
+    /// `text` is the canonical scalar content and `encode_utf16` is exact.
+    /// Lone surrogates cannot live in a Rust `String` (ECMA-262 §6.1.4).
+    pub code_units: Vec<u16>,
+    /// The Temporal internal slots of a [`KIND_TEMPORAL`] object. The value
+    /// owns no GC edges, so tracing has nothing to visit here.
+    pub temporal: Option<Box<crate::temporal::TemporalSlot>>,
+}
+
+impl CellExtra {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            flags: String::new(),
+            keys: Vec::new(),
+            captured_this_imm: value::undef(),
+            captured_this: GcField::null(),
+            captured_target_imm: value::undef(),
+            captured_target: GcField::null(),
+            captured_ctor: GcField::null(),
+            entries: Vec::new(),
+            regexp_last: Slot::imm(value::float_bits(0.0)),
+            promise_result: Slot::undef(),
+            promise_fulfill_reactions: Vec::new(),
+            promise_reject_reactions: Vec::new(),
+            capability_resolve: Slot::undef(),
+            capability_reject: Slot::undef(),
+            code_units: Vec::new(),
+            temporal: None,
+        }
+    }
+}
+
 const INDEX_THRESHOLD: usize = 16;
 
 /// JavaScript object, environment, or primitive box allocated in the cage.
@@ -493,7 +577,7 @@ pub(crate) struct JsCell {
     pub length: f64,
     /// Writable attribute of an array length property. Other kinds keep the default.
     pub length_writable: bool,
-    /// RegExp `lastIndex` writability — the value lives in `regexp_last`, so
+    /// RegExp `lastIndex` writability — the value lives in `extra.regexp_last`, so
     /// its attribute mutations need a dedicated bit.
     pub regexp_li_writable: bool,
     /// Boxed number.
@@ -505,18 +589,14 @@ pub(crate) struct JsCell {
     /// (`[[SourceText]]`, ECMA-262 §20.2.3.5). Empty for built-ins, bound
     /// functions, and other engine-made callables.
     pub text: String,
-    /// RegExp flags source.
-    pub flags: String,
-    /// Enumerated keys for `for-in`, or iterator state.
-    pub keys: Vec<String>,
     /// `[[Prototype]]`.
     pub proto: GcField<JsCell>,
     /// Own string and symbol properties, in insertion order.
     pub props: Vec<Prop>,
     /// Lazy hash index for [`Self::props`], built once `props.len() >= 16`.
     pub prop_index: Option<Box<PropIndex>>,
-    /// Array-index elements.
-    pub elements: BTreeMap<u32, Element>,
+    /// Array-index elements, lazily boxed on first indexed property write.
+    pub elements: Option<Box<ElementTable>>,
     /// Captured environment for a closure.
     pub env: GcField<JsCell>,
     /// `[[HomeObject]]`.
@@ -528,44 +608,11 @@ pub(crate) struct JsCell {
     /// The realm-global object captured at function creation — the
     /// GetFunctionRealm identity for prototype fallback resolution.
     pub realm: GcField<JsCell>,
-    /// Environment bindings.
-    pub bindings: Vec<Binding>,
-    /// Lazy hash index for [`Self::bindings`], built once `bindings.len() >= 16`.
-    pub binding_index: Option<Box<BindingIndex>>,
-    /// Arrow-captured `this` bits.
-    pub captured_this_imm: u64,
-    /// Arrow-captured `this` object.
-    pub captured_this: GcField<JsCell>,
-    /// Arrow-captured `new.target` bits.
-    pub captured_target_imm: u64,
-    /// Arrow-captured `new.target` object.
-    pub captured_target: GcField<JsCell>,
-    /// Constructor function an arrow's `super()` must invoke. Lexical, so it
-    /// survives after the constructor frame is gone (ECMA-262 §13.3.7.1).
-    pub captured_ctor: GcField<JsCell>,
-    /// `[[MapData]]` in insertion order. Empty on every other kind.
-    pub entries: Vec<MapEntry>,
-    /// RegExp `lastIndex`. A data property holds whatever value was assigned
-    /// — coercion to a length happens only when a matcher reads it — so the
-    /// slot keeps the raw value (ECMA-262 §22.2.7.2 step 4).
-    pub regexp_last: Slot,
-    /// Promise `[[PromiseResult]]` (ECMA-262 §27.2).
-    pub promise_result: Slot,
-    /// Promise `[[PromiseFulfillReactions]]`, in FIFO order.
-    pub promise_fulfill_reactions: Vec<PromiseReaction>,
-    /// Promise `[[PromiseRejectReactions]]`, in FIFO order.
-    pub promise_reject_reactions: Vec<PromiseReaction>,
-    /// PromiseCapability `[[Resolve]]` storage (ECMA-262 §27.2.1.1).
-    pub capability_resolve: Slot,
-    /// PromiseCapability `[[Reject]]` storage (ECMA-262 §27.2.1.1).
-    pub capability_reject: Slot,
-    /// UTF-16 code units of a string that is not valid Unicode. Empty means
-    /// `text` is the canonical scalar content and `encode_utf16` is exact.
-    /// Lone surrogates cannot live in a Rust `String` (ECMA-262 §6.1.4).
-    pub code_units: Vec<u16>,
-    /// The Temporal internal slots of a [`KIND_TEMPORAL`] object. The value
-    /// owns no GC edges, so tracing has nothing to visit here.
-    pub temporal: Option<Box<crate::temporal::TemporalSlot>>,
+    /// Environment bindings (`KIND_ENV` only), lazily boxed on first binding.
+    pub env_bindings: Option<Box<EnvBindings>>,
+    /// Rare-kind storage (RegExp, Promise, Map/Set, arrow captures, lone
+    /// surrogates, Temporal, iterators, etc.), allocated lazily on demand.
+    pub extra: Option<Box<CellExtra>>,
 }
 
 impl JsCell {
@@ -654,34 +701,225 @@ impl JsCell {
             number: 0.0,
             name: String::new(),
             text: String::new(),
-            flags: String::new(),
-            keys: Vec::new(),
             proto: GcField::null(),
             props: Vec::new(),
             prop_index: None,
-            elements: BTreeMap::new(),
+            elements: None,
             env: GcField::null(),
             home: GcField::null(),
             parent: GcField::null(),
             target: GcField::null(),
             realm: GcField::null(),
-            bindings: Vec::new(),
-            binding_index: None,
-            captured_this_imm: value::undef(),
-            captured_this: GcField::null(),
-            captured_target_imm: value::undef(),
-            captured_target: GcField::null(),
-            captured_ctor: GcField::null(),
-            entries: Vec::new(),
-            regexp_last: Slot::imm(value::float_bits(0.0)),
-            promise_result: Slot::undef(),
-            promise_fulfill_reactions: Vec::new(),
-            promise_reject_reactions: Vec::new(),
-            capability_resolve: Slot::undef(),
-            capability_reject: Slot::undef(),
-            code_units: Vec::new(),
-            temporal: None,
+            env_bindings: None,
+            extra: None,
         }
+    }
+
+    /// Borrow rare-kind storage if allocated.
+    #[inline]
+    #[must_use]
+    pub(crate) fn extra(&self) -> Option<&CellExtra> {
+        self.extra.as_deref()
+    }
+
+    /// Borrow rare-kind storage mutably, allocating on first access.
+    #[inline]
+    pub(crate) fn extra_mut(&mut self) -> &mut CellExtra {
+        self.extra.get_or_insert_with(|| Box::new(CellExtra::new()))
+    }
+
+    /// Read `flags` without allocating [`CellExtra`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn flags_str(&self) -> &str {
+        self.extra.as_deref().map_or("", |e| e.flags.as_str())
+    }
+
+    /// Read `keys` without allocating [`CellExtra`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn keys_slice(&self) -> &[String] {
+        self.extra.as_deref().map_or(&[], |e| e.keys.as_slice())
+    }
+
+    /// Read `entries` without allocating [`CellExtra`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn entries_slice(&self) -> &[MapEntry] {
+        self.extra.as_deref().map_or(&[], |e| e.entries.as_slice())
+    }
+
+    /// Read `code_units` without allocating [`CellExtra`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn code_units_slice(&self) -> &[u16] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.code_units.as_slice())
+    }
+
+    /// Borrow indexed elements map if allocated.
+    #[inline]
+    #[must_use]
+    pub(crate) fn elements_map(&self) -> Option<&BTreeMap<u32, Element>> {
+        self.elements.as_deref().map(|table| &table.map)
+    }
+
+    /// Borrow indexed elements map mutably without allocating if absent.
+    #[inline]
+    pub(crate) fn elements_map_mut_opt(&mut self) -> Option<&mut BTreeMap<u32, Element>> {
+        self.elements.as_deref_mut().map(|table| &mut table.map)
+    }
+
+    /// Borrow indexed elements map mutably, allocating on first write.
+    #[inline]
+    pub(crate) fn elements_map_mut(&mut self) -> &mut BTreeMap<u32, Element> {
+        &mut self
+            .elements
+            .get_or_insert_with(|| Box::new(ElementTable::default()))
+            .map
+    }
+
+    /// True when no indexed elements are stored.
+    #[inline]
+    #[must_use]
+    pub(crate) fn elements_is_empty(&self) -> bool {
+        self.elements
+            .as_deref()
+            .is_none_or(|table| table.map.is_empty())
+    }
+
+    /// Read environment bindings without allocating [`EnvBindings`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn bindings_slice(&self) -> &[Binding] {
+        self.env_bindings
+            .as_deref()
+            .map_or(&[], |b| b.list.as_slice())
+    }
+
+    /// Mutable access to existing environment bindings without allocating.
+    #[inline]
+    pub(crate) fn bindings_slice_mut(&mut self) -> &mut [Binding] {
+        self.env_bindings
+            .as_deref_mut()
+            .map_or(&mut [], |b| b.list.as_mut_slice())
+    }
+
+    /// Borrow `extra.captured_this` edge, or a null field when `extra` is absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn captured_this_field(&self) -> &GcField<JsCell> {
+        static NULL: GcField<JsCell> = GcField::null();
+        self.extra.as_deref().map_or(&NULL, |e| &e.captured_this)
+    }
+
+    /// Borrow `extra.captured_target` edge, or a null field when `extra` is absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn captured_target_field(&self) -> &GcField<JsCell> {
+        static NULL: GcField<JsCell> = GcField::null();
+        self.extra.as_deref().map_or(&NULL, |e| &e.captured_target)
+    }
+
+    /// Borrow `extra.captured_ctor` edge, or a null field when `extra` is absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn captured_ctor_field(&self) -> &GcField<JsCell> {
+        static NULL: GcField<JsCell> = GcField::null();
+        self.extra.as_deref().map_or(&NULL, |e| &e.captured_ctor)
+    }
+
+    /// Borrow `extra.regexp_last.edge`, or a null field when `extra` is absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn regexp_last_field(&self) -> &GcField<JsCell> {
+        static NULL: GcField<JsCell> = GcField::null();
+        self.extra.as_deref().map_or(&NULL, |e| &e.regexp_last.edge)
+    }
+
+    /// Borrow `extra.promise_result.edge`, or a null field when `extra` is absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn promise_result_field(&self) -> &GcField<JsCell> {
+        static NULL: GcField<JsCell> = GcField::null();
+        self.extra
+            .as_deref()
+            .map_or(&NULL, |e| &e.promise_result.edge)
+    }
+
+    /// Borrow `extra.capability_resolve.edge`, or a null field when `extra` is absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn capability_resolve_field(&self) -> &GcField<JsCell> {
+        static NULL: GcField<JsCell> = GcField::null();
+        self.extra
+            .as_deref()
+            .map_or(&NULL, |e| &e.capability_resolve.edge)
+    }
+
+    /// Borrow `extra.capability_reject.edge`, or a null field when `extra` is absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn capability_reject_field(&self) -> &GcField<JsCell> {
+        static NULL: GcField<JsCell> = GcField::null();
+        self.extra
+            .as_deref()
+            .map_or(&NULL, |e| &e.capability_reject.edge)
+    }
+
+    /// Read `extra.captured_this_imm`, defaulting to `undefined`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn captured_this_imm(&self) -> u64 {
+        self.extra
+            .as_deref()
+            .map_or_else(value::undef, |e| e.captured_this_imm)
+    }
+
+    /// Read `extra.captured_target_imm`, defaulting to `undefined`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn captured_target_imm(&self) -> u64 {
+        self.extra
+            .as_deref()
+            .map_or_else(value::undef, |e| e.captured_target_imm)
+    }
+
+    /// Read `extra.regexp_last.imm`, defaulting to `0.0`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn regexp_last_imm(&self) -> u64 {
+        self.extra
+            .as_deref()
+            .map_or_else(|| value::float_bits(0.0), |e| e.regexp_last.imm)
+    }
+
+    /// Read `extra.promise_result.imm`, defaulting to `undefined`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn promise_result_imm(&self) -> u64 {
+        self.extra
+            .as_deref()
+            .map_or_else(value::undef, |e| e.promise_result.imm)
+    }
+
+    /// Read `extra.capability_resolve.imm`, defaulting to `undefined`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn capability_resolve_imm(&self) -> u64 {
+        self.extra
+            .as_deref()
+            .map_or_else(value::undef, |e| e.capability_resolve.imm)
+    }
+
+    /// Read `extra.capability_reject.imm`, defaulting to `undefined`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn capability_reject_imm(&self) -> u64 {
+        self.extra
+            .as_deref()
+            .map_or_else(value::undef, |e| e.capability_reject.imm)
     }
 
     /// `O(1)` own string-property slot lookup when indexed, linear scan on small objects.
@@ -774,45 +1012,52 @@ impl JsCell {
     #[inline]
     #[must_use]
     pub(crate) fn binding_pos(&self, name: &str) -> Option<usize> {
-        if let Some(index) = &self.binding_index {
+        let env = self.env_bindings.as_deref()?;
+        if let Some(index) = &env.index {
             return index.names.get(name).copied();
         }
-        self.bindings.iter().position(|b| b.name == name)
+        env.list.iter().position(|b| b.name == name)
     }
 
-    /// Appends an environment binding and keeps [`Self::binding_index`] synchronized.
+    /// Appends an environment binding and keeps the binding index synchronized.
     pub(crate) fn push_binding(&mut self, binding: Binding) {
-        let pos = self.bindings.len();
-        if let Some(index) = &mut self.binding_index {
+        let env = self
+            .env_bindings
+            .get_or_insert_with(|| Box::new(EnvBindings::default()));
+        let pos = env.list.len();
+        if let Some(index) = &mut env.index {
             index.names.insert(binding.name.clone(), pos);
-            self.bindings.push(binding);
+            env.list.push(binding);
         } else {
-            self.bindings.push(binding);
-            if self.bindings.len() >= INDEX_THRESHOLD {
-                self.rebuild_binding_index();
+            env.list.push(binding);
+            if env.list.len() >= INDEX_THRESHOLD {
+                Self::rebuild_binding_index(env);
             }
         }
     }
 
-    /// Removes the environment binding at `index` and keeps [`Self::binding_index`] synchronized.
+    /// Removes the environment binding at `index` and keeps the binding index synchronized.
     pub(crate) fn remove_binding(&mut self, index: usize) -> Binding {
-        let removed = self.bindings.remove(index);
-        if self.binding_index.is_some() {
-            if self.bindings.len() < INDEX_THRESHOLD {
-                self.binding_index = None;
+        let env = self
+            .env_bindings
+            .get_or_insert_with(|| Box::new(EnvBindings::default()));
+        let removed = env.list.remove(index);
+        if env.index.is_some() {
+            if env.list.len() < INDEX_THRESHOLD {
+                env.index = None;
             } else {
-                self.rebuild_binding_index();
+                Self::rebuild_binding_index(env);
             }
         }
         removed
     }
 
-    fn rebuild_binding_index(&mut self) {
-        let mut names = HashMap::with_capacity(self.bindings.len());
-        for (pos, binding) in self.bindings.iter().enumerate() {
+    fn rebuild_binding_index(env: &mut EnvBindings) {
+        let mut names = HashMap::with_capacity(env.list.len());
+        for (pos, binding) in env.list.iter().enumerate() {
             names.insert(binding.name.clone(), pos);
         }
-        self.binding_index = Some(Box::new(BindingIndex { names }));
+        env.index = Some(BindingIndex { names });
     }
 }
 
@@ -824,16 +1069,11 @@ fn update_slot(slot: &mut Slot, updater: &mut PointerUpdater<'_>) {
     updater.update_field(&mut slot.edge);
 }
 
-// SAFETY: every GcField in JsCell is visited here and in update_pointers:
-// proto, each property value/getter/setter, each element slot, env, home, parent,
-// target, captured this, captured new.target, each binding slot, each map entry
-// key and value, the RegExp `lastIndex` slot, the promise result, both promise
-// reaction handler/capability lists, and both promise capability function slots.
-// The `KIND_STRING` early return applies only to primitive string cells
-// (`!derived && !extensible && props.is_empty() && elements.is_empty()`), which
-// are allocated via `JsCell::blank(KIND_STRING)` with only `proto` populated;
-// every other `GcField` on a primitive string is null and every collection is empty.
-// String, Vec, and BTreeMap payloads own their bytes; they are not compressed pointers.
+// SAFETY: Every `GcField` in `JsCell` (inline fields, `props`, optional
+// `elements`, optional `env_bindings`, and optional `extra` slots/reactions)
+// is visited in both `trace` and `update_pointers`. The `KIND_STRING` early
+// return runs only when `!derived && !extensible && props.is_empty()` and all
+// optional containers are `None`, where only `proto` is populated.
 #[allow(unsafe_code)]
 unsafe impl Trace for JsCell {
     fn trace(&self, tracer: &mut Tracer<'_>) {
@@ -842,7 +1082,9 @@ unsafe impl Trace for JsCell {
             && !self.derived
             && !self.extensible
             && self.props.is_empty()
-            && self.elements.is_empty()
+            && self.elements.is_none()
+            && self.env_bindings.is_none()
+            && self.extra.is_none()
         {
             return;
         }
@@ -851,37 +1093,43 @@ unsafe impl Trace for JsCell {
             tracer.mark_field(&prop.getter);
             tracer.mark_field(&prop.setter);
         }
-        for element in self.elements.values() {
-            mark_slot(&element.slot, tracer);
+        if let Some(elements) = &self.elements {
+            for element in elements.map.values() {
+                mark_slot(&element.slot, tracer);
+            }
         }
         tracer.mark_field(&self.env);
         tracer.mark_field(&self.home);
         tracer.mark_field(&self.parent);
         tracer.mark_field(&self.target);
         tracer.mark_field(&self.realm);
-        for binding in &self.bindings {
-            mark_slot(&binding.slot, tracer);
-            tracer.mark_field(&binding.alias_env);
+        if let Some(env_bindings) = &self.env_bindings {
+            for binding in &env_bindings.list {
+                mark_slot(&binding.slot, tracer);
+                tracer.mark_field(&binding.alias_env);
+            }
         }
-        tracer.mark_field(&self.captured_this);
-        tracer.mark_field(&self.captured_target);
-        tracer.mark_field(&self.captured_ctor);
-        for entry in &self.entries {
-            mark_slot(&entry.key, tracer);
-            mark_slot(&entry.value, tracer);
+        if let Some(extra) = &self.extra {
+            tracer.mark_field(&extra.captured_this);
+            tracer.mark_field(&extra.captured_target);
+            tracer.mark_field(&extra.captured_ctor);
+            for entry in &extra.entries {
+                mark_slot(&entry.key, tracer);
+                mark_slot(&entry.value, tracer);
+            }
+            mark_slot(&extra.regexp_last, tracer);
+            mark_slot(&extra.promise_result, tracer);
+            for reaction in &extra.promise_fulfill_reactions {
+                mark_slot(&reaction.handler, tracer);
+                tracer.mark_field(&reaction.capability);
+            }
+            for reaction in &extra.promise_reject_reactions {
+                mark_slot(&reaction.handler, tracer);
+                tracer.mark_field(&reaction.capability);
+            }
+            mark_slot(&extra.capability_resolve, tracer);
+            mark_slot(&extra.capability_reject, tracer);
         }
-        mark_slot(&self.regexp_last, tracer);
-        mark_slot(&self.promise_result, tracer);
-        for reaction in &self.promise_fulfill_reactions {
-            mark_slot(&reaction.handler, tracer);
-            tracer.mark_field(&reaction.capability);
-        }
-        for reaction in &self.promise_reject_reactions {
-            mark_slot(&reaction.handler, tracer);
-            tracer.mark_field(&reaction.capability);
-        }
-        mark_slot(&self.capability_resolve, tracer);
-        mark_slot(&self.capability_reject, tracer);
     }
 
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
@@ -890,7 +1138,9 @@ unsafe impl Trace for JsCell {
             && !self.derived
             && !self.extensible
             && self.props.is_empty()
-            && self.elements.is_empty()
+            && self.elements.is_none()
+            && self.env_bindings.is_none()
+            && self.extra.is_none()
         {
             return;
         }
@@ -899,37 +1149,43 @@ unsafe impl Trace for JsCell {
             updater.update_field(&mut prop.getter);
             updater.update_field(&mut prop.setter);
         }
-        for element in self.elements.values_mut() {
-            update_slot(&mut element.slot, updater);
+        if let Some(elements) = &mut self.elements {
+            for element in elements.map.values_mut() {
+                update_slot(&mut element.slot, updater);
+            }
         }
         updater.update_field(&mut self.env);
         updater.update_field(&mut self.home);
         updater.update_field(&mut self.parent);
         updater.update_field(&mut self.target);
         updater.update_field(&mut self.realm);
-        for binding in &mut self.bindings {
-            update_slot(&mut binding.slot, updater);
-            updater.update_field(&mut binding.alias_env);
+        if let Some(env_bindings) = &mut self.env_bindings {
+            for binding in &mut env_bindings.list {
+                update_slot(&mut binding.slot, updater);
+                updater.update_field(&mut binding.alias_env);
+            }
         }
-        updater.update_field(&mut self.captured_this);
-        updater.update_field(&mut self.captured_target);
-        updater.update_field(&mut self.captured_ctor);
-        for entry in &mut self.entries {
-            update_slot(&mut entry.key, updater);
-            update_slot(&mut entry.value, updater);
+        if let Some(extra) = &mut self.extra {
+            updater.update_field(&mut extra.captured_this);
+            updater.update_field(&mut extra.captured_target);
+            updater.update_field(&mut extra.captured_ctor);
+            for entry in &mut extra.entries {
+                update_slot(&mut entry.key, updater);
+                update_slot(&mut entry.value, updater);
+            }
+            update_slot(&mut extra.regexp_last, updater);
+            update_slot(&mut extra.promise_result, updater);
+            for reaction in &mut extra.promise_fulfill_reactions {
+                update_slot(&mut reaction.handler, updater);
+                updater.update_field(&mut reaction.capability);
+            }
+            for reaction in &mut extra.promise_reject_reactions {
+                update_slot(&mut reaction.handler, updater);
+                updater.update_field(&mut reaction.capability);
+            }
+            update_slot(&mut extra.capability_resolve, updater);
+            update_slot(&mut extra.capability_reject, updater);
         }
-        update_slot(&mut self.regexp_last, updater);
-        update_slot(&mut self.promise_result, updater);
-        for reaction in &mut self.promise_fulfill_reactions {
-            update_slot(&mut reaction.handler, updater);
-            updater.update_field(&mut reaction.capability);
-        }
-        for reaction in &mut self.promise_reject_reactions {
-            update_slot(&mut reaction.handler, updater);
-            updater.update_field(&mut reaction.capability);
-        }
-        update_slot(&mut self.capability_resolve, updater);
-        update_slot(&mut self.capability_reject, updater);
     }
 }
 
@@ -953,9 +1209,10 @@ impl SnapshotCodec for JsCell {
         push_f64(&mut out, self.number);
         push_str(&mut out, &self.name);
         push_str(&mut out, &self.text);
-        push_str(&mut out, &self.flags);
-        push_u32(&mut out, u32_len(self.keys.len())?);
-        for key in &self.keys {
+        push_str(&mut out, self.flags_str());
+        let keys = self.keys_slice();
+        push_u32(&mut out, u32_len(keys.len())?);
+        for key in keys {
             push_str(&mut out, key);
         }
         push_u32(&mut out, u32_len(self.props.len())?);
@@ -970,17 +1227,22 @@ impl SnapshotCodec for JsCell {
             out.push(u8::from(prop.configurable));
             out.push(u8::from(prop.accessor));
         }
-        push_u32(&mut out, u32_len(self.elements.len())?);
-        for (index, element) in &self.elements {
-            push_u32(&mut out, *index);
-            push_u64(&mut out, element.slot.imm);
-            push_u32(&mut out, element.slot.edge.raw().raw());
-            out.push(u8::from(element.writable));
-            out.push(u8::from(element.enumerable));
-            out.push(u8::from(element.configurable));
+        if let Some(elements) = &self.elements {
+            push_u32(&mut out, u32_len(elements.map.len())?);
+            for (index, element) in &elements.map {
+                push_u32(&mut out, *index);
+                push_u64(&mut out, element.slot.imm);
+                push_u32(&mut out, element.slot.edge.raw().raw());
+                out.push(u8::from(element.writable));
+                out.push(u8::from(element.enumerable));
+                out.push(u8::from(element.configurable));
+            }
+        } else {
+            push_u32(&mut out, 0);
         }
-        push_u32(&mut out, u32_len(self.bindings.len())?);
-        for binding in &self.bindings {
+        let bindings = self.bindings_slice();
+        push_u32(&mut out, u32_len(bindings.len())?);
+        for binding in bindings {
             push_str(&mut out, &binding.name);
             out.push(binding.kind);
             out.push(u8::from(binding.mutable));
@@ -996,29 +1258,42 @@ impl SnapshotCodec for JsCell {
         push_u32(&mut out, self.home.raw().raw());
         push_u32(&mut out, self.parent.raw().raw());
         push_u32(&mut out, self.target.raw().raw());
-        push_u64(&mut out, self.captured_this_imm);
-        push_u32(&mut out, self.captured_this.raw().raw());
-        push_u64(&mut out, self.captured_target_imm);
-        push_u32(&mut out, self.captured_target.raw().raw());
-        push_u32(&mut out, u32_len(self.entries.len())?);
-        for entry in &self.entries {
-            encode_slot(&mut out, &entry.key);
-            encode_slot(&mut out, &entry.value);
-            out.push(u8::from(entry.empty));
-        }
-        // Promise state is a second tail. Images written before Promise existed end here.
-        encode_slot(&mut out, &self.promise_result);
-        encode_slot(&mut out, &self.capability_resolve);
-        encode_slot(&mut out, &self.capability_reject);
-        push_u32(&mut out, u32_len(self.promise_fulfill_reactions.len())?);
-        for reaction in &self.promise_fulfill_reactions {
-            encode_slot(&mut out, &reaction.handler);
-            push_u32(&mut out, reaction.capability.raw().raw());
-        }
-        push_u32(&mut out, u32_len(self.promise_reject_reactions.len())?);
-        for reaction in &self.promise_reject_reactions {
-            encode_slot(&mut out, &reaction.handler);
-            push_u32(&mut out, reaction.capability.raw().raw());
+        if let Some(extra) = &self.extra {
+            push_u64(&mut out, extra.captured_this_imm);
+            push_u32(&mut out, extra.captured_this.raw().raw());
+            push_u64(&mut out, extra.captured_target_imm);
+            push_u32(&mut out, extra.captured_target.raw().raw());
+            push_u32(&mut out, u32_len(extra.entries.len())?);
+            for entry in &extra.entries {
+                encode_slot(&mut out, &entry.key);
+                encode_slot(&mut out, &entry.value);
+                out.push(u8::from(entry.empty));
+            }
+            encode_slot(&mut out, &extra.promise_result);
+            encode_slot(&mut out, &extra.capability_resolve);
+            encode_slot(&mut out, &extra.capability_reject);
+            push_u32(&mut out, u32_len(extra.promise_fulfill_reactions.len())?);
+            for reaction in &extra.promise_fulfill_reactions {
+                encode_slot(&mut out, &reaction.handler);
+                push_u32(&mut out, reaction.capability.raw().raw());
+            }
+            push_u32(&mut out, u32_len(extra.promise_reject_reactions.len())?);
+            for reaction in &extra.promise_reject_reactions {
+                encode_slot(&mut out, &reaction.handler);
+                push_u32(&mut out, reaction.capability.raw().raw());
+            }
+        } else {
+            push_u64(&mut out, value::undef());
+            push_u32(&mut out, 0);
+            push_u64(&mut out, value::undef());
+            push_u32(&mut out, 0);
+            push_u32(&mut out, 0);
+            let undef = Slot::undef();
+            encode_slot(&mut out, &undef);
+            encode_slot(&mut out, &undef);
+            encode_slot(&mut out, &undef);
+            push_u32(&mut out, 0);
+            push_u32(&mut out, 0);
         }
         // Function intrinsic-property state and the array length writable
         // attribute are the newest optional tails.
@@ -1026,15 +1301,21 @@ impl SnapshotCodec for JsCell {
         out.push(u8::from(self.length_writable));
         out.push(u8::from(self.regexp_li_writable));
         push_u32(&mut out, self.realm.raw().raw());
-        push_u32(&mut out, self.captured_ctor.raw().raw());
+        push_u32(
+            &mut out,
+            self.extra
+                .as_deref()
+                .map_or(0, |e| e.captured_ctor.raw().raw()),
+        );
         // Lone-surrogate strings. Older images end before this tail.
-        push_u32(&mut out, u32_len(self.code_units.len())?);
-        for unit in &self.code_units {
+        let code_units = self.code_units_slice();
+        push_u32(&mut out, u32_len(code_units.len())?);
+        for unit in code_units {
             out.extend_from_slice(&unit.to_le_bytes());
         }
         // Temporal internal slots follow the code units: a tag byte (zero for
         // every non-Temporal cell) and the value's canonical text.
-        match &self.temporal {
+        match self.extra.as_deref().and_then(|e| e.temporal.as_deref()) {
             Some(slot) => {
                 out.push(slot.tag());
                 push_str(&mut out, &slot.encode());
@@ -1043,7 +1324,12 @@ impl SnapshotCodec for JsCell {
         }
         // RegExp `lastIndex` keeps its raw value, so it needs a slot of its
         // own. Images written before it end after the Temporal tag.
-        encode_slot(&mut out, &self.regexp_last);
+        if let Some(extra) = &self.extra {
+            encode_slot(&mut out, &extra.regexp_last);
+        } else {
+            let zero = Slot::imm(value::float_bits(0.0));
+            encode_slot(&mut out, &zero);
+        }
         Ok(out)
     }
 
@@ -1082,10 +1368,16 @@ impl SnapshotCodec for JsCell {
         cell.number = cur.f64()?;
         cell.name = cur.str()?;
         cell.text = cur.str()?;
-        cell.flags = cur.str()?;
+        let flags = cur.str()?;
+        if !flags.is_empty() {
+            cell.extra_mut().flags = flags;
+        }
         let key_len = cur.u32()?;
-        for _ in 0..key_len {
-            cell.keys.push(cur.str()?);
+        if key_len > 0 {
+            let keys = &mut cell.extra_mut().keys;
+            for _ in 0..key_len {
+                keys.push(cur.str()?);
+            }
         }
         let prop_len = cur.u32()?;
         for _ in 0..prop_len {
@@ -1109,23 +1401,26 @@ impl SnapshotCodec for JsCell {
             });
         }
         let elem_len = cur.u32()?;
-        for _ in 0..elem_len {
-            let index = cur.u32()?;
-            let imm = cur.u64()?;
-            let edge = cur.u32()?;
-            let mut element = Element {
-                slot: Slot {
-                    imm,
-                    edge: edges.field(CompressedPtr::from_raw(edge)),
-                },
-                ..Element::default()
-            };
-            if version >= 2 {
-                element.writable = cur.u8()? == 1;
-                element.enumerable = cur.u8()? == 1;
-                element.configurable = cur.u8()? == 1;
+        if elem_len > 0 {
+            let elements = cell.elements_map_mut();
+            for _ in 0..elem_len {
+                let index = cur.u32()?;
+                let imm = cur.u64()?;
+                let edge = cur.u32()?;
+                let mut element = Element {
+                    slot: Slot {
+                        imm,
+                        edge: edges.field(CompressedPtr::from_raw(edge)),
+                    },
+                    ..Element::default()
+                };
+                if version >= 2 {
+                    element.writable = cur.u8()? == 1;
+                    element.enumerable = cur.u8()? == 1;
+                    element.configurable = cur.u8()? == 1;
+                }
+                elements.insert(index, element);
             }
-            cell.elements.insert(index, element);
         }
         let bind_len = cur.u32()?;
         for _ in 0..bind_len {
@@ -1160,39 +1455,71 @@ impl SnapshotCodec for JsCell {
         cell.home = edges.field(CompressedPtr::from_raw(cur.u32()?));
         cell.parent = edges.field(CompressedPtr::from_raw(cur.u32()?));
         cell.target = edges.field(CompressedPtr::from_raw(cur.u32()?));
-        cell.captured_this_imm = cur.u64()?;
-        cell.captured_this = edges.field(CompressedPtr::from_raw(cur.u32()?));
-        cell.captured_target_imm = cur.u64()?;
-        cell.captured_target = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        let cap_this_imm = cur.u64()?;
+        let cap_this_raw = cur.u32()?;
+        let cap_target_imm = cur.u64()?;
+        let cap_target_raw = cur.u32()?;
+        if cap_this_imm != value::undef()
+            || cap_this_raw != 0
+            || cap_target_imm != value::undef()
+            || cap_target_raw != 0
+        {
+            let extra = cell.extra_mut();
+            extra.captured_this_imm = cap_this_imm;
+            extra.captured_this = edges.field(CompressedPtr::from_raw(cap_this_raw));
+            extra.captured_target_imm = cap_target_imm;
+            extra.captured_target = edges.field(CompressedPtr::from_raw(cap_target_raw));
+        }
         // Map records are a tail. A snapshot that ends here has none.
         if cur.i < cur.bytes.len() {
             let count = cur.u32()?;
-            for _ in 0..count {
-                cell.entries.push(MapEntry {
-                    key: decode_slot(&mut cur, edges)?,
-                    value: decode_slot(&mut cur, edges)?,
-                    empty: cur.u8()? == 1,
-                });
+            if count > 0 {
+                let entries = &mut cell.extra_mut().entries;
+                for _ in 0..count {
+                    entries.push(MapEntry {
+                        key: decode_slot(&mut cur, edges)?,
+                        value: decode_slot(&mut cur, edges)?,
+                        empty: cur.u8()? == 1,
+                    });
+                }
             }
         }
         // Promise records are a later tail. A pre-Promise image ends after Map records.
         if cur.i < cur.bytes.len() {
-            cell.promise_result = decode_slot(&mut cur, edges)?;
-            cell.capability_resolve = decode_slot(&mut cur, edges)?;
-            cell.capability_reject = decode_slot(&mut cur, edges)?;
+            let pr = decode_slot(&mut cur, edges)?;
+            let cr = decode_slot(&mut cur, edges)?;
+            let cj = decode_slot(&mut cur, edges)?;
             let fulfill_len = cur.u32()?;
+            let mut fulfill = Vec::with_capacity(usize::try_from(fulfill_len).unwrap_or(0));
             for _ in 0..fulfill_len {
-                cell.promise_fulfill_reactions.push(PromiseReaction {
+                fulfill.push(PromiseReaction {
                     handler: decode_slot(&mut cur, edges)?,
                     capability: edges.field(CompressedPtr::from_raw(cur.u32()?)),
                 });
             }
             let reject_len = cur.u32()?;
+            let mut reject = Vec::with_capacity(usize::try_from(reject_len).unwrap_or(0));
             for _ in 0..reject_len {
-                cell.promise_reject_reactions.push(PromiseReaction {
+                reject.push(PromiseReaction {
                     handler: decode_slot(&mut cur, edges)?,
                     capability: edges.field(CompressedPtr::from_raw(cur.u32()?)),
                 });
+            }
+            let has_promise = pr.imm != value::undef()
+                || !pr.edge.raw().is_null()
+                || cr.imm != value::undef()
+                || !cr.edge.raw().is_null()
+                || cj.imm != value::undef()
+                || !cj.edge.raw().is_null()
+                || !fulfill.is_empty()
+                || !reject.is_empty();
+            if has_promise {
+                let extra = cell.extra_mut();
+                extra.promise_result = pr;
+                extra.capability_resolve = cr;
+                extra.capability_reject = cj;
+                extra.promise_fulfill_reactions = fulfill;
+                extra.promise_reject_reactions = reject;
             }
         }
         if cur.i < cur.bytes.len() {
@@ -1205,16 +1532,21 @@ impl SnapshotCodec for JsCell {
                 cell.realm = edges.field(CompressedPtr::from_raw(cur.u32()?));
             }
             if cur.i < cur.bytes.len() {
-                cell.captured_ctor = edges.field(CompressedPtr::from_raw(cur.u32()?));
+                let ctor_raw = cur.u32()?;
+                if ctor_raw != 0 {
+                    cell.extra_mut().captured_ctor = edges.field(CompressedPtr::from_raw(ctor_raw));
+                }
             }
         }
         if cur.i < cur.bytes.len() {
             let count = cur.u32()?;
-            cell.code_units = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-            for _ in 0..count {
-                let bytes = cur.take(2)?;
-                cell.code_units
-                    .push(u16::from_le_bytes([bytes[0], bytes[1]]));
+            if count > 0 {
+                let mut units = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+                for _ in 0..count {
+                    let bytes = cur.take(2)?;
+                    units.push(u16::from_le_bytes([bytes[0], bytes[1]]));
+                }
+                cell.extra_mut().code_units = units;
             }
         }
         if cur.i < cur.bytes.len() {
@@ -1223,13 +1555,16 @@ impl SnapshotCodec for JsCell {
                 let text = cur.str()?;
                 let slot = crate::temporal::TemporalSlot::decode(tag, &text)
                     .ok_or_else(|| SnapshotError::CodecError("bad Temporal slot".to_owned()))?;
-                cell.temporal = Some(Box::new(slot));
+                cell.extra_mut().temporal = Some(Box::new(slot));
             }
         }
         // RegExp `lastIndex`. A pre-RegExp-slot image ends before it, and its
         // zero-filled default is already the correct initial value.
         if cur.i < cur.bytes.len() {
-            cell.regexp_last = decode_slot(&mut cur, edges)?;
+            let rl = decode_slot(&mut cur, edges)?;
+            if rl.imm != value::float_bits(0.0) || !rl.edge.raw().is_null() {
+                cell.extra_mut().regexp_last = rl;
+            }
         }
         if cur.i != cur.bytes.len() {
             return Err(truncated());
@@ -1342,5 +1677,19 @@ fn decode_key(cur: &mut Cursor<'_>) -> Result<Key, SnapshotError> {
         1 => Ok(Key::Str(cur.str()?)),
         2 => Ok(Key::Sym(cur.u32()?)),
         _ => Err(SnapshotError::CodecError("bad property key".to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JsCell;
+
+    #[test]
+    fn js_cell_inline_size_stays_compact() {
+        let size = std::mem::size_of::<JsCell>();
+        assert!(
+            size <= 200,
+            "JsCell grew to {size} bytes; keep rare fields boxed in CellExtra"
+        );
     }
 }

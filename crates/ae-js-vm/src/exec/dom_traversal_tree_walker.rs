@@ -100,10 +100,10 @@ impl<'gc> Interp<'gc> {
 
     /// The walker's filter: `null` or the callback value given at creation.
     fn walker_filter_value(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
-        let imm = self.scope.get(cell).map_err(fail_gc)?.promise_result.imm;
+        let imm = self.scope.get(cell).map_err(fail_gc)?.promise_result_imm();
         match self
             .scope
-            .read_field(cell, |object| &object.promise_result.edge)
+            .read_field(cell, JsCell::promise_result_field)
             .map_err(fail_gc)?
         {
             Some(filter) => Ok(Val::from_cell(filter)),
@@ -224,7 +224,7 @@ impl<'gc> Interp<'gc> {
             cell.text = root.to_string();
             cell.target = token.field(current_cell);
             cell.length = f64::from(mask);
-            write_slot(token, &mut cell.promise_result, filter_value);
+            write_slot(token, &mut cell.extra_mut().promise_result, filter_value);
             cell
         })?;
         Ok(Val::from_cell(cell))

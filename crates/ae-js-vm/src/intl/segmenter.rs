@@ -207,7 +207,7 @@ fn segment_data<'gc>(
     ordinal: usize,
 ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
     let found = {
-        let table = &vm.scope.get(segments.cell).map_err(fail_gc)?.flags;
+        let table = vm.scope.get(segments.cell).map_err(fail_gc)?.flags_str();
         record(table, ordinal)
             .map(|start| (record(table, ordinal + 1).map(|next| next.unit), start))
     };
@@ -313,7 +313,7 @@ pub(super) fn call<'gc>(
             vm.scope
                 .mutate_cell(cell, |cell, token| {
                     cell.target = token.field(string_cell);
-                    cell.flags = table;
+                    cell.extra_mut().flags = table;
                 })
                 .map_err(fail_gc)?;
             let mut state = Slots::new();
@@ -346,7 +346,7 @@ pub(super) fn call<'gc>(
             }
             let ordinal = {
                 let cell = vm.scope.get(segments.cell).map_err(fail_gc)?;
-                let table = &cell.flags;
+                let table = cell.flags_str();
                 let count = table.len() / RECORD;
                 // Binary search for the last segment starting at or before
                 // `index`.

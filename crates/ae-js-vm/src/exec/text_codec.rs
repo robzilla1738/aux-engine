@@ -328,7 +328,11 @@ impl<'gc> Interp<'gc> {
         // only after argument conversion (WHATWG Encoding §7.2 steps 1–3).
         let (flags, pending, emitted) = {
             let state = self.scope.get(cell).map_err(fail_gc)?;
-            (state.iter_index, state.code_units.clone(), state.number)
+            (
+                state.iter_index,
+                state.code_units_slice().to_vec(),
+                state.number,
+            )
         };
         let do_not_flush = flags & FLAG_DO_NOT_FLUSH != 0;
         let mut pending = if do_not_flush { pending } else { Vec::new() };
@@ -456,8 +460,9 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(cell, |state, _| {
                 state.iter_index = flags;
-                state.code_units.clear();
-                state.code_units.extend_from_slice(pending);
+                let units = &mut state.extra_mut().code_units;
+                units.clear();
+                units.extend_from_slice(pending);
                 state.number = emitted;
             })
             .map_err(fail_gc)

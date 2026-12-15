@@ -30,7 +30,7 @@ pub(crate) fn write_slot<'a>(token: &GcBarrierToken<'a>, slot: &mut Slot, val: V
 pub(crate) fn binding_edge(object: &JsCell, index: usize) -> &GcField<JsCell> {
     static ABSENT_BINDING: GcField<JsCell> = GcField::null();
     object
-        .bindings
+        .bindings_slice()
         .get(index)
         .map_or(&ABSENT_BINDING, |binding| &binding.slot.edge)
 }
@@ -42,8 +42,8 @@ pub(crate) fn binding_edge(object: &JsCell, index: usize) -> &GcField<JsCell> {
 pub(crate) fn element_edge(object: &JsCell, index: u32) -> &GcField<JsCell> {
     static ABSENT_ELEMENT: GcField<JsCell> = GcField::null();
     object
-        .elements
-        .get(&index)
+        .elements_map()
+        .and_then(|map| map.get(&index))
         .map_or(&ABSENT_ELEMENT, |element| &element.slot.edge)
 }
 
@@ -627,6 +627,7 @@ impl<'gc> Interp<'gc> {
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
             task_deadline: None,
+            timer_nesting: 0,
             prefix_stop: None,
             jit: jit::JitState::default(),
             module_this: false,

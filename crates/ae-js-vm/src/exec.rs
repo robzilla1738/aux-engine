@@ -2309,6 +2309,10 @@ pub(crate) struct Interp<'gc> {
     /// Optional cooperative wall-clock deadline checked between independent
     /// macrotasks and animation-frame callbacks.
     pub(crate) task_deadline: Option<std::time::Instant>,
+    /// Current timer nesting level (WHATWG HTML §8.6.1 step 10). Zero outside
+    /// timer callbacks; incremented for timers scheduled inside a callback so
+    /// nesting > 5 clamps delays < 4 ms to 4 ms (step 11).
+    pub(crate) timer_nesting: u32,
 }
 
 mod abort;

@@ -700,7 +700,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_DOM_STATIC_RANGE);
             cell.proto = token.field(proto);
-            cell.keys = vec![
+            cell.extra_mut().keys = vec![
                 values[0].to_string(),
                 values[1].to_string(),
                 values[2].to_string(),
@@ -854,7 +854,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .keys
+            .keys_slice()
             .get(index)
             .cloned()
             .ok_or_else(|| host("StaticRange wrapper is missing a field"))?;

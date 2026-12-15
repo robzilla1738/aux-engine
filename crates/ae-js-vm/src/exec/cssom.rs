@@ -2229,7 +2229,9 @@ impl<'gc> Interp<'gc> {
             }
             cell.name = header;
             cell.text = decl_text;
-            cell.keys = aux;
+            if !aux.is_empty() {
+                cell.extra_mut().keys = aux;
+            }
             cell
         })?;
 
@@ -2322,7 +2324,7 @@ impl<'gc> Interp<'gc> {
 
         self.scope
             .mutate_cell(sheet_cell, |c, _| {
-                css_text.clone_into(&mut c.flags);
+                css_text.clone_into(&mut c.extra_mut().flags);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -2375,7 +2377,12 @@ impl<'gc> Interp<'gc> {
             None => None,
         };
         if let Some(live_text) = host_text {
-            let last_synced = self.scope.get(sheet_cell).map_err(fail_gc)?.flags.clone();
+            let last_synced = self
+                .scope
+                .get(sheet_cell)
+                .map_err(fail_gc)?
+                .flags_str()
+                .to_owned();
             if !has_list || last_synced != live_text {
                 self.populate_sheet_from_text(sheet_cell, &live_text)?;
             }
@@ -2392,7 +2399,7 @@ impl<'gc> Interp<'gc> {
                 view.primitive_id,
                 view.name.clone(),
                 view.text.clone(),
-                view.keys.clone(),
+                view.keys_slice().to_vec(),
             )
         };
         match kind {
@@ -2568,7 +2575,7 @@ impl<'gc> Interp<'gc> {
         let css_text = self.serialize_sheet_rules(sheet_cell)?;
         self.scope
             .mutate_cell(sheet_cell, |c, _| {
-                css_text.clone_into(&mut c.flags);
+                css_text.clone_into(&mut c.extra_mut().flags);
             })
             .map_err(fail_gc)?;
         if mode == SHEET_CONSTRUCTED {
@@ -2762,7 +2769,7 @@ impl<'gc> Interp<'gc> {
             cell.proto = token.field(proto);
             BRAND_MQL.clone_into(&mut cell.name);
             cell.text = normalized;
-            cell.keys.push(key.clone());
+            cell.extra_mut().keys.push(key.clone());
             cell
         })?;
         let obj = Val::from_cell(cell);
@@ -2784,7 +2791,7 @@ impl<'gc> Interp<'gc> {
         if obj.name != BRAND_MQL {
             return Ok(None);
         }
-        Ok(obj.keys.first().cloned())
+        Ok(obj.keys_slice().first().cloned())
     }
 
     /// Legacy `MediaQueryList.addListener` / `removeListener` (CSSOM View §4.2).
@@ -3661,7 +3668,7 @@ impl<'gc> Interp<'gc> {
         let cell = self.require_rule_of(this, |k| k == RULE_MEDIA)?;
         if let Some(existing) = self
             .scope
-            .read_field(cell, |c| &c.captured_this)
+            .read_field(cell, JsCell::captured_this_field)
             .map_err(fail_gc)?
         {
             return Ok(Val::from_cell(existing));
@@ -3669,7 +3676,7 @@ impl<'gc> Interp<'gc> {
         let ml = self.alloc_media_list(cell, 1)?;
         self.scope
             .mutate_cell(cell, |c, token| {
-                c.captured_this = token.field(ml);
+                c.extra_mut().captured_this = token.field(ml);
             })
             .map_err(fail_gc)?;
         Ok(Val::from_cell(ml))
@@ -3747,7 +3754,7 @@ impl<'gc> Interp<'gc> {
 
     fn layer_statement_name_list(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_LAYER_STATEMENT)?;
-        let names = self.scope.get(cell).map_err(fail_gc)?.keys.clone();
+        let names = self.scope.get(cell).map_err(fail_gc)?.keys_slice().to_vec();
         let arr = self.new_array()?;
         for (i, n) in names.iter().enumerate() {
             let s = self.new_string(n)?;
@@ -3763,7 +3770,7 @@ impl<'gc> Interp<'gc> {
         bound_idx: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_SCOPE)?;
-        let keys = self.scope.get(cell).map_err(fail_gc)?.keys.clone();
+        let keys = self.scope.get(cell).map_err(fail_gc)?.keys_slice().to_vec();
         let present = keys.get(bound_idx + 2).is_some_and(|f| f == "1");
         if !present {
             return Ok(Val::null());
@@ -3784,7 +3791,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .keys
+            .keys_slice()
             .get(idx)
             .cloned()
             .unwrap_or_default();
@@ -3797,7 +3804,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .keys
+            .keys_slice()
             .get(1)
             .is_some_and(|v| v == "true");
         Ok(Val::bool(flag))
@@ -3805,7 +3812,7 @@ impl<'gc> Interp<'gc> {
 
     fn property_rule_initial_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_rule_of(this, |k| k == RULE_PROPERTY)?;
-        let keys = self.scope.get(cell).map_err(fail_gc)?.keys.clone();
+        let keys = self.scope.get(cell).map_err(fail_gc)?.keys_slice().to_vec();
         if keys.get(3).is_some_and(|f| f == "1") {
             let val = keys.get(2).cloned().unwrap_or_default();
             self.new_string(&val)
@@ -3820,7 +3827,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .keys
+            .keys_slice()
             .get(1)
             .cloned()
             .unwrap_or_default();
@@ -3833,7 +3840,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .keys
+            .keys_slice()
             .first()
             .cloned()
             .unwrap_or_default();

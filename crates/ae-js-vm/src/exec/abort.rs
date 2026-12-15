@@ -169,15 +169,18 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)
     }
 
-    /// One internal slot read back as a value.
-    fn abort_read_slot(
+    /// One internal slot read back as a value from `extra`.
+    fn abort_read_extra_slot(
         &mut self,
         owner: Gc<'gc, JsCell>,
-        selector: impl for<'a> Fn(&'a JsCell) -> &'a crate::cell::Slot,
+        selector: impl for<'a> Fn(&'a crate::cell::CellExtra) -> &'a crate::cell::Slot,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (imm, raw) = {
             let object = self.scope.get(owner).map_err(fail_gc)?;
-            let slot = selector(object);
+            let Some(extra) = object.extra() else {
+                return Ok(Val::undef());
+            };
+            let slot = selector(extra);
             (slot.imm, slot.edge.raw().raw())
         };
         if raw == 0 {
@@ -190,15 +193,15 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
-    fn abort_write_slot(
+    fn abort_write_extra_slot(
         &mut self,
         owner: Gc<'gc, JsCell>,
         value: Val<'gc>,
-        selector: impl for<'a> Fn(&'a mut JsCell) -> &'a mut crate::cell::Slot + Copy,
+        selector: impl for<'a> Fn(&'a mut crate::cell::CellExtra) -> &'a mut crate::cell::Slot + Copy,
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(owner, |cell, token| {
-                write_slot(token, selector(cell), value)
+                write_slot(token, selector(cell.extra_mut()), value)
             })
             .map_err(fail_gc)
     }
@@ -340,7 +343,7 @@ impl<'gc> Interp<'gc> {
         if !self.abort_state(signal)? {
             return Ok(Val::undef());
         }
-        self.abort_read_slot(signal, |cell| &cell.promise_result)
+        self.abort_read_extra_slot(signal, |extra| &extra.promise_result)
     }
 
     /// `AbortSignal.throwIfAborted()`.
@@ -356,14 +359,14 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         Err(Fail::Throw(
-            self.abort_read_slot(signal, |cell| &cell.promise_result)?,
+            self.abort_read_extra_slot(signal, |extra| &extra.promise_result)?,
         ))
     }
 
     /// `AbortSignal.prototype.onabort` getter.
     pub(crate) fn abort_signal_onabort(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let signal = self.abort_signal_cell(this)?;
-        let stored = self.abort_read_slot(signal, |cell| &cell.capability_resolve)?;
+        let stored = self.abort_read_extra_slot(signal, |extra| &extra.capability_resolve)?;
         if self.is_undefined(stored) {
             return Ok(Val::null());
         }
@@ -396,7 +399,7 @@ impl<'gc> Interp<'gc> {
             self.set_str(record, "2", Val::number(f64::from(LISTENER_HANDLER)), true)?;
             self.array_push_val(registry, record)?;
         }
-        self.abort_write_slot(signal, stored, |cell| &mut cell.capability_resolve)?;
+        self.abort_write_extra_slot(signal, stored, |extra| &mut extra.capability_resolve)?;
         Ok(Val::undef())
     }
 
@@ -518,7 +521,7 @@ impl<'gc> Interp<'gc> {
         let result = self.abort_new_signal(signal_proto, event_proto)?;
         for source in &sources {
             if self.abort_state(*source)? {
-                let reason = self.abort_read_slot(*source, |cell| &cell.promise_result)?;
+                let reason = self.abort_read_extra_slot(*source, |extra| &extra.promise_result)?;
                 self.abort_set_reason(result, reason)?;
                 return Ok(Val::from_cell(result));
             }
@@ -838,7 +841,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(signal, |cell, _| cell.iter_done = true)
             .map_err(fail_gc)?;
-        self.abort_write_slot(signal, reason, |cell| &mut cell.promise_result)
+        self.abort_write_extra_slot(signal, reason, |extra| &mut extra.promise_result)
     }
 
     /// Runs the abort steps for `signal`: the registered abort algorithms run,
@@ -855,7 +858,7 @@ impl<'gc> Interp<'gc> {
                     .ok_or_else(|| host("abort signal is not an object"))
             };
             if let Some(algorithms) =
-                vm.abort_read_edge(fresh_signal(vm)?, |cell| &cell.captured_this)?
+                vm.abort_read_edge(fresh_signal(vm)?, JsCell::captured_this_field)?
             {
                 let algorithms = vm.root_native(Val::from_cell(algorithms));
                 let length = vm.abort_array_length(algorithms.get(vm))?;
@@ -874,7 +877,9 @@ impl<'gc> Interp<'gc> {
                         Err(fail) => return Err(fail),
                     }
                 }
-                vm.abort_write_edge(fresh_signal(vm)?, None, |cell| &mut cell.captured_this)?;
+                vm.abort_write_edge(fresh_signal(vm)?, None, |cell| {
+                    &mut cell.extra_mut().captured_this
+                })?;
             }
             vm.abort_dispatch(fresh_signal(vm)?, None)?;
             // Spec: WHATWG DOM §3.3.2 abort steps: every listener added with this
@@ -1168,14 +1173,16 @@ impl<'gc> Interp<'gc> {
     /// `addEventListener` `signal` option, whose algorithm clears the watched
     /// listener record.
     fn abort_ensure_algorithms(&mut self, signal: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
-        if let Some(algorithms) = self.abort_read_edge(signal, |cell| &cell.captured_this)? {
+        if let Some(algorithms) = self.abort_read_edge(signal, JsCell::captured_this_field)? {
             return Ok(Val::from_cell(algorithms));
         }
         let algorithms = self.new_array()?;
         let Some(cell) = algorithms.cell else {
             return Err(host("abort algorithm list is not an object"));
         };
-        self.abort_write_edge(signal, Some(cell), |cell| &mut cell.captured_this)?;
+        self.abort_write_edge(signal, Some(cell), |cell| {
+            &mut cell.extra_mut().captured_this
+        })?;
         Ok(algorithms)
     }
 
@@ -1334,7 +1341,7 @@ impl<'gc> Interp<'gc> {
         {
             let src_cell = self.abort_signal_cell(src_val)?;
             if self.abort_state(src_cell)? {
-                let reason = self.abort_read_slot(src_cell, |cell| &cell.promise_result)?;
+                let reason = self.abort_read_extra_slot(src_cell, |extra| &extra.promise_result)?;
                 self.abort_set_reason(result, reason)?;
                 return Ok(Val::from_cell(result));
             }

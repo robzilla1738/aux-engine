@@ -58,7 +58,7 @@ const DOCUMENT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 /// `Accept-Encoding` value advertising the RFC 9110 content codings decoded
 /// transparently by [`ae_codec`].
-const DEFAULT_ACCEPT_ENCODING: &str = "gzip, deflate";
+const DEFAULT_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 
 /// Hard cap on decompressed HTTP response payload bytes.
 const MAX_DECODED_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -117,6 +117,8 @@ fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result
                     .map_err(|e| ClientError::Transport(format!("gzip decode: {e}")))?,
                 "deflate" => ae_codec::inflate_http_deflate(&decoded, MAX_DECODED_BODY_BYTES)
                     .map_err(|e| ClientError::Transport(format!("deflate decode: {e}")))?,
+                "br" => ae_codec::decompress_brotli(&decoded, MAX_DECODED_BODY_BYTES)
+                    .map_err(|e| ClientError::Transport(format!("brotli decode: {e}")))?,
                 other => {
                     return Err(ClientError::Transport(format!(
                         "unsupported content-encoding {other}"
@@ -1862,7 +1864,7 @@ mod fetch_client_tests {
         assert_eq!(request.body, Vec::<u8>::new());
         assert!(!request.has_header("content-length"));
         assert!(!request.has_header("transfer-encoding"));
-        assert_eq!(request.header("accept-encoding"), Some("gzip, deflate"));
+        assert_eq!(request.header("accept-encoding"), Some("gzip, deflate, br"));
         Ok(())
     }
 
@@ -2129,11 +2131,13 @@ mod fetch_client_tests {
             0xc9, 0x07, 0x00, 0x82, 0x89, 0xd1, 0xf7, 0x05, 0x00, 0x00, 0x00,
         ];
         let deflate_hello: Vec<u8> = vec![0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+        let brotli_hello: Vec<u8> = vec![0x40, 0x00, 0x10, b'H', b'e', b'l', b'l', b'o', 0x03];
         let server = ScriptedServer::start(vec![
             ScriptedResponse::ok(gzip_hello)
                 .header("content-encoding", "gzip")
                 .reason("Compressed"),
             ScriptedResponse::ok(deflate_hello).header("content-encoding", "deflate"),
+            ScriptedResponse::ok(brotli_hello).header("content-encoding", "br"),
             ScriptedResponse::redirect(302, "/after"),
             ScriptedResponse::redirect(302, "/after"),
         ])?;
@@ -2147,6 +2151,10 @@ mod fetch_client_tests {
 
         let r2 = http.fetch(&FetchRequest::get(&server.url("/df"), partition()?))?;
         assert_eq!(r2.body, b"Hello");
+
+        let r_br = http.fetch(&FetchRequest::get(&server.url("/br"), partition()?))?;
+        assert_eq!(r_br.body, b"Hello");
+        assert!(r_br.headers.get("content-encoding").is_none());
 
         let mut manual_req = FetchRequest::get(&server.url("/redir-manual"), partition()?);
         manual_req.redirect_mode = super::RedirectMode::Manual;

@@ -172,7 +172,7 @@ impl<'gc> Interp<'gc> {
             KIND_STRING => {
                 let (units, text) = {
                     let object = self.scope.get(cell).map_err(fail_gc)?;
-                    (object.code_units.clone(), object.text.clone())
+                    (object.code_units_slice().to_vec(), object.text.clone())
                 };
                 let out = if units.is_empty() {
                     self.new_string_box(&text)?
@@ -291,10 +291,10 @@ impl<'gc> Interp<'gc> {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             (
                 object.text.clone(),
-                object.code_units.clone(),
-                object.flags.clone(),
-                object.regexp_last.imm,
-                object.regexp_last.edge.raw().raw(),
+                object.code_units_slice().to_vec(),
+                object.flags_str().to_owned(),
+                object.regexp_last_imm(),
+                object.regexp_last_field().raw().raw(),
             )
         };
         let out = if units.is_empty() {
@@ -308,14 +308,14 @@ impl<'gc> Interp<'gc> {
         } else {
             let edge = self
                 .scope
-                .read_field(cell, |object| &object.regexp_last.edge)
+                .read_field(cell, JsCell::regexp_last_field)
                 .map_err(fail_gc)?;
             edge.map_or_else(|| Val::bits(last_imm), Val::from_cell)
         };
         if let Some(out_cell) = out.cell {
             self.scope
                 .mutate_cell(out_cell, |object, token| {
-                    write_slot(token, &mut object.regexp_last, last);
+                    write_slot(token, &mut object.extra_mut().regexp_last, last);
                 })
                 .map_err(fail_gc)?;
         }
@@ -336,9 +336,9 @@ impl<'gc> Interp<'gc> {
         // HTML §2.7.4 snapshots the entry list before serializing any entry.
         // Read each recorded entry lazily so a key getter that reenters the
         // source map cannot leave a stale entry index behind.
-        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         for index in 0..count {
-            if self.scope.get(cell).map_err(fail_gc)?.entries[index].empty {
+            if self.scope.get(cell).map_err(fail_gc)?.entries_slice()[index].empty {
                 continue;
             }
             let key = self.map_slot(cell, index, true)?;
@@ -354,7 +354,7 @@ impl<'gc> Interp<'gc> {
                     };
                     write_slot(token, &mut entry.key, key);
                     write_slot(token, &mut entry.value, value);
-                    object.entries.push(entry);
+                    object.extra_mut().entries.push(entry);
                 })
                 .map_err(fail_gc)?;
         }
@@ -372,9 +372,9 @@ impl<'gc> Interp<'gc> {
         let Some(out_cell) = out.cell else {
             return Ok(out);
         };
-        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         for index in 0..count {
-            if self.scope.get(cell).map_err(fail_gc)?.entries[index].empty {
+            if self.scope.get(cell).map_err(fail_gc)?.entries_slice()[index].empty {
                 continue;
             }
             let member = self.map_slot(cell, index, true)?;
@@ -387,7 +387,7 @@ impl<'gc> Interp<'gc> {
                         empty: false,
                     };
                     write_slot(token, &mut entry.key, member);
-                    object.entries.push(entry);
+                    object.extra_mut().entries.push(entry);
                 })
                 .map_err(fail_gc)?;
         }

@@ -1316,7 +1316,7 @@ impl<'gc> Interp<'gc> {
                 };
                 crate::exec::exec_run::write_slot(barrier, &mut entry.key, entry_token);
                 crate::exec::exec_run::write_slot(barrier, &mut entry.value, stored_target);
-                object.entries.push(entry);
+                object.extra_mut().entries.push(entry);
             })
             .map_err(fail_gc)?;
         Ok(Val::undef())
@@ -1335,7 +1335,7 @@ impl<'gc> Interp<'gc> {
             return Err(self
                 .type_error("FinalizationRegistry unregister token must be an object or symbol"));
         }
-        let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut drop_indices = Vec::new();
         for index in 0..len {
             let key_val = self.map_slot(cell, index, true)?;
@@ -1347,15 +1347,14 @@ impl<'gc> Interp<'gc> {
         if removed {
             self.scope
                 .mutate_cell(cell, |object, _barrier| {
-                    let mut remaining = Vec::with_capacity(object.entries.len());
-                    for (index, entry) in
-                        std::mem::take(&mut object.entries).into_iter().enumerate()
-                    {
+                    let entries = &mut object.extra_mut().entries;
+                    let mut remaining = Vec::with_capacity(entries.len());
+                    for (index, entry) in std::mem::take(entries).into_iter().enumerate() {
                         if !drop_indices.contains(&index) {
                             remaining.push(entry);
                         }
                     }
-                    object.entries = remaining;
+                    *entries = remaining;
                 })
                 .map_err(fail_gc)?;
         }
@@ -1403,7 +1402,7 @@ impl<'gc> Interp<'gc> {
                     empty: false,
                 };
                 crate::exec::exec_run::write_slot(barrier, &mut entry.key, entry_obj);
-                object.entries.push(entry);
+                object.extra_mut().entries.push(entry);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -1508,11 +1507,11 @@ impl<'gc> Interp<'gc> {
             .scope
             .mutate_cell(cell, |object, _| {
                 object.iter_done = true;
-                core::mem::take(&mut object.entries)
+                core::mem::take(&mut object.extra_mut().entries)
             })
             .map_err(fail_gc)?;
         self.scope
-            .mutate_cell(fresh, |object, _| object.entries = taken)
+            .mutate_cell(fresh, |object, _| object.extra_mut().entries = taken)
             .map_err(fail_gc)?;
         Ok(Val::from_cell(fresh))
     }
@@ -1528,7 +1527,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(cell, |object, _| object.iter_done = true)
             .map_err(fail_gc)?;
-        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut entries: Vec<Val<'gc>> = Vec::new();
         for index in (0..count).rev() {
             let key_val = self.map_slot(cell, index, true)?;
@@ -1537,7 +1536,11 @@ impl<'gc> Interp<'gc> {
             }
         }
         self.scope
-            .mutate_cell(cell, |object, _| object.entries.clear())
+            .mutate_cell(cell, |object, _| {
+                if let Some(extra) = &mut object.extra {
+                    extra.entries.clear();
+                }
+            })
             .map_err(fail_gc)?;
         let mut pending: Option<Val<'gc>> = None;
         for entry_obj in entries {
@@ -1693,11 +1696,11 @@ impl<'gc> Interp<'gc> {
             .scope
             .mutate_cell(cell, |object, _| {
                 object.iter_done = true;
-                core::mem::take(&mut object.entries)
+                core::mem::take(&mut object.extra_mut().entries)
             })
             .map_err(fail_gc)?;
         self.scope
-            .mutate_cell(fresh, |object, _| object.entries = taken)
+            .mutate_cell(fresh, |object, _| object.extra_mut().entries = taken)
             .map_err(fail_gc)?;
         Ok(Val::from_cell(fresh))
     }
@@ -1735,7 +1738,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(cell, |object, _| object.iter_done = true)
             .map_err(fail_gc)?;
-        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut entries: Vec<Val<'gc>> = Vec::new();
         for index in (0..count).rev() {
             let key_val = self.map_slot(cell, index, true)?;
@@ -1744,7 +1747,11 @@ impl<'gc> Interp<'gc> {
             }
         }
         self.scope
-            .mutate_cell(cell, |object, _| object.entries.clear())
+            .mutate_cell(cell, |object, _| {
+                if let Some(extra) = &mut object.extra {
+                    extra.entries.clear();
+                }
+            })
             .map_err(fail_gc)?;
         self.adisp_chain_start(&entries, promise_cell)?;
         Ok(promise)
@@ -1802,7 +1809,7 @@ impl<'gc> Interp<'gc> {
         {
             let needs_cache = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                object.code_units.is_empty() && !object.text.is_empty()
+                object.code_units_slice().is_empty() && !object.text.is_empty()
             };
             if needs_cache {
                 let encoded: Vec<u16> = self
@@ -1813,11 +1820,11 @@ impl<'gc> Interp<'gc> {
                     .encode_utf16()
                     .collect();
                 self.scope
-                    .mutate_cell(cell, |object, _| object.code_units = encoded)
+                    .mutate_cell(cell, |object, _| object.extra_mut().code_units = encoded)
                     .map_err(fail_gc)?;
             }
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            return Ok(f(&object.code_units));
+            return Ok(f(object.code_units_slice()));
         }
         let units: Vec<u16> = self.to_string(val)?.encode_utf16().collect();
         Ok(f(&units))
@@ -1854,7 +1861,7 @@ impl<'gc> Interp<'gc> {
                     let mut cell = JsCell::blank(KIND_STRING);
                     cell.extensible = false;
                     cell.text = text;
-                    cell.code_units = owned;
+                    cell.extra_mut().code_units = owned;
                     cell.proto = token.field(proto);
                     cell
                 })?;
@@ -1887,7 +1894,7 @@ impl<'gc> Interp<'gc> {
                 let mut cell = JsCell::blank(KIND_STRING);
                 cell.derived = true;
                 cell.text = text;
-                cell.code_units = owned;
+                cell.extra_mut().code_units = owned;
                 cell.proto = token.field(proto);
                 cell
             })?;
@@ -1934,7 +1941,7 @@ impl<'gc> Interp<'gc> {
             let mut cell = JsCell::blank(KIND_REGEXP);
             cell.proto = token.field(proto);
             cell.text = pattern;
-            cell.flags = flags;
+            cell.extra_mut().flags = flags;
             cell.realm = token.field(realm);
             cell
         })?;
@@ -1963,8 +1970,11 @@ impl<'gc> Interp<'gc> {
             let mut cell = JsCell::blank(KIND_REGEXP);
             cell.proto = token.field(proto);
             cell.text = pattern;
-            cell.code_units = units;
-            cell.flags = flags;
+            {
+                let extra = cell.extra_mut();
+                extra.code_units = units;
+                extra.flags = flags;
+            }
             cell.realm = token.field(realm);
             cell
         })?;
@@ -2146,7 +2156,10 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
     ) -> Result<Option<crate::temporal::TemporalSlot>, Fail<'gc>> {
         let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(cell_ref.temporal.as_deref().cloned())
+        Ok(cell_ref
+            .extra()
+            .and_then(|extra| extra.temporal.as_deref())
+            .cloned())
     }
 
     /// The `%Temporal.X.prototype%` intrinsic of the realm `function` belongs
@@ -2381,7 +2394,7 @@ impl<'gc> Interp<'gc> {
         };
         Ok(self
             .scope
-            .read_field(record, |cell| &cell.captured_this)
+            .read_field(record, JsCell::captured_this_field)
             .map_err(fail_gc)?
             .map(Val::from_cell))
     }

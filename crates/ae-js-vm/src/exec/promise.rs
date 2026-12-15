@@ -80,7 +80,7 @@ const CONT_SUSPENDED: u32 = 32;
 fn cont_put<'a>(cell: &mut JsCell, token: &GcBarrierToken<'a>, index: &mut u32, value: Val<'a>) {
     let mut element = Element::default();
     write_slot(token, &mut element.slot, value);
-    cell.elements.insert(*index, element);
+    cell.elements_map_mut().insert(*index, element);
     *index = index.saturating_add(1);
 }
 
@@ -711,10 +711,10 @@ impl<'gc> Interp<'gc> {
         let (resolve_imm, resolve_raw, reject_imm, reject_raw) = {
             let cell = self.scope.get(record).map_err(fail_gc)?;
             (
-                cell.capability_resolve.imm,
-                cell.capability_resolve.edge.raw().raw(),
-                cell.capability_reject.imm,
-                cell.capability_reject.edge.raw().raw(),
+                cell.capability_resolve_imm(),
+                cell.capability_resolve_field().raw().raw(),
+                cell.capability_reject_imm(),
+                cell.capability_reject_field().raw().raw(),
             )
         };
         let existing_resolve = self.value_from_parts(resolve_imm, resolve_raw)?;
@@ -724,8 +724,9 @@ impl<'gc> Interp<'gc> {
         }
         self.scope
             .mutate_cell(record, |cell, token| {
-                write_slot(token, &mut cell.capability_resolve, resolve);
-                write_slot(token, &mut cell.capability_reject, reject);
+                let extra = cell.extra_mut();
+                write_slot(token, &mut extra.capability_resolve, resolve);
+                write_slot(token, &mut extra.capability_reject, reject);
             })
             .map_err(fail_gc)?;
         Ok(Val::undef())
@@ -987,10 +988,10 @@ impl<'gc> Interp<'gc> {
         let (resolve_imm, resolve_raw, reject_imm, reject_raw) = {
             let cell = self.scope.get(capability).map_err(fail_gc)?;
             (
-                cell.capability_resolve.imm,
-                cell.capability_resolve.edge.raw().raw(),
-                cell.capability_reject.imm,
-                cell.capability_reject.edge.raw().raw(),
+                cell.capability_resolve_imm(),
+                cell.capability_resolve_field().raw().raw(),
+                cell.capability_reject_imm(),
+                cell.capability_reject_field().raw().raw(),
             )
         };
         let resolve = self.value_from_parts(resolve_imm, resolve_raw)?;
@@ -1024,8 +1025,8 @@ impl<'gc> Interp<'gc> {
             let cell = self.scope.get(promise_cell).map_err(fail_gc)?;
             (
                 cell.primitive_id,
-                cell.promise_result.imm,
-                cell.promise_result.edge.raw().raw(),
+                cell.promise_result_imm(),
+                cell.promise_result_field().raw().raw(),
             )
         };
         if state == PROMISE_PENDING {
@@ -1036,13 +1037,14 @@ impl<'gc> Interp<'gc> {
                         capability: token.field(capability),
                     };
                     write_slot(token, &mut fulfill.handler, fulfill_handler);
-                    cell.promise_fulfill_reactions.push(fulfill);
+                    let extra = cell.extra_mut();
+                    extra.promise_fulfill_reactions.push(fulfill);
                     let mut reject = PromiseReaction {
                         handler: Slot::undef(),
                         capability: token.field(capability),
                     };
                     write_slot(token, &mut reject.handler, reject_handler);
-                    cell.promise_reject_reactions.push(reject);
+                    extra.promise_reject_reactions.push(reject);
                 })
                 .map_err(fail_gc)?;
             return Ok(());
@@ -1147,11 +1149,13 @@ impl<'gc> Interp<'gc> {
             if cell.primitive_id != PROMISE_PENDING {
                 return Ok(());
             }
-            let source = if rejection {
-                &cell.promise_reject_reactions
-            } else {
-                &cell.promise_fulfill_reactions
-            };
+            let source: &[PromiseReaction] = cell.extra().map_or(&[], |extra| {
+                if rejection {
+                    &extra.promise_reject_reactions
+                } else {
+                    &extra.promise_fulfill_reactions
+                }
+            });
             source
                 .iter()
                 .map(|reaction| ReactionSnap {
@@ -1167,9 +1171,10 @@ impl<'gc> Interp<'gc> {
                 if cell.primitive_id != PROMISE_PENDING {
                     return false;
                 }
-                write_slot(token, &mut cell.promise_result, result);
-                cell.promise_fulfill_reactions.clear();
-                cell.promise_reject_reactions.clear();
+                let extra = cell.extra_mut();
+                write_slot(token, &mut extra.promise_result, result);
+                extra.promise_fulfill_reactions.clear();
+                extra.promise_reject_reactions.clear();
                 cell.primitive_id = if rejection {
                     PROMISE_REJECTED
                 } else {
@@ -1378,8 +1383,8 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("A finally closure is not a constructor"));
         }
         let record = self.element_record(callee)?;
-        let on_finally = self.read_slot_field(record, |cell| &cell.promise_result)?;
-        let ctor = self.read_slot_field(record, |cell| &cell.capability_resolve)?;
+        let on_finally = self.read_extra_slot_field(record, |extra| &extra.promise_result)?;
+        let ctor = self.read_extra_slot_field(record, |extra| &extra.capability_resolve)?;
         let result = self.call_value(on_finally, Val::undef(), &[], CallMode::Call)?;
         let p = self.promise_resolve_op(ctor, result)?;
         let thunk = self.make_finally_thunk(argument, fulfill)?;
@@ -1401,7 +1406,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("A finally value thunk is not a constructor"));
         }
         let record = self.element_record(callee)?;
-        self.read_slot_field(record, |cell| &cell.promise_result)
+        self.read_extra_slot_field(record, |extra| &extra.promise_result)
     }
 
     /// The `thrower` closure of `finally` (ECMA-262 §27.2.5.3): throw the
@@ -1415,7 +1420,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("A finally thrower is not a constructor"));
         }
         let record = self.element_record(callee)?;
-        let reason = self.read_slot_field(record, |cell| &cell.promise_result)?;
+        let reason = self.read_extra_slot_field(record, |extra| &extra.promise_result)?;
         Err(Fail::Throw(reason))
     }
 
@@ -2031,14 +2036,17 @@ impl<'gc> Interp<'gc> {
         Ok(record)
     }
 
-    fn read_slot_field(
+    fn read_extra_slot_field(
         &mut self,
         cell: Gc<'gc, JsCell>,
-        selector: impl for<'a> Fn(&'a JsCell) -> &'a Slot,
+        selector: impl for<'a> Fn(&'a crate::cell::CellExtra) -> &'a Slot,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (imm, raw) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            let slot = selector(object);
+            let Some(extra) = object.extra() else {
+                return Ok(Val::undef());
+            };
+            let slot = selector(extra);
             (slot.imm, slot.edge.raw().raw())
         };
         self.value_from_parts(imm, raw)
@@ -2056,8 +2064,9 @@ impl<'gc> Interp<'gc> {
             .scope
             .alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_PROMISE_ELEMENT);
-                write_slot(token, &mut cell.promise_result, on_finally);
-                write_slot(token, &mut cell.capability_resolve, ctor);
+                let extra = cell.extra_mut();
+                write_slot(token, &mut extra.promise_result, on_finally);
+                write_slot(token, &mut extra.capability_resolve, ctor);
                 cell
             })
             .map_err(fail_gc)?;
@@ -2080,7 +2089,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_PROMISE_ELEMENT);
-                write_slot(token, &mut cell.promise_result, value);
+                write_slot(token, &mut cell.extra_mut().promise_result, value);
                 cell
             })
             .map_err(fail_gc)?;
@@ -2479,8 +2488,8 @@ impl<'gc> Interp<'gc> {
             let cell = self.scope.get(promise).map_err(fail_gc)?;
             (
                 cell.primitive_id,
-                cell.promise_result.imm,
-                cell.promise_result.edge.raw().raw(),
+                cell.promise_result_imm(),
+                cell.promise_result_field().raw().raw(),
             )
         };
         let value = self.value_from_parts(imm, raw)?;
@@ -2729,10 +2738,13 @@ impl<'gc> Interp<'gc> {
             if cell.kind != KIND_ASYNC_CONTINUATION {
                 return Err(host("async reaction target is not a continuation"));
             }
-            cell.elements
-                .iter()
-                .map(|(index, slot)| (*index, slot.slot.imm, slot.slot.edge.raw().raw()))
-                .collect()
+            cell.elements_map()
+                .map(|map| {
+                    map.iter()
+                        .map(|(index, slot)| (*index, slot.slot.imm, slot.slot.edge.raw().raw()))
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         let mut values = Vec::new();
         for (expected, (index, imm, raw)) in parts.iter().enumerate() {
@@ -3200,7 +3212,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(generator, |cell, token| {
                 cell.target = token.field(continuation);
-                write_slot(token, &mut cell.promise_result, value);
+                write_slot(token, &mut cell.extra_mut().promise_result, value);
                 cell.iter_index = 1;
             })
             .map_err(fail_gc)?;
@@ -3609,7 +3621,10 @@ impl<'gc> Interp<'gc> {
             return Ok(Vec::new());
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(object.elements.keys().copied().collect())
+        Ok(object
+            .elements_map()
+            .map(|map| map.keys().copied().collect())
+            .unwrap_or_default())
     }
 
     fn agen_queue_push(&mut self, queue: Val<'gc>, request: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -3919,7 +3934,7 @@ impl<'gc> Interp<'gc> {
                 Ok(()) => {
                     let (new_state, delivered) = {
                         let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
-                        (cell.iter_index, cell.promise_result.imm)
+                        (cell.iter_index, cell.promise_result_imm())
                     };
                     let _ = delivered;
                     self.scope
@@ -4050,12 +4065,13 @@ impl<'gc> Interp<'gc> {
                 if let Some(iter_cell) = iterator.cell {
                     cell.home = token.field(iter_cell);
                 }
+                let extra = cell.extra_mut();
                 if let Some(next_cell) = next.cell {
-                    cell.captured_target = token.field(next_cell);
-                    cell.captured_target_imm = value::heap_bits(next_cell.compressed().raw());
+                    extra.captured_target = token.field(next_cell);
+                    extra.captured_target_imm = value::heap_bits(next_cell.compressed().raw());
                 } else {
-                    cell.captured_target = token.field_option(None);
-                    cell.captured_target_imm = next.bits;
+                    extra.captured_target = token.field_option(None);
+                    extra.captured_target_imm = next.bits;
                 }
                 cell.strict = true;
             })
@@ -4071,7 +4087,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(generator, |cell, token| {
                 cell.target = token.field(continuation);
-                write_slot(token, &mut cell.promise_result, value);
+                write_slot(token, &mut cell.extra_mut().promise_result, value);
                 cell.iter_index = 1;
             })
             .map_err(fail_gc)?;
@@ -4614,7 +4630,7 @@ impl<'gc> Interp<'gc> {
                 let written = vm
                     .scope
                     .mutate_cell(fresh_generator(vm)?, |cell, token| {
-                        write_slot(token, &mut cell.promise_result, written_value);
+                        write_slot(token, &mut cell.extra_mut().promise_result, written_value);
                     })
                     .map_err(fail_gc);
                 match written {
@@ -5139,7 +5155,10 @@ impl<'gc> Interp<'gc> {
             let iter = cell.home.raw().raw();
             (
                 iter,
-                (cell.captured_target_imm, cell.captured_target.raw().raw()),
+                (
+                    cell.captured_target_imm(),
+                    cell.captured_target_field().raw().raw(),
+                ),
             )
         };
         let iterator = self.value_from_parts(0, iterator)?;
@@ -5265,7 +5284,11 @@ impl<'gc> Interp<'gc> {
                                 };
                                 self.scope
                                     .mutate_cell(gen_obj, |cell, token| {
-                                        write_slot(token, &mut cell.promise_result, value);
+                                        write_slot(
+                                            token,
+                                            &mut cell.extra_mut().promise_result,
+                                            value,
+                                        );
                                     })
                                     .map_err(fail_gc)?;
                                 if self.delegate_async {
@@ -5287,7 +5310,11 @@ impl<'gc> Interp<'gc> {
                                 // all until the consumer asks for it.
                                 self.scope
                                     .mutate_cell(gen_obj, |cell, token| {
-                                        write_slot(token, &mut cell.promise_result, result);
+                                        write_slot(
+                                            token,
+                                            &mut cell.extra_mut().promise_result,
+                                            result,
+                                        );
                                     })
                                     .map_err(fail_gc)?;
                                 self.delegate_forward = true;
@@ -5336,7 +5363,7 @@ impl<'gc> Interp<'gc> {
         if !done && !self.is_async_generator(gen_obj)? {
             self.scope
                 .mutate_cell(gen_obj, |cell, token| {
-                    write_slot(token, &mut cell.promise_result, result);
+                    write_slot(token, &mut cell.extra_mut().promise_result, result);
                 })
                 .map_err(fail_gc)?;
             self.delegate_forward = true;
@@ -5380,7 +5407,7 @@ impl<'gc> Interp<'gc> {
         } else {
             self.scope
                 .mutate_cell(gen_obj, |cell, token| {
-                    write_slot(token, &mut cell.promise_result, value);
+                    write_slot(token, &mut cell.extra_mut().promise_result, value);
                 })
                 .map_err(fail_gc)?;
             if self.is_async_generator(gen_obj)? {
@@ -5444,8 +5471,10 @@ impl<'gc> Interp<'gc> {
             .mutate_cell(gen_obj, |cell, token| {
                 cell.strict = false;
                 cell.home = token.field_option(None);
-                cell.captured_target = token.field_option(None);
-                cell.captured_target_imm = value::undef();
+                if let Some(extra) = &mut cell.extra {
+                    extra.captured_target = token.field_option(None);
+                    extra.captured_target_imm = value::undef();
+                }
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -5526,14 +5555,14 @@ impl<'gc> Interp<'gc> {
         let (imm, raw) = {
             let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
             (
-                cell.promise_result.imm,
-                cell.promise_result.edge.raw().raw(),
+                cell.promise_result_imm(),
+                cell.promise_result_field().raw().raw(),
             )
         };
         let value = self.value_from_parts(imm, raw)?;
         self.scope
             .mutate_cell(gen_obj, |cell, token| {
-                write_slot(token, &mut cell.promise_result, Val::undef());
+                write_slot(token, &mut cell.extra_mut().promise_result, Val::undef());
             })
             .map_err(fail_gc)?;
         Ok(value)

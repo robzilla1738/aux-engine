@@ -265,9 +265,9 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         Ok(Some(Effect {
-            easing: view.keys.get(2).cloned().unwrap_or_default(),
-            from: view.keys.first().cloned().unwrap_or_default(),
-            to: view.keys.get(1).cloned().unwrap_or_default(),
+            easing: view.keys_slice().get(2).cloned().unwrap_or_default(),
+            from: view.keys_slice().first().cloned().unwrap_or_default(),
+            to: view.keys_slice().get(1).cloned().unwrap_or_default(),
             duration: view.number,
             current_time: view.length,
             flags: view.primitive_id,
@@ -306,7 +306,7 @@ impl<'gc> Interp<'gc> {
             cell.proto = token.field(proto);
             BRAND_ANIMATION.clone_into(&mut cell.name);
             cell.text = element.to_string();
-            cell.keys = vec![from, to, easing];
+            cell.extra_mut().keys = vec![from, to, easing];
             cell.primitive_id = property | fill;
             cell.number = duration;
             cell

@@ -95,7 +95,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(u64, bool), Fail<'gc>> {
         let root = self.dom_node_iterator_root_handle(cell)?;
         let borrowed = self.scope.get(cell).map_err(fail_gc)?;
-        let reference = match borrowed.keys.first().filter(|text| !text.is_empty()) {
+        let reference = match borrowed
+            .keys_slice()
+            .first()
+            .filter(|text| !text.is_empty())
+        {
             Some(text) => text
                 .parse::<u64>()
                 .map_err(|_| host("NodeIterator holds a corrupt reference handle"))?,
@@ -114,10 +118,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {
-                if object.keys.is_empty() {
-                    object.keys.push(String::new());
+                let keys = &mut object.extra_mut().keys;
+                if keys.is_empty() {
+                    keys.push(String::new());
                 }
-                if let Some(slot) = object.keys.first_mut() {
+                if let Some(slot) = keys.first_mut() {
                     slot.clear();
                     reference.to_string().clone_into(slot);
                 }
@@ -139,7 +144,7 @@ impl<'gc> Interp<'gc> {
         if borrowed.primitive_id & FLAG_HAS_CANDIDATE == 0 {
             return Ok(None);
         }
-        let Some(text) = borrowed.keys.get(1).filter(|text| !text.is_empty()) else {
+        let Some(text) = borrowed.keys_slice().get(1).filter(|text| !text.is_empty()) else {
             return Err(host("NodeIterator lost its candidate handle"));
         };
         let candidate = text
@@ -157,12 +162,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {
-                if object.keys.len() < 2 {
-                    object.keys.resize(2, String::new());
+                let keys = &mut object.extra_mut().keys;
+                if keys.len() < 2 {
+                    keys.resize(2, String::new());
                 }
                 match candidate {
                     Some((node, before)) => {
-                        if let Some(slot) = object.keys.get_mut(1) {
+                        if let Some(slot) = keys.get_mut(1) {
                             slot.clear();
                             node.to_string().clone_into(slot);
                         }
@@ -174,7 +180,7 @@ impl<'gc> Interp<'gc> {
                         }
                     }
                     None => {
-                        if let Some(slot) = object.keys.get_mut(1) {
+                        if let Some(slot) = keys.get_mut(1) {
                             slot.clear();
                         }
                         object.primitive_id &= !FLAG_HAS_CANDIDATE;
@@ -209,7 +215,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         Ok(self
             .scope
-            .read_field(cell, |object| &object.promise_result.edge)
+            .read_field(cell, JsCell::promise_result_field)
             .map_err(fail_gc)?
             .map(Val::from_cell))
     }
@@ -560,13 +566,14 @@ impl<'gc> Interp<'gc> {
             let mut cell = JsCell::blank(KIND_DOM_NODE_ITERATOR);
             cell.proto = token.field(proto);
             cell.text = root.to_string();
-            cell.keys.push(root.to_string());
-            cell.keys.push(String::new());
+            let extra = cell.extra_mut();
+            extra.keys.push(root.to_string());
+            extra.keys.push(String::new());
+            if let Some(filter) = filter {
+                write_slot(token, &mut extra.promise_result, filter);
+            }
             cell.iter_index = mask;
             cell.primitive_id = FLAG_POINTER_BEFORE_REFERENCE;
-            if let Some(filter) = filter {
-                write_slot(token, &mut cell.promise_result, filter);
-            }
             cell
         })?;
         Ok(Val::from_cell(cell))

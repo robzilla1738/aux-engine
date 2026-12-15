@@ -686,7 +686,7 @@ pub(crate) fn set_slots<'gc>(
         .collect();
     vm.scope
         .mutate_cell(cell, |cell, _| {
-            cell.keys = flat;
+            cell.extra_mut().keys = flat;
             cell.iter_done = true;
         })
         .map_err(fail_gc)
@@ -707,7 +707,7 @@ pub(crate) fn slots_of<'gc>(
         return Ok(None);
     }
     let mut slots = Slots::new();
-    for pair in cell_ref.keys.as_chunks::<2>().0 {
+    for pair in cell_ref.keys_slice().as_chunks::<2>().0 {
         slots.insert(pair[0].clone(), pair[1].clone());
     }
     Ok(Some(slots))

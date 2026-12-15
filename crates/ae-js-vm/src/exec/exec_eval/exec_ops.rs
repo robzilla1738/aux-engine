@@ -538,7 +538,11 @@ impl<'gc> Interp<'gc> {
         };
         let name = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            object.keys.get(index as usize).cloned().unwrap_or_default()
+            object
+                .keys_slice()
+                .get(index as usize)
+                .cloned()
+                .unwrap_or_default()
         };
         if name.is_empty() {
             return Ok(None);
@@ -554,7 +558,9 @@ impl<'gc> Interp<'gc> {
             return;
         };
         let _ = self.scope.mutate_cell(cell, |object, _| {
-            if let Some(slot) = object.keys.get_mut(index as usize) {
+            if let Some(extra) = &mut object.extra
+                && let Some(slot) = extra.keys.get_mut(index as usize)
+            {
                 slot.clear();
             }
         });
@@ -684,7 +690,9 @@ impl<'gc> Interp<'gc> {
                 }
                 self.scope
                     .mutate_cell(cell, |object, _| {
-                        object.elements.remove(&index);
+                        if let Some(elements) = object.elements_map_mut_opt() {
+                            elements.remove(&index);
+                        }
                     })
                     .map_err(fail_gc)?;
                 return Ok(true);
@@ -830,7 +838,7 @@ impl<'gc> Interp<'gc> {
             }
             let chain_has_indexed = {
                 let guard = self.scope.get(proto).map_err(fail_gc)?;
-                !guard.elements.is_empty()
+                !guard.elements_is_empty()
                     || guard.props.iter().any(|prop| {
                         matches!(&prop.key, Key::Str(text) if text.as_bytes().first().is_some_and(u8::is_ascii_digit))
                     })
@@ -861,10 +869,8 @@ impl<'gc> Interp<'gc> {
             // keys while object-literal numeric properties land in `props` as
             // strings. Both are exact landing targets; holes are skipped.
             let mut best = guard
-                .elements
-                .range(index..len)
-                .next()
-                .map(|(key, _)| *key)
+                .elements_map()
+                .and_then(|map| map.range(index..len).next().map(|(key, _)| *key))
                 .unwrap_or(len);
             for prop in &guard.props {
                 if let Key::Str(text) = &prop.key {
@@ -930,8 +936,10 @@ impl<'gc> Interp<'gc> {
                     }
                 }
             };
-            for key in guard.elements.keys() {
-                record(u64::from(*key));
+            if let Some(elements) = guard.elements_map() {
+                for key in elements.keys() {
+                    record(u64::from(*key));
+                }
             }
             for prop in &guard.props {
                 if let Key::Str(text) = &prop.key
@@ -972,12 +980,14 @@ impl<'gc> Interp<'gc> {
         let mut best = u64::MAX;
         {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
-            if index < 4_294_967_295 {
-                if let Some((key, _)) = guard.elements.range(..=(index as u32)).next_back() {
+            if let Some(elements) = guard.elements_map() {
+                if index < 4_294_967_295 {
+                    if let Some((key, _)) = elements.range(..=(index as u32)).next_back() {
+                        best = u64::from(*key);
+                    }
+                } else if let Some((key, _)) = elements.iter().next_back() {
                     best = u64::from(*key);
                 }
-            } else if let Some((key, _)) = guard.elements.iter().next_back() {
-                best = u64::from(*key);
             }
             for prop in &guard.props {
                 if let Key::Str(text) = &prop.key {
@@ -1008,10 +1018,11 @@ impl<'gc> Interp<'gc> {
         let mut best = u64::MAX;
         {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
-            if index <= 4_294_967_294 {
-                if let Some((key, _)) = guard.elements.range((index as u32)..).next() {
-                    best = u64::from(*key);
-                }
+            if index <= 4_294_967_294
+                && let Some(elements) = guard.elements_map()
+                && let Some((key, _)) = elements.range((index as u32)..).next()
+            {
+                best = u64::from(*key);
             }
             for prop in &guard.props {
                 if let Key::Str(text) = &prop.key {
@@ -1501,12 +1512,12 @@ impl<'gc> Interp<'gc> {
                 let (imm, raw, writable) = {
                     let object = self.scope.get(cell).map_err(fail_gc)?;
                     (
-                        object.regexp_last.imm,
-                        object.regexp_last.edge.raw().raw(),
+                        object.regexp_last_imm(),
+                        object.regexp_last_field().raw().raw(),
                         object.regexp_li_writable,
                     )
                 };
-                let value = self.read_edge(cell, imm, raw, |object| &object.regexp_last.edge)?;
+                let value = self.read_edge(cell, imm, raw, JsCell::regexp_last_field)?;
                 return Ok(Some(OwnProperty {
                     value,
                     getter: None,
@@ -1627,8 +1638,8 @@ impl<'gc> Interp<'gc> {
         {
             let value = self.read_edge(cell, element.imm, element.edge, move |object| {
                 object
-                    .elements
-                    .get(index)
+                    .elements_map()
+                    .and_then(|map| map.get(index))
                     .map(|element| &element.slot.edge)
                     .unwrap_or(&object.proto)
             })?;
@@ -2136,7 +2147,7 @@ impl<'gc> Interp<'gc> {
             self.scope
                 .mutate_cell(cell, |object, token| {
                     object.regexp_li_writable = writable;
-                    write_slot(token, &mut object.regexp_last, value);
+                    write_slot(token, &mut object.extra_mut().regexp_last, value);
                 })
                 .map_err(fail_gc)?;
             return Ok(());
@@ -2148,7 +2159,9 @@ impl<'gc> Interp<'gc> {
                 let stored = stored_key(key);
                 self.scope
                     .mutate_cell(cell, |object, token| {
-                        object.elements.remove(index);
+                        if let Some(elements) = object.elements_map_mut_opt() {
+                            elements.remove(index);
+                        }
                         let mut prop = Prop::data(stored, value::undef());
                         prop.accessor = true;
                         prop.writable = false;
@@ -2175,7 +2188,7 @@ impl<'gc> Interp<'gc> {
                     self.scope
                         .mutate_cell(cell, |object, token| {
                             object.retain_props(|prop| !prop_matches(&prop.key, key));
-                            let element = object.elements.entry(*index).or_default();
+                            let element = object.elements_map_mut().entry(*index).or_default();
                             write_slot(token, &mut element.slot, value);
                             element.writable = writable;
                             element.enumerable = enumerable;
@@ -2189,7 +2202,7 @@ impl<'gc> Interp<'gc> {
                             cell,
                             |object| element_edge(object, *index),
                             |object, token| {
-                                let element = object.elements.entry(*index).or_default();
+                                let element = object.elements_map_mut().entry(*index).or_default();
                                 write_slot(token, &mut element.slot, value);
                                 element.writable = writable;
                                 element.enumerable = enumerable;
@@ -2309,8 +2322,8 @@ impl<'gc> Interp<'gc> {
                     .find(|prop| prop_matches(&prop.key, &PKey::Index(index)))
                     .is_some_and(|prop| !prop.configurable)
                     || object
-                        .elements
-                        .get(&index)
+                        .elements_map()
+                        .and_then(|map| map.get(&index))
                         .is_some_and(|element| !element.configurable);
                 if blocked {
                     pinned = Some(index);
@@ -2323,7 +2336,9 @@ impl<'gc> Interp<'gc> {
             self.scope
                 .mutate_cell(cell, |object, _| {
                     for index in &removable {
-                        object.elements.remove(index);
+                        if let Some(elements) = object.elements_map_mut_opt() {
+                            elements.remove(index);
+                        }
                         object
                             .props
                             .retain(|prop| !prop_matches(&prop.key, &PKey::Index(*index)));
@@ -2353,7 +2368,9 @@ impl<'gc> Interp<'gc> {
     fn array_index_keys(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<u32>, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
         let mut keys = BTreeSet::new();
-        keys.extend(object.elements.keys().copied());
+        if let Some(elements) = object.elements_map() {
+            keys.extend(elements.keys().copied());
+        }
         for prop in &object.props {
             if let Key::Str(text) = &prop.key
                 && let PKey::Index(index) = parse_key(text)
@@ -3672,7 +3689,7 @@ impl<'gc> Interp<'gc> {
                             .scope
                             .get(env)
                             .map_err(fail_gc)?
-                            .bindings
+                            .bindings_slice()
                             .get(index)
                             .map(|binding| binding.kind)
                             .unwrap_or(BIND_VAR);
@@ -3799,7 +3816,7 @@ impl<'gc> Interp<'gc> {
                     .scope
                     .get(env)
                     .map_err(fail_gc)?
-                    .bindings
+                    .bindings_slice()
                     .get(index)
                     .map(|binding| binding.kind)
                     .unwrap_or(BIND_LET);
@@ -4089,7 +4106,7 @@ impl<'gc> Interp<'gc> {
                     .scope
                     .get(env)
                     .map_err(fail_gc)?
-                    .bindings
+                    .bindings_slice()
                     .get(index)
                     .is_some_and(|binding| binding.deletable);
                 if !deletable {
@@ -4097,7 +4114,7 @@ impl<'gc> Interp<'gc> {
                 }
                 self.scope
                     .mutate_cell(env, |cell, _| {
-                        if index < cell.bindings.len() {
+                        if index < cell.bindings_slice().len() {
                             let _ = cell.remove_binding(index);
                         }
                     })
@@ -4174,7 +4191,9 @@ impl<'gc> Interp<'gc> {
             cell.proto = token.field(proto);
             if let Some(env) = param_env {
                 cell.target = token.field(env);
-                cell.keys = mapped;
+                if !mapped.is_empty() {
+                    cell.extra_mut().keys = mapped;
+                }
             }
             cell
         })?;
@@ -4428,7 +4447,7 @@ impl<'gc> Interp<'gc> {
             return Ok(cell);
         }
         self.scope
-            .read_field(cell, |object| &object.captured_ctor)
+            .read_field(cell, JsCell::captured_ctor_field)
             .map_err(fail_gc)?
             .ok_or_else(|| self.type_error("super() called outside a class constructor"))
     }
@@ -4563,7 +4582,7 @@ impl<'gc> Interp<'gc> {
                         .unwrap_or(false) =>
                 {
                     self.scope
-                        .read_field(cell, |object| &object.captured_ctor)
+                        .read_field(cell, JsCell::captured_ctor_field)
                         .ok()
                         .flatten()
                 }
@@ -4610,15 +4629,24 @@ impl<'gc> Interp<'gc> {
             cell.constructable = constructable;
             cell.derived = derived;
             cell.class_ctor = meta.class_ctor;
-            cell.captured_this_imm = if this_uninit {
-                value::uninit()
-            } else {
-                this_bits
-            };
-            cell.captured_this = token.field_option(this_cell);
-            cell.captured_target_imm = target_bits;
-            cell.captured_target = token.field_option(target_cell);
-            cell.captured_ctor = token.field_option(captured_ctor);
+            if this_uninit
+                || this_bits != value::undef()
+                || this_cell.is_some()
+                || target_bits != value::undef()
+                || target_cell.is_some()
+                || captured_ctor.is_some()
+            {
+                let extra = cell.extra_mut();
+                extra.captured_this_imm = if this_uninit {
+                    value::uninit()
+                } else {
+                    this_bits
+                };
+                extra.captured_this = token.field_option(this_cell);
+                extra.captured_target_imm = target_bits;
+                extra.captured_target = token.field_option(target_cell);
+                extra.captured_ctor = token.field_option(captured_ctor);
+            }
             cell.home = token.field_option(arrow_home);
             cell
         })?;
@@ -4874,7 +4902,9 @@ impl<'gc> Interp<'gc> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
             cell.proto = token.field(proto);
-            cell.keys = keys;
+            if !keys.is_empty() {
+                cell.extra_mut().keys = keys;
+            }
             if let Some(retained_cell) = retained.and_then(|value| value.cell) {
                 cell.home = token.field(retained_cell);
             }
@@ -4897,7 +4927,7 @@ impl<'gc> Interp<'gc> {
             let key = {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
                 object
-                    .keys
+                    .keys_slice()
                     .get(value::u32_as_usize(object.iter_index))
                     .cloned()
             };
@@ -7561,7 +7591,9 @@ impl<'gc> Interp<'gc> {
         if let Some(index) = self.map_find(cell, key)? {
             self.scope
                 .mutate_cell(cell, |object, token| {
-                    if let Some(entry) = object.entries.get_mut(index) {
+                    if let Some(extra) = &mut object.extra
+                        && let Some(entry) = extra.entries.get_mut(index)
+                    {
                         write_slot(token, &mut entry.value, value);
                     }
                 })
@@ -7577,7 +7609,7 @@ impl<'gc> Interp<'gc> {
                 };
                 write_slot(token, &mut entry.key, key);
                 write_slot(token, &mut entry.value, value);
-                object.entries.push(entry);
+                object.extra_mut().entries.push(entry);
             })
             .map_err(fail_gc)?;
         Ok(this)
@@ -7622,7 +7654,9 @@ impl<'gc> Interp<'gc> {
         if let Some(index) = self.map_find(cell, key)? {
             self.scope
                 .mutate_cell(cell, |object, token| {
-                    if let Some(entry) = object.entries.get_mut(index) {
+                    if let Some(extra) = &mut object.extra
+                        && let Some(entry) = extra.entries.get_mut(index)
+                    {
                         write_slot(token, &mut entry.value, value);
                     }
                 })
@@ -7638,7 +7672,7 @@ impl<'gc> Interp<'gc> {
                 };
                 write_slot(token, &mut entry.key, key);
                 write_slot(token, &mut entry.value, value);
-                object.entries.push(entry);
+                object.extra_mut().entries.push(entry);
             })
             .map_err(fail_gc)?;
         Ok(value)
@@ -7662,7 +7696,9 @@ impl<'gc> Interp<'gc> {
         };
         self.scope
             .mutate_cell(cell, |object, token| {
-                if let Some(entry) = object.entries.get_mut(index) {
+                if let Some(extra) = &mut object.extra
+                    && let Some(entry) = extra.entries.get_mut(index)
+                {
                     write_slot(token, &mut entry.key, Val::undef());
                     write_slot(token, &mut entry.value, Val::undef());
                     entry.empty = true;
@@ -7676,7 +7712,11 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn map_clear(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_map(this)?;
         self.scope
-            .mutate_cell(cell, |object, _| object.entries.clear())
+            .mutate_cell(cell, |object, _| {
+                if let Some(extra) = &mut object.extra {
+                    extra.entries.clear();
+                }
+            })
             .map_err(fail_gc)?;
         Ok(Val::undef())
     }
@@ -7706,7 +7746,7 @@ impl<'gc> Interp<'gc> {
             loop {
                 vm.safepoint_poll()?;
                 let cell = vm.require_map(this.get(vm))?;
-                let len = vm.scope.get(cell).map_err(fail_gc)?.entries.len();
+                let len = vm.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
                 if index >= len {
                     break;
                 }
@@ -7714,7 +7754,7 @@ impl<'gc> Interp<'gc> {
                     .scope
                     .get(cell)
                     .map_err(fail_gc)?
-                    .entries
+                    .entries_slice()
                     .get(index)
                     .is_some_and(|entry| entry.empty);
                 let current = index;
@@ -7861,7 +7901,12 @@ impl<'gc> Interp<'gc> {
                 self.finish_iter(iter)?;
                 return self.iter_result(Val::undef(), true);
             }
-            let len = self.scope.get(target).map_err(fail_gc)?.entries.len();
+            let len = self
+                .scope
+                .get(target)
+                .map_err(fail_gc)?
+                .entries_slice()
+                .len();
             let pos = value::u32_as_usize(index);
             if pos >= len {
                 self.finish_iter(iter)?;
@@ -7871,7 +7916,7 @@ impl<'gc> Interp<'gc> {
                 .scope
                 .get(target)
                 .map_err(fail_gc)?
-                .entries
+                .entries_slice()
                 .get(pos)
                 .is_some_and(|entry| entry.empty);
             self.bump_iter(iter)?;
@@ -7919,7 +7964,7 @@ impl<'gc> Interp<'gc> {
                 };
                 write_slot(token, &mut entry.key, value);
                 write_slot(token, &mut entry.value, value);
-                object.entries.push(entry);
+                object.extra_mut().entries.push(entry);
             })
             .map_err(fail_gc)?;
         Ok(this)
@@ -7947,7 +7992,9 @@ impl<'gc> Interp<'gc> {
         };
         self.scope
             .mutate_cell(cell, |object, token| {
-                if let Some(entry) = object.entries.get_mut(index) {
+                if let Some(extra) = &mut object.extra
+                    && let Some(entry) = extra.entries.get_mut(index)
+                {
                     write_slot(token, &mut entry.key, Val::undef());
                     write_slot(token, &mut entry.value, Val::undef());
                     entry.empty = true;
@@ -7961,7 +8008,11 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn set_clear(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_set(this)?;
         self.scope
-            .mutate_cell(cell, |object, _| object.entries.clear())
+            .mutate_cell(cell, |object, _| {
+                if let Some(extra) = &mut object.extra {
+                    extra.entries.clear();
+                }
+            })
             .map_err(fail_gc)?;
         Ok(Val::undef())
     }
@@ -8014,13 +8065,13 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         result: Gc<'gc, JsCell>,
     ) -> Result<(), Fail<'gc>> {
-        let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         for pos in 0..len {
             if self
                 .scope
                 .get(cell)
                 .map_err(fail_gc)?
-                .entries
+                .entries_slice()
                 .get(pos)
                 .is_none_or(|entry| entry.empty)
             {
@@ -8043,7 +8094,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .entries
+            .entries_slice()
             .get(pos)
             .is_none_or(|entry| entry.empty)
         {
@@ -8063,7 +8114,7 @@ impl<'gc> Interp<'gc> {
                 };
                 write_slot(token, &mut entry.key, key);
                 write_slot(token, &mut entry.value, key);
-                object.entries.push(entry);
+                object.extra_mut().entries.push(entry);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -8074,7 +8125,9 @@ impl<'gc> Interp<'gc> {
         if let Some(index) = self.map_find(result, key)? {
             self.scope
                 .mutate_cell(result, |object, token| {
-                    if let Some(entry) = object.entries.get_mut(index) {
+                    if let Some(extra) = &mut object.extra
+                        && let Some(entry) = extra.entries.get_mut(index)
+                    {
                         write_slot(token, &mut entry.key, Val::undef());
                         write_slot(token, &mut entry.value, Val::undef());
                         entry.empty = true;
@@ -8117,7 +8170,7 @@ impl<'gc> Interp<'gc> {
             // Branch iterating the receiver's own elements, consulting `has`.
             let mut pos = 0usize;
             loop {
-                let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+                let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
                 if pos >= len {
                     break;
                 }
@@ -8210,7 +8263,7 @@ impl<'gc> Interp<'gc> {
             }
             let mut pos = 0usize;
             loop {
-                let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+                let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
                 if pos >= len {
                     break;
                 }
@@ -8236,7 +8289,7 @@ impl<'gc> Interp<'gc> {
         if iterate_this {
             let mut pos = 0usize;
             loop {
-                let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+                let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
                 if pos >= len {
                     break;
                 }
@@ -8297,7 +8350,7 @@ impl<'gc> Interp<'gc> {
         }
         let mut index = 0usize;
         loop {
-            let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+            let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
             if index >= len {
                 break;
             }
@@ -8305,7 +8358,7 @@ impl<'gc> Interp<'gc> {
                 .scope
                 .get(cell)
                 .map_err(fail_gc)?
-                .entries
+                .entries_slice()
                 .get(index)
                 .is_some_and(|entry| entry.empty);
             let current = index;
@@ -8439,8 +8492,9 @@ impl<'gc> Interp<'gc> {
         let child = value.cell;
         let box_cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_WEAK_BOX);
-            cell.captured_this_imm = bits;
-            cell.captured_this = token.field_option(child);
+            let extra = cell.extra_mut();
+            extra.captured_this_imm = bits;
+            extra.captured_this = token.field_option(child);
             cell
         })?;
         self.scope.ephemeron_set(map, key.erase(), box_cell.erase());
@@ -8456,17 +8510,24 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let box_cell = self.scope.cast::<JsCell>(erased).map_err(fail_gc)?;
-        let imm = self.scope.get(box_cell).map_err(fail_gc)?.captured_this_imm;
+        let imm = self
+            .scope
+            .get(box_cell)
+            .map_err(fail_gc)?
+            .captured_this_imm();
         let raw = self
             .scope
             .get(box_cell)
             .map_err(fail_gc)?
-            .captured_this
+            .captured_this_field()
             .raw()
             .raw();
-        Ok(Some(self.read_edge(box_cell, imm, raw, |object| {
-            &object.captured_this
-        })?))
+        Ok(Some(self.read_edge(
+            box_cell,
+            imm,
+            raw,
+            JsCell::captured_this_field,
+        )?))
     }
 
     /// `WeakMap.prototype.set` (ECMA-262 §24.3.3.7).
@@ -8634,7 +8695,7 @@ impl<'gc> Interp<'gc> {
     fn map_live_count(&self, cell: Gc<'gc, JsCell>) -> Result<f64, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
         let mut count: u32 = 0;
-        for entry in &object.entries {
+        for entry in object.entries_slice() {
             if !entry.empty {
                 count = count.saturating_add(1);
             }
@@ -8656,13 +8717,13 @@ impl<'gc> Interp<'gc> {
         key: Val<'gc>,
     ) -> Result<Option<usize>, Fail<'gc>> {
         let key = self.canonicalize_keyed_key(key);
-        let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         for index in 0..len {
             let empty = self
                 .scope
                 .get(cell)
                 .map_err(fail_gc)?
-                .entries
+                .entries_slice()
                 .get(index)
                 .is_some_and(|entry| entry.empty);
             if empty {
@@ -8684,14 +8745,14 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (imm, raw) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            let Some(entry) = object.entries.get(index) else {
+            let Some(entry) = object.entries_slice().get(index) else {
                 return Ok(Val::undef());
             };
             let slot = if key { &entry.key } else { &entry.value };
             (slot.imm, slot.edge.raw().raw())
         };
         self.read_edge(cell, imm, raw, move |object| {
-            match object.entries.get(index) {
+            match object.entries_slice().get(index) {
                 Some(entry) if key => &entry.key.edge,
                 Some(entry) => &entry.value.edge,
                 None => &object.proto,
@@ -8797,8 +8858,9 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(cell, |object, _| {
                 object.text.clone_from(&source);
-                object.flags.clone_from(&flag_text);
-                object.code_units.clone_from(&units);
+                let extra = object.extra_mut();
+                extra.flags.clone_from(&flag_text);
+                extra.code_units.clone_from(&units);
             })
             .map_err(fail_gc)?;
         // The lastIndex reset is a strict `[[Set]]` (ECMA-262 §B.2.4.1) — a
@@ -8900,7 +8962,7 @@ impl<'gc> Interp<'gc> {
         };
         let lookup = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            self.regex_cache.get(&object.text, &object.flags)
+            self.regex_cache.get(&object.text, object.flags_str())
         };
         lookup.map_err(|err| self.syntax_error(&err.to_string()))
     }
@@ -9552,7 +9614,7 @@ impl<'gc> Interp<'gc> {
             // The subject rides in the cell's exact code units; `text` keeps
             // its lossy display copy (ECMA-262 §6.1.4).
             cell.text = String::from_utf16_lossy(&text_units);
-            cell.code_units = text_units;
+            cell.extra_mut().code_units = text_units;
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -9568,10 +9630,10 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (text, global, unicode) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            let units = if object.code_units.is_empty() {
+            let units = if object.code_units_slice().is_empty() {
                 utf16_units(&object.text)
             } else {
-                object.code_units.clone()
+                object.code_units_slice().to_vec()
             };
             (units, object.number == 1.0, object.iter_index != 0)
         };
@@ -9787,7 +9849,7 @@ impl<'gc> Interp<'gc> {
         }
         let (text, units) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.text.clone(), object.code_units.clone())
+            (object.text.clone(), object.code_units_slice().to_vec())
         };
         if !units.is_empty() {
             return self.new_string_units(&escape_regexp_pattern_units(&units));
@@ -10072,8 +10134,9 @@ impl<'gc> Interp<'gc> {
             cell.length = length;
             cell.name = name;
             cell.target = token.field(target_cell);
-            cell.captured_this_imm = this_bits;
-            cell.captured_this = token.field_option(this_cell);
+            let extra = cell.extra_mut();
+            extra.captured_this_imm = this_bits;
+            extra.captured_this = token.field_option(this_cell);
             cell.realm = token.field_option(target_realm);
             cell
         })?;
@@ -10084,7 +10147,7 @@ impl<'gc> Interp<'gc> {
                     let Ok(index) = u32::try_from(index) else {
                         continue;
                     };
-                    let element = object.elements.entry(index).or_default();
+                    let element = object.elements_map_mut().entry(index).or_default();
                     write_slot(token, &mut element.slot, *value);
                 }
             })
@@ -10131,16 +10194,15 @@ impl<'gc> Interp<'gc> {
         if target.compressed().raw() == cell.compressed().raw() {
             return Err(host("bound function cycle"));
         }
-        let this_imm = self.scope.get(cell).map_err(fail_gc)?.captured_this_imm;
+        let this_imm = self.scope.get(cell).map_err(fail_gc)?.captured_this_imm();
         let this_raw = self
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .captured_this
+            .captured_this_field()
             .raw()
             .raw();
-        let bound_this =
-            self.read_edge(cell, this_imm, this_raw, |object| &object.captured_this)?;
+        let bound_this = self.read_edge(cell, this_imm, this_raw, JsCell::captured_this_field)?;
         let mut full = self.read_partial(cell)?;
         full.extend_from_slice(args);
         let target_val = Val::from_cell(target);
@@ -10487,9 +10549,12 @@ impl<'gc> Interp<'gc> {
             if is_named(key, "lastIndex") {
                 let (imm, raw) = {
                     let object = self.scope.get(cell).map_err(fail_gc)?;
-                    (object.regexp_last.imm, object.regexp_last.edge.raw().raw())
+                    (
+                        object.regexp_last_imm(),
+                        object.regexp_last_field().raw().raw(),
+                    )
                 };
-                let value = self.read_edge(cell, imm, raw, |object| &object.regexp_last.edge)?;
+                let value = self.read_edge(cell, imm, raw, JsCell::regexp_last_field)?;
                 return Ok(Some(value));
             }
         }
@@ -10537,8 +10602,8 @@ impl<'gc> Interp<'gc> {
                 if let Some(element) = self.element_at(cell, *index)? {
                     let value = self.read_edge(cell, element.imm, element.edge, move |object| {
                         object
-                            .elements
-                            .get(index)
+                            .elements_map()
+                            .and_then(|map| map.get(index))
                             .map(|element| &element.slot.edge)
                             .unwrap_or(&object.proto)
                     })?;
@@ -10893,13 +10958,16 @@ impl<'gc> Interp<'gc> {
         index: u32,
     ) -> Result<Option<ElementView>, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(object.elements.get(&index).map(|element| ElementView {
-            writable: element.writable,
-            enumerable: element.enumerable,
-            configurable: element.configurable,
-            imm: element.slot.imm,
-            edge: element.slot.edge.raw().raw(),
-        }))
+        Ok(object
+            .elements_map()
+            .and_then(|map| map.get(&index))
+            .map(|element| ElementView {
+                writable: element.writable,
+                enumerable: element.enumerable,
+                configurable: element.configurable,
+                imm: element.slot.imm,
+                edge: element.slot.edge.raw().raw(),
+            }))
     }
 
     fn push_data(
@@ -10984,10 +11052,9 @@ impl<'gc> Interp<'gc> {
                 .scope
                 .get(cell)
                 .map_err(fail_gc)?
-                .elements
-                .keys()
-                .copied()
-                .collect();
+                .elements_map()
+                .map(|map| map.keys().copied().collect())
+                .unwrap_or_default();
             for index in indexes {
                 let text = index.to_string();
                 if !keys.iter().any(|key| key == &text) {
@@ -12067,7 +12134,7 @@ impl<'gc> Interp<'gc> {
                             .scope
                             .get(env)
                             .map_err(fail_gc)?
-                            .bindings
+                            .bindings_slice()
                             .get(index)
                             .map(|binding| binding.kind)
                             .unwrap_or(BIND_VAR);
@@ -12231,10 +12298,7 @@ impl<'gc> Interp<'gc> {
 
     fn find_binding(&self, env: Gc<'gc, JsCell>, name: &str) -> Result<Option<usize>, Fail<'gc>> {
         let object = self.scope.get(env).map_err(fail_gc)?;
-        Ok(object
-            .bindings
-            .iter()
-            .position(|binding| binding.name == name))
+        Ok(object.binding_pos(name))
     }
 
     fn add_binding(
@@ -12271,13 +12335,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(Gc<'gc, JsCell>, usize), Fail<'gc>> {
         let alias = self
             .scope
-            .read_field(env, |cell| &cell.bindings[index].alias_env)
+            .read_field(env, |cell| &cell.bindings_slice()[index].alias_env)
             .map_err(fail_gc)?;
         let alias_index = self
             .scope
             .get(env)
             .map_err(fail_gc)?
-            .bindings
+            .bindings_slice()
             .get(index)
             .map(|binding| binding.alias_index)
             .unwrap_or(0);
@@ -12289,7 +12353,7 @@ impl<'gc> Interp<'gc> {
 
     fn binding_view(&self, env: Gc<'gc, JsCell>, index: usize) -> Result<BindingView, Fail<'gc>> {
         let object = self.scope.get(env).map_err(fail_gc)?;
-        let Some(binding) = object.bindings.get(index) else {
+        let Some(binding) = object.bindings_slice().get(index) else {
             return Err(host("bad binding"));
         };
         Ok(BindingView {
@@ -12320,7 +12384,7 @@ impl<'gc> Interp<'gc> {
         }
         self.read_edge(env, view.imm, view.edge, move |object| {
             object
-                .bindings
+                .bindings_slice()
                 .get(view.index)
                 .map(|binding| &binding.slot.edge)
                 .unwrap_or(&object.proto)
@@ -12340,7 +12404,7 @@ impl<'gc> Interp<'gc> {
                 env,
                 |cell| binding_edge(cell, index),
                 |cell, token| {
-                    let Some(binding) = cell.bindings.get_mut(index) else {
+                    let Some(binding) = cell.bindings_slice_mut().get_mut(index) else {
                         return false;
                     };
                     write_slot(token, &mut binding.slot, value);
@@ -12480,7 +12544,7 @@ impl<'gc> Interp<'gc> {
         {
             let ctor = self
                 .scope
-                .read_field(cell, |object| &object.captured_ctor)
+                .read_field(cell, JsCell::captured_ctor_field)
                 .map_err(fail_gc)?;
             if let Some(ctor) = ctor {
                 let derived = self.scope.get(ctor).map_err(fail_gc)?.derived;
@@ -12943,20 +13007,19 @@ impl<'gc> Interp<'gc> {
                 object.constructable,
                 object.derived,
                 object.class_ctor,
-                object.captured_this_imm,
-                object.captured_this.raw().raw(),
-                object.captured_target_imm,
-                object.captured_target.raw().raw(),
+                object.captured_this_imm(),
+                object.captured_this_field().raw().raw(),
+                object.captured_target_imm(),
+                object.captured_target_field().raw().raw(),
             )
         };
         let env = self
             .scope
             .read_field(cell, |object| &object.env)
             .map_err(fail_gc)?;
-        let this_val = self.read_edge(cell, this_imm, this_raw, |object| &object.captured_this)?;
-        let target_val = self.read_edge(cell, target_imm, target_raw, |object| {
-            &object.captured_target
-        })?;
+        let this_val = self.read_edge(cell, this_imm, this_raw, JsCell::captured_this_field)?;
+        let target_val =
+            self.read_edge(cell, target_imm, target_raw, JsCell::captured_target_field)?;
         Ok(FuncSnap {
             native_id,
             func_id,
@@ -12986,13 +13049,9 @@ impl<'gc> Interp<'gc> {
             && let Some(record) = frame.this_cell
         {
             self.scope
-                .mutate_cell_field(
-                    record,
-                    |cell| &cell.captured_this,
-                    |cell, token| {
-                        cell.captured_this = token.field_option(value.cell);
-                    },
-                )
+                .mutate_cell_field(record, JsCell::captured_this_field, |cell, token| {
+                    cell.extra_mut().captured_this = token.field_option(value.cell);
+                })
                 .map_err(fail_gc)?;
         }
         frame.this_bits = value.bits;
@@ -13061,7 +13120,7 @@ impl<'gc> Interp<'gc> {
             let async_gen = self.is_async_generator(generator)?;
             self.scope
                 .mutate_cell(generator, |cell, token| {
-                    write_slot(token, &mut cell.promise_result, result);
+                    write_slot(token, &mut cell.extra_mut().promise_result, result);
                     cell.iter_index = 2;
                 })
                 .map_err(fail_gc)?;
@@ -13328,7 +13387,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("regexp missing"));
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok((object.text.clone(), object.flags.clone()))
+        Ok((object.text.clone(), object.flags_str().to_owned()))
     }
 
     /// Exact `[[OriginalSource]]` code units of a RegExp receiver whose literal
@@ -13338,8 +13397,8 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        if object.kind == KIND_REGEXP && !object.code_units.is_empty() {
-            return Ok(Some(object.code_units.clone()));
+        if object.kind == KIND_REGEXP && !object.code_units_slice().is_empty() {
+            return Ok(Some(object.code_units_slice().to_vec()));
         }
         Ok(None)
     }
@@ -13428,17 +13487,22 @@ impl<'gc> Interp<'gc> {
         let slots: Vec<(u32, u64, u32)> = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             object
-                .elements
-                .iter()
-                .map(|(index, element)| (*index, element.slot.imm, element.slot.edge.raw().raw()))
-                .collect()
+                .elements_map()
+                .map(|map| {
+                    map.iter()
+                        .map(|(index, element)| {
+                            (*index, element.slot.imm, element.slot.edge.raw().raw())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         let mut out = Vec::new();
         for (index, imm, raw) in slots {
             let value = self.read_edge(cell, imm, raw, move |object| {
                 object
-                    .elements
-                    .get(&index)
+                    .elements_map()
+                    .and_then(|map| map.get(&index))
                     .map(|element| &element.slot.edge)
                     .unwrap_or(&object.proto)
             })?;

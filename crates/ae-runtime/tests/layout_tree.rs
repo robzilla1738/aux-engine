@@ -1846,3 +1846,48 @@ fn bare_counter_names_reset_and_increment_before_generated_content() -> TestResu
     assert_eq!(runs, ["1", "2"]);
     Ok(())
 }
+
+/// Spec: SVG 2 §6.2 & CSS Cascade 4 §6 — standalone `.svg` `<style>` blocks
+/// apply class/type/id rules with CSS specificity and `!important` precedence
+/// ahead of presentation attributes and behind inline `style=""`.
+#[test]
+fn standalone_svg_style_element_applies_class_and_cascade_rules() -> TestResult {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40">
+        <defs>
+            <style>
+                path { fill: #111111; }
+                .cls-4 { fill: #005382; }
+                .imp { fill: #22aa44 !important; }
+            </style>
+        </defs>
+        <path class="cls-4" fill="#999999" d="M0 0 H10 V10 H0 Z"/>
+        <path class="cls-4" style="fill: #d33a2c" d="M20 0 H30 V10 H20 Z"/>
+        <path class="imp" style="fill: #d33a2c" d="M40 0 H50 V10 H40 Z"/>
+    </svg>"##;
+    let (w, h, draws) = ae_runtime::dom::svg::rasterizable_svg_draws(svg)
+        .ok_or_else(|| missing("standalone SVG failed to decode"))?;
+    assert_eq!((w, h), (100, 40));
+    let fills: Vec<[u8; 4]> = draws
+        .iter()
+        .filter_map(|draw| match draw {
+            ae_layout::SvgDraw::Path(path) => match path.fill {
+                Some((ae_layout::SvgPaint::Solid(color), _, _)) => Some(color.to_u8_rgba()),
+                _ => None,
+            },
+            ae_layout::SvgDraw::Fill(fill) => match fill.paint {
+                ae_layout::SvgPaint::Solid(color) => Some(color.to_u8_rgba()),
+                ae_layout::SvgPaint::Linear(_) => None,
+            },
+            ae_layout::SvgDraw::Text(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        fills,
+        vec![
+            [0x00, 0x53, 0x82, 0xff], // .cls-4 beats `path` and presentation attr
+            [0xd3, 0x3a, 0x2c, 0xff], // inline style beats .cls-4
+            [0x22, 0xaa, 0x44, 0xff], // !important stylesheet rule beats normal inline
+        ]
+    );
+    Ok(())
+}

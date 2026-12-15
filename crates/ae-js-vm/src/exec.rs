@@ -166,6 +166,9 @@ pub struct Realm {
     /// Document import map (WHATWG HTML §8.1.6.5).
     import_map: crate::import_map::ImportMap,
     instruction_fuel: u64,
+    /// Optional cooperative wall-clock deadline checked between independent
+    /// macrotasks and animation-frame callbacks (`None` in deterministic runs).
+    task_deadline: Option<std::time::Instant>,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
@@ -191,6 +194,13 @@ impl Realm {
     /// finite budget to bound runaway programs cooperatively.
     pub fn set_instruction_fuel(&mut self, fuel: u64) {
         self.instruction_fuel = fuel;
+    }
+
+    /// Sets an optional cooperative wall-clock deadline checked between
+    /// independent macrotasks (`timer_pump`) and animation-frame callbacks.
+    /// `None` (the default) keeps execution strictly deterministic.
+    pub fn set_task_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.task_deadline = deadline;
     }
 
     /// Installs the loop-OSR body compiler used by later evaluations.
@@ -307,6 +317,7 @@ impl Realm {
             page_modules: PageModuleState::default(),
             import_map: crate::import_map::ImportMap::default(),
             instruction_fuel: u64::MAX,
+            task_deadline: None,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
@@ -981,7 +992,14 @@ impl Realm {
         preserve_modules: bool,
         run: impl for<'gc> FnOnce(&mut Interp<'gc>) -> Result<T, VmError>,
     ) -> Result<T, VmError> {
-        let program = self.program.clone();
+        let program = std::mem::replace(
+            &mut self.program,
+            Program {
+                constants: Vec::new(),
+                functions: Vec::new(),
+                main: 0,
+            },
+        );
         let symbols = std::mem::take(&mut self.symbols);
         let symbol_registry = std::mem::take(&mut self.symbol_registry);
         let bigints = std::mem::take(&mut self.bigints);
@@ -995,13 +1013,14 @@ impl Realm {
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
-        let import_map = self.import_map.clone();
+        let import_map = std::mem::take(&mut self.import_map);
         let mut page_modules = if preserve_modules {
             Some(std::mem::take(&mut self.page_modules))
         } else {
             None
         };
         let instruction_fuel = self.instruction_fuel;
+        let task_deadline = self.task_deadline;
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut jit = Some(std::mem::take(&mut self.jit));
@@ -1026,6 +1045,7 @@ impl Realm {
             vm.import_map = import_map;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
+            vm.task_deadline = task_deadline;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
@@ -1147,9 +1167,11 @@ impl Realm {
                     main: 0,
                 },
             );
+            let import_map_out = std::mem::take(&mut vm.import_map);
             Ok((
                 result,
                 program,
+                import_map_out,
                 vm.symbols,
                 vm.symbol_registry,
                 vm.bigints,
@@ -1170,6 +1192,7 @@ impl Realm {
             Ok((
                 result,
                 program,
+                import_map_out,
                 symbols,
                 symbol_registry,
                 bigints,
@@ -1186,6 +1209,7 @@ impl Realm {
                 saved_out,
             )) => {
                 self.program = program;
+                self.import_map = import_map_out;
                 self.symbols = symbols;
                 self.symbol_registry = symbol_registry;
                 self.bigints = bigints;
@@ -2282,6 +2306,9 @@ pub(crate) struct Interp<'gc> {
     /// budget so a pathological or non-terminating program unwinds with a
     /// host error instead of consuming a worker forever.
     pub(crate) fuel: u64,
+    /// Optional cooperative wall-clock deadline checked between independent
+    /// macrotasks and animation-frame callbacks.
+    pub(crate) task_deadline: Option<std::time::Instant>,
 }
 
 mod abort;

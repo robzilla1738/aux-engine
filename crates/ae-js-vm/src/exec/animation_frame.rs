@@ -208,9 +208,16 @@ impl<'gc> Interp<'gc> {
         self.set_str(registry, "length", Val::number(0.0), true)?;
         let timestamp = Val::number(now_ms);
         let callback_fuel = self.fuel;
-        let mut frame_fuel_remaining = callback_fuel.saturating_mul(8);
+        let mut frame_fuel_remaining = callback_fuel.saturating_mul(4);
         let mut ran = 0;
         for index in 0..queued {
+            if ran > 0
+                && self
+                    .task_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                break;
+            }
             // Re-read through the roots: the callback may have moved the heap.
             let registry = self.animation_frame_registry()?;
             let taken = self.get_str(registry, TAKEN_KEY)?;

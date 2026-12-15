@@ -1983,6 +1983,24 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `Document.scrollingElement` (CSSOM View §6.2).
+    ///
+    /// In quirks mode returns `document.body`; otherwise returns
+    /// `document.documentElement`.
+    pub(crate) fn dom_scrolling_element(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let quirks = self.dom_host_call(|host| host.document_in_quirks_mode(document))?;
+        let target = if quirks {
+            self.dom_host_call(|host| host.body_of(document))?
+        } else {
+            self.dom_host_call(|host| host.document_element_of(document))?
+        };
+        match target {
+            Some(handle) => self.dom_wrap(handle),
+            None => Ok(Val::null()),
+        }
+    }
+
     /// `HTMLElement.click()`.
     ///
     /// Spec: WHATWG HTML §6.5 ("the `click()` method"). An element carrying a

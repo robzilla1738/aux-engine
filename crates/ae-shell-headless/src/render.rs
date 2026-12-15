@@ -1364,6 +1364,12 @@ fn pump_animation_frames(
     errors: &mut Vec<String>,
 ) -> usize {
     let started = std::time::Instant::now();
+    // Bound cooperative macrotask/rAF chains inside a single `pump(1)` so a
+    // heavy post-load task queue cannot exceed the embedder's wall-clock cap
+    // while still giving legitimate hydration chains room to settle.
+    event_loop
+        .window()
+        .set_task_deadline(budget.map(|b| started + b.saturating_mul(4)));
     let mut pumped = 0;
     for _ in 0..RENDER_ANIMATION_STEPS {
         if budget.is_some_and(|budget| started.elapsed() >= budget) {
@@ -1377,6 +1383,7 @@ fn pump_animation_frames(
             }
         }
     }
+    event_loop.window().set_task_deadline(None);
     // Spec: CSS Animations 1 §4.9. Live budgeted renders advance the document's
     // compositor animation timeline past typical post-load entry fade durations
     // (1.5s) even when a script stops early on fuel or wall-clock budget.

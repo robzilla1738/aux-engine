@@ -26,8 +26,9 @@ use super::window_event::WINDOW_TARGET_KEY;
 use super::{Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_NODE};
 use crate::native::{
-    DOM_EVENT_HANDLER_ROOT, DOM_HTML_IMAGE_PROTO_ROOT, DOM_LISTENERS_ROOT, SYM_TO_STRING_TAG,
-    apply_new_target, def_enumerable_accessor_pair, def_gc, def_gc_key, make_fn,
+    DOM_EVENT_HANDLER_ROOT, DOM_HTML_IMAGE_PROTO_ROOT, DOM_HTML_OPTION_PROTO_ROOT,
+    DOM_LISTENERS_ROOT, SYM_TO_STRING_TAG, apply_new_target, def_enumerable_accessor_pair, def_gc,
+    def_gc_key, make_fn,
 };
 
 // Reserve contiguous ID ranges after Fetch and below Temporal (4096).
@@ -39,7 +40,8 @@ const N_WINDOW_ONLY_HANDLER_GET_BASE: u32 =
 const N_WINDOW_ONLY_HANDLER_SET_BASE: u32 =
     N_WINDOW_ONLY_HANDLER_GET_BASE + WINDOW_EVENT_HANDLERS.len() as u32;
 const N_HTML_IMAGE_CTOR: u32 = N_WINDOW_ONLY_HANDLER_SET_BASE + WINDOW_EVENT_HANDLERS.len() as u32;
-const _: () = assert!(N_HTML_IMAGE_CTOR < crate::temporal::N_TEMPORAL_BASE);
+const N_HTML_OPTION_CTOR: u32 = N_HTML_IMAGE_CTOR + 1;
+const _: () = assert!(N_HTML_OPTION_CTOR < crate::temporal::N_TEMPORAL_BASE);
 
 const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
 const NODE_TYPE_ELEMENT: u16 = 1;
@@ -172,7 +174,7 @@ const WINDOW_REFLECTED_GLOBAL_HANDLERS: &[&str] = &[
 
 /// Whether `id` belongs to this module.
 pub(crate) fn owns(id: u32) -> bool {
-    (N_GLOBAL_HANDLER_GET_BASE..=N_HTML_IMAGE_CTOR).contains(&id)
+    (N_GLOBAL_HANDLER_GET_BASE..=N_HTML_OPTION_CTOR).contains(&id)
 }
 
 /// Dispatches natives owned by this module.
@@ -206,6 +208,9 @@ pub(crate) fn call<'gc>(
     if id == N_HTML_IMAGE_CTOR {
         return vm.html_image_constructor(args, new_target, construct);
     }
+    if id == N_HTML_OPTION_CTOR {
+        return vm.html_option_constructor(args, new_target, construct);
+    }
     Err(host(format!("unknown event_handlers native {id}")))
 }
 
@@ -224,6 +229,8 @@ pub(crate) fn install<'gc>(
     frameset_proto: Option<Gc<'gc, JsCell>>,
     image_proto: Option<Gc<'gc, JsCell>>,
     image_ctor_proto: Option<Gc<'gc, JsCell>>,
+    option_proto: Gc<'gc, JsCell>,
+    option_ctor_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
@@ -330,6 +337,28 @@ pub(crate) fn install<'gc>(
         )?;
         def_gc(scope, global, "Image", image_ctor, true, false, true)?;
     }
+
+    // WHATWG HTML §4.10.10: `[LegacyFactoryFunction=Option(optional DOMString text = "",
+    // optional DOMString value, optional boolean defaultSelected = false,
+    // optional boolean selected = false)]`
+    let option_ctor = make_fn(
+        scope,
+        "Option",
+        0,
+        N_HTML_OPTION_CTOR,
+        option_ctor_proto,
+        true,
+    )?;
+    def_gc(
+        scope,
+        option_ctor,
+        "prototype",
+        option_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(scope, global, "Option", option_ctor, true, false, true)?;
 
     Ok(())
 }
@@ -689,6 +718,63 @@ impl<'gc> Interp<'gc> {
             let nt_proto = self.get_str(Val::from_cell(nt_cell), "prototype")?;
             if let (Some(nt_proto_cell), Some(img_proto)) = (nt_proto.cell, default_proto)
                 && nt_proto_cell.compressed() == img_proto.compressed()
+            {
+                return Ok(wrapped);
+            }
+        }
+        apply_new_target(self, wrapped, new_target)
+    }
+
+    /// `new Option(text = "", value, defaultSelected = false, selected = false)`
+    /// (WHATWG HTML §4.10.10).
+    fn html_option_constructor(
+        &mut self,
+        args: &[Val<'gc>],
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(
+                self.type_error("Failed to construct 'Option': Please use the 'new' operator")
+            );
+        }
+        let text = match args.first().copied() {
+            Some(v) if !self.is_undefined(v) => self.to_string(v)?,
+            _ => String::new(),
+        };
+        let value = match args.get(1).copied() {
+            Some(v) if !self.is_undefined(v) => Some(self.to_string(v)?),
+            _ => None,
+        };
+        let default_selected = match args.get(2).copied() {
+            Some(v) if !self.is_undefined(v) => self.to_boolean(v)?,
+            _ => false,
+        };
+        let selected = match args.get(3).copied() {
+            Some(v) if !self.is_undefined(v) => self.to_boolean(v)?,
+            _ => false,
+        };
+        let doc_handle = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        let opt_handle = self.dom_host_call(|host| host.create_element_in(doc_handle, "option"))?;
+        if !text.is_empty() {
+            let text_node = self.dom_host_call(|host| host.create_text_in(doc_handle, &text))?;
+            self.dom_host_call(|host| host.append_child(opt_handle, text_node))?;
+        }
+        if let Some(val) = value {
+            self.dom_host_call(|host| host.set_attribute(opt_handle, "value", &val))?;
+        }
+        if default_selected || selected {
+            self.dom_host_call(|host| host.set_attribute(opt_handle, "selected", ""))?;
+        }
+        let wrapped = self.dom_wrap(opt_handle)?;
+        let default_proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_HTML_OPTION_PROTO_ROOT)
+            .ok();
+        if let Some(nt_cell) = new_target.cell {
+            let nt_proto = self.get_str(Val::from_cell(nt_cell), "prototype")?;
+            if let (Some(nt_proto_cell), Some(opt_proto)) = (nt_proto.cell, default_proto)
+                && nt_proto_cell.compressed() == opt_proto.compressed()
             {
                 return Ok(wrapped);
             }

@@ -73,11 +73,73 @@ pub(crate) fn layout(
         &mut containers,
     )?;
     let block = grid_block_size(&ctx, &rows, &row_collapsed);
+    record_out_of_flow_static_positions(element, &ctx, origin_y, block, state)?;
     state.children = fragments;
     state.containers = containers;
     state.cursor += block;
     state.pending = flow::Collapse::zero();
     state.placed_in_flow = !placed.is_empty() || block > flow::EPS;
+    Ok(())
+}
+
+/// Records the hypothetical static position of each out-of-flow child of a grid container.
+///
+/// Spec: CSS Grid Layout Module Level 1 §9.2 (Static Position). An absolutely-positioned
+/// child of a grid container aligns within the container's content area according to
+/// `justify-self`/`justify-items` and `align-self`/`align-items`.
+fn record_out_of_flow_static_positions(
+    element: &ElementNode<'_>,
+    ctx: &GridCtx<'_>,
+    origin_y: f64,
+    block_size: f64,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    let origin_x = ctx.env.style.border.left + ctx.env.metrics.padding.left;
+    let inline_extent = ctx.content_width;
+    let mut block_extent = block_size.max(ctx.env.metrics.min_height);
+    if let Some(max_h) = ctx.env.metrics.max_height {
+        block_extent = block_extent.min(max_h).max(ctx.env.metrics.min_height);
+    }
+    let ltr = ctx.env.style.direction == ae_text::BaseDirection::Ltr;
+    let rtl = !ltr;
+    for (index, child) in element.children.iter().enumerate() {
+        let crate::tree::Node::Element(node) = child else {
+            continue;
+        };
+        let used = crate::used::resolve_cached(
+            node.style,
+            &ctx.inherited,
+            Some(ctx.env.ctx.cache.as_ref()),
+        )?;
+        if used.display == crate::used::Display::None || !used.position.is_out_of_flow() {
+            continue;
+        }
+        let align_w = self_alignment(node.style, "justify-self", ctx.items.inline, rtl)?;
+        let align_h = self_alignment(node.style, "align-self", ctx.items.block, false)?;
+        let (inline_at, inline_align) = match align_w {
+            ItemAlign::Start | ItemAlign::Stretch | ItemAlign::FirstBaseline => (0.0, 0.0),
+            ItemAlign::Center => (inline_extent / 2.0, 0.5),
+            ItemAlign::End | ItemAlign::LastBaseline => (inline_extent, 1.0),
+        };
+        let x = if ltr {
+            origin_x + inline_at
+        } else {
+            origin_x + inline_extent - inline_at
+        };
+        let (block_at, block_align) = match align_h {
+            ItemAlign::Start | ItemAlign::Stretch | ItemAlign::FirstBaseline => (0.0, 0.0),
+            ItemAlign::Center => (block_extent / 2.0, 0.5),
+            ItemAlign::End | ItemAlign::LastBaseline => (block_extent, 1.0),
+        };
+        state.record_aligned_static_anchor(
+            vec![index],
+            x,
+            origin_y + block_at,
+            ltr,
+            inline_align,
+            block_align,
+        );
+    }
     Ok(())
 }
 

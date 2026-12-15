@@ -1092,6 +1092,10 @@ impl Builder<'_> {
     }
 
     /// Inserts one generated-content box with an already resolved pseudo style.
+    ///
+    /// Spec: CSS Lists and Counters Level 3 §5.2 (`counter-reset`,
+    /// `counter-set`, and `counter-increment` on `::before`/`::after` take
+    /// effect before `content` evaluates `counter()` / `counters()`).
     fn push_generated_style(
         &mut self,
         parent: NodeSlot,
@@ -1099,14 +1103,16 @@ impl Builder<'_> {
         before: bool,
         children: &mut Vec<OwnedNode>,
     ) {
+        if is_display_none(style) || !matches!(style.get("content"), Some(PropertyValue::Tokens(_)))
+        {
+            return;
+        }
+        self.apply_counter_actions_with_owner(parent, style);
         let Some(text) = self.generated_text(style) else {
             return;
         };
         // CSS Display §2.5. A boxless pseudo still contributes a styled
         // text run. Preserve its identity for paint, but omit box decoration.
-        if is_display_none(style) {
-            return;
-        }
         if matches!(style.get("display"), Some(PropertyValue::Keyword(value)) if value == "contents")
         {
             if !text.is_empty() {
@@ -1159,6 +1165,11 @@ impl Builder<'_> {
             .document
             .parent(slot)?
             .unwrap_or_else(|| self.document.root());
+        self.apply_counter_actions_with_owner(owner, style);
+        Ok(())
+    }
+
+    fn apply_counter_actions_with_owner(&mut self, owner: NodeSlot, style: &ComputedStyle) {
         for (property, default, operation) in [
             ("counter-reset", 0, CounterOperation::Reset),
             ("counter-set", 0, CounterOperation::Set),
@@ -1189,7 +1200,6 @@ impl Builder<'_> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Ends scopes created by direct children of `slot`.

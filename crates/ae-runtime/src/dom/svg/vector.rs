@@ -52,6 +52,9 @@ const SVG_ATTR_NAMES: &[&str] = &[
     "cx",
     "cy",
     "r",
+    "fx",
+    "fy",
+    "fr",
     "x1",
     "y1",
     "x2",
@@ -72,6 +75,14 @@ const SVG_ATTR_NAMES: &[&str] = &[
     "offset",
     "stop-color",
     "stop-opacity",
+    "mask",
+    "mask-type",
+    "maskUnits",
+    "maskContentUnits",
+    "style",
+    "gradientUnits",
+    "gradientTransform",
+    "spreadMethod",
 ];
 
 #[derive(Clone)]
@@ -675,11 +686,13 @@ fn collect_local_defs(
             internal_ids.insert(id.to_owned());
         }
         collect_node_id_refs(view, slot, external_refs)?;
-        let is_def = matches!(name, "defs" | "symbol" | "linearGradient")
-            || view
-                .document
-                .attribute(slot, "id")?
-                .is_some_and(|s| !s.is_empty());
+        let is_def = matches!(
+            name,
+            "defs" | "symbol" | "linearGradient" | "radialGradient" | "mask"
+        ) || view
+            .document
+            .attribute(slot, "id")?
+            .is_some_and(|s| !s.is_empty());
         if is_def && let Some(idx) = clone_dom_subtree(view, slot, arena, depth + 1)? {
             def_children.push(idx);
         }
@@ -709,7 +722,7 @@ fn collect_node_id_refs(
     {
         out.push(id.to_owned());
     }
-    for key in ["fill", "stroke"] {
+    for key in ["fill", "stroke", "mask"] {
         if let Some(raw) = view.value(node, key)?
             && let Some(id) = super::local_fragment(&raw)
         {

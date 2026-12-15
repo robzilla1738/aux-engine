@@ -578,3 +578,41 @@ fn cross_origin_redirect_rechecks_credentials_and_preflight() -> TestResult {
     assert_eq!(window.eval("window.result")?.value, "cors:true");
     Ok(())
 }
+
+/// Spec: Resize Observer 1 §3.4 — all active observations are gathered from
+/// one shared layout snapshot before any observer callback is broadcast, so a
+/// style mutation inside the first callback does not invalidate layout for
+/// subsequent observers in the same delivery cycle.
+#[test]
+fn resize_observer_gathers_all_observers_before_broadcasting() -> TestResult {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_document_html(
+        "<!doctype html><html><head><style>\
+         #a, #b { width: 100px; height: 40px; }\
+         </style></head><body><div id=\"a\"></div><div id=\"b\"></div></body></html>",
+    )?;
+    window.eval(
+        "(() => {
+          var a = document.getElementById('a');
+          var b = document.getElementById('b');
+          var seen = [];
+          var ro1 = new ResizeObserver(function (entries) {
+            seen.push('ro1:' + entries[0].contentRect.width);
+            b.style.width = '250px';
+          });
+          var ro2 = new ResizeObserver(function (entries) {
+            seen.push('ro2:' + entries[0].contentRect.width);
+          });
+          ro1.observe(a);
+          ro2.observe(b);
+          window.__seen = seen;
+        })()",
+    )?;
+    assert_eq!(
+        window.eval("window.__seen.join(',')")?.value,
+        "ro1:100,ro2:100"
+    );
+    Ok(())
+}

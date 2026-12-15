@@ -2110,9 +2110,9 @@ fn eval_probe_phase(
 fn run_interaction_probe(event_loop: &mut ae_runtime::EventLoop) -> InteractionProbe {
     let mut probe = InteractionProbe::default();
     let started = std::time::Instant::now();
-    event_loop
-        .window()
-        .set_task_deadline(Some(started + INTERACTION_PROBE_WALL_BUDGET));
+    let deadline = Some(started + INTERACTION_PROBE_WALL_BUDGET);
+    event_loop.window().set_task_deadline(deadline);
+    event_loop.window().set_eval_deadline(deadline);
 
     if let Some((cols, errs)) = eval_probe_phase(event_loop, PROBE_SCROLL_AND_LINKS_JS, &mut probe)
         && cols.len() == 5
@@ -2190,6 +2190,7 @@ fn run_interaction_probe(event_loop: &mut ae_runtime::EventLoop) -> InteractionP
         }
     }
     event_loop.window().set_task_deadline(None);
+    event_loop.window().set_eval_deadline(None);
     probe
 }
 
@@ -2361,6 +2362,20 @@ fn collect_link_hrefs(
             .split_ascii_whitespace()
             .any(|token| token.eq_ignore_ascii_case("stylesheet"));
         if is_stylesheet && !document.style_sheet_disabled(node)? {
+            if let Some(href) = document.attribute(node, "href")?
+                && !href.trim().is_empty()
+            {
+                out.push(href.to_owned());
+            }
+            return Ok(());
+        }
+        if include_preloads
+            && rel
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("modulepreload"))
+        {
+            // Spec: WHATWG HTML §4.6.7.9 (`modulepreload` fetches ES module graphs
+            // ahead of evaluation so sequential module links read from cache).
             if let Some(href) = document.attribute(node, "href")?
                 && !href.trim().is_empty()
             {

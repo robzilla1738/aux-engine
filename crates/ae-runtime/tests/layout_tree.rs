@@ -1924,3 +1924,20 @@ fn video_element_uses_width_height_or_default_replaced_size() -> TestResult {
     assert!(near(bare_rect.width, 300.0) && near(bare_rect.height, 150.0));
     Ok(())
 }
+
+/// Spec: CSS Lists and Counters Level 3 §5.2 — `counter-increment` on a
+/// `::before` / `::after` pseudo-element applies before its `content`
+/// property evaluates `counter()`.
+#[test]
+fn pseudo_element_counter_increment_applies_before_content_evaluation() -> TestResult {
+    let (_doc, arena) = built(
+        "<!doctype html><pre><code><span class=\"line\">a</span><span class=\"line\">b</span><span class=\"line\">c</span></code></pre>",
+        "code { counter-reset: line; }\
+         code > .line::after { content: counter(line); counter-increment: line; }",
+    )?;
+    let root = arena.root();
+    let mut runs = Vec::new();
+    text_runs(&root, &mut runs);
+    assert_eq!(runs, ["a", "1", "b", "2", "c", "3"]);
+    Ok(())
+}

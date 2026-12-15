@@ -15398,4 +15398,24 @@ mod gc_native_root_tests {
         assert_eq!(value, "outer-ok|15|alive|42|string");
         Ok(())
     }
+
+    /// Wall-clock `eval_deadline` bounds a single runaway script execution
+    /// (such as an interaction-probe click handler) cleanly with
+    /// `VmError::BudgetExceeded` without hanging for the full instruction budget.
+    #[test]
+    fn eval_deadline_interrupts_runaway_loop() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or_else(std::time::Instant::now);
+        realm.set_eval_deadline(Some(past));
+        let outcome = realm.eval("let n = 0; for (let i = 0; i < 100000; i++) { n += i; } n");
+        assert!(
+            matches!(&outcome, Err(VmError::Host(msg)) if msg.contains("deadline")),
+            "expected deadline Host error, got {outcome:?}"
+        );
+        realm.set_eval_deadline(None);
+        assert_eq!(eval(&mut realm, "1 + 2")?, "3");
+        Ok(())
+    }
 }

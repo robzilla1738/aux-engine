@@ -627,6 +627,7 @@ impl<'gc> Interp<'gc> {
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
             task_deadline: None,
+            eval_deadline: None,
             timer_nesting: 0,
             prefix_stop: None,
             jit: jit::JitState::default(),
@@ -890,6 +891,12 @@ impl<'gc> Interp<'gc> {
             .fuel
             .checked_sub(1)
             .ok_or_else(|| host("instruction fuel exhausted"))?;
+        if self.fuel.trailing_zeros() >= 12
+            && let Some(deadline) = self.eval_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            return Err(host("evaluation wall-clock deadline exceeded"));
+        }
         Ok(())
     }
 

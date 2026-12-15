@@ -12,7 +12,8 @@ use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace, FloatSide};
 use crate::fragment::{Fragment, PhysicalRect, StickyInsets, translate};
 use crate::used::{
-    BoxSizing, Edges, Position, Specified, SpecifiedPx, UsedStyle, padding_px, resolve_length,
+    BoxSizing, Edges, OverflowAxes, Position, Specified, SpecifiedPx, UsedStyle, padding_px,
+    resolve_length,
 };
 
 pub(crate) const EPS: f64 = 0.01;
@@ -540,76 +541,169 @@ pub(crate) fn solve_absolute_basis(
     let extra_y = style.border.vertical()
         + padding_px(&style.padding.top, font, root, cb.width)
         + padding_px(&style.padding.bottom, font, root, cb.width);
-    let static_ltr = static_pos.map_or(cb.ltr, |pos| pos.ltr);
-    let (border_x, content_width) = solve_abs_axis(
+    let ratio = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
+
+    // Spec: CSS Sizing 4 §5.1 & CSS 2.2 §10.3.8 — when inline size is `auto`
+    // (not inset-stretched) and block size is definite or inset-stretched,
+    // transfer `aspect-ratio` from the solved block size before solving inline.
+    let width_auto_unstrained = matches!(style.width, Specified::Auto)
+        && (matches!(style.inset.left, Specified::Auto)
+            || matches!(style.inset.right, Specified::Auto));
+    let height_definite_or_stretched = !matches!(style.height, Specified::Auto)
+        || (!matches!(style.inset.top, Specified::Auto)
+            && !matches!(style.inset.bottom, Specified::Auto));
+    if let Some(ratio) = ratio
+        && width_auto_unstrained
+        && height_definite_or_stretched
+    {
+        let block_spec = abs_block_spec(
+            style,
+            cb,
+            static_pos,
+            height_basis,
+            width_basis,
+            extra_y,
+            block_content.map(|max| (0.0, max)),
+        );
+        if let Ok((border_y, content_height)) = solve_abs_axis(style, &block_spec) {
+            let transferred_w = match style.box_sizing {
+                BoxSizing::BorderBox => ((content_height + extra_y) * ratio - extra_x).max(0.0),
+                BoxSizing::ContentBox => (content_height * ratio).max(0.0),
+            };
+            let w = transferred_w.max(inline_content.0);
+            let inline_spec =
+                abs_inline_spec(style, cb, static_pos, width_basis, extra_x, Some((w, w)));
+            let (border_x, content_width) = solve_abs_axis(style, &inline_spec)?;
+            return Ok(AbsUsed {
+                border_x,
+                border_y,
+                content_width,
+                content_height,
+            });
+        }
+    }
+
+    let inline_spec = abs_inline_spec(
         style,
-        &AbsAxisSpec {
-            start: &style.inset.left,
-            end: &style.inset.right,
-            size: &style.width,
-            margin_start: &style.margin.left,
-            margin_end: &style.margin.right,
-            min: &style.min_width,
-            max: &style.max_width,
-            names: AbsNames {
-                start: "left",
-                end: "right",
-                size: "width",
-                margin_start: "margin-left",
-                margin_end: "margin-right",
-                min: "min-width",
-                max: "max-width",
-            },
-            static_inset: static_pos.and_then(|pos| pos.inline),
-            static_start: static_ltr,
-            static_align: static_pos.map_or(0.0, |pos| pos.inline_align),
-            prefer_start: cb.ltr,
-            size_basis: width_basis,
-            margin_basis: width_basis,
-            extra: extra_x,
-            containing: cb.width,
-            shrink: Some(inline_content),
-        },
-    )?;
-    let (border_y, content_height) = solve_abs_axis(
+        cb,
+        static_pos,
+        width_basis,
+        extra_x,
+        Some(inline_content),
+    );
+    let (border_x, content_width) = solve_abs_axis(style, &inline_spec)?;
+
+    // Spec: CSS Sizing 4 §5.1 & CSS 2.2 §10.6.5 — when block size is `auto`
+    // and `aspect-ratio` is present, transfer the preferred block size from
+    // the solved inline size instead of collapsing an empty/replaced box to 0.
+    let block_shrink = match (block_content, ratio) {
+        (Some(max), Some(ratio)) => {
+            let transferred_h = match style.box_sizing {
+                BoxSizing::BorderBox => ((content_width + extra_x) / ratio - extra_y).max(0.0),
+                BoxSizing::ContentBox => (content_width / ratio).max(0.0),
+            };
+            let hi = if style.overflow == OverflowAxes::Visible {
+                max.max(transferred_h)
+            } else {
+                transferred_h
+            };
+            Some((transferred_h, hi))
+        }
+        (Some(max), None) => Some((0.0, max)),
+        (None, _) => None,
+    };
+    let block_spec = abs_block_spec(
         style,
-        &AbsAxisSpec {
-            start: &style.inset.top,
-            end: &style.inset.bottom,
-            size: &style.height,
-            margin_start: &style.margin.top,
-            margin_end: &style.margin.bottom,
-            min: &style.min_height,
-            max: &style.max_height,
-            names: AbsNames {
-                start: "top",
-                end: "bottom",
-                size: "height",
-                margin_start: "margin-top",
-                margin_end: "margin-bottom",
-                min: "min-height",
-                max: "max-height",
-            },
-            static_inset: static_pos.and_then(|pos| pos.block),
-            static_start: true,
-            static_align: static_pos.map_or(0.0, |pos| pos.block_align),
-            prefer_start: true,
-            size_basis: height_basis,
-            // Vertical margin percentages resolve against the containing block width.
-            margin_basis: width_basis,
-            extra: extra_y,
-            containing: cb.height,
-            // Only a max-content block size exists, so the fit clamps it to
-            // the available block size: `min(max(0, available), max)`.
-            shrink: block_content.map(|max| (0.0, max)),
-        },
-    )?;
+        cb,
+        static_pos,
+        height_basis,
+        width_basis,
+        extra_y,
+        block_shrink,
+    );
+    let (border_y, content_height) = solve_abs_axis(style, &block_spec)?;
     Ok(AbsUsed {
         border_x,
         border_y,
         content_width,
         content_height,
     })
+}
+
+fn abs_inline_spec(
+    style: &UsedStyle,
+    cb: AbsContaining,
+    static_pos: Option<AbsStatic>,
+    width_basis: Option<f64>,
+    extra: f64,
+    shrink: Option<(f64, f64)>,
+) -> AbsAxisSpec<'_> {
+    AbsAxisSpec {
+        start: &style.inset.left,
+        end: &style.inset.right,
+        size: &style.width,
+        margin_start: &style.margin.left,
+        margin_end: &style.margin.right,
+        min: &style.min_width,
+        max: &style.max_width,
+        names: AbsNames {
+            start: "left",
+            end: "right",
+            size: "width",
+            margin_start: "margin-left",
+            margin_end: "margin-right",
+            min: "min-width",
+            max: "max-width",
+        },
+        static_inset: static_pos.and_then(|pos| pos.inline),
+        static_start: static_pos.map_or(cb.ltr, |pos| pos.ltr),
+        static_align: static_pos.map_or(0.0, |pos| pos.inline_align),
+        prefer_start: cb.ltr,
+        size_basis: width_basis,
+        margin_basis: width_basis,
+        extra,
+        containing: cb.width,
+        shrink,
+    }
+}
+
+fn abs_block_spec(
+    style: &UsedStyle,
+    cb: AbsContaining,
+    static_pos: Option<AbsStatic>,
+    height_basis: Option<f64>,
+    width_basis: Option<f64>,
+    extra: f64,
+    shrink: Option<(f64, f64)>,
+) -> AbsAxisSpec<'_> {
+    AbsAxisSpec {
+        start: &style.inset.top,
+        end: &style.inset.bottom,
+        size: &style.height,
+        margin_start: &style.margin.top,
+        margin_end: &style.margin.bottom,
+        min: &style.min_height,
+        max: &style.max_height,
+        names: AbsNames {
+            start: "top",
+            end: "bottom",
+            size: "height",
+            margin_start: "margin-top",
+            margin_end: "margin-bottom",
+            min: "min-height",
+            max: "max-height",
+        },
+        static_inset: static_pos.and_then(|pos| pos.block),
+        static_start: true,
+        static_align: static_pos.map_or(0.0, |pos| pos.block_align),
+        prefer_start: true,
+        size_basis: height_basis,
+        // Vertical margin percentages resolve against the containing block width.
+        margin_basis: width_basis,
+        extra,
+        containing: cb.height,
+        shrink,
+    }
 }
 
 struct AbsNames {

@@ -16264,3 +16264,156 @@ fn vertical_align_middle_inline_block_stays_above_following_block() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn absolute_replaced_box_transfers_aspect_ratio_to_auto_height() -> Result<(), String> {
+    // Spec: CSS Sizing 4 §5.1 & CSS 2.2 §10.6.5 — an absolutely positioned
+    // empty/replaced box with definite `width`, `height: auto`, and
+    // `aspect-ratio` transfers its inline size through the ratio instead of
+    // collapsing to 0px.
+    let cb = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("width", "800px"),
+        ("height", "500px"),
+    ]);
+    let img = styles(&[
+        ("display", "inline-block"),
+        ("position", "absolute"),
+        ("width", "100%"),
+        ("height", "auto"),
+        ("aspect-ratio", "4 / 1"),
+    ]);
+    let root = element(&cb, vec![Node::Element(element(&img, Vec::new()))]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 800.0, 200.0)?;
+    near("abs width", abs.rect.width, 800.0)?;
+    near("abs height", abs.rect.height, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_replaced_box_transfers_aspect_ratio_to_auto_width() -> Result<(), String> {
+    // Spec: CSS Sizing 4 §5.1 & CSS 2.2 §10.3.8 — an absolutely positioned
+    // box with definite `height`, `width: auto`, and `aspect-ratio` transfers
+    // its block size through the ratio.
+    let cb = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("width", "800px"),
+        ("height", "120px"),
+    ]);
+    let img = styles(&[
+        ("display", "inline-block"),
+        ("position", "absolute"),
+        ("width", "auto"),
+        ("height", "100%"),
+        ("aspect-ratio", "2 / 1"),
+    ]);
+    let root = element(&cb, vec![Node::Element(element(&img, Vec::new()))]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 240.0, 120.0)?;
+    near("abs width", abs.rect.width, 240.0)?;
+    near("abs height", abs.rect.height, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_spanning_item_grows_auto_row_beyond_single_track_growth_limit() -> Result<(), String> {
+    // Spec: CSS Grid 1 §11.5.1 — a smaller single-row item setting an `auto`
+    // row's initial growth limit must not cap a taller multi-row spanning item
+    // crossing `[auto, 32px]`; extra space distributes beyond the growth limit
+    // because `auto` has an intrinsic maximum.
+    let grid = styles(&[
+        ("display", "grid"),
+        ("width", "600px"),
+        ("grid-template-columns", "1fr 100px"),
+        ("grid-template-rows", "auto 32px"),
+    ]);
+    let tall_span = styles(&[
+        ("display", "block"),
+        ("grid-column", "1 / 2"),
+        ("grid-row", "1 / 3"),
+        ("height", "250px"),
+    ]);
+    let small_note = styles(&[
+        ("display", "block"),
+        ("grid-column", "2 / 3"),
+        ("grid-row", "1 / 2"),
+        ("height", "16px"),
+    ]);
+    let root = element(
+        &grid,
+        vec![
+            Node::Element(element(&tall_span, Vec::new())),
+            Node::Element(element(&small_note, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(600.0))
+        .map_err(|err| err.to_string())?;
+    near("grid height", laid.fragment_tree.root.rect.height, 250.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_spanning_item_crossing_flexible_tracks_uses_zero_automatic_minimum() -> Result<(), String> {
+    // Spec: CSS Grid 1 §6.6 & §11.5.2 — an item with `min-width: auto` and no
+    // definite preferred width that spans multiple tracks including `1fr` has
+    // an automatic minimum contribution of 0, so it does not inflate `1fr`
+    // base sizes and starve a sibling `minmax(0, 768px)` track. An explicit
+    // `min-width` still contributes normally.
+    let grid = styles(&[
+        ("display", "grid"),
+        ("width", "1440px"),
+        (
+            "grid-template-columns",
+            "16px 1fr minmax(0, 768px) 1fr 16px",
+        ),
+    ]);
+    let auto_span = styles(&[("display", "block"), ("grid-column", "1 / 6")]);
+    let wide_child = styles(&[("display", "block"), ("width", "970px"), ("height", "20px")]);
+    let content = styles(&[
+        ("display", "block"),
+        ("grid-column", "3 / 4"),
+        ("height", "40px"),
+    ]);
+    let root_auto = element(
+        &grid,
+        vec![
+            Node::Element(element(
+                &auto_span,
+                vec![Node::Element(element(&wide_child, Vec::new()))],
+            )),
+            Node::Element(element(&content, Vec::new())),
+        ],
+    );
+    let laid_auto = layout(&root_auto, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    let body_auto = &laid_auto.fragment_tree.root.children[1];
+    near("auto-min content x", body_auto.rect.x, 336.0)?;
+    near("auto-min content width", body_auto.rect.width, 768.0)?;
+
+    let explicit_min_span = styles(&[
+        ("display", "block"),
+        ("grid-column", "1 / 6"),
+        ("min-width", "970px"),
+    ]);
+    let root_min = element(
+        &grid,
+        vec![
+            Node::Element(element(
+                &explicit_min_span,
+                vec![Node::Element(element(&wide_child, Vec::new()))],
+            )),
+            Node::Element(element(&content, Vec::new())),
+        ],
+    );
+    let laid_min = layout(&root_min, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    let body_min = &laid_min.fragment_tree.root.children[1];
+    near("explicit-min content x", body_min.rect.x, 485.0)?;
+    near("explicit-min content width", body_min.rect.width, 470.0)?;
+    Ok(())
+}

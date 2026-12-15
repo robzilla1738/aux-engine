@@ -1637,6 +1637,11 @@ impl StyleResolver {
         } else {
             Vec::new()
         };
+        let svg_viewbox_auto =
+            pseudo.is_none() && presentational::svg_needs_default_viewbox_width(element);
+        if svg_viewbox_auto {
+            profile_parts.extend_from_slice(b"SV");
+        }
         if !hints.is_empty() {
             profile_parts.push(b'H');
             for hint in &hints {
@@ -1721,7 +1726,7 @@ impl StyleResolver {
                 .collect();
             let outer = Self::outward_marker_scopes(parts);
             let winners = cascade_declarations(&inputs);
-            return self.compute_style(
+            let mut style = self.compute_style(
                 &inputs,
                 winners,
                 parent,
@@ -1731,6 +1736,10 @@ impl StyleResolver {
                 &outer,
                 tree_counts.unwrap_or((1, 1)),
             );
+            if svg_viewbox_auto {
+                presentational::apply_svg_viewbox_default_width(&mut style);
+            }
+            return style;
         }
 
         // Style sharing: intern the matched-rule path and consult the cache before paying
@@ -1846,7 +1855,7 @@ impl StyleResolver {
         }
 
         let winners = cascade_declarations(&inputs);
-        let style = self.compute_style(
+        let mut style = self.compute_style(
             &inputs,
             winners,
             parent_style.as_ref(),
@@ -1856,6 +1865,9 @@ impl StyleResolver {
             &[],
             tree_counts.unwrap_or((1, 1)),
         );
+        if svg_viewbox_auto {
+            presentational::apply_svg_viewbox_default_width(&mut style);
+        }
 
         self.sharing_cache
             .entry(share_key)

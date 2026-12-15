@@ -191,14 +191,21 @@ fn solve_grid_intrinsic_columns(
     let mut spans = Vec::with_capacity(placed.len());
     let mut fr_max = vec![0.0_f64; tracks.len()];
     for item in &placed {
-        let (min, max) = match &item.source {
+        let (min, max, auto_min) = match &item.source {
             GridSource::Element(child) => {
                 let child_used = crate::used::resolve_cached(child.style, &child_inherited, cache)?;
-                grid_item_inline_contribution(child, &child_used, fonts, &child_inherited, cache)?
+                let (lo, hi) = grid_item_inline_contribution(
+                    child,
+                    &child_used,
+                    fonts,
+                    &child_inherited,
+                    cache,
+                )?;
+                (lo, hi, has_automatic_inline_min(&child_used))
             }
             GridSource::Text(text) => {
                 let (tmin, tmax) = crate::inline::measure_text_cached(text, used, fonts, cache)?;
-                (tmin.max(0.0), tmax.max(tmin).max(0.0))
+                (tmin.max(0.0), tmax.max(tmin).max(0.0), true)
             }
         };
         if item.col_end == item.col + 1 && item.col < fr_max.len() {
@@ -209,6 +216,7 @@ fn solve_grid_intrinsic_columns(
             end: item.col_end,
             min,
             max,
+            auto_min,
         });
     }
     let mut limits = tracks.iter().copied().map(track_limit).collect::<Vec<_>>();
@@ -1235,6 +1243,7 @@ fn row_sizes_content(ctx: &GridCtx<'_>, tracks: &[Track], measured: &Measured) -
             end: span.end,
             min: span.outer,
             max: span.outer,
+            auto_min: false,
         })
         .collect::<Vec<_>>();
     size_content_tracks(
@@ -1297,6 +1306,10 @@ struct ItemSpan {
     end: usize,
     min: f64,
     max: f64,
+    /// Whether this item's minimum contribution comes from an automatic minimum
+    /// size (`min-width: auto` with no definite/intrinsic `width`).
+    /// Spec: CSS Grid 1 §6.6.
+    auto_min: bool,
 }
 
 struct TrackLimit {
@@ -1378,7 +1391,7 @@ fn apply_span(limits: &mut [TrackLimit], span: &ItemSpan, gap: f64) {
         return;
     }
     if (start..end).any(|index| limits[index].share > flow::EPS) {
-        add_flex_base(limits, start, end, gap, span.min);
+        add_flex_base(limits, start, end, gap, span);
         return;
     }
     add_base(limits, start, end, gap, span.min, false);
@@ -1419,16 +1432,49 @@ fn add_base(
     want_max: bool,
 ) {
     let targets = growth_targets(limits, start, end, want_max, false);
-    let extra = span_extra(limits, start, end, gap, contribution, false);
-    if extra <= flow::EPS || targets.is_empty() {
+    let mut remaining = span_extra(limits, start, end, gap, contribution, false);
+    if remaining <= flow::EPS || targets.is_empty() {
         return;
     }
-    let share = extra / unit_px(targets.len());
-    for index in targets {
-        let cap = limits[index].growth.unwrap_or(f64::MAX);
-        limits[index].base = cap.min(limits[index].base + share);
-        if let Some(growth) = limits[index].growth {
-            limits[index].growth = Some(growth.max(limits[index].base));
+    // Spec: CSS Grid 1 §11.5.1 — distribute extra space to affected tracks up
+    // to their current growth limits first, then distribute any remainder
+    // beyond limits to tracks whose max track sizing function is not fixed.
+    let mut active = targets.clone();
+    while remaining > flow::EPS && !active.is_empty() {
+        let share = remaining / unit_px(active.len());
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut distributed = 0.0;
+        for index in active {
+            let cap = limits[index].growth.unwrap_or(f64::MAX);
+            let room = (cap - limits[index].base).max(0.0);
+            if room <= share + flow::EPS {
+                limits[index].base += room;
+                distributed += room;
+            } else {
+                limits[index].base += share;
+                distributed += share;
+                next_active.push(index);
+            }
+        }
+        remaining -= distributed;
+        if distributed <= flow::EPS {
+            break;
+        }
+        active = next_active;
+    }
+    if remaining > flow::EPS {
+        let beyond: Vec<usize> = targets
+            .into_iter()
+            .filter(|&index| !matches!(limits[index].max, TrackSizing::Fixed(_)))
+            .collect();
+        if !beyond.is_empty() {
+            let share = remaining / unit_px(beyond.len());
+            for index in beyond {
+                limits[index].base += share;
+                if let Some(growth) = limits[index].growth {
+                    limits[index].growth = Some(growth.max(limits[index].base));
+                }
+            }
         }
     }
 }
@@ -1516,16 +1562,26 @@ fn span_extra(
     contribution - sum - gaps
 }
 
-fn add_flex_base(limits: &mut [TrackLimit], start: usize, end: usize, gap: f64, contribution: f64) {
-    // Spec: CSS Grid 1 §11.5.2 — only flexible tracks whose minimum track
-    // sizing function is intrinsic (`auto`/`min-content`/`max-content`, not
-    // fixed e.g. `minmax(0, 1fr)`) absorb an item's minimum contribution.
+fn add_flex_base(limits: &mut [TrackLimit], start: usize, end: usize, gap: f64, span: &ItemSpan) {
+    // Spec: CSS Grid 1 §6.6 & §11.5.2 — only flexible tracks with an intrinsic
+    // minimum absorb spanning items, and when a multi-track item crossing a
+    // flexible track has an automatic minimum size (`min-width: auto` with no
+    // definite/intrinsic preferred width), its automatic minimum contribution
+    // to `auto`-min flexible tracks is 0 (while `min-content`/`max-content`
+    // mins still receive their intrinsic contribution).
     let targets: Vec<usize> = (start..end)
         .filter(|index| {
-            limits[*index].share > flow::EPS && !matches!(limits[*index].min, TrackSizing::Fixed(_))
+            limits[*index].share > flow::EPS
+                && match limits[*index].min {
+                    TrackSizing::Fixed(_) => false,
+                    TrackSizing::Auto => !span.auto_min,
+                    TrackSizing::MinContent | TrackSizing::MaxContent | TrackSizing::Limit(_) => {
+                        true
+                    }
+                }
         })
         .collect();
-    let extra = span_extra(limits, start, end, gap, contribution, false);
+    let extra = span_extra(limits, start, end, gap, span.min, false);
     if extra <= flow::EPS || targets.is_empty() {
         return;
     }
@@ -1744,19 +1800,32 @@ fn inline_spans(placed: &[Placed<'_>], ctx: &GridCtx<'_>) -> Result<Vec<ItemSpan
         if subgrid_axis(&item.source, "grid-template-columns") {
             spans.extend(subgrid_column_spans(item, ctx)?);
         } else {
-            let (min, max) = source_contribution(&item.source, ctx.env.style, &ctx.inherited, ctx)?;
+            let (min, max, auto_min) =
+                source_contribution(&item.source, ctx.env.style, &ctx.inherited, ctx)?;
             spans.push(ItemSpan {
                 start: item.col,
                 end: item.col_end,
                 min,
                 max,
+                auto_min,
             });
         }
     }
     Ok(spans)
 }
 
-/// Min- and max-content contributions of one grid item.
+/// Whether a grid item uses an automatic inline minimum size (CSS Grid 1 §6.6).
+fn has_automatic_inline_min(used: &UsedStyle) -> bool {
+    matches!(used.min_width, used::Specified::Auto)
+        && block::definite_content_width(used, None).is_none()
+        && !matches!(
+            used.width,
+            used::Specified::MinContent | used::Specified::MaxContent
+        )
+}
+
+/// Min- and max-content contributions of one grid item, plus whether the
+/// minimum is automatic (CSS Grid 1 §6.6).
 ///
 /// An anonymous text item has no margin, border, or padding (CSS Grid 1 §6).
 fn source_contribution(
@@ -1764,7 +1833,7 @@ fn source_contribution(
     container: &UsedStyle,
     inherited: &crate::used::Inherited,
     ctx: &GridCtx<'_>,
-) -> Result<(f64, f64), LayoutError> {
+) -> Result<(f64, f64, bool), LayoutError> {
     match source {
         GridSource::Element(element) => element_contribution(element, inherited, ctx),
         GridSource::Text(text) => {
@@ -1774,7 +1843,7 @@ fn source_contribution(
                 ctx.env.ctx.fonts,
                 Some(ctx.env.ctx.cache.as_ref()),
             )?;
-            Ok((min.max(0.0), max.max(min).max(0.0)))
+            Ok((min.max(0.0), max.max(min).max(0.0), true))
         }
     }
 }
@@ -1783,16 +1852,17 @@ fn element_contribution(
     element: &ElementNode<'_>,
     inherited: &crate::used::Inherited,
     ctx: &GridCtx<'_>,
-) -> Result<(f64, f64), LayoutError> {
+) -> Result<(f64, f64, bool), LayoutError> {
     let used =
         crate::used::resolve_cached(element.style, inherited, Some(ctx.env.ctx.cache.as_ref()))?;
-    grid_item_inline_contribution(
+    let (min, max) = grid_item_inline_contribution(
         element,
         &used,
         ctx.env.ctx.fonts,
         inherited,
         Some(ctx.env.ctx.cache.as_ref()),
-    )
+    )?;
+    Ok((min, max, has_automatic_inline_min(&used)))
 }
 
 /// Computes `(min, max)` outer inline-axis contribution of a grid item.
@@ -1906,12 +1976,13 @@ fn subgrid_column_spans(
                 spans.push(span);
             }
         } else {
-            let (min, max) = source_contribution(&place.source, &used, &inherited, ctx)?;
+            let (min, max, auto_min) = source_contribution(&place.source, &used, &inherited, ctx)?;
             spans.push(ItemSpan {
                 start: origin,
                 end,
                 min: (min + lead + tail).max(0.0),
                 max: (max + lead + tail).max(0.0),
+                auto_min,
             });
         }
     }

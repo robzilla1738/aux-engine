@@ -4,9 +4,13 @@
 //! §15.3.2 (`bgcolor`), §15.3.4 (`align`, `<center>`), §15.3.9 (tables: `width`,
 //! `height`, `cellspacing`, `cellpadding`, `border`, `valign`).
 
+use std::sync::Arc;
+
 use ae_css::color::parse_color_from_values;
 use ae_css::parser::{RawDeclaration, parse_component_values_str};
+use ae_css::values::LengthPercentage;
 
+use crate::computed::{ComputedStyle, PropertyValue};
 use crate::element::Element;
 
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
@@ -61,6 +65,65 @@ pub(super) fn collect_hints<E: Element>(element: &E) -> Vec<RawDeclaration> {
     collect_table_hints(element, &tag, &mut out);
     collect_align(element, &tag, &mut out);
     out
+}
+
+/// Whether an `<svg>` element omits both `width` and `height` presentation
+/// attributes while supplying a valid positive `viewBox`.
+///
+/// Spec: SVG 2 §5.1.2 & §8.12, CSS Images 3 §4.3.1.
+pub(super) fn svg_needs_default_viewbox_width<E: Element>(element: &E) -> bool {
+    if element.namespace() != SVG_NS || element.tag_name() != "svg" {
+        return false;
+    }
+    let missing_attr = |name: &str| {
+        element
+            .attribute(name)
+            .is_none_or(|raw| raw.trim().is_empty())
+    };
+    if !missing_attr("width") || !missing_attr("height") {
+        return false;
+    }
+    element
+        .attribute("viewBox")
+        .is_some_and(|raw| has_positive_viewbox(&raw))
+}
+
+/// Applies the SVG 2 §5.1.2 default `width: 100%` when both CSS `width` and
+/// `height` remain `auto` on a `viewBox`-only `<svg>` element.
+///
+/// Spec: SVG 2 §5.1.2 & §8.12, CSS Images 3 §4.3.1, CSS Sizing 3 §5.2 — an
+/// `<svg>` with an intrinsic aspect ratio (`viewBox`) and no intrinsic
+/// dimensions fills `100%` of its containing block width while `height: auto`
+/// resolves through the ratio. If author CSS specifies either `width` or
+/// `height`, the opposite `auto` axis transfers through the ratio instead.
+pub(super) fn apply_svg_viewbox_default_width(style: &mut Arc<ComputedStyle>) {
+    let is_auto = |name: &str| match style.get(name) {
+        None => true,
+        Some(PropertyValue::Keyword(kw)) => kw.eq_ignore_ascii_case("auto"),
+        Some(_) => false,
+    };
+    if is_auto("width") && is_auto("height") {
+        Arc::make_mut(style).properties.insert(
+            "width".to_owned(),
+            PropertyValue::LengthPercentage(LengthPercentage::Percentage(100.0)),
+        );
+    }
+}
+
+fn has_positive_viewbox(raw: &str) -> bool {
+    let mut parts = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty());
+    let (Some(x), Some(y), Some(w), Some(h), None) = (
+        parts.next().and_then(|s| s.parse::<f64>().ok()),
+        parts.next().and_then(|s| s.parse::<f64>().ok()),
+        parts.next().and_then(|s| s.parse::<f64>().ok()),
+        parts.next().and_then(|s| s.parse::<f64>().ok()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
 }
 
 fn push(out: &mut Vec<RawDeclaration>, name: &str, value: &str) {
@@ -422,5 +485,33 @@ mod tests {
             css_style.get("fill"),
             Some(&PropertyValue::Color(Rgba::from_u8(0, 0, 255, 255)))
         );
+    }
+
+    #[test]
+    fn svg_viewbox_without_dimensions_defaults_width_to_100_percent() {
+        let tree = Rc::new(TestTree::new());
+        let html = tree.add("html", None);
+        let body = tree.add("body", Some(html));
+        let auto_vb = tree.add_with_namespace("svg", SVG_NS, Some(body));
+        let no_vb = tree.add_with_namespace("svg", SVG_NS, Some(body));
+        let attr_w = tree.add_with_namespace("svg", SVG_NS, Some(body));
+        let css_h = tree.add_with_namespace("svg", SVG_NS, Some(body));
+
+        tree.element(auto_vb).set_attr("viewBox", "0 0 24 24");
+        tree.element(attr_w).set_attr("viewBox", "0 0 24 24");
+        tree.element(attr_w).set_attr("width", "32");
+        tree.element(css_h).set_attr("viewBox", "0 0 24 12");
+        tree.element(css_h).set_attr("style", "height: 50px");
+
+        let mut resolver = StyleResolver::new(&[], MediaEnvironment::default());
+        assert_eq!(
+            resolver.resolve(&tree.element(auto_vb)).get("width"),
+            Some(&PropertyValue::LengthPercentage(
+                LengthPercentage::Percentage(100.0)
+            ))
+        );
+        assert_eq!(resolver.resolve(&tree.element(no_vb)).get("width"), None);
+        assert_eq!(resolver.resolve(&tree.element(attr_w)).get("width"), None);
+        assert_eq!(resolver.resolve(&tree.element(css_h)).get("width"), None);
     }
 }

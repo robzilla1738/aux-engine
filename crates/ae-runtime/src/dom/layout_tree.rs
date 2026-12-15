@@ -92,7 +92,13 @@ use ae_text::FontSet;
 /// An HTML `canvas` is not in this list: it is projected as an atomic box at its bitmap
 /// size. `svg` names an HTML-namespace element only. A real `<svg>` is in the SVG
 /// namespace, so this list does not see it.
-const REPLACED_ELEMENTS: [&str; 7] = ["audio", "embed", "iframe", "img", "input", "object", "svg"];
+const REPLACED_ELEMENTS: [&str; 6] = ["embed", "iframe", "img", "input", "object", "svg"];
+
+/// Default UA control box width for `<audio controls>`, in CSS pixels.
+/// Spec: WHATWG HTML §4.8.10.14 & §15.3.2.
+const AUDIO_CONTROLS_WIDTH: f64 = 300.0;
+/// Default UA control box height for `<audio controls>`, in CSS pixels.
+const AUDIO_CONTROLS_HEIGHT: f64 = 32.0;
 
 /// Default canvas bitmap width, in CSS pixels. WHATWG HTML, the `canvas` element.
 const CANVAS_INTRINSIC_WIDTH: f64 = 300.0;
@@ -508,6 +514,18 @@ impl Builder<'_> {
             && self.images.get(&slot).is_none()
         {
             return self.unloaded_frame(slot, &name, &style);
+        }
+        if html && name == "audio" {
+            // Spec: WHATWG HTML §4.8.10.14 & §15.3.2: `<audio controls>` lays
+            // out as an atomic replaced control box (`audio:not([controls])` is
+            // already excluded by `generates_no_box`).
+            return Ok(atomic_replaced(
+                &name,
+                slot,
+                &style,
+                AUDIO_CONTROLS_WIDTH,
+                AUDIO_CONTROLS_HEIGHT,
+            ));
         }
         if html && name == "wbr" {
             // Spec: WHATWG HTML §4.5.28 and §15.3.2 (`wbr { content: '\200B'; }`):
@@ -2358,8 +2376,9 @@ fn is_html_element(document: &Document, slot: NodeSlot) -> Result<bool, LayoutTr
 
 /// Whether `slot` generates no box at all.
 ///
-/// Spec: CSS 2.2 §9.2.4 (`display: none` removes the subtree from the box tree) and
-/// WHATWG HTML §4.10.5 (`input` type `hidden` must not be rendered).
+/// Spec: CSS 2.2 §9.2.4 (`display: none` removes the subtree from the box tree),
+/// WHATWG HTML §4.10.5 (`input` type `hidden` must not be rendered), and
+/// WHATWG HTML §15.3.2 (`audio:not([controls])` does not render).
 fn generates_no_box(
     document: &Document,
     slot: NodeSlot,
@@ -2368,7 +2387,14 @@ fn generates_no_box(
     if is_display_none(style) {
         return Ok(true);
     }
-    if !is_html_element(document, slot)? || document.element_local_name(slot)? != "input" {
+    if !is_html_element(document, slot)? {
+        return Ok(false);
+    }
+    let name = document.element_local_name(slot)?;
+    if name == "audio" {
+        return Ok(document.attribute(slot, "controls")?.is_none());
+    }
+    if name != "input" {
         return Ok(false);
     }
     Ok(document

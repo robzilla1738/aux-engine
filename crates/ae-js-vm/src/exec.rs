@@ -163,6 +163,8 @@ pub struct Realm {
     /// Persistent ES module graph shared across `<script type="module">` and
     /// dynamic `import()` on a web page (WHATWG HTML §8.1.6 module map).
     page_modules: PageModuleState,
+    /// Document import map (WHATWG HTML §8.1.6.5).
+    import_map: crate::import_map::ImportMap,
     instruction_fuel: u64,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
@@ -303,6 +305,7 @@ impl Realm {
             module_byte_loader: None,
             script_referrer: String::new(),
             page_modules: PageModuleState::default(),
+            import_map: crate::import_map::ImportMap::default(),
             instruction_fuel: u64::MAX,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
@@ -328,6 +331,26 @@ impl Realm {
     /// Sets the script path `import()` resolves relative specifiers against.
     pub fn set_script_referrer(&mut self, referrer: impl Into<String>) {
         self.script_referrer = referrer.into();
+    }
+
+    /// Parses and merges one `<script type="importmap">` JSON string into this
+    /// realm's import map against `base_url`.
+    ///
+    /// Spec: WHATWG HTML §8.1.6.5 ("parse an import map string" and "merge
+    /// existing and new import maps").
+    ///
+    /// # Errors
+    /// Returns [`VmError::Exception`] (`TypeError`) when the JSON payload is
+    /// malformed or violates the import map schema.
+    pub fn register_import_map(&mut self, json: &str, base_url: &str) -> Result<(), VmError> {
+        let parsed = crate::import_map::ImportMap::parse(json, base_url).map_err(|message| {
+            VmError::Exception {
+                name: "TypeError".to_owned(),
+                message,
+            }
+        })?;
+        self.import_map.merge(parsed);
+        Ok(())
     }
 
     /// Sets the embedder base URL that relative `new URL(input)` resolves
@@ -972,6 +995,7 @@ impl Realm {
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
+        let import_map = self.import_map.clone();
         let mut page_modules = if preserve_modules {
             Some(std::mem::take(&mut self.page_modules))
         } else {
@@ -999,6 +1023,7 @@ impl Realm {
             vm.module_loader = module_loader.take();
             vm.module_byte_loader = module_byte_loader.take();
             vm.script_referrer = script_referrer;
+            vm.import_map = import_map;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
             vm.performance = performance;
@@ -1110,13 +1135,9 @@ impl Realm {
             } else {
                 Ok(None)
             };
-            let result = match (result, saved_out) {
-                (Ok(v), Ok(saved)) => Ok((v, saved)),
-                (Err(e), _) | (_, Err(e)) => Err(e),
-            };
-            let (result, saved_out) = match result {
-                Ok((v, saved)) => (Ok(v), saved),
-                Err(e) => (Err(e), None),
+            let (result, saved_out) = match saved_out {
+                Ok(saved) => (result, saved),
+                Err(err) => (result.and(Err(err)), None),
             };
             let program = std::mem::replace(
                 &mut vm.program,
@@ -2224,6 +2245,8 @@ pub(crate) struct Interp<'gc> {
     pub(crate) module_loader: Option<ModuleSourceLoader>,
     pub(crate) module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     pub(crate) script_referrer: String,
+    /// Document import map used for static/dynamic module resolution (WHATWG HTML §8.1.6.5).
+    pub(crate) import_map: crate::import_map::ImportMap,
     /// Environment parent shared by module environments.
     pub(crate) module_parent: Option<Gc<'gc, JsCell>>,
     /// Dynamic `import()` promises waiting for a module to finish evaluating.

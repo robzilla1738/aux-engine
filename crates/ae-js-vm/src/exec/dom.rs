@@ -3892,10 +3892,17 @@ impl<'gc> Interp<'gc> {
         crate::native::apply_new_target(self, document, new_target)
     }
 
-    /// `Document.URL` (WHATWG DOM §4.5). No URL is modelled, so documents
-    /// report `"about:blank"`.
+    /// `Document.URL` (WHATWG DOM §4.5).
+    ///
+    /// Returns the active session history URL for the realm's primary document
+    /// and `"about:blank"` for browsing-context-less documents.
     pub(crate) fn dom_document_url(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
+        let primary = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        if document == primary {
+            let url = self.nav_current_url()?;
+            return self.new_string(&url.href());
+        }
         self.new_string("about:blank")
     }
 
@@ -3941,6 +3948,34 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn dom_document_referrer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.dom_document_handle(this)?;
         self.new_string("")
+    }
+
+    /// `get Document.prototype.domain` (WHATWG HTML §7.5.1).
+    ///
+    /// Returns the serialized host of the active document's origin, or `""` for
+    /// opaque origins (such as `about:blank`) and browsing-context-less documents.
+    pub(crate) fn dom_document_domain(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let primary = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        if document != primary {
+            return self.new_string("");
+        }
+        let url = self.nav_current_url()?;
+        self.new_string(&url.hostname())
+    }
+
+    /// `set Document.prototype.domain` (WHATWG HTML §7.5.1).
+    ///
+    /// Under modern default `Origin-Agent-Cluster` semantics, assigning
+    /// `document.domain` converts the value to a string and is a no-op.
+    pub(crate) fn dom_document_set_domain(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        let _ = self.to_string(value)?;
+        Ok(Val::undef())
     }
 
     /// `Document.defaultView` (WHATWG HTML §7.3.1).

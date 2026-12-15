@@ -82,6 +82,7 @@ mod cell;
 mod date;
 mod exec;
 pub mod frame;
+mod import_map;
 mod intl;
 mod module_rec;
 

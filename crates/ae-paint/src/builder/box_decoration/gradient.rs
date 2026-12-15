@@ -101,9 +101,41 @@ pub(super) fn resolve_background_gradients(
     computed: &ComputedStyle,
     padding: BoxRect,
 ) -> BackgroundGradients {
+    resolve_gradients_for_properties(
+        computed,
+        padding,
+        &[("background-image", false), ("background", true)],
+    )
+}
+
+/// Resolves gradient layers in `mask-image`, `-webkit-mask-image`, `mask`, or
+/// `-webkit-mask` when no `url()` mask reference takes precedence.
+///
+/// Spec: CSS Masking Module Level 1 §§5.1, 7.4.
+pub(super) fn resolve_mask_gradients(
+    computed: &ComputedStyle,
+    mask_box: BoxRect,
+) -> BackgroundGradients {
+    resolve_gradients_for_properties(
+        computed,
+        mask_box,
+        &[
+            ("mask-image", false),
+            ("-webkit-mask-image", false),
+            ("mask", true),
+            ("-webkit-mask", true),
+        ],
+    )
+}
+
+fn resolve_gradients_for_properties(
+    computed: &ComputedStyle,
+    box_rect: BoxRect,
+    properties: &[(&str, bool)],
+) -> BackgroundGradients {
     let ctx = gradient_value_context(computed);
     let current = computed.current_color();
-    for property in ["background-image", "background"] {
+    for &(property, shorthand) in properties {
         let Some(value) = computed.get(property) else {
             continue;
         };
@@ -120,11 +152,10 @@ pub(super) fn resolve_background_gradients(
         if layers.iter().any(|layer| layer_has_url(layer)) {
             return BackgroundGradients::None;
         }
-        let shorthand = property == "background";
         let mut resolved = Vec::new();
-        // CSS Backgrounds 3 §3.2: layer 0 is topmost; paint from bottom to top.
+        // CSS Backgrounds 3 §3.2 / CSS Masking 1 §5.1: layer 0 is topmost; paint from bottom to top.
         for layer in layers.iter().rev() {
-            match resolve_single_layer(layer, shorthand, padding, current, &ctx) {
+            match resolve_single_layer(layer, shorthand, box_rect, current, &ctx) {
                 LayerResult::Skip => {}
                 LayerResult::Unsupported => return BackgroundGradients::Unsupported,
                 LayerResult::Gradient(gradient) => resolved.push(gradient),

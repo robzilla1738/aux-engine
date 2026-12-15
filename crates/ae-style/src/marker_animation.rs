@@ -193,37 +193,16 @@ impl MarkerAnimation {
         };
         let frame = if e < 0.5 { a } else { b };
         let mut declarations = frame.declarations.clone();
-        // Spec: Web Animations 1 §6.1, CSS Color 4 §12, and CSS Backgrounds 3 §7.4.
-        // Interpolate scalar numbers, premultiplied sRGB colors, and `box-shadow`
-        // lists across the keyframe interval; non-interpolable pairs keep the
-        // discrete ½ switch above.
-        if e > 0.0 && e < 1.0 {
-            declarations.extend(b.declarations.iter().filter_map(|decl| {
-                let start = a
-                    .declarations
-                    .iter()
-                    .rev()
-                    .find(|other| other.name.eq_ignore_ascii_case(&decl.name))?;
-                let start_tokens =
-                    crate::substitute_var(&start.value, &style.custom_properties).ok()?;
-                let end_tokens =
-                    crate::substitute_var(&decl.value, &style.custom_properties).ok()?;
-                let lower = decl.name.to_ascii_lowercase();
-                let text = if blends(&lower) {
-                    blend_numbers(&start_tokens, &end_tokens, e)
-                } else if crate::computed::is_color_property(&lower) {
-                    blend_color_tokens(&start_tokens, &end_tokens, style, e)
-                } else if lower == "box-shadow" {
-                    blend_box_shadow_tokens(&start_tokens, &end_tokens, style, e)
-                } else {
-                    None
-                }?;
-                Some(ae_css::parser::RawDeclaration {
-                    name: decl.name.clone(),
-                    value: ae_css::parser::parse_component_values_str(&text),
-                    important: false,
-                })
-            }));
+        // Spec: Web Animations 1 §§5.3.2–5.3.3, §6.1; CSS Color 4 §12;
+        // CSS Backgrounds 3 §7.4. Only keyframes declaring a given property
+        // form its interpolation intervals; missing 0%/100% endpoints draw from
+        // the element's underlying computed style.
+        for lower in self.interpolable_properties() {
+            if let Some(decl) = self.interpolate_property_declaration(
+                &lower, style, timing, progress, before, prev_idx, end, max_idx,
+            ) {
+                declarations.push(decl);
+            }
         }
         // CSS Display 3 §2.7. Display interpolation is per-property, not
         // per-keyframe: a `none` endpoint yields the non-`none` value for the
@@ -253,6 +232,144 @@ impl MarkerAnimation {
         }
         declarations
     }
+
+    fn interpolable_properties(&self) -> Vec<String> {
+        let mut props = Vec::new();
+        for kf in &self.frames {
+            for decl in &kf.declarations {
+                let lower = decl.name.to_ascii_lowercase();
+                if (blends(&lower)
+                    || crate::computed::is_color_property(&lower)
+                    || lower == "box-shadow")
+                    && !props.iter().any(|seen| seen == &lower)
+                {
+                    props.push(lower);
+                }
+            }
+        }
+        props
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn interpolate_property_declaration(
+        &self,
+        lower: &str,
+        style: &ComputedStyle,
+        timing: &AnimationTiming,
+        progress: f64,
+        before: bool,
+        prev_idx: usize,
+        end: usize,
+        max_idx: usize,
+    ) -> Option<ae_css::parser::RawDeclaration> {
+        let find_decl = |idx: usize| -> Option<&ae_css::parser::RawDeclaration> {
+            self.frames[idx]
+                .declarations
+                .iter()
+                .rev()
+                .find(|d| d.name.eq_ignore_ascii_case(lower))
+        };
+        let prev_match = (0..=prev_idx).rev().find(|&i| find_decl(i).is_some());
+        let next_match = (end..=max_idx).find(|&i| find_decl(i).is_some());
+        if prev_match.is_none() && next_match.is_none() {
+            return None;
+        }
+        let start_frame_idx = prev_match.unwrap_or(0);
+        let end_frame_idx = next_match.unwrap_or(max_idx);
+        let start_frame = &self.frames[start_frame_idx];
+        let end_frame = &self.frames[end_frame_idx];
+        let span = end_frame.offset - start_frame.offset;
+        let local = if span.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            (progress - start_frame.offset) / span
+        };
+        let easing = start_frame
+            .easing
+            .as_deref()
+            .unwrap_or(&timing.timing_function);
+        let interp = eased(easing, local, before)?;
+        if interp <= 0.0 || interp >= 1.0 {
+            if start_frame_idx == prev_idx && end_frame_idx == end {
+                return None;
+            }
+            let chosen = find_decl(if interp < 0.5 {
+                start_frame_idx
+            } else {
+                end_frame_idx
+            })?;
+            return Some(ae_css::parser::RawDeclaration {
+                name: lower.to_owned(),
+                value: chosen.value.clone(),
+                important: false,
+            });
+        }
+        let start_tokens = match find_decl(start_frame_idx) {
+            Some(decl) => crate::substitute_var(&decl.value, &style.custom_properties).ok(),
+            None => underlying_property_tokens(style, lower),
+        }?;
+        let end_tokens = match find_decl(end_frame_idx) {
+            Some(decl) => crate::substitute_var(&decl.value, &style.custom_properties).ok(),
+            None => underlying_property_tokens(style, lower),
+        }?;
+        let text = if blends(lower) {
+            blend_numbers(&start_tokens, &end_tokens, interp)
+        } else if crate::computed::is_color_property(lower) {
+            blend_color_tokens(&start_tokens, &end_tokens, style, interp)
+        } else if lower == "box-shadow" {
+            blend_box_shadow_tokens(&start_tokens, &end_tokens, style, interp)
+        } else {
+            None
+        }?;
+        Some(ae_css::parser::RawDeclaration {
+            name: lower.to_owned(),
+            value: ae_css::parser::parse_component_values_str(&text),
+            important: false,
+        })
+    }
+}
+
+/// Spec: Web Animations 1 §5.3.2. Resolves the underlying computed value tokens
+/// for a property omitted from a 0% or 100% keyframe endpoint.
+fn underlying_property_tokens(style: &ComputedStyle, lower: &str) -> Option<Vec<ComponentValue>> {
+    if blends(lower) {
+        let text = match style.get(lower) {
+            Some(PropertyValue::Number(n)) => format!("{n}"),
+            Some(PropertyValue::Percentage(p)) => format!("{}", p / 100.0),
+            Some(PropertyValue::Tokens(tokens)) => return Some(tokens.clone()),
+            _ => "1".to_owned(),
+        };
+        return Some(ae_css::parser::parse_component_values_str(&text));
+    }
+    if crate::computed::is_color_property(lower) {
+        if let Some(tokens) = style.cssom_color_tokens.get(lower) {
+            return Some(tokens.clone());
+        }
+        let val = style
+            .get(lower)
+            .cloned()
+            .or_else(|| crate::computed::initial_value(lower));
+        return match val {
+            Some(PropertyValue::Color(c)) => Some(ae_css::parser::parse_component_values_str(
+                &ae_css::color::serialize_cssom_rgba(c),
+            )),
+            Some(PropertyValue::Keyword(kw)) => {
+                Some(ae_css::parser::parse_component_values_str(&kw))
+            }
+            Some(PropertyValue::Tokens(tokens)) => Some(tokens),
+            _ => Some(ae_css::parser::parse_component_values_str("transparent")),
+        };
+    }
+    if lower == "box-shadow" {
+        return match style.get("box-shadow") {
+            Some(PropertyValue::Tokens(tokens)) => Some(tokens.clone()),
+            Some(PropertyValue::Keyword(kw)) => {
+                Some(ae_css::parser::parse_component_values_str(kw))
+            }
+            _ => Some(ae_css::parser::parse_component_values_str("none")),
+        };
+    }
+    None
 }
 
 /// Spec: Web Animations 1 §6.1. The properties whose keyframe values blend
@@ -870,8 +987,8 @@ fn bezier(input: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MarkerAnimation, sample};
-    use crate::{ComputedStyle, computed::compute_value};
+    use super::{MarkerAnimation, evaluate_active, sample, single_number};
+    use crate::{ComputedStyle, PropertyValue, computed::compute_value};
     use ae_css::{parse_declaration_list, stylesheet::Stylesheet};
     use std::collections::BTreeMap;
 
@@ -1058,5 +1175,55 @@ mod tests {
             render(css, "animation: x 1s -1000ms linear paused forwards"),
             None
         );
+    }
+
+    #[test]
+    fn missing_keyframe_endpoints_interpolate_against_underlying_style() -> Result<(), String> {
+        let mut style = ComputedStyle::default();
+        style.properties.insert(
+            "animation".to_owned(),
+            PropertyValue::Tokens(ae_css::parser::parse_component_values_str(
+                "enter 1s linear -250ms paused",
+            )),
+        );
+        style
+            .properties
+            .insert("opacity".to_owned(), PropertyValue::Number(0.8));
+        style.properties.insert(
+            "color".to_owned(),
+            PropertyValue::Color(ae_css::color::Rgba::from_u8(0, 0, 200, 255)),
+        );
+        let sheet = Stylesheet::parse(
+            "@keyframes enter { 0% { opacity: 0; } 50% { color: rgb(200, 0, 0); } }",
+        );
+        let rule = sheet
+            .keyframes
+            .values()
+            .next()
+            .ok_or_else(|| "missing keyframes rule".to_owned())?;
+        let (_, anim) =
+            MarkerAnimation::parse(rule).ok_or_else(|| "failed to parse animation".to_owned())?;
+        let (_, decls) = evaluate_active(&style, 0.0, |name| (name == "enter").then_some(&anim));
+        let opacity = decls
+            .iter()
+            .rev()
+            .find(|d| d.name.eq_ignore_ascii_case("opacity"))
+            .and_then(|d| single_number(&d.value))
+            .ok_or_else(|| "missing opacity".to_owned())?;
+        assert!((opacity - 0.2).abs() < 1e-6, "opacity={opacity}");
+        let color_decl = decls
+            .iter()
+            .rev()
+            .find(|d| d.name.eq_ignore_ascii_case("color"))
+            .ok_or_else(|| "missing color decl".to_owned())?;
+        let parsed_color = ae_css::color::parse_color_from_values(&color_decl.value)
+            .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            parsed_color
+                .resolve(style.current_color(), false)
+                .to_u8_rgba(),
+            [100, 0, 100, 255]
+        );
+        Ok(())
     }
 }

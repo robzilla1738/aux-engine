@@ -4068,39 +4068,17 @@ fn absolute_extra_y(used: &UsedStyle, basis: f64) -> f64 {
 
 /// Min-content and max-content of an absolute's inline content.
 ///
-/// Spec: CSS 2.2 §10.3.7. Text mins take the max and text maxes sum. An element
-/// child contributes the max of its own content sizes. `display: none` and
-/// out-of-flow children are skipped. This box's border and padding
-/// stay in the absolute solver's `extra` and are not added here.
+/// Spec: CSS 2.2 §10.3.7. Reuses the normal inline/flex/grid intrinsic content
+/// measurement so replaced, fixed-width, and flex/grid children contribute
+/// their shrink-to-fit sizes while keeping this box's border and padding in the
+/// absolute solver's `extra`.
 fn absolute_inline_content(
     element: &ElementNode<'_>,
     used: &UsedStyle,
     fonts: &FontSet,
     inherited: &Inherited,
 ) -> Result<(f64, f64), LayoutError> {
-    let mut min_content = 0.0_f64;
-    let mut max_content = 0.0_f64;
-    let child_inherited = inherited.child(used);
-    for child in &element.children {
-        match child {
-            Node::Text(text) => {
-                let (min, max) = inline::measure_text(text, used, fonts)?;
-                min_content = min_content.max(min);
-                max_content += max;
-            }
-            Node::Element(nested) => {
-                let nested_used = resolve(nested.style, &child_inherited)?;
-                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
-                    continue;
-                }
-                let (min, max) =
-                    absolute_inline_content(nested, &nested_used, fonts, &child_inherited)?;
-                min_content = min_content.max(min);
-                max_content = max_content.max(max);
-            }
-        }
-    }
-    Ok((min_content, max_content))
+    content_intrinsic_used(element, used, fonts, inherited)
 }
 
 /// Max-content block size of an absolute's content, when this engine has one.
@@ -4816,6 +4794,16 @@ fn collect_inline_intrinsic(
                         acc.flush_line();
                         continue;
                     }
+                    // Spec: CSS 2.2 §10.3.2 & §10.3.7. Replaced inline elements
+                    // (`<img>`, `<svg>`) honor explicit `width` even when `display: inline`.
+                    if (nested.name.eq_ignore_ascii_case("img")
+                        || nested.name.eq_ignore_ascii_case("svg"))
+                        && definite_content_width(&nested_used, None).is_some()
+                    {
+                        let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
+                        acc.push_atomic(min, max);
+                        continue;
+                    }
                     let font = nested_used.font_size;
                     let root = nested_used.root_font_size;
                     let lead = nested_used.border.left
@@ -4846,6 +4834,18 @@ pub(crate) fn content_intrinsic(
         return Ok((0.0, 0.0));
     }
     let used = resolve(element.style, inherited)?;
+    content_intrinsic_used(element, &used, fonts, inherited)
+}
+
+fn content_intrinsic_used(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    if element.children.is_empty() || used.container.is_some() {
+        return Ok((0.0, 0.0));
+    }
     if matches!(used.display, Display::Flex | Display::InlineFlex) {
         return crate::flex::inline_intrinsic(element, fonts, inherited);
     }
@@ -4853,7 +4853,7 @@ pub(crate) fn content_intrinsic(
         return crate::grid::inline_intrinsic(element, fonts, inherited);
     }
     let mut acc = InlineIntrinsicAcc::new();
-    collect_inline_intrinsic(element, &used, fonts, inherited, &mut acc)?;
+    collect_inline_intrinsic(element, used, fonts, inherited, &mut acc)?;
     Ok(acc.finish())
 }
 

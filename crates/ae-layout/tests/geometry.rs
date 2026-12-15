@@ -15969,3 +15969,72 @@ fn table_caption_max_content_does_not_widen_table_with_columns() -> Result<(), S
     )?;
     Ok(())
 }
+
+#[test]
+fn grid_out_of_flow_static_position_honors_alignment() -> Result<(), String> {
+    // Spec: CSS Grid 1 §9.2 — an out-of-flow child of a grid container uses
+    // `align-items`/`align-self` and `justify-items`/`justify-self` for its static position,
+    // even when its containing block is an outer `position: relative` ancestor.
+    let outer = styles(&[("display", "block"), ("position", "relative")]);
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "200px 200px"),
+        ("padding-top", "40px"),
+        ("padding-bottom", "20px"),
+        ("align-items", "center"),
+        ("justify-items", "center"),
+        ("width", "400px"),
+    ]);
+    let in_flow = styles(&[("display", "block"), ("height", "200px")]);
+    let abs_center = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("width", "100px"),
+        ("height", "80px"),
+    ]);
+    let abs_right = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("right", "0px"),
+        ("margin-top", "-20px"),
+        ("width", "120px"),
+        ("height", "60px"),
+    ]);
+    let abs_end = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("align-self", "end"),
+        ("justify-self", "end"),
+        ("width", "50px"),
+        ("height", "30px"),
+    ]);
+    let root = element(
+        &outer,
+        vec![Node::Element(element(
+            &grid_style,
+            vec![
+                Node::Element(element(&in_flow, Vec::new())),
+                Node::Element(element(&abs_center, Vec::new())),
+                Node::Element(element(&abs_right, Vec::new())),
+                Node::Element(element(&abs_end, Vec::new())),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    // Grid content box is x=0..400, y=40..240 (height 200).
+    let centered = find_box(&laid.fragment_tree.root, 100.0, 80.0)?;
+    near("centered x", centered.rect.x, 150.0)?;
+    near("centered y", centered.rect.y, 100.0)?;
+
+    // `right: 0`, vertically centered in y=40..240 => y = 40 + (200 - 60)/2 - 20 = 90.
+    let right_box = find_box(&laid.fragment_tree.root, 120.0, 60.0)?;
+    near("right box x", right_box.rect.x, 280.0)?;
+    near("right box y", right_box.rect.y, 90.0)?;
+
+    // `align-self: end; justify-self: end` => x = 400 - 50 = 350, y = 40 + 200 - 30 = 210.
+    let end_box = find_box(&laid.fragment_tree.root, 50.0, 30.0)?;
+    near("end box x", end_box.rect.x, 350.0)?;
+    near("end box y", end_box.rect.y, 210.0)?;
+    Ok(())
+}

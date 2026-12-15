@@ -864,12 +864,17 @@ pub fn render_live_document_view(
 /// Returns [`RenderError::Network`] when the document itself cannot be fetched,
 /// and the same later-stage errors as [`render_html`].
 pub fn render_url(url: &str, options: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let document = net_loader::fetch_document_with(url, options.network.document_timeout)?;
+    let (document, client) =
+        net_loader::fetch_document_with_client(url, options.network.document_timeout)?;
     let mut options = options.clone();
     options.document_url = Some(document.final_url);
     options.document_dir = None;
     options.server_root = None;
-    render_html(&document.html, &options)
+    let view = Rc::new(PageView::new(
+        options.clone(),
+        open_loader_with_client(&options, Some(client))?,
+    ));
+    render_html_with(&document.html, &options, &view)
 }
 
 enum OpenedLoader {
@@ -897,11 +902,19 @@ impl OpenedLoader {
 }
 
 fn open_loader(base: &RenderOptions) -> Result<OpenedLoader, RenderError> {
+    open_loader_with_client(base, None)
+}
+
+fn open_loader_with_client(
+    base: &RenderOptions,
+    initial_client: Option<ae_net::client::HttpClient>,
+) -> Result<OpenedLoader, RenderError> {
     if let Some(url) = &base.document_url {
-        return Ok(OpenedLoader::Net(Box::new(NetLoader::open_with(
+        return Ok(OpenedLoader::Net(Box::new(NetLoader::open_with_client(
             url,
             base.network,
             base.subresource_cache.clone(),
+            initial_client,
         )?)));
     }
     if base.document_dir.is_some() || base.server_root.is_some() {
@@ -1330,8 +1343,6 @@ fn drive_document_loop(
     depth: usize,
 ) -> Result<(ae_runtime::EventLoop, ae_runtime::ClassicScriptReport), RenderError> {
     let initial_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
-    // Named access has to precede the script that reads the bare name, and
-    // again after scripts and `load` so a frame callback sees an id they added.
     let mut early_errors = Vec::new();
     publish_window_named_elements(event_loop.window(), &mut early_errors);
     let mut scripts = run_scripts(&mut event_loop, &view.opened, &mut early_errors)?;
@@ -1342,30 +1353,19 @@ fn drive_document_loop(
     let post_load_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, post_load_frames, &mut scripts.errors);
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
-    // Frame `load` handlers may have connected scripts. They run before the
-    // document `load` phase, so they are still post-parse dynamic scripts.
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     if let Err(error) = event_loop.window().eval(ae_runtime::WINDOW_LOAD_SCRIPT) {
         scripts.errors.push(error.to_string());
     }
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
-    // A `window.onload` handler can connect scripts as well.
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
-    // Spec: WHATWG HTML, "update the rendering". A render consumes its whole
-    // animation-frame budget. `EventLoop::pump` stops as soon as the loop is
-    // idle, so a page with no pending callback would advance a single frame and
-    // an entry animation would still paint at its first keyframe; one `pump(1)`
-    // per budgeted frame advances the shared clock exactly that far while
-    // timers and queued tasks still run in order.
-    pump_animation_frames(
+    let _ = pump_animation_frames(
         &mut event_loop,
         base.animation_pump_budget,
         &mut scripts.errors,
     );
     let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
-    // Timer and animation-frame callbacks can connect scripts too; prepare them
-    // before style, layout, and paint observe the final tree.
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
     Ok((event_loop, scripts))
@@ -1666,13 +1666,28 @@ fn render_prepared_document(
     Ok(page)
 }
 
-const INTERACTION_PROBE_JS: &str = r"(function () {
+const PROBE_SCROLL_AND_LINKS_JS: &str = r"(function () {
   var errors = [];
   var scrollStart = Math.round(Number(window.scrollY) || 0);
   try {
     if (typeof window.scrollTo === 'function') window.scrollTo(0, 200);
   } catch (e) { errors.push(String(e)); }
   var scrollAfter = Math.round(Number(window.scrollY) || 0);
+  var links = [];
+  try {
+    links = Array.prototype.slice.call(document.querySelectorAll('a[href]'));
+  } catch (e) { errors.push(String(e)); }
+  var validLinks = 0;
+  for (var j = 0; j < links.length; j++) {
+    var href = String(links[j].href || '');
+    if (href && href.indexOf('javascript:') !== 0) validLinks++;
+  }
+  return [scrollStart, scrollAfter, links.length, validLinks, errors.length].join('|')
+    + (errors.length ? '\n' + errors.join('\n') : '');
+})()";
+
+const PROBE_FOCUS_JS: &str = r"(function () {
+  var errors = [];
   var focusables = [];
   try {
     focusables = Array.prototype.slice.call(
@@ -1689,37 +1704,24 @@ const INTERACTION_PROBE_JS: &str = r"(function () {
       }
     } catch (e) { errors.push(String(e)); }
   }
-  var links = [];
+  return [focusables.length, focused, errors.length].join('|')
+    + (errors.length ? '\n' + errors.join('\n') : '');
+})()";
+
+const PROBE_CLICK_COUNT_JS: &str = r"(function () {
   try {
-    links = Array.prototype.slice.call(document.querySelectorAll('a[href]'));
-  } catch (e) {}
-  var validLinks = 0;
-  for (var j = 0; j < links.length; j++) {
-    var href = String(links[j].href || '');
-    if (href && href.indexOf('javascript:') !== 0) validLinks++;
-  }
-  var clickables = [];
-  try {
-    clickables = Array.prototype.slice.call(
-      document.querySelectorAll('button,summary,input[type=checkbox],input[type=radio],[role=button]')
-    );
-  } catch (e) {}
-  var clicked = 0;
-  for (var k = 0; k < clickables.length && k < 8; k++) {
-    try {
-      var ctl = clickables[k];
-      if (!ctl.disabled && typeof ctl.click === 'function') {
-        ctl.click();
-        clicked++;
-      }
-    } catch (e) { errors.push(String(e)); }
-  }
+    return String(document.querySelectorAll('button,summary,input[type=checkbox],input[type=radio],[role=button]').length);
+  } catch (e) { return '0'; }
+})()";
+
+const PROBE_FORMS_JS: &str = r"(function () {
+  var errors = [];
   var forms = [];
   try {
     forms = Array.prototype.slice.call(
       document.querySelectorAll('input:not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button]):not([type=hidden]),textarea,select')
     );
-  } catch (e) {}
+  } catch (e) { errors.push(String(e)); }
   var updated = 0;
   for (var m = 0; m < forms.length && m < 8; m++) {
     try {
@@ -1742,63 +1744,135 @@ const INTERACTION_PROBE_JS: &str = r"(function () {
       }
     } catch (e) { errors.push(String(e)); }
   }
-  return [
-    scrollStart, scrollAfter, focusables.length, focused,
-    clickables.length, clicked, links.length, validLinks,
-    forms.length, updated, errors.length
-  ].join('|') + (errors.length ? '\n' + errors.join('\n') : '');
+  return [forms.length, updated, errors.length].join('|')
+    + (errors.length ? '\n' + errors.join('\n') : '');
 })()";
 
-fn run_interaction_probe(event_loop: &mut ae_runtime::EventLoop) -> InteractionProbe {
-    let mut probe = InteractionProbe::default();
-    let eval = match event_loop.window().eval(INTERACTION_PROBE_JS) {
+/// Bounded bytecode instruction fuel granted per user-gesture phase of the
+/// post-load interaction probe.
+///
+/// Spec: WHATWG HTML §8.1.7 — each user interaction (scroll, focus, click,
+/// form input) runs as a separate event-loop task with its own microtask
+/// checkpoint rather than sharing one cumulative fuel slice across dozens of
+/// synthetic interactions.
+const INTERACTION_PROBE_INSTRUCTION_FUEL: u64 = 40_000_000;
+
+/// Wall-clock ceiling for the entire post-load interaction probe so a
+/// pathological page handler cannot stall headless rendering.
+const INTERACTION_PROBE_WALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn eval_probe_phase(
+    event_loop: &mut ae_runtime::EventLoop,
+    script: &str,
+    probe: &mut InteractionProbe,
+) -> Option<(Vec<String>, Vec<String>)> {
+    event_loop
+        .window()
+        .set_instruction_fuel(INTERACTION_PROBE_INSTRUCTION_FUEL);
+    let eval = match event_loop.window().eval(script) {
         Ok(outcome) => outcome.value,
         Err(error) => {
             probe.post_interaction_errors += 1;
             probe.probe_error_messages.push(error.to_string());
-            return probe;
+            return None;
         }
     };
     let mut lines = eval.lines();
-    if let Some(summary) = lines.next() {
-        let cols: Vec<&str> = summary.split('|').collect();
-        if cols.len() == 11 {
-            probe.scroll_start_y = cols[0].parse().unwrap_or(0);
-            probe.scroll_after_y = cols[1].parse().unwrap_or(0);
-            probe.focusable_count = cols[2].parse().unwrap_or(0);
-            probe.focused_count = cols[3].parse().unwrap_or(0);
-            probe.clickable_count = cols[4].parse().unwrap_or(0);
-            probe.clicked_count = cols[5].parse().unwrap_or(0);
-            probe.link_count = cols[6].parse().unwrap_or(0);
-            probe.valid_link_hrefs = cols[7].parse().unwrap_or(0);
-            probe.form_controls_probed = cols[8].parse().unwrap_or(0);
-            probe.form_controls_updated = cols[9].parse().unwrap_or(0);
-            probe.post_interaction_errors = cols[10].parse().unwrap_or(0);
-        } else {
-            probe.post_interaction_errors += 1;
-            probe
-                .probe_error_messages
-                .push(format!("unexpected probe output: {summary}"));
-        }
-    } else {
+    let Some(summary) = lines.next() else {
         probe.post_interaction_errors += 1;
         probe
             .probe_error_messages
             .push("empty probe output".to_owned());
+        return None;
+    };
+    let cols = summary.split('|').map(str::to_owned).collect();
+    let errs = lines.map(str::to_owned).collect();
+    Some((cols, errs))
+}
+
+fn run_interaction_probe(event_loop: &mut ae_runtime::EventLoop) -> InteractionProbe {
+    let mut probe = InteractionProbe::default();
+    let started = std::time::Instant::now();
+    event_loop
+        .window()
+        .set_task_deadline(Some(started + INTERACTION_PROBE_WALL_BUDGET));
+
+    if let Some((cols, errs)) = eval_probe_phase(event_loop, PROBE_SCROLL_AND_LINKS_JS, &mut probe)
+        && cols.len() == 5
+    {
+        probe.scroll_start_y = cols[0].parse().unwrap_or(0);
+        probe.scroll_after_y = cols[1].parse().unwrap_or(0);
+        probe.link_count = cols[2].parse().unwrap_or(0);
+        probe.valid_link_hrefs = cols[3].parse().unwrap_or(0);
+        probe.post_interaction_errors += cols[4].parse::<usize>().unwrap_or(0);
+        probe.probe_error_messages.extend(errs);
     }
-    probe.probe_error_messages.extend(lines.map(str::to_owned));
-    match event_loop.pump(1) {
-        Ok(_) => {
-            if let Some(msg) = event_loop.last_exception() {
-                probe.post_interaction_errors += 1;
-                probe.probe_error_messages.push(msg.to_owned());
+
+    if started.elapsed() < INTERACTION_PROBE_WALL_BUDGET
+        && let Some((cols, errs)) = eval_probe_phase(event_loop, PROBE_FOCUS_JS, &mut probe)
+        && cols.len() == 3
+    {
+        probe.focusable_count = cols[0].parse().unwrap_or(0);
+        probe.focused_count = cols[1].parse().unwrap_or(0);
+        probe.post_interaction_errors += cols[2].parse::<usize>().unwrap_or(0);
+        probe.probe_error_messages.extend(errs);
+    }
+
+    if started.elapsed() < INTERACTION_PROBE_WALL_BUDGET
+        && let Some((cols, _)) = eval_probe_phase(event_loop, PROBE_CLICK_COUNT_JS, &mut probe)
+        && let Some(count) = cols.first().and_then(|s| s.parse::<usize>().ok())
+    {
+        probe.clickable_count = count;
+        for idx in 0..count.min(8) {
+            if started.elapsed() >= INTERACTION_PROBE_WALL_BUDGET {
+                break;
+            }
+            let click_script = format!(
+                "(function () {{\
+                  var list = document.querySelectorAll('button,summary,input[type=checkbox],input[type=radio],[role=button]');\
+                  var ctl = list[{idx}];\
+                  if (!ctl || ctl.disabled || typeof ctl.click !== 'function') return '0|0';\
+                  try {{ ctl.click(); return '1|0'; }} catch (e) {{ return '0|1\\n' + String(e); }}\
+                }})()"
+            );
+            if let Some((c, errs)) = eval_probe_phase(event_loop, &click_script, &mut probe)
+                && c.len() == 2
+            {
+                probe.clicked_count += c[0].parse::<usize>().unwrap_or(0);
+                probe.post_interaction_errors += c[1].parse::<usize>().unwrap_or(0);
+                probe.probe_error_messages.extend(errs);
             }
         }
-        Err(error) => {
-            probe.post_interaction_errors += 1;
-            probe.probe_error_messages.push(error.to_string());
+    }
+
+    if started.elapsed() < INTERACTION_PROBE_WALL_BUDGET
+        && let Some((cols, errs)) = eval_probe_phase(event_loop, PROBE_FORMS_JS, &mut probe)
+        && cols.len() == 3
+    {
+        probe.form_controls_probed = cols[0].parse().unwrap_or(0);
+        probe.form_controls_updated = cols[1].parse().unwrap_or(0);
+        probe.post_interaction_errors += cols[2].parse::<usize>().unwrap_or(0);
+        probe.probe_error_messages.extend(errs);
+    }
+
+    if started.elapsed() < INTERACTION_PROBE_WALL_BUDGET {
+        event_loop
+            .window()
+            .set_instruction_fuel(INTERACTION_PROBE_INSTRUCTION_FUEL);
+        match event_loop.pump(1) {
+            Ok(_) => {
+                if let Some(msg) = event_loop.last_exception() {
+                    probe.post_interaction_errors += 1;
+                    probe.probe_error_messages.push(msg.to_owned());
+                }
+            }
+            Err(error) => {
+                probe.post_interaction_errors += 1;
+                probe.probe_error_messages.push(error.to_string());
+            }
         }
     }
+    event_loop.window().set_task_deadline(None);
     probe
 }
 
@@ -1808,13 +1882,14 @@ fn run_scripts(
     early_errors: &mut Vec<String>,
 ) -> Result<ae_runtime::ClassicScriptReport, RenderError> {
     // Spec: WHATWG HTML §13.2.5 (speculative resource prefetch) & §4.12.1 —
-    // prefetch external `<script src>` bodies in parallel into the loader cache
-    // so ordered execution reads from RAM instead of stalling sequentially on
-    // each network round-trip. Execution order remains strictly document order.
+    // prefetch external scripts, stylesheets, preload hints, and initial images
+    // in one parallel wave into the loader cache so ordered script execution
+    // and the subsequent style/layout pass read from RAM instead of stalling
+    // sequentially on network round-trips.
     if let Some(document) = event_loop.window().document()
         && let Some(loader) = opened.borrow_mut().as_page()
     {
-        let _ = prefetch_scripts(&document, loader);
+        let _ = prefetch_initial_resources(&document, loader);
     }
     let mut scripts = event_loop
         .window()
@@ -1887,10 +1962,8 @@ fn load_classic_script(
 /// only known after the parent text arrives. Images and fonts are independent
 /// replacements; script sources are not collected because execution order is
 /// the load order.
-/// Prefetches external `<script src>` resources in parallel into `loader`'s
-/// cache before ordered script execution (WHATWG HTML §4.12.1 & §13.2.5).
-fn prefetch_scripts(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
-    let mut srcs = Vec::new();
+/// Collects external `<script src>` URLs from `document`.
+fn collect_script_hrefs(document: &Document, out: &mut Vec<String>) -> Result<(), DomError> {
     document.visit_shadow_including_elements(|node, _| {
         if document.element_local_name(node)? != "script"
             || document.element_namespace_uri(node)? != Some(XHTML_NAMESPACE)
@@ -1935,44 +2008,94 @@ fn prefetch_scripts(document: &Document, loader: &dyn PageLoader) -> Result<(), 
         if let Some(src) = document.attribute(node, "src")? {
             let trimmed = src.trim();
             if !trimmed.is_empty() {
-                srcs.push(trimmed.to_owned());
+                out.push(trimmed.to_owned());
             }
         }
         Ok(())
-    })?;
+    })
+}
+
+/// Prefetches external `<script src>` resources in parallel into `loader`'s
+/// cache before ordered script execution (WHATWG HTML §4.12.1 & §13.2.5).
+fn prefetch_scripts(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
+    let mut srcs = Vec::new();
+    collect_script_hrefs(document, &mut srcs)?;
     loader.prefetch(&srcs);
+    Ok(())
+}
+
+/// Collects `<link rel="stylesheet">` and `<link rel="preload">` URLs.
+///
+/// Spec: WHATWG HTML §4.6.7.12 (`rel=preload`) and §4.6.7.14 (`rel=stylesheet`).
+fn collect_link_hrefs(
+    document: &Document,
+    include_preloads: bool,
+    out: &mut Vec<String>,
+) -> Result<(), DomError> {
+    document.visit_shadow_including_elements(|node, _| {
+        if document.element_local_name(node)? != "link"
+            || document.element_namespace_uri(node)? != Some(XHTML_NAMESPACE)
+        {
+            return Ok(());
+        }
+        let rel = document.attribute(node, "rel")?.unwrap_or_default();
+        let is_stylesheet = rel
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("stylesheet"));
+        if is_stylesheet && !document.style_sheet_disabled(node)? {
+            if let Some(href) = document.attribute(node, "href")?
+                && !href.trim().is_empty()
+            {
+                out.push(href.to_owned());
+            }
+            return Ok(());
+        }
+        if include_preloads
+            && rel
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("preload"))
+        {
+            let as_attr = document
+                .attribute(node, "as")?
+                .map(|v| v.trim().to_ascii_lowercase());
+            let preloadable = matches!(
+                as_attr.as_deref(),
+                None | Some("" | "script" | "style" | "font" | "image" | "fetch")
+            );
+            if preloadable
+                && let Some(href) = document.attribute(node, "href")?
+                && !href.trim().is_empty()
+            {
+                out.push(href.to_owned());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Spec: WHATWG HTML §13.2.5 — speculative initial subresource prefetch.
+/// Warms external scripts, stylesheets, `<link rel="preload">` assets, and
+/// initial `<img>`/`<video poster>` URLs in one parallel fetch wave.
+fn prefetch_initial_resources(
+    document: &Document,
+    loader: &dyn PageLoader,
+) -> Result<(), DomError> {
+    let mut hrefs = Vec::new();
+    collect_script_hrefs(document, &mut hrefs)?;
+    collect_link_hrefs(document, true, &mut hrefs)?;
+    hrefs.extend(img_references(document)?);
+    loader.prefetch(&hrefs);
     Ok(())
 }
 
 fn prefetch_sheets(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
     let mut hrefs = Vec::new();
-    document.visit_shadow_including_elements(|node, _| {
-        if document.element_local_name(node)? != "link"
-            || document.element_namespace_uri(node)? != Some(XHTML_NAMESPACE)
-            || document.style_sheet_disabled(node)?
-        {
-            return Ok(());
-        }
-        let rel = document.attribute(node, "rel")?.unwrap_or_default();
-        if !rel
-            .split_ascii_whitespace()
-            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-        {
-            return Ok(());
-        }
-        if let Some(href) = document.attribute(node, "href")?
-            && !href.trim().is_empty()
-        {
-            hrefs.push(href.to_owned());
-        }
-        Ok(())
-    })?;
+    collect_link_hrefs(document, false, &mut hrefs)?;
     loader.prefetch(&hrefs);
     Ok(())
 }
 
-/// Image references discovered without a cascade: `img[src]`, is the same set
-/// [`prefetch_images`] reads.
+/// Image references discovered without a cascade: `img[src]` and `video[poster]`.
 fn img_references(document: &Document) -> Result<Vec<String>, DomError> {
     let mut hrefs = Vec::new();
     let mut ignored = HashMap::new();
@@ -2011,34 +2134,27 @@ fn fetch_subresources(
     base: &RenderOptions,
     loader: &mut dyn PageLoader,
 ) -> Result<(), RenderError> {
-    prefetch_sheets(document, loader).map_err(RenderError::Html)?;
-    let hrefs = img_references(document).map_err(RenderError::Html)?;
+    let mut hrefs = Vec::new();
+    collect_link_hrefs(document, false, &mut hrefs).map_err(RenderError::Html)?;
+    hrefs.extend(img_references(document).map_err(RenderError::Html)?);
     loader.prefetch(&hrefs);
     let collected = loader
         .collect_sheets(document)
         .map_err(RenderError::Styles)?;
-    prefetch_images(document, loader).map_err(RenderError::Html)?;
-    let sheets = collected.sheets_matching(&media_environment(base));
-    prefetch_faces(&sheets, loader);
+    let media = media_environment(base);
+    let sheets = collected.sheets_matching(&media);
+    let shadow_sheets = collected.shadow_sheets_matching(&media);
+    let charset = DocumentCharset::collect(document, &sheets, &shadow_sheets);
+    prefetch_faces(&sheets, &charset, loader);
     Ok(())
 }
 
-fn prefetch_images(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
-    let mut ignored = std::collections::HashMap::new();
-    collect_img_urls(
-        document,
-        None,
-        &mut |src| loader.read_bytes(src).map(|_| src.to_owned()),
-        &mut ignored,
-    )
-}
-
-fn prefetch_faces(sheets: &[Arc<Stylesheet>], loader: &dyn PageLoader) {
+fn prefetch_faces(sheets: &[Arc<Stylesheet>], charset: &DocumentCharset, loader: &dyn PageLoader) {
     let mut hrefs = Vec::new();
     for sheet in sheets {
         for rule in &sheet.font_faces {
             let descriptors = rule.parse_descriptors();
-            if !descriptors.is_valid() {
+            if !descriptors.is_valid() || !charset.intersects_ranges(&descriptors.unicode_ranges) {
                 continue;
             }
             // Only the first readable source is installed, so only that one is
@@ -2434,11 +2550,14 @@ fn layout_page_with_frames(
         Some(caches) => (Some(&mut caches.font_set), Some(&mut caches.decoded_images)),
         None => (None, None),
     };
-    let (fonts, font_faces_installed, font_faces_skipped) =
-        assemble_fonts(base.system_fonts, &cascade.sheets, page_loader, font_cache)?;
-    // Raster images are decoded once up front (applying any ICC profile):
-    // layout takes intrinsic sizes, paint takes shared pixels, and anything
-    // unloadable keeps the typed refusal its use site always produced.
+    let charset = DocumentCharset::collect(document, &cascade.sheets, &cascade.shadow_sheets);
+    let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
+        base.system_fonts,
+        &cascade.sheets,
+        &charset,
+        page_loader,
+        font_cache,
+    )?;
     let mut image_store = load_page_images(document, &cascade.styles, page_loader, image_cache)
         .map_err(RenderError::Html)?;
     for &slot in frames.keys() {
@@ -2458,8 +2577,6 @@ fn layout_page_with_frames(
     )
     .map_err(RenderError::Layout)?;
     let mut constraint = ConstraintSpace::horizontal(base.viewport_width);
-    // CSS Position 3 §3.4: sticky boxes resolve against the viewport scroll,
-    // so layout sees the offset the paint will translate by.
     let (scroll_x, scroll_y) = base.scroll.unwrap_or((0, 0));
     constraint.scroll_inline = f64::from(scroll_x);
     constraint.scroll_block = f64::from(scroll_y);
@@ -2470,41 +2587,17 @@ fn layout_page_with_frames(
     if evaluate_container_queries
         && !laid.query_containers.is_empty()
         && has_container_queries(&cascade.sheets, &cascade.shadow_sheets)
+        && let Some(updated) = re_layout_for_container_queries(
+            document,
+            &mut cascade,
+            &arena,
+            &laid,
+            &fonts,
+            &image_store.intrinsic,
+            &constraint,
+        )?
     {
-        let root = arena.root();
-        let mut container_boxes = HashMap::with_capacity(laid.query_containers.len());
-        for qc in &laid.query_containers {
-            if let Some(slot) = resolve_container_slot(&root, &qc.path) {
-                container_boxes.insert(slot, qc.size.clone());
-            }
-        }
-        if !container_boxes.is_empty() {
-            let options = ScopedBuildOptions {
-                container_boxes,
-                animation_time_ms: document.transition_time_ms(),
-                ..ScopedBuildOptions::default()
-            };
-            let mut styles = RenderTree::build_scoped_with_options(
-                document,
-                &cascade.sheets,
-                &cascade.shadow_sheets,
-                &cascade.media,
-                options,
-            )
-            .map_err(RenderError::Styles)?;
-            apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
-            cascade.styles = styles;
-            let second_arena = LayoutArena::build_with_images(
-                document,
-                &cascade.styles,
-                Arc::clone(&fonts),
-                &image_store.intrinsic,
-            )
-            .map_err(RenderError::Layout)?;
-            laid = second_arena
-                .layout(&constraint)
-                .map_err(RenderError::Layout)?;
-        }
+        laid = updated;
     }
 
     Ok(PageLayout {
@@ -2515,6 +2608,49 @@ fn layout_page_with_frames(
         image_store,
         laid,
     })
+}
+
+fn re_layout_for_container_queries(
+    document: &Document,
+    cascade: &mut Cascade,
+    arena: &LayoutArena,
+    laid: &ae_layout::LayoutResult,
+    fonts: &Arc<FontSet>,
+    intrinsic: &HashMap<NodeSlot, (u32, u32)>,
+    constraint: &ConstraintSpace,
+) -> Result<Option<ae_layout::LayoutResult>, RenderError> {
+    let root = arena.root();
+    let mut container_boxes = HashMap::with_capacity(laid.query_containers.len());
+    for qc in &laid.query_containers {
+        if let Some(slot) = resolve_container_slot(&root, &qc.path) {
+            container_boxes.insert(slot, qc.size.clone());
+        }
+    }
+    if container_boxes.is_empty() {
+        return Ok(None);
+    }
+    let options = ScopedBuildOptions {
+        container_boxes,
+        animation_time_ms: document.transition_time_ms(),
+        ..ScopedBuildOptions::default()
+    };
+    let mut styles = RenderTree::build_scoped_with_options(
+        document,
+        &cascade.sheets,
+        &cascade.shadow_sheets,
+        &cascade.media,
+        options,
+    )
+    .map_err(RenderError::Styles)?;
+    apply_widget_presentation(document, &mut styles).map_err(RenderError::Html)?;
+    cascade.styles = styles;
+    let second_arena =
+        LayoutArena::build_with_images(document, &cascade.styles, Arc::clone(fonts), intrinsic)
+            .map_err(RenderError::Layout)?;
+    second_arena
+        .layout(constraint)
+        .map(Some)
+        .map_err(RenderError::Layout)
 }
 
 /// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the
@@ -2767,17 +2903,170 @@ fn render_document_with_caches(
     })
 }
 
+/// Set of rendered Unicode scalar values present in a document and its CSS
+/// `content` strings, used for CSS Fonts Level 4 §4.5 `unicode-range` subset
+/// filtering so unused script subsets (e.g. Cyrillic/Vietnamese) are neither
+/// downloaded nor decoded.
+#[derive(Default)]
+struct DocumentCharset {
+    ascii: [u64; 2],
+    non_ascii: HashSet<u32>,
+}
+
+impl DocumentCharset {
+    fn insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            let cp = ch as u32;
+            if cp < 64 {
+                self.ascii[0] |= 1u64 << cp;
+            } else if cp < 128 {
+                self.ascii[1] |= 1u64 << (cp - 64);
+            } else {
+                self.non_ascii.insert(cp);
+            }
+        }
+    }
+
+    fn collect(
+        document: &Document,
+        sheets: &[Arc<Stylesheet>],
+        shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+    ) -> Self {
+        let mut charset = Self::default();
+        let mut stack = vec![document.root()];
+        while let Some(node) = stack.pop() {
+            let Ok(kind) = document.node_type(node) else {
+                continue;
+            };
+            match kind {
+                3 => {
+                    if let Ok(text) = document.text_content(node) {
+                        charset.insert_str(&text);
+                    }
+                }
+                1 => {
+                    let is_html =
+                        document.element_namespace_uri(node).ok().flatten() == Some(HTML_NAMESPACE);
+                    let local = document.element_local_name(node).ok().unwrap_or_default();
+                    if is_html && matches!(local, "script" | "style" | "template") {
+                        continue;
+                    }
+                    if is_html && matches!(local, "input" | "textarea") {
+                        if let Ok(Some(value)) = document.attribute(node, "value") {
+                            charset.insert_str(value);
+                        }
+                        if let Ok(Some(placeholder)) = document.attribute(node, "placeholder") {
+                            charset.insert_str(placeholder);
+                        }
+                    }
+                    if let Ok(Some(shadow)) = document.shadow_root_for_rendering(node) {
+                        stack.push(shadow);
+                    }
+                    let mut child = document.first_child(node).ok().flatten();
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = document.next_sibling(c).ok().flatten();
+                    }
+                }
+                _ => {
+                    let mut child = document.first_child(node).ok().flatten();
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = document.next_sibling(c).ok().flatten();
+                    }
+                }
+            }
+        }
+        let mut scan_sheet = |sheet: &Stylesheet| {
+            for rule in &sheet.style_rules {
+                for decl in &rule.declarations {
+                    if decl.name.eq_ignore_ascii_case("content") || decl.name.starts_with("--") {
+                        for token in &decl.value {
+                            if let ae_css::ComponentValue::PreservedToken(ae_css::Token::String(
+                                s,
+                            )) = token
+                            {
+                                charset.insert_str(s);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        for sheet in sheets {
+            scan_sheet(sheet);
+        }
+        for list in shadow_sheets.values() {
+            for sheet in list {
+                scan_sheet(sheet);
+            }
+        }
+        charset
+    }
+
+    /// Spec: CSS Fonts Level 4 §4.5 (`unicode-range`).
+    /// Returns `true` when `ranges` covers the whole codespace or overlaps at
+    /// least one scalar value present in this document.
+    fn intersects_ranges(&self, ranges: &[UnicodeRange]) -> bool {
+        if covers_whole_codespace(ranges) {
+            return true;
+        }
+        for range in ranges {
+            if range.start < 64 {
+                let lo = range.start;
+                let hi = range.end.min(63);
+                let width = hi - lo + 1;
+                let mask = if width == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << width) - 1) << lo
+                };
+                if (self.ascii[0] & mask) != 0 {
+                    return true;
+                }
+            }
+            if range.start < 128 && range.end >= 64 {
+                let lo = range.start.saturating_sub(64);
+                let hi = (range.end.min(127)) - 64;
+                let width = hi - lo + 1;
+                let mask = if width == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << width) - 1) << lo
+                };
+                if (self.ascii[1] & mask) != 0 {
+                    return true;
+                }
+            }
+            if range.end >= 128
+                && self
+                    .non_ascii
+                    .iter()
+                    .any(|&cp| cp >= range.start && cp <= range.end)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// User-agent faces first, then authored `@font-face` rules from `sheets`.
 ///
-/// Spec: CSS Fonts Level 4 §4.1–§4.3 and §5.2. The user-agent face stays at
-/// index 0 so an unmatched family still falls back to it. An authored face is
-/// appended, and ties keep the earlier face.
-fn font_set_key(system_fonts: bool, sheets: &[Arc<Stylesheet>]) -> FontSetKey {
+/// Spec: CSS Fonts Level 4 §4.1–§4.3, §4.5, and §5.2. The user-agent face stays
+/// at index 0 so an unmatched family still falls back to it. An authored face
+/// whose `unicode-range` overlaps the document is appended, and ties keep the
+/// earlier face.
+fn font_set_key(
+    system_fonts: bool,
+    sheets: &[Arc<Stylesheet>],
+    charset: &DocumentCharset,
+) -> FontSetKey {
     let mut faces = Vec::new();
     for sheet in sheets {
         for rule in &sheet.font_faces {
             let descriptors = rule.parse_descriptors();
-            if descriptors.is_valid() {
+            if descriptors.is_valid() && charset.intersects_ranges(&descriptors.unicode_ranges) {
                 faces.push((
                     descriptors.family,
                     descriptors.unicode_ranges,
@@ -2792,10 +3081,13 @@ fn font_set_key(system_fonts: bool, sheets: &[Arc<Stylesheet>]) -> FontSetKey {
 fn assemble_fonts(
     system_fonts: bool,
     sheets: &[Arc<Stylesheet>],
+    charset: &DocumentCharset,
     loader: Option<&dyn PageLoader>,
     cache: Option<&mut Option<CachedFontSet>>,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
-    let key = cache.as_ref().map(|_| font_set_key(system_fonts, sheets));
+    let key = cache
+        .as_ref()
+        .map(|_| font_set_key(system_fonts, sheets, charset));
     if let (Some(cache), Some(key)) = (cache.as_deref(), key.as_ref())
         && let Some((cached_key, fonts, installed, skipped)) = cache
         && cached_key == key
@@ -2815,7 +3107,7 @@ fn assemble_fonts(
         builtin
     };
     let (installed, skipped) = loader.map_or((0, 0), |loader| {
-        install_authored_faces(&mut fonts, sheets, loader)
+        install_authored_faces(&mut fonts, sheets, charset, loader)
     });
     let fonts = Arc::new(fonts);
     if let (Some(cache), Some(key)) = (cache, key) {
@@ -2824,28 +3116,38 @@ fn assemble_fonts(
     Ok((fonts, installed, skipped))
 }
 
-/// Loads each valid `@font-face` whose `src` this renderer can read.
+/// Loads each valid `@font-face` whose `unicode-range` overlaps the document
+/// and whose `src` this renderer can read.
 ///
 /// Spec: CSS Fonts Level 4 §4.3 (`src` source-list order) and §4.5
-/// (`unicode-range` per-face coverage). `local()` and unsupported `format()`
-/// hints are skipped and counted. The first parseable `url()` wins.
+/// (`unicode-range` per-face coverage). `local()`, unsupported `format()`
+/// hints, and faces whose `unicode-range` does not intersect any character in
+/// the document are skipped and counted. The first parseable `url()` wins.
 fn install_authored_faces(
     fonts: &mut FontSet,
     sheets: &[Arc<Stylesheet>],
+    charset: &DocumentCharset,
     loader: &dyn PageLoader,
 ) -> (usize, usize) {
     let mut installed = 0;
     let mut skipped = 0;
+    let mut decoded_sfnt: HashMap<String, Option<Arc<[u8]>>> = HashMap::new();
     for sheet in sheets {
         for rule in &sheet.font_faces {
             let descriptors = rule.parse_descriptors();
             if !descriptors.is_valid() {
                 continue;
             }
+            if !charset.intersects_ranges(&descriptors.unicode_ranges) {
+                skipped += 1;
+                continue;
+            }
             let Some(family) = descriptors.family.clone() else {
                 continue;
             };
-            if let Some(mut face) = load_authored_face(&descriptors.sources, loader, &family) {
+            if let Some(mut face) =
+                load_authored_face(&descriptors.sources, loader, &family, &mut decoded_sfnt)
+            {
                 if !covers_whole_codespace(&descriptors.unicode_ranges) {
                     let ranges = descriptors
                         .unicode_ranges
@@ -2872,11 +3174,12 @@ fn covers_whole_codespace(ranges: &[UnicodeRange]) -> bool {
 const MAX_WOFF1_SFNT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WOFF2_SFNT_BYTES: usize = 64 * 1024 * 1024;
 
-/// First `url()` source whose font bytes decode (SFNT or WOFF1) in source-list order.
+/// First `url()` source whose font bytes decode (SFNT, WOFF1, or WOFF2) in source-list order.
 fn load_authored_face(
     sources: &[FontFaceSource],
     loader: &dyn PageLoader,
     family: &str,
+    decoded_sfnt: &mut HashMap<String, Option<Arc<[u8]>>>,
 ) -> Option<Face> {
     for source in sources {
         let FontFaceSource::Url { url, formats, .. } = source else {
@@ -2885,25 +3188,30 @@ fn load_authored_face(
         if !formats.is_empty() && !formats.iter().any(|format| format_is_supported(format)) {
             continue;
         }
-        let Some(bytes) = loader.read_bytes(url) else {
+        let cache_key = loader.resolve_key(url).unwrap_or_else(|| url.clone());
+        let sfnt = decoded_sfnt
+            .entry(cache_key)
+            .or_insert_with(|| {
+                let bytes = loader.read_bytes(url)?;
+                if bytes.starts_with(b"wOF2") {
+                    ae_text::decode_woff2_with(&bytes, |compressed| {
+                        ae_codec::decompress_brotli(compressed, MAX_WOFF2_SFNT_BYTES)
+                    })
+                    .ok()
+                    .map(Arc::from)
+                } else if bytes.starts_with(b"wOFF") {
+                    ae_text::decode_woff1_with(&bytes, |compressed| {
+                        ae_codec::inflate_zlib(compressed, MAX_WOFF1_SFNT_BYTES)
+                    })
+                    .ok()
+                    .map(Arc::from)
+                } else {
+                    Some(Arc::from(bytes))
+                }
+            })
+            .clone();
+        let Some(sfnt) = sfnt else {
             continue;
-        };
-        let sfnt = if bytes.starts_with(b"wOF2") {
-            let Ok(decoded) = ae_text::decode_woff2_with(&bytes, |compressed| {
-                ae_codec::decompress_brotli(compressed, MAX_WOFF2_SFNT_BYTES)
-            }) else {
-                continue;
-            };
-            std::borrow::Cow::Owned(decoded)
-        } else if bytes.starts_with(b"wOFF") {
-            let Ok(decoded) = ae_text::decode_woff1_with(&bytes, |compressed| {
-                ae_codec::inflate_zlib(compressed, MAX_WOFF1_SFNT_BYTES)
-            }) else {
-                continue;
-            };
-            std::borrow::Cow::Owned(decoded)
-        } else {
-            std::borrow::Cow::Borrowed(bytes.as_slice())
         };
         if let Ok(face) = Face::from_bytes_named(&sfnt, 0, Some(family.to_owned())) {
             return Some(face);
@@ -5306,6 +5614,71 @@ document.getElementById('t').style.backgroundColor = 'green';
         };
         assert_eq!(px(20, 20), [0, 180, 0, 255]);
         assert_eq!(px(20, 60), [0, 0, 220, 255]);
+        Ok(())
+    }
+
+    /// Spec: CSS Fonts Level 4 §4.5 (`unicode-range`) — faces whose declared
+    /// `unicode-range` does not intersect any rendered character in the document
+    /// or its CSS `content` strings are skipped without loading, while matching
+    /// subsets are installed.
+    #[test]
+    fn unicode_range_skips_unused_subsets_and_installs_matching_subsets() -> TestResult {
+        let fonts = PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/fonts");
+        let opts = RenderOptions::with_resource_dirs(200.0, Some(fonts), None);
+        let latin_only = r"<!doctype html><style>
+          @font-face { font-family: Sub; src: url('Ahem.ttf'); unicode-range: U+0041-005A; }
+          @font-face { font-family: Sub; src: url('Ahem.ttf'); unicode-range: U+0400-04FF; }
+          body { font: 20px Sub; }
+        </style><body>HELLO</body>";
+        let page = render_html(latin_only, &opts)?;
+        assert_eq!(page.diagnostics.font_faces_installed, 1);
+        assert_eq!(page.diagnostics.font_faces_skipped, 1);
+
+        let with_css_content = "<!doctype html><style>\
+          @font-face { font-family: Sub; src: url('Ahem.ttf'); unicode-range: U+0041-005A; }\
+          @font-face { font-family: Sub; src: url('Ahem.ttf'); unicode-range: U+0400-04FF; }\
+          p::before { content: '\u{0416}'; }\
+          body { font: 20px Sub; }\
+        </style><body><p>HELLO</p></body>";
+        let page_both = render_html(with_css_content, &opts)?;
+        assert_eq!(page_both.diagnostics.font_faces_installed, 2);
+        assert_eq!(page_both.diagnostics.font_faces_skipped, 0);
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §8.1.7 — interaction probing runs per-gesture tasks
+    /// with fresh bounded instruction fuel so heavy load scripts do not starve
+    /// post-load clicks, focus, scroll, and form updates.
+    #[test]
+    fn interaction_probe_runs_with_fresh_per_gesture_fuel() -> TestResult {
+        let mut opts = options(400.0);
+        opts.probe_interactions = true;
+        let html = r#"<!doctype html><body style="height:2000px">
+          <a href="https://example.com/a">A</a>
+          <button id="b1" onclick="window.__clicks = (window.__clicks || 0) + 1">Go</button>
+          <input id="inp" type="text" value="">
+          <script>
+            var acc = 0;
+            for (var i = 0; i < 50000; i++) acc += i;
+            window.__acc = acc;
+          </script>
+        </body>"#;
+        let page = render_html(html, &opts)?;
+        assert_eq!(page.diagnostics.script_errors, 0);
+        let probe = page
+            .interaction_probe
+            .ok_or("expected interaction_probe telemetry")?;
+        assert_eq!(
+            probe.post_interaction_errors, 0,
+            "{:?}",
+            probe.probe_error_messages
+        );
+        assert_eq!(probe.link_count, 1);
+        assert_eq!(probe.valid_link_hrefs, 1);
+        assert_eq!(probe.clickable_count, 1);
+        assert_eq!(probe.clicked_count, 1);
+        assert_eq!(probe.form_controls_probed, 1);
+        assert_eq!(probe.form_controls_updated, 1);
         Ok(())
     }
 }

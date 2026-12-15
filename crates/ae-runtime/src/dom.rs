@@ -385,9 +385,9 @@ impl RuntimeDomHost {
         let (old_doc, old_id) = self.lookup_range(range)?;
         let (target_doc, target_slot) = unpack(node);
         if old_doc == target_doc {
-            return self.with_at(old_doc, |tree| op(tree, old_id, target_slot));
+            return self.with_at_no_layout(old_doc, |tree| op(tree, old_id, target_slot));
         }
-        let (new_id, value) = self.with_at(target_doc, |tree| {
+        let (new_id, value) = self.with_at_no_layout(target_doc, |tree| {
             let root = tree.root();
             let new_id = tree.create_range(root, 0, root, 0)?;
             match op(tree, new_id, target_slot) {
@@ -398,7 +398,7 @@ impl RuntimeDomHost {
                 }
             }
         })?;
-        let _ = self.with_at(old_doc, |tree| tree.release_range(old_id));
+        let _ = self.with_at_no_layout(old_doc, |tree| tree.release_range(old_id));
         self.ranges.insert(range, (target_doc, new_id));
         Ok(value)
     }
@@ -611,11 +611,14 @@ impl RuntimeDomHost {
     }
 
     fn clear_sheet_override(&self, index: usize, slot: NodeSlot) {
-        if let Ok(mut shared) = self.shared.try_borrow_mut() {
-            shared.cssom_sheet_overrides.remove(&(index, slot));
-            if index == 0 {
-                shared.bump_layout_epoch();
-            }
+        if let Ok(mut shared) = self.shared.try_borrow_mut()
+            && shared
+                .cssom_sheet_overrides
+                .remove(&(index, slot))
+                .is_some()
+            && index == 0
+        {
+            shared.bump_layout_epoch();
         }
     }
 
@@ -818,8 +821,17 @@ impl RuntimeDomHost {
         out
     }
 
-    /// Mutates a canvas bitmap in `index` without invalidating DOM style/layout caches.
-    fn with_canvas_at<T>(
+    fn bump_primary_layout_epoch(&self) {
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            shared.bump_layout_epoch();
+        }
+    }
+
+    /// Mutates `Document` in `index` without invalidating layout/style caches.
+    /// Used for detached node creation, observer bookkeeping, live `Range`
+    /// boundary moves, cookies, and selection updates that do not alter the
+    /// connected box tree.
+    fn with_at_no_layout<T>(
         &self,
         index: usize,
         call: impl FnOnce(&mut Document) -> Result<T, DomError>,
@@ -829,6 +841,22 @@ impl RuntimeDomHost {
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
         call(&mut document).map_err(dom_host_error)
+    }
+
+    fn with_no_layout<T>(
+        &self,
+        call: impl FnOnce(&mut Document) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        self.with_at_no_layout(0, call)
+    }
+
+    /// Mutates a canvas bitmap in `index` without invalidating DOM style/layout caches.
+    fn with_canvas_at<T>(
+        &self,
+        index: usize,
+        call: impl FnOnce(&mut Document) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        self.with_at_no_layout(index, call)
     }
 
     fn read_at<T>(
@@ -1339,13 +1367,13 @@ fn import_xml(
 
 impl DomHost for RuntimeDomHost {
     fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
-        self.with(|document| document.create_element(name))
+        self.with_no_layout(|document| document.create_element(name))
             .map(pack)
     }
 
     fn create_element_in(&mut self, document: u64, name: &str) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, |target| target.create_element(name))
+        self.with_at_no_layout(index, |target| target.create_element(name))
             .map(|slot| pack_in(index, slot))
     }
 
@@ -1354,7 +1382,7 @@ impl DomHost for RuntimeDomHost {
         let xhtml = self
             .meta_at(index)
             .is_ok_and(|meta| meta.content_type == "application/xhtml+xml");
-        self.with_at(index, |target| {
+        self.with_at_no_layout(index, |target| {
             if xhtml {
                 // WHATWG DOM §4.5. An `application/xhtml+xml` document is XML
                 // for casing, but `createElement` still uses the HTML namespace.
@@ -1371,7 +1399,7 @@ impl DomHost for RuntimeDomHost {
         namespace: Option<&str>,
         qualified_name: &str,
     ) -> Result<u64, DomHostError> {
-        self.with(|document| document.create_element_ns_uri(namespace, qualified_name))
+        self.with_no_layout(|document| document.create_element_ns_uri(namespace, qualified_name))
             .map(pack)
     }
 
@@ -1382,40 +1410,42 @@ impl DomHost for RuntimeDomHost {
         qualified_name: &str,
     ) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document_handle);
-        self.with_at(index, |document| {
+        self.with_at_no_layout(index, |document| {
             document.create_element_ns_uri(namespace, qualified_name)
         })
         .map(|slot| pack_in(index, slot))
     }
 
     fn create_text(&mut self, data: &str) -> Result<u64, DomHostError> {
-        self.with(|document| document.create_text(data)).map(pack)
+        self.with_no_layout(|document| document.create_text(data))
+            .map(pack)
     }
 
     fn create_text_in(&mut self, document: u64, data: &str) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, |target| target.create_text(data))
+        self.with_at_no_layout(index, |target| target.create_text(data))
             .map(|slot| pack_in(index, slot))
     }
 
     fn create_document_fragment(&mut self) -> Result<u64, DomHostError> {
-        self.with(Document::create_document_fragment).map(pack)
+        self.with_no_layout(Document::create_document_fragment)
+            .map(pack)
     }
 
     fn create_document_fragment_in(&mut self, document: u64) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, Document::create_document_fragment)
+        self.with_at_no_layout(index, Document::create_document_fragment)
             .map(|slot| pack_in(index, slot))
     }
 
     fn create_comment(&mut self, data: &str) -> Result<u64, DomHostError> {
-        self.with(|document| document.create_comment(data))
+        self.with_no_layout(|document| document.create_comment(data))
             .map(pack)
     }
 
     fn create_comment_in(&mut self, document: u64, data: &str) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, |target| target.create_comment(data))
+        self.with_at_no_layout(index, |target| target.create_comment(data))
             .map(|slot| pack_in(index, slot))
     }
 
@@ -1426,7 +1456,7 @@ impl DomHost for RuntimeDomHost {
         data: &str,
     ) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, |doc| doc.create_processing_instruction(target, data))
+        self.with_at_no_layout(index, |doc| doc.create_processing_instruction(target, data))
             .map(|slot| pack_in(index, slot))
     }
 
@@ -1454,7 +1484,8 @@ impl DomHost for RuntimeDomHost {
             .len();
         let mut out = Vec::new();
         for index in 0..count {
-            let toggles = self.with_at(index, |doc| Ok(doc.drain_details_toggles_for_host()))?;
+            let toggles =
+                self.with_at_no_layout(index, |doc| Ok(doc.drain_details_toggles_for_host()))?;
             for toggle in toggles {
                 out.push((
                     pack_in(index, toggle.element),
@@ -1472,7 +1503,7 @@ impl DomHost for RuntimeDomHost {
         public_id: &str,
         system_id: &str,
     ) -> Result<u64, DomHostError> {
-        self.with(|document| document.create_document_type(name, public_id, system_id))
+        self.with_no_layout(|document| document.create_document_type(name, public_id, system_id))
             .map(pack)
     }
 
@@ -1484,7 +1515,7 @@ impl DomHost for RuntimeDomHost {
         system_id: &str,
     ) -> Result<u64, DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, |target| {
+        self.with_at_no_layout(index, |target| {
             target.create_document_type(name, public_id, system_id)
         })
         .map(|slot| pack_in(index, slot))
@@ -1537,16 +1568,23 @@ impl DomHost for RuntimeDomHost {
         // Collected before the insertion: a fragment detaches its children as
         // it moves them, so the subtree is only readable now.
         let scripts = self.read_at(index, |document| script_candidates(document, child_slot))?;
-        let style_changed = self
+        let (affects_connected, style_changed) = self
             .read_at(index, |document| {
-                node_insertion_invalidates_style(document, child_slot)
+                let connected = index == 0
+                    && (document.is_connected(parent_slot)?
+                        || document.is_connected(child_slot)?);
+                let style = connected && node_insertion_invalidates_style(document, child_slot)?;
+                Ok((connected, style))
             })
-            .unwrap_or(true);
-        self.with_at(index, |document| {
+            .unwrap_or((index == 0, index == 0));
+        self.with_at_no_layout(index, |document| {
             document.append_child(parent_slot, child_slot).map(|_| ())
         })?;
-        if style_changed {
-            self.style.mark_dirty();
+        if affects_connected {
+            self.bump_primary_layout_epoch();
+            if style_changed {
+                self.style.mark_dirty();
+            }
         }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
@@ -1575,17 +1613,23 @@ impl DomHost for RuntimeDomHost {
             None => None,
         };
         let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
-        let style_changed = self
+        let (affects_connected, style_changed) = self
             .read_at(index, |document| {
-                node_insertion_invalidates_style(document, node_slot)
+                let connected = index == 0
+                    && (document.is_connected(parent_slot)? || document.is_connected(node_slot)?);
+                let style = connected && node_insertion_invalidates_style(document, node_slot)?;
+                Ok((connected, style))
             })
-            .unwrap_or(true);
-        let inserted = self.with_at(index, |document| match child_slot {
+            .unwrap_or((index == 0, index == 0));
+        let inserted = self.with_at_no_layout(index, |document| match child_slot {
             Some(child) => document.insert_before(parent_slot, node_slot, child),
             None => document.append_child(parent_slot, node_slot),
         })?;
-        if style_changed {
-            self.style.mark_dirty();
+        if affects_connected {
+            self.bump_primary_layout_epoch();
+            if style_changed {
+                self.style.mark_dirty();
+            }
         }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
@@ -1602,17 +1646,26 @@ impl DomHost for RuntimeDomHost {
         let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
         // A replacement removes the old child and inserts the new one, so either
         // side can change structural matching (`:nth-child`, `:empty`, `:has`).
-        let style_changed = self
+        let (affects_connected, style_changed) = self
             .read_at(index, |document| {
-                Ok(node_insertion_invalidates_style(document, node_slot)?
-                    || node_insertion_invalidates_style(document, child_slot)?)
+                let connected = index == 0
+                    && (document.is_connected(parent_slot)?
+                        || document.is_connected(node_slot)?
+                        || document.is_connected(child_slot)?);
+                let style = connected
+                    && (node_insertion_invalidates_style(document, node_slot)?
+                        || node_insertion_invalidates_style(document, child_slot)?);
+                Ok((connected, style))
             })
-            .unwrap_or(true);
-        let replaced = self.with_at(index, |document| {
+            .unwrap_or((index == 0, index == 0));
+        let replaced = self.with_at_no_layout(index, |document| {
             document.replace_child(parent_slot, node_slot, child_slot)
         })?;
-        if style_changed {
-            self.style.mark_dirty();
+        if affects_connected {
+            self.bump_primary_layout_epoch();
+            if style_changed {
+                self.style.mark_dirty();
+            }
         }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
@@ -1637,7 +1690,7 @@ impl DomHost for RuntimeDomHost {
             };
             return self.push(cloned, meta);
         }
-        self.with_at(index, |document| document.clone_node(slot, deep))
+        self.with_at_no_layout(index, |document| document.clone_node(slot, deep))
             .map(|slot| pack_in(index, slot))
     }
 
@@ -1794,7 +1847,7 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError> {
-        self.with(|document| document.get_element_by_id(id))
+        self.read(|document| document.get_element_by_id(id))
             .map(|found| found.map(pack))
     }
 
@@ -1904,8 +1957,15 @@ impl DomHost for RuntimeDomHost {
 
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.set_attribute(slot, name, value))?;
-        self.style.mark_dirty();
+        let changed = self.with_at_no_layout(index, |document| {
+            let same = document.attribute(slot, name).ok().flatten() == Some(value);
+            document.set_attribute(slot, name, value)?;
+            Ok(index == 0 && !same && document.is_connected(slot)?)
+        })?;
+        if changed {
+            self.bump_primary_layout_epoch();
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
@@ -1917,10 +1977,14 @@ impl DomHost for RuntimeDomHost {
         value: &str,
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| {
-            document.set_attribute_ns(slot, namespace, qualified_name, value)
+        let connected = self.with_at_no_layout(index, |document| {
+            document.set_attribute_ns(slot, namespace, qualified_name, value)?;
+            Ok(index == 0 && document.is_connected(slot)?)
         })?;
-        self.style.mark_dirty();
+        if connected {
+            self.bump_primary_layout_epoch();
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
@@ -1983,7 +2047,7 @@ impl DomHost for RuntimeDomHost {
 
     fn document_set_cookie(&mut self, document: u64, cookie: &str) -> Result<(), DomHostError> {
         let (index, _) = unpack(document);
-        self.with_at(index, |doc| {
+        self.with_at_no_layout(index, |doc| {
             doc.set_cookie(cookie);
             Ok(())
         })
@@ -2040,7 +2104,7 @@ impl DomHost for RuntimeDomHost {
 
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| {
+        self.read_at(index, |document| {
             document
                 .attribute(slot, name)
                 .map(|value| value.map(str::to_owned))
@@ -2049,7 +2113,7 @@ impl DomHost for RuntimeDomHost {
 
     fn cryptographic_nonce(&mut self, handle: u64) -> Result<String, DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.cryptographic_nonce(slot))
+        self.read_at(index, |document| document.cryptographic_nonce(slot))
     }
 
     fn get_attribute_ns(
@@ -2073,17 +2137,28 @@ impl DomHost for RuntimeDomHost {
         local_name: &str,
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| {
-            document.remove_attribute_ns(slot, namespace, local_name)
+        let connected = self.with_at_no_layout(index, |document| {
+            document.remove_attribute_ns(slot, namespace, local_name)?;
+            Ok(index == 0 && document.is_connected(slot)?)
         })?;
-        self.style.mark_dirty();
+        if connected {
+            self.bump_primary_layout_epoch();
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
     fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.remove_attribute(slot, name))?;
-        self.style.mark_dirty();
+        let changed = self.with_at_no_layout(index, |document| {
+            let existed = document.attribute(slot, name).ok().flatten().is_some();
+            document.remove_attribute(slot, name)?;
+            Ok(index == 0 && existed && document.is_connected(slot)?)
+        })?;
+        if changed {
+            self.bump_primary_layout_epoch();
+            self.style.mark_dirty();
+        }
         Ok(())
     }
 
@@ -2177,14 +2252,19 @@ impl DomHost for RuntimeDomHost {
         // another only dirties layout (Selectors 4 §13.1 `:empty`), so an
         // animation loop that rewrites one label does not restyle the document
         // on every frame.
-        let style_changed = self
+        let (connected, style_changed) = self
             .read_at(index, |document| {
-                text_replacement_invalidates_style(document, slot, text)
+                let connected = index == 0 && document.is_connected(slot)?;
+                let style = connected && text_replacement_invalidates_style(document, slot, text)?;
+                Ok((connected, style))
             })
-            .unwrap_or(true);
-        self.with_at(index, |document| document.set_text_content(slot, text))?;
-        if style_changed {
-            self.style.mark_dirty();
+            .unwrap_or((index == 0, index == 0));
+        self.with_at_no_layout(index, |document| document.set_text_content(slot, text))?;
+        if connected {
+            self.bump_primary_layout_epoch();
+            if style_changed {
+                self.style.mark_dirty();
+            }
         }
         self.clear_sheet_override(index, slot);
         if let Some(parent_slot) = parent {
@@ -2210,16 +2290,21 @@ impl DomHost for RuntimeDomHost {
         if child_document != index {
             return Err(cross_document());
         }
-        let style_changed = self
+        let (connected, style_changed) = self
             .read_at(index, |document| {
-                node_insertion_invalidates_style(document, child_slot)
+                let connected = index == 0 && document.is_connected(parent_slot)?;
+                let style = connected && node_insertion_invalidates_style(document, child_slot)?;
+                Ok((connected, style))
             })
-            .unwrap_or(true);
-        self.with_at(index, |document| {
+            .unwrap_or((index == 0, index == 0));
+        self.with_at_no_layout(index, |document| {
             document.remove_child(parent_slot, child_slot).map(|_| ())
         })?;
-        if style_changed {
-            self.style.mark_dirty();
+        if connected {
+            self.bump_primary_layout_epoch();
+            if style_changed {
+                self.style.mark_dirty();
+            }
         }
         self.clear_sheet_override(index, parent_slot);
         self.clear_sheet_override(index, child_slot);
@@ -2296,6 +2381,9 @@ impl DomHost for RuntimeDomHost {
 
     fn set_focused_element(&mut self, handle: Option<u64>) -> Result<(), DomHostError> {
         let slot = handle.map(slot_of);
+        if self.focused == slot {
+            return Ok(());
+        }
         self.focused = slot;
         self.with(|document| {
             document.set_focused_element(slot);
@@ -2349,7 +2437,7 @@ impl DomHost for RuntimeDomHost {
 
     fn form_controls(&mut self, form: u64) -> Result<Vec<u64>, DomHostError> {
         let index = unpack(form).0;
-        self.with_at(index, |document| {
+        self.with_at_no_layout(index, |document| {
             let form = slot_of(form);
             // A detached form still owns its descendants, so scan the tree root
             // that contains the form rather than the document.
@@ -2375,13 +2463,13 @@ impl DomHost for RuntimeDomHost {
 
     fn form_owner(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
         let index = unpack(handle).0;
-        self.with_at(index, |document| document.form_owner(slot_of(handle)))
+        self.with_at_no_layout(index, |document| document.form_owner(slot_of(handle)))
             .map(|found| found.map(pack))
     }
 
     fn control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
         let index = unpack(handle).0;
-        self.with_at(index, |document| document.control_value(slot_of(handle)))
+        self.with_at_no_layout(index, |document| document.control_value(slot_of(handle)))
     }
 
     fn set_control_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
@@ -2398,7 +2486,7 @@ impl DomHost for RuntimeDomHost {
         let index = unpack(handle).0;
         // `checked` exists only on checkable inputs; a text input reports false
         // rather than a host type error (WHATWG HTML §4.10.5.1.1).
-        self.with_at(index, |document| {
+        self.with_at_no_layout(index, |document| {
             match document.is_checked(slot_of(handle)) {
                 Ok(checked) => Ok(checked),
                 Err(DomError::TypeMismatch) => Ok(false),
@@ -2460,7 +2548,7 @@ impl DomHost for RuntimeDomHost {
         submitter: Option<u64>,
     ) -> Result<Vec<(String, String)>, DomHostError> {
         let index = unpack(form).0;
-        self.with_at(index, |document| {
+        self.with_at_no_layout(index, |document| {
             document.submit_form(slot_of(form), submitter.map(slot_of))
         })
         .map(|entries| {
@@ -2481,12 +2569,12 @@ impl DomHost for RuntimeDomHost {
 
     fn check_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
         let index = unpack(node).0;
-        self.with_at(index, |document| document.check_validity(slot_of(node)))
+        self.with_at_no_layout(index, |document| document.check_validity(slot_of(node)))
     }
 
     fn report_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
         let index = unpack(node).0;
-        self.with_at(index, |document| {
+        self.with_at_no_layout(index, |document| {
             document
                 .report_validity(slot_of(node))
                 .map(|report| report.valid)
@@ -2513,13 +2601,13 @@ impl DomHost for RuntimeDomHost {
     fn create_range(&mut self, document: u64) -> Result<u64, DomHostError> {
         let index = unpack(document).0;
         let root = slot_of(document);
-        let live_id = self.with_at(index, |tree| tree.create_range(root, 0, root, 0))?;
+        let live_id = self.with_at_no_layout(index, |tree| tree.create_range(root, 0, root, 0))?;
         Ok(self.register_range(index, live_id))
     }
 
     fn range_release(&mut self, range: u64) -> Result<(), DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;
-        self.with_at(doc_index, |tree| tree.release_range(live_id))?;
+        self.with_at_no_layout(doc_index, |tree| tree.release_range(live_id))?;
         self.ranges.remove(&range);
         Ok(())
     }
@@ -2610,7 +2698,7 @@ impl DomHost for RuntimeDomHost {
         } else {
             CollapseTo::End
         };
-        self.with_at(doc_index, |tree| tree.range_collapse(live_id, to))
+        self.with_at_no_layout(doc_index, |tree| tree.range_collapse(live_id, to))
     }
 
     fn range_select_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
@@ -2663,7 +2751,7 @@ impl DomHost for RuntimeDomHost {
 
     fn range_clone_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;
-        self.with_at(doc_index, |tree| tree.range_clone_contents(live_id))
+        self.with_at_no_layout(doc_index, |tree| tree.range_clone_contents(live_id))
             .map(|slot| pack_in(doc_index, slot))
     }
 
@@ -2692,14 +2780,14 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<u64, DomHostError> {
         if range == 0 {
             let is_html = self.meta_at(0).map_or(true, |meta| meta.is_html);
-            let fragment = self.with_at(0, |tree| {
+            let fragment = self.with_at_no_layout(0, |tree| {
                 tree.create_contextual_fragment(None, is_html, html)
             })?;
             return Ok(pack_in(0, fragment));
         }
         let (doc_index, live_id) = self.lookup_range(range)?;
         let is_html = self.meta_at(doc_index).map_or(true, |meta| meta.is_html);
-        let fragment = self.with_at(doc_index, |tree| {
+        let fragment = self.with_at_no_layout(doc_index, |tree| {
             tree.range_create_contextual_fragment(live_id, is_html, html)
         })?;
         Ok(pack_in(doc_index, fragment))
@@ -2765,7 +2853,7 @@ impl DomHost for RuntimeDomHost {
 
     fn range_clone(&mut self, range: u64) -> Result<u64, DomHostError> {
         let (doc_index, live_id) = self.lookup_range(range)?;
-        let cloned = self.with_at(doc_index, |tree| tree.range_clone(live_id))?;
+        let cloned = self.with_at_no_layout(doc_index, |tree| tree.range_clone(live_id))?;
         Ok(self.register_range(doc_index, cloned))
     }
 
@@ -2967,7 +3055,7 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<(), DomHostError> {
         let anchor_node = slot_of(anchor.node);
         let focus_node = slot_of(focus.node);
-        let ordered = self.with(|document| {
+        let ordered = self.with_no_layout(|document| {
             document.set_selection(anchor_node, anchor.offset, focus_node, focus.offset)?;
             Ok(document.selection().range())
         })?;
@@ -2981,7 +3069,7 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn clear_selection(&mut self) -> Result<(), DomHostError> {
-        self.with(|document| {
+        self.with_no_layout(|document| {
             document.clear_selection();
             Ok(())
         })?;
@@ -2995,7 +3083,7 @@ impl DomHost for RuntimeDomHost {
         } else {
             CollapseTo::End
         };
-        self.with(|document| document.collapse_selection(to))?;
+        self.with_no_layout(|document| document.collapse_selection(to))?;
         self.selection_backwards = false;
         Ok(())
     }
@@ -3003,7 +3091,7 @@ impl DomHost for RuntimeDomHost {
     fn select_all_children(&mut self, node: u64) -> Result<(), DomHostError> {
         let index = unpack(node).0;
         let slot = slot_of(node);
-        self.with_at(index, |document| {
+        self.with_at_no_layout(index, |document| {
             // Selection API §Selection interface: a `CharacterData` node selects
             // its data, every other node selects its child count.
             let length = match document.node_type(slot)? {
@@ -3259,7 +3347,7 @@ impl DomHost for RuntimeDomHost {
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
     fn create_observer(&mut self) -> Result<u64, DomHostError> {
-        let observer = self.with(Document::create_observer)?;
+        let observer = self.with_no_layout(Document::create_observer)?;
         self.observers.push(observer);
         let handle = u64::try_from(self.observers.len() - 1)
             .map_err(|_| DomHostError::Host("too many mutation observers".to_owned()))?;
@@ -3274,7 +3362,7 @@ impl DomHost for RuntimeDomHost {
     ) -> Result<(), DomHostError> {
         let observer = self.observer(observer)?;
         let (index, target) = unpack(target);
-        self.with_at(index, |document| {
+        self.with_at_no_layout(index, |document| {
             document.observe(
                 observer,
                 target,
@@ -3293,7 +3381,7 @@ impl DomHost for RuntimeDomHost {
 
     fn take_records(&mut self, observer: u64) -> Result<Vec<MutationRecord>, DomHostError> {
         let observer = self.observer(observer)?;
-        self.with(|document| document.take_records(observer))
+        self.with_no_layout(|document| document.take_records(observer))
             .map(|records| {
                 records
                     .into_iter()
@@ -3320,7 +3408,7 @@ impl DomHost for RuntimeDomHost {
 
     fn disconnect_observer(&mut self, observer: u64) -> Result<(), DomHostError> {
         let observer = self.observer(observer)?;
-        self.with(|document| document.disconnect(observer))
+        self.with_no_layout(|document| document.disconnect(observer))
     }
 
     fn element_from_point(
@@ -3702,7 +3790,7 @@ impl DomHost for RuntimeDomHost {
                 &cached.0, &cached.1, viewport, x, y,
             ))
         })?;
-        let moved = self.with_at(0, |doc| {
+        let moved = self.with_at_no_layout(0, |doc| {
             let previous = doc.hovered_element().map(|slot| pack_in(0, slot));
             let current = hit.map(|slot| pack_in(0, slot));
             doc.set_hovered_element(hit);
@@ -3711,6 +3799,7 @@ impl DomHost for RuntimeDomHost {
         // `:hover` is document state read by the cascade (Selectors 4 §9.2). A
         // pointer move inside the same element does not change it.
         if moved.0 != moved.1 {
+            self.bump_primary_layout_epoch();
             self.style.mark_dirty();
         }
         Ok(moved)
@@ -4650,6 +4739,118 @@ mod forms_tests {
         ] {
             assert_eq!(check(&mut window, source)?, "true", "{source}");
         }
+        Ok(())
+    }
+
+    struct CountingLayoutView {
+        layouts: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl super::DocumentView for CountingLayoutView {
+        fn viewport(&self) -> (f64, f64) {
+            (800.0, 600.0)
+        }
+        fn styles(
+            &self,
+            document: &super::Document,
+        ) -> Result<ae_render_tree::StyleMap, super::DomHostError> {
+            self.styles_with_cssom(
+                document,
+                &std::collections::HashMap::new(),
+                &std::collections::HashMap::new(),
+            )
+        }
+        fn styles_with_cssom(
+            &self,
+            document: &super::Document,
+            _sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            _adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<ae_render_tree::StyleMap, super::DomHostError> {
+            let media = ae_css::media::MediaEnvironment::default();
+            ae_render_tree::RenderTree::build_scoped(
+                document,
+                &[],
+                &std::collections::HashMap::new(),
+                &media,
+            )
+            .map_err(|e| super::DomHostError::Host(e.to_string()))
+        }
+        fn layout(
+            &self,
+            document: &super::Document,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layout_with_cssom(
+                document,
+                &std::collections::HashMap::new(),
+                &std::collections::HashMap::new(),
+            )
+        }
+        fn layout_with_cssom(
+            &self,
+            document: &super::Document,
+            sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layouts.set(self.layouts.get() + 1);
+            let styles = self.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
+            let fonts = std::sync::Arc::new(
+                ae_text::FontSet::builtin()
+                    .map_err(|e| super::DomHostError::Host(e.to_string()))?,
+            );
+            let arena = super::layout_tree::LayoutArena::build(document, &styles, fonts)
+                .map_err(|e| super::DomHostError::Host(e.to_string()))?;
+            let laid = arena
+                .layout(&ae_layout::ConstraintSpace::horizontal(800.0))
+                .map_err(|e| super::DomHostError::Host(e.to_string()))?;
+            Ok((styles, laid.fragment_tree.root))
+        }
+    }
+
+    #[test]
+    fn readonly_and_detached_dom_ops_do_not_invalidate_cached_layout() -> TestResult {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layouts = Rc::new(Cell::new(0));
+        let mut window = crate::WindowProxy::new()?;
+        window.install_dom_with_view(Rc::new(CountingLayoutView {
+            layouts: Rc::clone(&layouts),
+        }))?;
+        window.set_document_html(
+            "<!doctype html><body><div id='box' data-x='1' style='width:50px;height:20px'>hi</div></body>",
+        )?;
+        let _ = check(
+            &mut window,
+            "var b = document.getElementById('box');
+             b.getBoundingClientRect();
+             // Read-only queries, detached nodes, no-op setAttribute, Range, and observer ops:
+             document.getElementById('box');
+             b.getAttribute('data-x');
+             b.setAttribute('data-x', '1');
+             var detached = document.createElement('div');
+             detached.setAttribute('class', 'off');
+             detached.appendChild(document.createTextNode('temp'));
+             var r = document.createRange();
+             r.selectNodeContents(b);
+             var mo = new MutationObserver(function(){});
+             mo.observe(b, { attributes: true });
+             mo.takeRecords();
+             mo.disconnect();
+             b.getBoundingClientRect();",
+        )?;
+        assert_eq!(
+            layouts.get(),
+            1,
+            "read-only and detached DOM operations must not bust cached_layout"
+        );
+        // Real connected mutation must still invalidate cached_layout.
+        let _ = check(
+            &mut window,
+            "var b = document.getElementById('box');
+             b.setAttribute('style', 'width:120px;height:20px');
+             b.getBoundingClientRect().width;",
+        )?;
+        assert_eq!(layouts.get(), 2);
         Ok(())
     }
 }

@@ -5,7 +5,7 @@ use ae_css::stylesheet::{CssRule, ImportRule};
 
 use super::{
     CollectedSheet, CollectedStyles, ComponentValue, Document, DomError, LinkRequest, NodeSlot,
-    SheetSource, Stylesheet, StylesheetLoader, rewrite_sheet_urls,
+    SheetSource, StylesheetLoader,
 };
 
 // Resource limits on untrusted import graphs. A cycle check alone cannot
@@ -187,7 +187,7 @@ impl ImportGraph {
             host: owner.host,
             media: request.media,
             ancestor_media: conditions,
-            sheet: rewrite_sheet_urls(Stylesheet::parse(&text), Some(&sheet_url), loader),
+            sheet: super::parse_stylesheet_cached(loader, Some(&sheet_url), &text),
         };
         self.path.push(sheet_url);
         self.visit(child, loader, styles);

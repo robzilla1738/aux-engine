@@ -294,13 +294,22 @@ pub(crate) fn send_void0(receiver: Id, selector: Sel) {
     }
 }
 
-pub(crate) fn send_void1_id(receiver: Id, selector: Sel, arg: Id) {
+pub(crate) fn send_void1_ptr(receiver: Id, selector: Sel, arg: *mut c_void) {
     // SAFETY: All module call sites pass a live object, a matching selector,
-    // and a live object or null exactly as documented for the AppKit method.
+    // and a valid pointer argument (`Id`, null, or `Sel`) matching the
+    // documented AppKit method signature on arm64 Darwin.
     #[allow(unsafe_code)]
     unsafe {
         msg_void1_id(receiver, selector, arg);
     }
+}
+
+pub(crate) fn send_void1_id(receiver: Id, selector: Sel, arg: Id) {
+    send_void1_ptr(receiver, selector, arg);
+}
+
+pub(crate) fn send_void1_sel(receiver: Id, selector: Sel, arg: Sel) {
+    send_void1_ptr(receiver, selector, arg);
 }
 
 pub(crate) fn send_void1_usize(receiver: Id, selector: Sel, arg: usize) {

@@ -254,6 +254,7 @@ impl Session {
             theme: self.theme,
             find: FindBarState {
                 open: self.find_open,
+                focused: self.focus == InputFocus::FindBar,
                 query: self.find_query.clone(),
                 active_match,
                 total_matches: self.find_matches.hits.len(),
@@ -1220,6 +1221,23 @@ impl Session {
         Ok(())
     }
 
+    fn scroll_tab_strip(&mut self, dx: f64, dy: f64, window: &mut Window) -> Result<(), String> {
+        let layout =
+            compute_tab_strip_layout(f64::from(self.width), self.tabs.len(), self.tab_scroll);
+        if layout.has_overflow {
+            let delta = if dx.abs() > dy.abs() { dx } else { dy };
+            let max_scroll = self.tabs.len().saturating_sub(layout.visible_count);
+            if delta < -2.0 && self.tab_scroll < max_scroll {
+                self.tab_scroll += 1;
+                self.present(window)?;
+            } else if delta > 2.0 && self.tab_scroll > 0 {
+                self.tab_scroll -= 1;
+                self.present(window)?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle_drag(&mut self, x: f64, window: &mut Window) -> Result<(), String> {
         let Some(mut drag) = self.dragging_tab else {
             return Ok(());
@@ -1768,6 +1786,10 @@ fn handle_rich_event(
         }
         RichEvent::ScrollWheel { point, dx, dy, .. } => {
             let (x, y) = ae_appkit::content_point_to_css(point, total_h);
+            if y < ae_shell::window_chrome::TAB_ROW_HEIGHT {
+                session.scroll_tab_strip(dx, dy, handle)?;
+                return Ok(EventDisposition::Handled);
+            }
             if y < chrome_h {
                 return Ok(EventDisposition::Handled);
             }

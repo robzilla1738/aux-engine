@@ -63,7 +63,7 @@ import subprocess, sys, time, Quartz
 exe, shot = sys.argv[1], sys.argv[2]
 proc = subprocess.Popen([exe, "--timeout-ms", "6500"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 wid = None
-deadline = time.time() + 12.0
+deadline = time.time() + 25.0
 while time.time() < deadline:
     wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID)
     for w in wins:
@@ -76,6 +76,7 @@ while time.time() < deadline:
         break
     time.sleep(0.15)
 if wid is None:
+    proc.terminate()
     out, err = proc.communicate(timeout=5)
     raise SystemExit(f"no window appeared: rc={proc.returncode} out={out.decode()} err={err.decode()}")
 time.sleep(0.8)

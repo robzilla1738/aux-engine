@@ -147,6 +147,11 @@ fn button_like_inputs_paint_their_labels() -> TestResult {
         &RenderOptions::new(200.0),
     )?;
     assert!(reset.diagnostics.glyph_runs > 0);
+    let wide = raster("<input type=submit value=\"Subscribe\">")?;
+    assert!(
+        wide.dark_pixels(35, 0, 40, 30) > 0,
+        "auto-sized submit button expands horizontally for its label instead of 0ch"
+    );
     Ok(())
 }
 

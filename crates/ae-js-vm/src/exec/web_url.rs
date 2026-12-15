@@ -368,14 +368,23 @@ impl<'gc> Interp<'gc> {
             .iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
-        for (name, value) in pairs {
-            let value = self.new_string(&value)?;
-            let name = self.new_string(&name)?;
-            let receiver = Val::from_cell(cell);
-            let _passed =
-                self.call_value(callback, this_arg, &[value, name, receiver], CallMode::Call)?;
-        }
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let cell_root = vm.root_cell(cell);
+            let callback_root = vm.root_native(callback);
+            let this_arg_root = vm.root_native(this_arg);
+            for (name, value) in pairs {
+                let value = vm.new_string(&value)?;
+                let name = vm.new_string(&name)?;
+                let receiver = Val::from_cell(cell_root.get(vm));
+                let _passed = vm.call_value(
+                    callback_root.get(vm),
+                    this_arg_root.get(vm),
+                    &[value, name, receiver],
+                    CallMode::Call,
+                )?;
+            }
+            Ok(Val::undef())
+        })
     }
 
     /// `URLSearchParams.prototype.keys/values/entries` and `@@iterator`

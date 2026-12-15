@@ -1991,3 +1991,106 @@ fn message_channel_delivers_tasks_in_fifo_order() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn foreach_and_mutation_observer_survive_minor_gc_mid_callback() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    let outcome = loop_host.window().eval(
+        r#"
+        var alloc = function () {
+          for (var i = 0; i < 24000; i += 1) { ({ i: i }); }
+        };
+        document.body.innerHTML = "<div id='t' class='alpha beta gamma'></div><span>1</span><span>2</span><span>3</span>";
+        var seen = [];
+        document.querySelectorAll("span").forEach(function (el, idx, list) {
+          alloc();
+          seen.push(el.textContent + ":" + idx + ":" + list.length);
+        });
+        var div = document.getElementById("t");
+        var cls = [];
+        div.classList.forEach(function (tok, idx, list) {
+          alloc();
+          cls.push(tok + ":" + idx + ":" + list.length);
+        });
+        var fd = new FormData();
+        fd.append("a", "1");
+        fd.append("b", "2");
+        var fds = [];
+        fd.forEach(function (v, k) {
+          alloc();
+          fds.push(k + "=" + v);
+        });
+        var sp = new URLSearchParams("x=10&y=20");
+        var sps = [];
+        sp.forEach(function (v, k) {
+          alloc();
+          sps.push(k + "=" + v);
+        });
+        var hd = new Headers({ "X-One": "one", "X-Two": "two" });
+        var hds = [];
+        hd.forEach(function (v, k) {
+          alloc();
+          hds.push(k + "=" + v);
+        });
+        var obsLog = [];
+        var o1 = new MutationObserver(function (recs) { alloc(); obsLog.push("o1:" + recs.length); });
+        var o2 = new MutationObserver(function (recs) { alloc(); obsLog.push("o2:" + recs.length); });
+        o1.observe(div, { attributes: true });
+        o2.observe(div, { attributes: true });
+        div.setAttribute("data-ping", "1");
+        seen.join(",") + "|" + cls.join(",") + "|" + fds.join(",") + "|" + sps.join(",") + "|" + hds.join(",")
+        "#,
+    )?;
+    assert_eq!(
+        outcome.value,
+        "1:0:3,2:1:3,3:2:3|alpha:0:3,beta:1:3,gamma:2:3|a=1,b=2|x=10,y=20|x-one=one,x-two=two"
+    );
+    loop_host.pump(4)?;
+    assert_eq!(
+        loop_host.window().eval("obsLog.join(',')")?.value,
+        "o1:1,o2:1"
+    );
+    Ok(())
+}
+
+#[test]
+fn document_import_node_clones_across_documents_and_validates_receivers() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    let outcome = window.eval(
+        r#"
+        var parser = new DOMParser();
+        var other = parser.parseFromString("<section id='src'><em>hi</em></section>", "text/html");
+        var src = other.getElementById("src");
+        var shallow = document.importNode(src);
+        var deep = document.importNode(src, true);
+        var optsDeep = document.importNode(src, { selfOnly: false });
+        var optsSelf = document.importNode(src, { selfOnly: true });
+        document.body.appendChild(deep);
+        var docErr = "";
+        try { document.importNode(other, true); } catch (e) { docErr = e.name; }
+        var host = document.createElement("div");
+        var sr = host.attachShadow({ mode: "open" });
+        var srErr = "";
+        try { document.importNode(sr, true); } catch (e) { srErr = e.name; }
+        [
+          shallow.ownerDocument === document,
+          shallow.childNodes.length,
+          deep.ownerDocument === document,
+          deep.firstChild.tagName,
+          deep.firstChild.textContent,
+          src.ownerDocument === other,
+          optsDeep.childNodes.length,
+          optsSelf.childNodes.length,
+          docErr,
+          srErr
+        ].join("|")
+        "#,
+    )?;
+    assert_eq!(
+        outcome.value,
+        "true|0|true|EM|hi|true|1|0|NotSupportedError|NotSupportedError"
+    );
+    Ok(())
+}

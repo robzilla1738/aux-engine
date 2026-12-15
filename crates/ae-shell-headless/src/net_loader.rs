@@ -116,6 +116,7 @@ enum Slot {
     Ready {
         content_type: Option<String>,
         body: Vec<u8>,
+        final_url: String,
     },
     Failed(ResourceFailure),
 }
@@ -445,6 +446,7 @@ impl NetLoader {
             return Ok(ReadyBody {
                 content_type: Some(mime),
                 body,
+                final_url: key,
             });
         }
         if let Some(hit) = self.cached(&key) {
@@ -601,9 +603,14 @@ impl NetLoader {
             && let Some(slot) = cache.get(key)
         {
             return Some(match slot {
-                Slot::Ready { content_type, body } => Ok(ReadyBody {
+                Slot::Ready {
+                    content_type,
+                    body,
+                    final_url,
+                } => Ok(ReadyBody {
                     content_type: content_type.clone(),
                     body: body.clone(),
+                    final_url: final_url.clone(),
                 }),
                 Slot::Failed(failure) => Err(failure.clone()),
             });
@@ -613,7 +620,15 @@ impl NetLoader {
             cache.insert(key.to_owned(), slot.clone());
         }
         Some(match slot {
-            Slot::Ready { content_type, body } => Ok(ReadyBody { content_type, body }),
+            Slot::Ready {
+                content_type,
+                body,
+                final_url,
+            } => Ok(ReadyBody {
+                content_type,
+                body,
+                final_url,
+            }),
             Slot::Failed(failure) => Err(failure),
         })
     }
@@ -622,6 +637,7 @@ impl NetLoader {
         let slot = Slot::Ready {
             content_type: body.content_type.clone(),
             body: body.body.clone(),
+            final_url: body.final_url.clone(),
         };
         if let Some(shared) = &self.shared_cache {
             shared.insert(key.to_owned(), slot.clone());
@@ -703,6 +719,7 @@ fn fetch_bucket(
             Ok(body) => Slot::Ready {
                 content_type: body.content_type,
                 body: body.body,
+                final_url: body.final_url,
             },
             Err(failure) => Slot::Failed(failure),
         };
@@ -726,6 +743,7 @@ fn split_buckets(keys: Vec<String>, count: usize) -> Vec<Vec<String>> {
 struct ReadyBody {
     content_type: Option<String>,
     body: Vec<u8>,
+    final_url: String,
 }
 
 impl StylesheetLoader for NetLoader {
@@ -741,6 +759,33 @@ impl StylesheetLoader for NetLoader {
                 None
             }
         }
+    }
+
+    fn sheet_base_url(&self, href: &str) -> Option<String> {
+        let key = resolve_reference(&self.base, href).ok()?;
+        if let Some(Ok(body)) = self.cached(&key) {
+            return Some(body.final_url);
+        }
+        Some(key)
+    }
+
+    fn resolve_sheet_url(&self, sheet_url: &str, href: &str) -> Option<String> {
+        let trimmed = href.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        if trimmed.split_once(':').is_some_and(|(scheme, _)| {
+            matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "data" | "blob" | "javascript" | "about"
+            )
+        }) {
+            return None;
+        }
+        let base = Url::parse_with_base(sheet_url, Some(&self.base)).ok()?;
+        Url::parse_with_base(trimmed, Some(&base))
+            .ok()
+            .map(|url| url.serialize(true))
     }
 
     fn load(&mut self, request: &LinkRequest) -> Option<String> {
@@ -1053,6 +1098,7 @@ fn fetch_body(
     Ok(ReadyBody {
         content_type: content_type_of(&response),
         body: response.body,
+        final_url: response.url,
     })
 }
 

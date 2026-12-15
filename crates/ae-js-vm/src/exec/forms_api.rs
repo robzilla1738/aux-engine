@@ -1078,11 +1078,25 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("FormData.forEach callback is not callable"));
         }
         let (_, pairs) = self.form_data_snapshot(this)?;
-        for (name, value) in pairs {
-            let name = self.new_string(&name)?;
-            self.call_value(callback, this_arg, &[value, name, this], CallMode::Call)?;
-        }
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this_root = vm.root_native(this);
+            let callback_root = vm.root_native(callback);
+            let this_arg_root = vm.root_native(this_arg);
+            let pinned_pairs: Vec<(String, super::NativeRoot<'gc>)> = pairs
+                .into_iter()
+                .map(|(name, value)| (name, vm.root_native(value)))
+                .collect();
+            for (name, value_root) in pinned_pairs {
+                let name = vm.new_string(&name)?;
+                vm.call_value(
+                    callback_root.get(vm),
+                    this_arg_root.get(vm),
+                    &[value_root.get(vm), name, this_root.get(vm)],
+                    CallMode::Call,
+                )?;
+            }
+            Ok(Val::undef())
+        })
     }
 
     /// `FormData.prototype.keys` / `values` / `entries` / `@@iterator`.

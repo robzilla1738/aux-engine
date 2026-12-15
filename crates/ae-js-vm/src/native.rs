@@ -729,6 +729,8 @@ pub(crate) const N_DOM_LOOKUP_NAMESPACE_URI: u32 = 2915;
 pub(crate) const N_DOM_IS_DEFAULT_NAMESPACE: u32 = 2916;
 /// `Text.splitText(offset)` (WHATWG DOM §4.11).
 pub(crate) const N_DOM_SPLIT_TEXT: u32 = 2917;
+/// `Document.importNode(node, deep)` (WHATWG DOM §4.5).
+pub(crate) const N_DOM_IMPORT_NODE: u32 = 2940;
 /// `Document.createRange()`, WHATWG DOM §5.6.
 pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
 /// `new Range()`, WHATWG DOM §5.6.
@@ -6004,6 +6006,7 @@ pub(crate) fn call<'gc>(
         N_DOM_CREATE_FRAGMENT => vm.dom_create_document_fragment(this),
         N_DOM_CREATE_COMMENT => vm.dom_create_comment(this, arg(0)),
         N_DOM_CREATE_DOCUMENT_TYPE => vm.dom_create_document_type(this, arg(0), arg(1), arg(2)),
+        N_DOM_IMPORT_NODE => vm.dom_import_node(this, arg(0), arg(1)),
         N_DOM_CREATE_TREE_WALKER => {
             vm.dom_create_tree_walker(this, arg(0), arg(1), arg(2), args.len())
         }
@@ -15692,6 +15695,12 @@ pub(crate) fn install_dom(
                 name: "createRange",
                 id: N_DOM_CREATE_RANGE,
                 length: 0,
+            },
+            // WHATWG DOM §4.5: `Document.importNode(node, options)`.
+            Method {
+                name: "importNode",
+                id: N_DOM_IMPORT_NODE,
+                length: 1,
             },
             Method {
                 name: "createNodeIterator",

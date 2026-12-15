@@ -842,8 +842,9 @@ pub fn render_live_document_view(
     // step that could drift.
     let mut options = base.clone();
     options.scroll = Some(document.scroll_offset());
+    let mut caches = PageRenderCaches::default();
     let (image, layout_root, diagnostics) =
-        rasterize_document_image(document, &options, loader.as_page(), &frames)?;
+        rasterize_document_image(document, &options, loader.as_page(), &frames, &mut caches)?;
     // `layout_root` was translated by the scroll offset; its height is the
     // scrollable extent and its origin is the negative scroll. Layout produced
     // that origin from an `i32` scroll offset, so the narrowing cast is exact.
@@ -1320,7 +1321,11 @@ fn drive_document_loop(
     // an entry animation would still paint at its first keyframe; one `pump(1)`
     // per budgeted frame advances the shared clock exactly that far while
     // timers and queued tasks still run in order.
-    pump_animation_frames(&mut event_loop, base.animation_pump_budget)?;
+    pump_animation_frames(
+        &mut event_loop,
+        base.animation_pump_budget,
+        &mut scripts.errors,
+    );
     let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
     // Timer and animation-frame callbacks can connect scripts too; prepare them
@@ -1336,20 +1341,28 @@ fn drive_document_loop(
 /// The virtual clock advances one frame interval per pump, so an unbudgeted
 /// run is deterministic. A budgeted run stops between frames; it never splits
 /// a frame, and the document stays in the state the page's own callbacks left.
+/// Any script/realm failure (such as instruction-fuel exhaustion on a runaway
+/// callback) is recorded in `errors` rather than discarding the rendered page.
 fn pump_animation_frames(
     event_loop: &mut ae_runtime::EventLoop,
     budget: Option<std::time::Duration>,
-) -> Result<usize, RenderError> {
+    errors: &mut Vec<String>,
+) -> usize {
     let started = std::time::Instant::now();
     let mut pumped = 0;
     for _ in 0..RENDER_ANIMATION_STEPS {
         if budget.is_some_and(|budget| started.elapsed() >= budget) {
             break;
         }
-        event_loop.pump(1).map_err(RenderError::Script)?;
-        pumped += 1;
+        match event_loop.pump(1) {
+            Ok(_) => pumped += 1,
+            Err(error) => {
+                errors.push(error.to_string());
+                break;
+            }
+        }
     }
-    Ok(pumped)
+    pumped
 }
 
 /// Prepares classic scripts that `load` handlers, timers, or frame callbacks
@@ -1552,8 +1565,15 @@ fn render_prepared_document(
         ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
     ))?;
     let frames = view.frames.borrow().clone();
-    let mut page =
-        render_document_with_frames(&document, base, view.opened.borrow_mut().as_page(), &frames)?;
+    let mut caches = view.caches.borrow_mut();
+    let mut page = render_document_with_caches(
+        &document,
+        base,
+        view.opened.borrow_mut().as_page(),
+        &frames,
+        &mut caches,
+    )?;
+    drop(caches);
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     page.script_error_messages.clone_from(&scripts.errors);
@@ -1945,8 +1965,8 @@ fn layout_with_clamped_scroll(
     base: &RenderOptions,
     mut loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
+    caches: &mut PageRenderCaches,
 ) -> Result<(PageLayout, Option<(i32, i32)>), RenderError> {
-    let mut caches = PageRenderCaches::default();
     let layout = layout_page_with_frames(
         document,
         base,
@@ -1954,7 +1974,7 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
-        Some(&mut caches),
+        Some(caches),
     )?;
     let requested = base.scroll;
     let clamped =
@@ -1971,7 +1991,7 @@ fn layout_with_clamped_scroll(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
-        Some(&mut caches),
+        Some(caches),
     )?;
     Ok((layout, clamped))
 }
@@ -2204,7 +2224,7 @@ fn layout_page_with_frames(
         assemble_fonts(base.system_fonts, &cascade.sheets, page_loader, font_cache)?;
     // Raster images are decoded once up front (applying any ICC profile):
     // layout takes intrinsic sizes, paint takes shared pixels, and anything
-    // unloadable keeps the typed refusal it always produced.
+    // unloadable keeps the typed refusal its use site always produced.
     let mut image_store = load_page_images(document, &cascade.styles, page_loader, image_cache)
         .map_err(RenderError::Html)?;
     for &slot in frames.keys() {
@@ -2329,11 +2349,13 @@ fn rasterize_nested_frames(
             .document
             .try_borrow()
             .map_err(|_| RenderError::Html(DomError::InvalidState))?;
+        let mut child_caches = PageRenderCaches::default();
         let (image, _, _) = rasterize_document_image(
             &child_doc,
             &child_options,
             child_loader.as_page(),
             &frame.nested_frames,
+            &mut child_caches,
         )?;
         out.insert(slot, Arc::new(image));
     }
@@ -2345,8 +2367,9 @@ fn rasterize_document_image(
     base: &RenderOptions,
     loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
+    caches: &mut PageRenderCaches,
 ) -> Result<(ae_raster::Image, PhysicalRect, RenderDiagnostics), RenderError> {
-    let (layout, scroll) = layout_with_clamped_scroll(document, base, loader, frames)?;
+    let (layout, scroll) = layout_with_clamped_scroll(document, base, loader, frames, caches)?;
     let PageLayout {
         cascade,
         fonts,
@@ -2447,11 +2470,12 @@ fn rasterize_document_image(
     Ok((image, layout_root, diagnostics))
 }
 
-fn render_document_with_frames(
+fn render_document_with_caches(
     document: &Document,
     base: &RenderOptions,
     mut loader: Option<&mut dyn PageLoader>,
     frames: &HashMap<NodeSlot, LoadedFrame>,
+    caches: &mut PageRenderCaches,
 ) -> Result<RenderedPage, RenderError> {
     let (image, layout_root, mut diagnostics) = rasterize_document_image(
         document,
@@ -2460,6 +2484,7 @@ fn render_document_with_frames(
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         frames,
+        caches,
     )?;
     let png = encode_rgba_png(image.width, image.height, &image.pixels)?;
     let resource_errors = loader
@@ -4835,6 +4860,20 @@ document.getElementById('t').style.backgroundColor = 'green';
         )?;
         assert_eq!(
             page.diagnostics.script_errors, 0,
+            "{:?}",
+            page.script_error_messages
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn runaway_animation_frame_records_error_and_still_renders_page() -> TestResult {
+        let html = "<!doctype html><body style=\"margin:0\"><p>Rendered</p><script>requestAnimationFrame(function () { while (true) {} });</script></body>";
+        let page = render_html(html, &options(120.0))?;
+        assert!(page.diagnostics.glyph_runs > 0);
+        assert_eq!(page.diagnostics.script_errors, 1);
+        assert!(
+            page.script_error_messages[0].contains("instruction fuel exhausted"),
             "{:?}",
             page.script_error_messages
         );

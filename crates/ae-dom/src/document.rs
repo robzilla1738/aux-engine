@@ -1430,7 +1430,13 @@ impl Document {
         Ok(dest)
     }
 
-    fn clone_node_into(
+    /// Clones `node` (and its subtree when `subtree` is true) into `dest`
+    /// (WHATWG DOM §4.5, `Document.importNode`).
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot, [`DomError::NotSupported`]
+    /// for a document or shadow root, or a table allocation error.
+    pub fn clone_node_into(
         &self,
         dest: &mut Self,
         node: NodeSlot,

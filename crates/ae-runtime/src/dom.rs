@@ -745,7 +745,8 @@ impl RuntimeDomHost {
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
         let out = call(&mut document).map_err(dom_host_error);
-        if index == 0
+        if out.is_ok()
+            && index == 0
             && let Ok(mut shared) = self.shared.try_borrow_mut()
         {
             shared.bump_layout_epoch();
@@ -1576,6 +1577,34 @@ impl DomHost for RuntimeDomHost {
             .map(|slot| pack_in(index, slot))
     }
 
+    fn import_node(&mut self, doc: u64, handle: u64, deep: bool) -> Result<u64, DomHostError> {
+        let (doc_index, doc_slot) = unpack(doc);
+        let doc_type = self.read_at(doc_index, |document| document.node_type(doc_slot))?;
+        if doc_type != 9 {
+            return Err(DomHostError::InvalidNodeType(
+                "importNode receiver must be a Document".to_owned(),
+            ));
+        }
+        let (src_index, src_slot) = unpack(handle);
+        if doc_index == src_index {
+            return self
+                .with_at(doc_index, |document| document.clone_node(src_slot, deep))
+                .map(|slot| pack_in(doc_index, slot));
+        }
+        let dest_ref = self.document_at(doc_index)?;
+        let src_ref = self.document_at(src_index)?;
+        let mut dest = dest_ref
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        let src = src_ref
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("source document is busy".to_owned()))?;
+        let cloned = src
+            .clone_node_into(&mut dest, src_slot, deep)
+            .map_err(dom_host_error)?;
+        Ok(pack_in(doc_index, cloned))
+    }
+
     fn template_contents(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
         let (index, slot) = unpack(handle);
         self.read_at(index, |document| document.template_contents(slot))
@@ -2069,7 +2098,11 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn update_font_layout(&mut self) -> Result<(), DomHostError> {
-        self.read_host_at(0, |document| self.view.layout(document).map(|_| ()))?;
+        let (overrides, adopted) = self.cssom_state_for_doc(0)?;
+        self.read_host_at(0, |document| {
+            self.cached_layout(document, &overrides, &adopted)
+                .map(|_| ())
+        })?;
         self.style.clear_dirty();
         Ok(())
     }

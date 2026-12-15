@@ -79,7 +79,7 @@ use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
-use crate::properties::{ClipNodeId, ClipShape, EffectNodeId, TransformNodeId};
+use crate::properties::{ClipNodeId, EffectNodeId, TransformNodeId};
 
 mod box_decoration;
 pub mod effects;
@@ -751,11 +751,10 @@ impl Recorder<'_> {
         viewport: box_decoration::ItemClip,
         context: effects::PropertyContext,
     ) {
-        let clip = self.properties.clips.insert(
-            context.clip,
-            context.transform,
-            ClipShape::Rect(viewport.bounds),
-        );
+        let clip = self
+            .properties
+            .clips
+            .insert(context.clip, context.transform, viewport.shape);
         if let Ok(id) = clip {
             self.property_diagnostics.clip_nodes += 1;
             for item in &mut self.items[viewport.items] {

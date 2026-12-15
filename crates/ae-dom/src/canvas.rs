@@ -1308,10 +1308,9 @@ mod tests {
     }
 
     #[test]
-    fn path_fill_stroke_and_canvas_blit_render_pixels() -> Result<(), DomError> {
+    fn path_fill_and_stroke_render_pixels() -> Result<(), DomError> {
         let mut document = Document::new()?;
-        let src = document.create_element("canvas")?;
-        let dst = document.create_element("canvas")?;
+        let canvas = document.create_element("canvas")?;
         let rect_cmds = [
             CanvasPathCommand::MoveTo { x: 1.0, y: 1.0 },
             CanvasPathCommand::LineTo { x: 4.0, y: 1.0 },
@@ -1320,7 +1319,7 @@ mod tests {
             CanvasPathCommand::Close,
         ];
         document.fill_canvas_path(
-            src,
+            canvas,
             &CanvasPathPaint {
                 bitmap_width: 8,
                 bitmap_height: 8,
@@ -1332,7 +1331,7 @@ mod tests {
                 even_odd: false,
             },
         )?;
-        let (_, center) = document.read_canvas_pixels(src, 8, 8, 2, 2, 1, 1)?;
+        let (_, center) = document.read_canvas_pixels(canvas, 8, 8, 2, 2, 1, 1)?;
         assert_eq!(center, [200, 10, 20, 255]);
 
         let stroke_cmds = [
@@ -1340,7 +1339,7 @@ mod tests {
             CanvasPathCommand::LineTo { x: 7.0, y: 6.0 },
         ];
         document.stroke_canvas_path(
-            src,
+            canvas,
             &CanvasPathPaint {
                 bitmap_width: 8,
                 bitmap_height: 8,
@@ -1358,10 +1357,29 @@ mod tests {
                 miter_limit: 10.0,
             },
         )?;
-        let (_, line_px) = document.read_canvas_pixels(src, 8, 8, 4, 6, 1, 1)?;
+        let (_, line_px) = document.read_canvas_pixels(canvas, 8, 8, 4, 6, 1, 1)?;
         assert!(line_px[1] > 200 && line_px[3] > 200);
+        Ok(())
+    }
 
-        // Cross-canvas blit with transform translation and Lighter blend.
+    #[test]
+    fn canvas_blit_renders_cross_and_self_transforms() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let src = document.create_element("canvas")?;
+        let dst = document.create_element("canvas")?;
+        document.fill_canvas_rect(
+            src,
+            CanvasFill {
+                bitmap_width: 8,
+                bitmap_height: 8,
+                color_space: CanvasColorSpace::Srgb,
+                x: 1.0,
+                y: 1.0,
+                width: 3.0,
+                height: 3.0,
+                color: [200, 10, 20, 255],
+            },
+        )?;
         document.draw_canvas_from_canvas(
             dst,
             src,

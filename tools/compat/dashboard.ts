@@ -5,26 +5,71 @@ import { join, relative } from "node:path";
 
 import {
   asArray,
+  asBoolean,
   asNumber,
   asObject,
   asString,
   optionalNumber,
+  optionalString,
   parseJsonValue,
+  type JsonObject,
 } from "./json-schema.ts";
+import {
+  loadNativeJourneyReportsFromDir,
+  NATIVE_JOURNEY_REPORT_SCHEMA,
+  summarizeNativeJourneyReport,
+  type NativeJourneyReport,
+} from "./native-report.ts";
 import type {
   CorpusSummaryMetrics,
   RootCauseCluster,
   SiteEvaluation,
   ViewportEvaluation,
 } from "./scoring.ts";
+import {
+  buildDualSeriesFromLive,
+  LEGACY_SCORING_VERSION,
+  rescoreCompactEvidence,
+  TASK_SCORING_VERSION,
+  type DenominatorTaskMetrics,
+  type TaskBasedSummaryMetrics,
+} from "./task-scoring.ts";
+
+interface WaveSiteCompact {
+  id: string;
+  networkAvailable: boolean;
+  meaningfulDesktop: boolean;
+  recognizableDesktop: boolean;
+  readyDesktop: boolean;
+}
 
 interface TrendPoint {
   label: string;
   timestamp: string;
+  engineSha: string;
   meaningfulDesktop: number;
   recognizableDesktop: number;
+  strongFidelityDesktop: number;
   totalSites: number;
+  reachableSites: number;
   meanFidelityDesktop: number;
+  legacyReadyDesktop: number;
+  v2FunctionalProbeDesktop: number;
+  sitesById: Map<string, WaveSiteCompact>;
+}
+
+interface WaveTransitionRow {
+  fromLabel: string;
+  toLabel: string;
+  intersectionReachable: number;
+  recFromOnIntersection: number;
+  recToOnIntersection: number;
+  recGained: number;
+  recLost: number;
+  readyFromOnIntersection: number;
+  readyToOnIntersection: number;
+  readyGained: number;
+  readyLost: number;
 }
 
 export interface BaselineSiteSnapshot {
@@ -91,10 +136,28 @@ function relMedia(fromDir: string, targetPath: string): string {
   return relative(fromDir, targetPath).replaceAll("\\", "/");
 }
 
+function parseCompactSitesMap(raw: JsonObject): Map<string, WaveSiteCompact> {
+  const map = new Map<string, WaveSiteCompact>();
+  const rawSites = asArray(raw.sites, "sites");
+  for (const item of rawSites) {
+    const s = asObject(item, "site");
+    const d = asObject(s.desktop, "site.desktop");
+    const id = asString(s.id, "site.id");
+    map.set(id, {
+      id,
+      networkAvailable: asBoolean(d.networkAvailable, "desktop.networkAvailable"),
+      meaningfulDesktop: asBoolean(d.meaningfulRender, "desktop.meaningfulRender"),
+      recognizableDesktop: asBoolean(d.recognizablyCorrect, "desktop.recognizablyCorrect"),
+      readyDesktop: asString(d.interactiveUsability, "desktop.interactiveUsability") === "headlessly-ready",
+    });
+  }
+  return map;
+}
+
 function loadHistoryTrends(evidenceDir: string): TrendPoint[] {
   if (!existsSync(evidenceDir)) return [];
   const files = readdirSync(evidenceDir)
-    .filter((name) => name.endsWith(".json") && name !== "corpus-100.json")
+    .filter((name) => name.endsWith(".json") && name !== "corpus-100.json" && name !== "journeys-100.json")
     .toSorted();
   const points: TrendPoint[] = [];
   for (const file of files) {
@@ -103,21 +166,198 @@ function loadHistoryTrends(evidenceDir: string): TrendPoint[] {
         parseJsonValue(readFileSync(join(evidenceDir, file), "utf8"), file),
         file,
       );
+      if (parsed.schema !== "aux-engine/compat-lab-report@1") continue;
       if (parsed.metrics === undefined || parsed.metrics === null) continue;
-      const metrics = asObject(parsed.metrics, `${file}.metrics`);
+      const dual = rescoreCompactEvidence(parsed);
+      const legacy = dual.legacyMetrics;
+      const v2 = dual.taskBasedMetrics;
       points.push({
         label: file.replace(/\.json$/, ""),
-        timestamp: parsed.generatedAt ? asString(parsed.generatedAt, "generatedAt") : "",
-        meaningfulDesktop: asNumber(metrics.meaningfulRendersDesktop, "meaningfulRendersDesktop"),
-        recognizableDesktop: asNumber(metrics.recognizablyCorrectDesktop, "recognizablyCorrectDesktop"),
-        totalSites: asNumber(metrics.totalSites, "totalSites"),
-        meanFidelityDesktop: asNumber(metrics.meanVisualFidelityDesktop, "meanVisualFidelityDesktop"),
+        timestamp: optionalString(parsed, "generatedAt", ""),
+        engineSha: optionalString(parsed, "engineSha", ""),
+        meaningfulDesktop: legacy.meaningfulRendersDesktop,
+        recognizableDesktop: legacy.recognizablyCorrectDesktop,
+        strongFidelityDesktop: v2.allSites.strongFidelityDesktop,
+        totalSites: legacy.totalSites,
+        reachableSites: v2.matchedReachable.denominator,
+        meanFidelityDesktop: legacy.meanVisualFidelityDesktop,
+        legacyReadyDesktop: legacy.interactionReadyDesktop,
+        v2FunctionalProbeDesktop: v2.allSites.interactionFunctionalDesktop,
+        sitesById: parseCompactSitesMap(parsed),
       });
     } catch {
-      // Skip non-summary JSON files cleanly.
+      // Skip non-compat-lab summary JSON files cleanly.
     }
   }
   return points;
+}
+
+function isOrderedWave100(point: TrendPoint): boolean {
+  if (point.totalSites !== 100) return false;
+  return point.label.startsWith("baseline-100-clean") || /^wave\d+-100/.test(point.label);
+}
+
+function waveSortOrder(label: string): number {
+  if (label.startsWith("baseline-100-clean")) return 0;
+  const match = /^wave(\d+)-100/.exec(label);
+  return match ? Number(match[1]) : 999;
+}
+
+export function buildWaveTransitions(trends: TrendPoint[]): WaveTransitionRow[] {
+  const waves = trends
+    .filter((t) => isOrderedWave100(t))
+    .toSorted((a, b) => waveSortOrder(a.label) - waveSortOrder(b.label));
+  const rows: WaveTransitionRow[] = [];
+  for (let i = 1; i < waves.length; i++) {
+    const prev = waves[i - 1];
+    const curr = waves[i];
+    let intersectionReachable = 0;
+    let recFromOnIntersection = 0;
+    let recToOnIntersection = 0;
+    let recGained = 0;
+    let recLost = 0;
+    let readyFromOnIntersection = 0;
+    let readyToOnIntersection = 0;
+    let readyGained = 0;
+    let readyLost = 0;
+
+    for (const [id, currSite] of curr.sitesById.entries()) {
+      const prevSite = prev.sitesById.get(id);
+      if (!prevSite) continue;
+      if (!prevSite.recognizableDesktop && currSite.recognizableDesktop) recGained++;
+      if (prevSite.recognizableDesktop && !currSite.recognizableDesktop) recLost++;
+      if (!prevSite.readyDesktop && currSite.readyDesktop) readyGained++;
+      if (prevSite.readyDesktop && !currSite.readyDesktop) readyLost++;
+      if (prevSite.networkAvailable && currSite.networkAvailable) {
+        intersectionReachable++;
+        if (prevSite.recognizableDesktop) recFromOnIntersection++;
+        if (currSite.recognizableDesktop) recToOnIntersection++;
+        if (prevSite.readyDesktop) readyFromOnIntersection++;
+        if (currSite.readyDesktop) readyToOnIntersection++;
+      }
+    }
+
+    rows.push({
+      fromLabel: prev.label,
+      toLabel: curr.label,
+      intersectionReachable,
+      recFromOnIntersection,
+      recToOnIntersection,
+      recGained,
+      recLost,
+      readyFromOnIntersection,
+      readyToOnIntersection,
+      readyGained,
+      readyLost,
+    });
+  }
+  return rows;
+}
+
+function renderDualSeriesRow(label: string, slice: DenominatorTaskMetrics): string {
+  const d = slice.denominator;
+  return `
+      <tr>
+        <td><b>${escapeHtml(label)}</b></td>
+        <td class="num">${d}</td>
+        <td class="num">${slice.meaningfulDesktop} / ${d} (${pct(slice.meaningfulDesktop, d)})</td>
+        <td class="num">${slice.recognizableDesktop} / ${d} (${pct(slice.recognizableDesktop, d)})</td>
+        <td class="num">${slice.strongFidelityDesktop} / ${d}</td>
+        <td class="num">${slice.meanFidelityDesktop.toFixed(1)}</td>
+        <td class="num">${slice.interactionFunctionalDesktop} / ${d}</td>
+        <td class="num">${slice.interactionStrictZeroErrorsDesktop} / ${d}</td>
+        <td class="num">${slice.runtimeZeroErrors} / ${d}</td>
+      </tr>`;
+}
+
+function renderNativeSection(
+  nativeReports: NativeJourneyReport[],
+  headlessResults: SiteEvaluation[],
+): string {
+  if (nativeReports.length === 0) {
+    return `
+  <h2>Native Window Verification (ae-shell — Separate from Headless)</h2>
+  <div class="subtitle">
+    No native journey reports (<code>${NATIVE_JOURNEY_REPORT_SCHEMA}</code>) found yet in <code>evidence/compat-lab/</code>.
+    Native window journeys are always tracked separately from headless <code>ae-shell-headless</code> scores.
+  </div>`;
+  }
+
+  const summaryRows = nativeReports
+    .map((report) => {
+      const s = summarizeNativeJourneyReport(report);
+      return `
+      <tr>
+        <td><b>${escapeHtml(report.runLabel)}</b></td>
+        <td><code>${escapeHtml(report.engineSha.slice(0, 9))}</code> · ${escapeHtml(report.shellTarget)}</td>
+        <td class="num">${s.allPassed} / ${s.allDenominator}</td>
+        <td class="num">${s.matchedReachablePassed} / ${s.matchedReachableDenominator} (${s.matchedReachablePassRatePct.toFixed(1)}%)</td>
+        <td class="num">${s.zeroScriptErrorsCount} / ${s.allDenominator}</td>
+        <td class="num">${s.navigationOkCount} / ${s.allDenominator}</td>
+        <td class="num">${s.inputOkCount} / ${s.allDenominator}</td>
+        <td class="num">${s.crashes} / ${s.timeouts}</td>
+      </tr>`;
+    })
+    .join("\n");
+
+  const latest = nativeReports[nativeReports.length - 1];
+  const headlessById = new Map(headlessResults.map((r) => [r.site.id, r]));
+  const parityRows = latest.journeys
+    .map((n) => {
+      const h = headlessById.get(n.id);
+      const hTel = h?.desktop.aux.telemetry;
+      const hSummary = h
+        ? `${h.overallStatus} · fid=${h.desktop.visualFidelityScore.toFixed(1)} · scripts=${hTel?.scriptsExecuted ?? 0} (err=${hTel?.scriptErrors ?? 0})`
+        : "not in current headless run";
+      const scriptParity =
+        h && hTel
+          ? hTel.scriptErrors === n.scriptErrors && hTel.scriptsExecuted === n.scriptsExecuted
+            ? '<span class="badge badge-pass">Parity</span>'
+            : `<span class="badge badge-warn">Δ scripts=${formatSignedDelta(n.scriptsExecuted - hTel.scriptsExecuted)}, err=${formatSignedDelta(n.scriptErrors - hTel.scriptErrors)}</span>`
+          : '<span class="cat-tag">n/a</span>';
+      return `
+      <tr>
+        <td><b>${escapeHtml(n.id)}</b>${n.priority ? ' <span class="prio-tag">PRIORITY</span>' : ""}</td>
+        <td><code>${escapeHtml(n.status)}</code> · render=${n.renderOk ? "ok" : "fail"} · nav=${n.navigationOk ? "ok" : "fail"} · input=${n.inputOk ? "ok" : "fail"}</td>
+        <td class="num">${n.scriptsExecuted} / ${n.scriptErrors}</td>
+        <td>${escapeHtml(hSummary)}</td>
+        <td>${scriptParity}</td>
+        <td>${escapeHtml(n.detail)}</td>
+      </tr>`;
+    })
+    .join("\n");
+
+  return `
+  <h2>Native Window Verification (ae-shell — Reported Separately from Headless)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Native Run</th>
+        <th>Engine SHA / Target</th>
+        <th class="num">All Passed</th>
+        <th class="num">Matched Reachable</th>
+        <th class="num">Zero Script Err</th>
+        <th class="num">Nav OK</th>
+        <th class="num">Input OK</th>
+        <th class="num">Crashes / TO</th>
+      </tr>
+    </thead>
+    <tbody>${summaryRows}</tbody>
+  </table>
+  <h3>Native vs Headless Parity (${escapeHtml(latest.runLabel)})</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Site</th>
+        <th>Native Window Result</th>
+        <th class="num">Native Scripts / Err</th>
+        <th>Headless Result (Current Run)</th>
+        <th>Script Parity</th>
+        <th>Detail</th>
+      </tr>
+    </thead>
+    <tbody>${parityRows}</tbody>
+  </table>`;
 }
 
 function statusBadge(status: SiteEvaluation["overallStatus"]): string {
@@ -210,8 +450,13 @@ export function generateDashboardHtml(
   clusters: RootCauseCluster[],
   results: SiteEvaluation[],
   baseline: BaselineComparison | null = null,
+  nativeReportsOverride: NativeJourneyReport[] | null = null,
+  taskBasedMetricsOverride: TaskBasedSummaryMetrics | null = null,
 ): string {
   const trends = loadHistoryTrends(evidenceDir);
+  const transitions = buildWaveTransitions(trends);
+  const taskMetrics = taskBasedMetricsOverride ?? buildDualSeriesFromLive(results).taskBasedMetrics;
+  const nativeReports = nativeReportsOverride ?? loadNativeJourneyReportsFromDir(evidenceDir);
 
   const clusterRows = clusters
     .map(
@@ -234,14 +479,41 @@ export function generateDashboardHtml(
       (t) => `
       <tr>
         <td>${escapeHtml(t.label)}</td>
-        <td>${escapeHtml(t.timestamp)}</td>
+        <td>${escapeHtml(t.timestamp)}${t.engineSha ? ` · <code>${escapeHtml(t.engineSha.slice(0, 9))}</code>` : ""}</td>
         <td class="num">${t.meaningfulDesktop} / ${t.totalSites}</td>
         <td class="num">${t.recognizableDesktop} / ${t.totalSites}</td>
+        <td class="num">${t.strongFidelityDesktop} / ${t.totalSites}</td>
         <td class="num">${t.meanFidelityDesktop.toFixed(1)}</td>
+        <td class="num">${t.v2FunctionalProbeDesktop} / ${t.totalSites}</td>
+        <td class="num">${t.legacyReadyDesktop} / ${t.totalSites}</td>
+        <td class="num">${t.reachableSites} / ${t.totalSites}</td>
       </tr>
     `,
     )
     .join("\n");
+
+  const transitionRows = transitions
+    .map(
+      (tr) => `
+      <tr>
+        <td><b>${escapeHtml(tr.fromLabel)}</b> → <b>${escapeHtml(tr.toLabel)}</b></td>
+        <td class="num">${tr.intersectionReachable}</td>
+        <td class="num">${tr.recFromOnIntersection} → ${tr.recToOnIntersection} (${formatSignedDelta(tr.recToOnIntersection - tr.recFromOnIntersection)})</td>
+        <td class="num">+${tr.recGained} / -${tr.recLost}</td>
+        <td class="num">${tr.readyFromOnIntersection} → ${tr.readyToOnIntersection} (${formatSignedDelta(tr.readyToOnIntersection - tr.readyFromOnIntersection)})</td>
+        <td class="num">+${tr.readyGained} / -${tr.readyLost}</td>
+      </tr>
+    `,
+    )
+    .join("\n");
+
+  const dualSeriesRows = [
+    renderDualSeriesRow("All Pinned Sites (All-Site Denominator)", taskMetrics.allSites),
+    renderDualSeriesRow("Matched Reachable (Separate Denominator)", taskMetrics.matchedReachable),
+    renderDualSeriesRow("Priority 20 Subset", taskMetrics.priority),
+  ].join("\n");
+
+  const nativeSectionHtml = renderNativeSection(nativeReports, results);
 
   let improvedCount = 0;
   let regressedCount = 0;
@@ -450,6 +722,31 @@ export function generateDashboardHtml(
     }
   </div>
 
+  <h2>Dual-Series Scoring (${LEGACY_SCORING_VERSION} + ${TASK_SCORING_VERSION} on Identical Inputs)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Denominator Slice</th>
+        <th class="num">N</th>
+        <th class="num">Meaningful (Desktop)</th>
+        <th class="num">Recognizable (Desktop)</th>
+        <th class="num">Strong (&ge;80)</th>
+        <th class="num">Mean Fidelity</th>
+        <th class="num">v2 Functional Probe</th>
+        <th class="num">v1 Strict Ready</th>
+        <th class="num">Zero Script Err</th>
+      </tr>
+    </thead>
+    <tbody>${dualSeriesRows}</tbody>
+  </table>
+  <div class="subtitle" style="margin-top:8px">
+    v2 Outcomes: task-verified=<b>${taskMetrics.outcomes.taskVerified}</b> · interactive-clean=<b>${taskMetrics.outcomes.interactiveClean}</b> ·
+    interactive-with-load-errors=<b>${taskMetrics.outcomes.interactiveWithLoadErrors}</b> · visual-only=<b>${taskMetrics.outcomes.visualOnly}</b> ·
+    degraded=<b>${taskMetrics.outcomes.degraded}</b> · blocked-external=<b>${taskMetrics.outcomes.blockedExternal}</b> · failed=<b>${taskMetrics.outcomes.failed}</b>
+  </div>
+
+  ${nativeSectionHtml}
+
   <h2>Ranked Root-Cause Failure Clusters</h2>
   <table>
     <thead>
@@ -470,12 +767,41 @@ export function generateDashboardHtml(
 
   ${
     trends.length > 0
-      ? `<h2>Progression History (evidence/compat-lab/)</h2>
+      ? `<h2>Progression History — Dual Series (evidence/compat-lab/)</h2>
       <table>
         <thead>
-          <tr><th>Snapshot</th><th>Generated</th><th class="num">Meaningful (Desktop)</th><th class="num">Recognizably Correct</th><th class="num">Mean Fidelity</th></tr>
+          <tr>
+            <th>Snapshot</th>
+            <th>Generated / SHA</th>
+            <th class="num">Meaningful</th>
+            <th class="num">Recognizable</th>
+            <th class="num">Strong (&ge;80)</th>
+            <th class="num">Mean Fid</th>
+            <th class="num">v2 Func Probe</th>
+            <th class="num">v1 Strict Ready</th>
+            <th class="num">Reachable</th>
+          </tr>
         </thead>
         <tbody>${trendRows}</tbody>
+      </table>`
+      : ""
+  }
+
+  ${
+    transitions.length > 0
+      ? `<h2>Wave-to-Wave Transition Matrix (Matched-Reachable Intersection &amp; All-100 Deltas)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Transition</th>
+            <th class="num">Matched Reachable ∩</th>
+            <th class="num">Recognizable (on ∩)</th>
+            <th class="num">Recognizable All-100 (+/-)</th>
+            <th class="num">v1 Ready (on ∩)</th>
+            <th class="num">v1 Ready All-100 (+/-)</th>
+          </tr>
+        </thead>
+        <tbody>${transitionRows}</tbody>
       </table>`
       : ""
   }

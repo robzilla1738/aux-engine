@@ -2,12 +2,21 @@
 // and the pinned 100-site journey manifest.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { detectChallengeUrl } from "./cdp-oracle.ts";
+import { generateDashboardHtml } from "./dashboard.ts";
 import { loadJourneyManifest, summarizeJourneyValidation } from "./journey-lab.ts";
 import { asArray, asObject, asString, parseJsonValue } from "./json-schema.ts";
+import {
+  NATIVE_JOURNEY_REPORT_SCHEMA,
+  parseNativeJourneyReport,
+  summarizeNativeJourneyReport,
+} from "./native-report.ts";
+import { summarizeCorpus } from "./scoring.ts";
 import {
   LEGACY_SCORING_VERSION,
   rescoreCompactEvidence,
@@ -215,4 +224,127 @@ test("saved Chrome for Testing 100-site journey validation evidence is complete 
     w5.taskBasedMetrics.allSites.journeyBlockedExternal,
     summary.allSitesBlockedExternal,
   );
+});
+
+test("detectChallengeUrl flags js_challenge and Cloudflare challenge URLs without false positives", () => {
+  assert.equal(
+    detectChallengeUrl("https://www.reddit.com/?solution=abc&js_challenge=1&jsc_token=xyz"),
+    "url-js-challenge",
+  );
+  assert.equal(
+    detectChallengeUrl("https://example.com/cdn-cgi/challenge-platform/h/b/orchestrate"),
+    "url-cloudflare-challenge",
+  );
+  assert.equal(detectChallengeUrl("https://withaux.com/features"), "");
+  assert.equal(detectChallengeUrl("https://github.com/rust-lang/rust"), "");
+});
+
+test("native journey report schema validates strictly and reports matched-reachable separately", () => {
+  const sample = parseNativeJourneyReport({
+    schema: NATIVE_JOURNEY_REPORT_SCHEMA,
+    runLabel: "wave6-native-smoke-5",
+    generatedAt: "2026-12-15T12:50:00.000Z",
+    engineSha: "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
+    shellTarget: "Aux Engine Preview.app",
+    chromeVersion: "160.0.8195.7",
+    viewport: { width: 1120, height: 760, dpr: 2 },
+    journeys: [
+      {
+        id: "withaux-com",
+        url: "https://withaux.com",
+        priority: true,
+        status: "passed",
+        renderOk: true,
+        scriptsExecuted: 13,
+        scriptErrors: 0,
+        navigationOk: true,
+        inputOk: true,
+        crashed: false,
+        timedOut: false,
+        elapsedMs: 1200,
+        detail: "ok",
+      },
+      {
+        id: "openai-com",
+        url: "https://openai.com",
+        priority: true,
+        status: "blocked-external",
+        renderOk: false,
+        scriptsExecuted: 0,
+        scriptErrors: 0,
+        navigationOk: false,
+        inputOk: false,
+        crashed: false,
+        timedOut: false,
+        elapsedMs: 400,
+        detail: "cloudflare-challenge",
+      },
+    ],
+  });
+
+  const sum = summarizeNativeJourneyReport(sample);
+  assert.equal(sum.allDenominator, 2);
+  assert.equal(sum.allPassed, 1);
+  assert.equal(sum.allBlockedExternal, 1);
+  assert.equal(sum.matchedReachableDenominator, 1);
+  assert.equal(sum.matchedReachablePassed, 1);
+  assert.equal(sum.matchedReachablePassRatePct, 100);
+
+  assert.throws(() => parseNativeJourneyReport({ schema: "wrong-schema" }));
+});
+
+test("dashboard renders dual-series v2 table, Wave 3->4->5 transitions, and separate native section", () => {
+  const outDir = mkdtempSync(join(tmpdir(), "aux-compat-dash-"));
+  try {
+    const sampleNative = parseNativeJourneyReport({
+      schema: NATIVE_JOURNEY_REPORT_SCHEMA,
+      runLabel: "wave6-native-smoke-5",
+      generatedAt: "2026-12-15T12:50:00.000Z",
+      engineSha: "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
+      shellTarget: "Aux Engine Preview.app",
+      viewport: { width: 1120, height: 760, dpr: 2 },
+      journeys: [
+        {
+          id: "withaux-com",
+          url: "https://withaux.com",
+          priority: true,
+          status: "passed",
+          renderOk: true,
+          scriptsExecuted: 13,
+          scriptErrors: 0,
+          navigationOk: true,
+          inputOk: true,
+          crashed: false,
+          timedOut: false,
+          elapsedMs: 1200,
+          detail: "native smoke ok",
+        },
+      ],
+    });
+    const w5Dual = rescoreCompactEvidence(
+      readJsonObject(join(evidenceDir, "wave5-100-2026-12-15.json")),
+    );
+    const htmlPath = generateDashboardHtml(
+      outDir,
+      evidenceDir,
+      "wave5-dashboard-check",
+      "2026-12-15T12:50:00.000Z",
+      "160.0.8195.7",
+      summarizeCorpus([]),
+      [],
+      [],
+      null,
+      [sampleNative],
+      w5Dual.taskBasedMetrics,
+    );
+    const html = readFileSync(htmlPath, "utf8");
+    assert.ok(html.includes("v1-legacy + v2-task-based"));
+    assert.ok(html.includes("Matched Reachable (Separate Denominator)"));
+    assert.ok(html.includes("Wave-to-Wave Transition Matrix"));
+    assert.ok(html.includes("wave4-100-2026-12-15</b> → <b>wave5-100-2026-12-15"));
+    assert.ok(html.includes("Native Window Verification (ae-shell — Reported Separately from Headless)"));
+    assert.ok(html.includes("wave6-native-smoke-5"));
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });

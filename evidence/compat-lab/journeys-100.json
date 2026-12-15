@@ -2712,7 +2712,7 @@
         "httpStatusMin": 200,
         "httpStatusMax": 399,
         "rejectChallengeOrAuthWall": true,
-        "minVisibleWords": 0,
+        "minVisibleWords": 10,
         "requiredSelector": "body"
       },
       "input": {

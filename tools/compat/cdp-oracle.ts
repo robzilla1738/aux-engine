@@ -1078,12 +1078,17 @@ export class ChromeOracle {
       const wordCount = optionalNumber(dom, "wordCount", 0);
       out.loadedUrl = optionalString(dom, "finalUrl", req.initialUrl);
       out.finalUrl = out.loadedUrl;
+      const urlChallengeKind = detectChallengeUrl(out.loadedUrl);
       const challengeDetected =
-        dom.challengeDetected === true || httpStatus === 403 || httpStatus === 429;
+        dom.challengeDetected === true ||
+        urlChallengeKind !== "" ||
+        httpStatus === 403 ||
+        httpStatus === 429;
       const authWallDetected = dom.authWallDetected === true || httpStatus === 401;
       out.challengeOrAuthWall = challengeDetected || authWallDetected;
       out.challengeKind =
         optionalString(dom, "challengeKind", "") ||
+        urlChallengeKind ||
         (httpStatus === 401 || httpStatus === 403 || httpStatus === 429 ? `http-${httpStatus}` : "");
       out.originAllowed = isOriginAllowed(out.loadedUrl);
       out.jsExceptionsBefore = jsExceptions.length;
@@ -1258,7 +1263,7 @@ export class ChromeOracle {
             const r = a.getBoundingClientRect();
             const st = getComputedStyle(a);
             if (r.width < 12 || r.height < 10 || st.visibility === "hidden" || st.display === "none" || st.opacity === "0") continue;
-            a.scrollIntoView({ block: "center", inline: "center" });
+            a.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
             const rect = a.getBoundingClientRect();
             if (rect.width < 12 || rect.height < 10) continue;
             const cx = Math.max(1, Math.min(window.innerWidth - 1, Math.round(rect.x + rect.width / 2)));
@@ -1293,22 +1298,12 @@ export class ChromeOracle {
         const cy = asNumber(picked.y, "picked.y");
         const targetHref = asString(picked.href, "picked.href");
 
-        let navDone: (() => void) | null = null;
-        const waitAfterClick = new Promise<void>((resolveNav) => {
-          const timer = setTimeout(() => {
-            navDone = null;
-            resolveNav();
-          }, 5500);
-          navDone = () => {
-            clearTimeout(timer);
-            navDone = null;
-            resolveNav();
-          };
-        });
+        let loadEventSeen = false;
         pageSession.on("Page.loadEventFired", () => {
-          if (navDone) navDone();
+          loadEventSeen = true;
         });
 
+        await sleep(100);
         await pageSession.call("Input.dispatchMouseEvent", {
           type: "mousePressed",
           x: cx,
@@ -1323,7 +1318,26 @@ export class ChromeOracle {
           button: "left",
           clickCount: 1,
         });
-        await waitAfterClick;
+
+        const waitForUrlOrLoad = async (pollsLeft: number): Promise<void> => {
+          if (loadEventSeen || pollsLeft <= 0) return;
+          await sleep(250);
+          if (loadEventSeen) return;
+          try {
+            const urlEval = await pageSession.call(
+              "Runtime.evaluate",
+              { expression: "location.href", returnByValue: true, awaitPromise: false },
+              2000,
+            );
+            const urlObj = urlEval.result ? asObject(urlEval.result, "url.result") : {};
+            const currentHref = optionalString(urlObj, "value", out.loadedUrl);
+            if (currentHref !== out.loadedUrl) return;
+          } catch {
+            // Navigation in progress can momentarily interrupt Runtime.evaluate; keep polling.
+          }
+          await waitForUrlOrLoad(pollsLeft - 1);
+        };
+        await waitForUrlOrLoad(22);
         await sleep(600);
 
         out.inputApplied = true;
@@ -1351,19 +1365,31 @@ export class ChromeOracle {
         out.postconditionDetail = `urlChanged=${urlChanged} (${out.finalUrl}), destWords=${destWords}, originAllowed=${out.originAllowed}`;
       } else {
         const scrollDelta = req.input.scrollDeltaY ?? 360;
-        const beforeStateEval = await pageSession.call(
-          "Runtime.evaluate",
-          {
-            expression: `({ scrollY: window.scrollY, maxScroll: Math.max(0, (document.documentElement ? document.documentElement.scrollHeight : 0) - window.innerHeight) })`,
-            returnByValue: true,
-            awaitPromise: false,
-          },
-          4000,
-        );
-        const bObj = beforeStateEval.result ? asObject(beforeStateEval.result, "beforeState") : {};
-        const bState = bObj.value ? asObject(bObj.value, "bState") : {};
-        const scrollBefore = optionalNumber(bState, "scrollY", 0);
-        const maxScroll = optionalNumber(bState, "maxScroll", 0);
+        const readScrollState = async (): Promise<{ scrollBefore: number; maxScroll: number }> => {
+          const evalState = await pageSession.call(
+            "Runtime.evaluate",
+            {
+              expression: `({ scrollY: window.scrollY, maxScroll: Math.max(0, (document.documentElement ? document.documentElement.scrollHeight : 0) - window.innerHeight) })`,
+              returnByValue: true,
+              awaitPromise: false,
+            },
+            4000,
+          );
+          const obj = evalState.result ? asObject(evalState.result, "scrollState") : {};
+          const st = obj.value ? asObject(obj.value, "scrollStateVal") : {};
+          return {
+            scrollBefore: optionalNumber(st, "scrollY", 0),
+            maxScroll: optionalNumber(st, "maxScroll", 0),
+          };
+        };
+        let { scrollBefore, maxScroll } = await readScrollState();
+        if (maxScroll < 60) {
+          // Allow Shadow DOM / SPA containers a brief post-load settle before reading scrollHeight.
+          await sleep(800);
+          const retried = await readScrollState();
+          scrollBefore = retried.scrollBefore;
+          maxScroll = retried.maxScroll;
+        }
 
         if (maxScroll >= 60) {
           await pageSession.call("Input.dispatchMouseEvent", {
@@ -1445,6 +1471,22 @@ export class ChromeOracle {
       }
       out.resetCompleted = true;
     }
+  }
+}
+
+export function detectChallengeUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (/\/cdn-cgi\/challenge-platform/i.test(parsed.pathname)) {
+      return "url-cloudflare-challenge";
+    }
+    const query = parsed.search;
+    if (/[?&](js_challenge|jsc_token|cf_chl_tk|cf_chl_rt_tk|__cf_chl_tk)=/i.test(query)) {
+      return "url-js-challenge";
+    }
+    return "";
+  } catch {
+    return "";
   }
 }
 

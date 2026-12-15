@@ -154,6 +154,24 @@ async function main(): Promise<void> {
         ) / 10;
     }
 
+    let auxProbePassed = false;
+    let auxProbeDetail = "awaiting --probe-interactions";
+    const probe = auxRun.telemetry?.interactionProbe ?? null;
+    if (probe !== null) {
+      if (spec.id === "forms") {
+        auxProbePassed = probe.formControlsUpdated > 0 && probe.clickedCount > 0 && probe.postInteractionErrors === 0;
+      } else if (spec.id === "links") {
+        auxProbePassed = probe.validLinkHrefs > 0 && probe.clickedCount > 0 && probe.postInteractionErrors === 0;
+      } else if (spec.id === "focus") {
+        auxProbePassed = probe.focusedCount > 0 && probe.postInteractionErrors === 0;
+      } else if (spec.id === "scroll") {
+        auxProbePassed = probe.scrollAfterY > probe.scrollStartY && probe.postInteractionErrors === 0;
+      } else {
+        auxProbePassed = probe.clickedCount > 0 && probe.postInteractionErrors === 0;
+      }
+      auxProbeDetail = `scroll=${probe.scrollAfterY}, focus=${probe.focusedCount}/${probe.focusableCount}, click=${probe.clickedCount}/${probe.clickableCount}, links=${probe.validLinkHrefs}/${probe.linkCount}, forms=${probe.formControlsUpdated}/${probe.formControlsProbed}, postErr=${probe.postInteractionErrors}`;
+    }
+
     const passed = journey.ok && journey.value === spec.expectedMarker;
     results.push({
       id: spec.id,
@@ -170,9 +188,11 @@ async function main(): Promise<void> {
       auxFidelityScore: fidelity,
       auxSsim: ssim,
       auxInteractionReplayStatus:
-        auxRun.ok && (auxRun.telemetry?.scriptErrors ?? 1) === 0
-          ? "initial-dom-ready-awaiting-probe-flag"
-          : "blocked",
+        probe !== null
+          ? `${auxProbePassed ? "probe-passed" : "probe-failed"} (${auxProbeDetail})`
+          : auxRun.ok && (auxRun.telemetry?.scriptErrors ?? 1) === 0
+            ? "initial-dom-ready-awaiting-probe-flag"
+            : "blocked",
     });
     console.log(
       `[fixture ${idx + 1}/${FIXTURES.length}] ${spec.id}: chromeJourney=${passed} (${journey.value}) | auxOk=${auxRun.ok}, fidelity=${fidelity}, ssim=${ssim}`,

@@ -1,6 +1,6 @@
 // Headless Aux Engine runner & error/diagnostic classifier.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -14,6 +14,21 @@ import {
   parseJsonValue,
   type JsonObject,
 } from "./json-schema.ts";
+
+export interface AuxInteractionProbe {
+  scrollStartY: number;
+  scrollAfterY: number;
+  focusableCount: number;
+  focusedCount: number;
+  clickableCount: number;
+  clickedCount: number;
+  linkCount: number;
+  validLinkHrefs: number;
+  formControlsProbed: number;
+  formControlsUpdated: number;
+  postInteractionErrors: number;
+  probeErrorMessages: string[];
+}
 
 export interface AuxTelemetry {
   schema: number;
@@ -40,6 +55,7 @@ export interface AuxTelemetry {
   glyphRuns: number;
   sceneCommands: number;
   unsupportedSvgElements: number;
+  interactionProbe: AuxInteractionProbe | null;
 }
 
 export interface AuxRunResult {
@@ -98,6 +114,39 @@ function emptyTelemetry(): AuxTelemetry {
     glyphRuns: 0,
     sceneCommands: 0,
     unsupportedSvgElements: 0,
+    interactionProbe: null,
+  };
+}
+
+const PROBE_SUPPORT_CACHE = new Map<string, boolean>();
+
+export function supportsProbeInteractions(binaryPath: string): boolean {
+  const cached = PROBE_SUPPORT_CACHE.get(binaryPath);
+  if (cached !== undefined) return cached;
+  const probe = spawnSync(binaryPath, [], { encoding: "utf8", timeout: 5000 });
+  const text = `${probe.stdout ?? ""}\n${probe.stderr ?? ""}`;
+  const supported = text.includes("--probe-interactions");
+  PROBE_SUPPORT_CACHE.set(binaryPath, supported);
+  return supported;
+}
+
+function parseInteractionProbe(parsed: JsonObject): AuxInteractionProbe | null {
+  const raw = parsed.interaction_probe;
+  if (raw === undefined || raw === null) return null;
+  const obj = asObject(raw, "interaction_probe");
+  return {
+    scrollStartY: optionalNumber(obj, "scroll_start_y", 0),
+    scrollAfterY: optionalNumber(obj, "scroll_after_y", 0),
+    focusableCount: optionalNumber(obj, "focusable_count", 0),
+    focusedCount: optionalNumber(obj, "focused_count", 0),
+    clickableCount: optionalNumber(obj, "clickable_count", 0),
+    clickedCount: optionalNumber(obj, "clicked_count", 0),
+    linkCount: optionalNumber(obj, "link_count", 0),
+    validLinkHrefs: optionalNumber(obj, "valid_link_hrefs", 0),
+    formControlsProbed: optionalNumber(obj, "form_controls_probed", 0),
+    formControlsUpdated: optionalNumber(obj, "form_controls_updated", 0),
+    postInteractionErrors: optionalNumber(obj, "post_interaction_errors", 0),
+    probeErrorMessages: readStringList(obj, "probe_error_messages", 10),
   };
 }
 
@@ -141,6 +190,7 @@ function parseAuxReport(path: string): AuxTelemetry | null {
   out.glyphRuns = optionalNumber(parsed, "glyph_runs", 0);
   out.sceneCommands = optionalNumber(parsed, "scene_commands", 0);
   out.unsupportedSvgElements = optionalNumber(parsed, "unsupported_svg_elements", 0);
+  out.interactionProbe = parseInteractionProbe(parsed);
   return out;
 }
 
@@ -214,6 +264,7 @@ export async function runAuxRender(
   timeoutMs: number,
 ): Promise<AuxRunResult> {
   const started = Date.now();
+  const useProbe = supportsProbeInteractions(binaryPath);
   const args = [
     "render",
     url,
@@ -225,7 +276,8 @@ export async function runAuxRender(
     "--report",
     reportPath,
   ];
-  const reproCommand = `ae-shell-headless render ${url} out.png --width ${width} --height ${height} --report report.json`;
+  if (useProbe) args.push("--probe-interactions");
+  const reproCommand = `ae-shell-headless render ${url} out.png --width ${width} --height ${height} --report report.json${useProbe ? " --probe-interactions" : ""}`;
 
   return await new Promise<AuxRunResult>((resolveRun) => {
     const child = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });

@@ -389,7 +389,13 @@ impl<'gc> Interp<'gc> {
     }
 
     fn style_pseudo(&mut self, cell: Gc<'gc, JsCell>) -> Result<Option<String>, Fail<'gc>> {
-        Ok(self.scope.get(cell).map_err(fail_gc)?.keys.first().cloned())
+        Ok(self
+            .scope
+            .get(cell)
+            .map_err(fail_gc)?
+            .keys_slice()
+            .first()
+            .cloned())
     }
 
     fn style_owner_rule(
@@ -633,7 +639,7 @@ impl<'gc> Interp<'gc> {
             cell.primitive_id = STYLE_COMPUTED;
             cell.text = handle.to_string();
             if let Some(pseudo) = pseudo {
-                cell.keys.push(pseudo);
+                cell.extra_mut().keys.push(pseudo);
             }
             cell
         })?;

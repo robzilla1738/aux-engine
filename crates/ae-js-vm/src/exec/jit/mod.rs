@@ -921,7 +921,11 @@ impl<'gc> Interp<'gc> {
             if object.with_obj {
                 return Ok(Err(DeoptReason::ObjectEnvironment { name: text }));
             }
-            if let Some(binding) = object.bindings.iter().find(|binding| binding.name == text) {
+            if let Some(binding) = object
+                .bindings_slice()
+                .iter()
+                .find(|binding| binding.name == text)
+            {
                 if !binding.initialized
                     || binding.kind == BIND_IMPORT
                     || (writing && !binding.mutable)

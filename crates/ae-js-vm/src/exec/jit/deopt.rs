@@ -856,10 +856,11 @@ impl<'gc> EqualityOperand<'gc> {
             }
             Self::String(cell) => {
                 let object = interp.scope.get(cell).map_err(fail_gc)?;
-                if object.code_units.is_empty() {
+                let units = object.code_units_slice();
+                if units.is_empty() {
                     (None, &[][..], object.text.as_str())
                 } else {
-                    (None, object.code_units.as_slice(), "")
+                    (None, units, "")
                 }
             }
         };
@@ -2070,8 +2071,8 @@ impl<'gc> Interp<'gc> {
             .scope
             .read_field(cell, move |object| {
                 object
-                    .elements
-                    .get(&index)
+                    .elements_map()
+                    .and_then(|map| map.get(&index))
                     .map_or(&ABSENT_SLOT_EDGE, |elem| &elem.slot.edge)
             })
             .map_err(fail_gc)?;
@@ -2111,8 +2112,8 @@ impl<'gc> Interp<'gc> {
                         )
                     });
                 let elem_hit = object
-                    .elements
-                    .get(&index)
+                    .elements_map()
+                    .and_then(|map| map.get(&index))
                     .map(|elem| (elem.slot.imm, elem.slot.edge.raw().raw()));
                 (prop_hit, elem_hit)
             };
@@ -2142,7 +2143,7 @@ impl<'gc> Interp<'gc> {
                     .scope
                     .get(cell)
                     .map_err(fail_gc)?
-                    .keys
+                    .keys_slice()
                     .get(value::u32_as_usize(index))
                     .cloned()
                     .unwrap_or_default();
@@ -2151,7 +2152,7 @@ impl<'gc> Interp<'gc> {
                 {
                     let env_view = self.scope.get(env).map_err(fail_gc)?;
                     if let Some(binding) = env_view
-                        .bindings
+                        .bindings_slice()
                         .iter()
                         .find(|binding| binding.name == mapped_name)
                     {
@@ -2187,8 +2188,8 @@ impl<'gc> Interp<'gc> {
                     });
                 let elem_hit = index.and_then(|idx| {
                     object
-                        .elements
-                        .get(&idx)
+                        .elements_map()
+                        .and_then(|map| map.get(&idx))
                         .map(|elem| (idx, elem.slot.imm, elem.slot.edge.raw().raw()))
                 });
                 (prop_hit, elem_hit)
@@ -2276,7 +2277,11 @@ impl<'gc> Interp<'gc> {
         if view.with_obj {
             return Ok(Err(BailoutReason::ObjectEnvironment { name: text }));
         }
-        if view.bindings.iter().any(|binding| binding.name == text) {
+        if view
+            .bindings_slice()
+            .iter()
+            .any(|binding| binding.name == text)
+        {
             return Ok(Err(BailoutReason::BindingAlreadyDeclared { name: text }));
         }
         if view.parent.is_null()

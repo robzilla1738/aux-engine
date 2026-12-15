@@ -1109,7 +1109,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn headers_load_pairs(&mut self, cell: Gc<'gc, JsCell>) -> Result<HeaderList, Fail<'gc>> {
-        let keys = self.scope.get(cell).map_err(fail_gc)?.keys.clone();
+        let keys = self.scope.get(cell).map_err(fail_gc)?.keys_slice().to_vec();
         let mut out = Vec::with_capacity(keys.len() / 2);
         let mut idx = 0usize;
         while idx + 1 < keys.len() {
@@ -1130,7 +1130,7 @@ impl<'gc> Interp<'gc> {
             flat.push(v.clone());
         }
         self.scope
-            .mutate_cell(cell, |c, _| c.keys = flat)
+            .mutate_cell(cell, |c, _| c.extra_mut().keys = flat)
             .map_err(fail_gc)
     }
 

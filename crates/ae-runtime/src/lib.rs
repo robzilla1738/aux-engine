@@ -125,6 +125,12 @@ enum QueuedWork {
     Storage(WebStorageEvent),
 }
 
+/// Initial live-cell high-water mark before an automatic major GC runs between
+/// top-level scripts or animation frames. Ratchets to `max(live_after * 2, this)`
+/// after each collection so small pages pay zero overhead and heavy SPAs reclaim
+/// dead promoted objects without thrashing.
+const MAJOR_GC_INITIAL_CELLS: usize = 32_768;
+
 /// Single-realm `WindowProxy`.
 ///
 /// Spec: WHATWG HTML, `WindowProxy`. Cross-origin access is not implemented.
@@ -188,6 +194,8 @@ pub struct WindowProxy {
     /// frame pump is deterministic: no wall-clock reading, no sleep, and the
     /// same pump sequence produces the same timestamps.
     animation_clock_ms: f64,
+    /// Adaptive live-cell threshold for [`Self::maybe_collect_major`].
+    next_major_gc_cells: usize,
 }
 
 /// Captured `console` output for one [`WindowProxy`].
@@ -324,12 +332,37 @@ impl WindowProxy {
             inline_module_seq: 0,
             implicit_scripts: ClassicScriptReport::default(),
             animation_clock_ms: 0.0,
+            next_major_gc_cells: MAJOR_GC_INITIAL_CELLS,
         };
         // Every window captures its own console output; nothing is printed.
         window
             .realm
             .install_console(Box::new(window.console.clone()));
         Ok(window)
+    }
+
+    /// Triggers a bounded major GC when live cells have crossed the adaptive
+    /// high-water threshold, then ratchets the next threshold to
+    /// `max(live_after * 2, MAJOR_GC_INITIAL_CELLS)`.
+    ///
+    /// Reclaiming dead promoted objects between top-level scripts keeps RSS
+    /// bounded and prevents minor-scavenge old-space scans from growing with
+    /// cumulative dead allocations.
+    pub fn maybe_collect_major(&mut self) {
+        let stats = self.realm.heap_stats();
+        if stats.live_cells < self.next_major_gc_cells {
+            return;
+        }
+        if self.realm.collect_major().is_ok() {
+            let after = self.realm.heap_stats().live_cells;
+            self.next_major_gc_cells = after.saturating_mul(2).max(MAJOR_GC_INITIAL_CELLS);
+        }
+    }
+
+    /// Point-in-time JS GC heap telemetry for diagnostics and tests.
+    #[must_use]
+    pub fn gc_stats(&self) -> ae_gc::GcHeapStats {
+        self.realm.heap_stats()
     }
 
     /// `console` records delivered so far, oldest first.
@@ -2136,6 +2169,39 @@ mod tests {
              errs.join('|')",
         )?;
         assert_eq!(reported.value, "error:true:handled|error:true:unhandled");
+        Ok(())
+    }
+
+    #[test]
+    fn maybe_collect_major_reclaims_dead_promoted_objects() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut window = WindowProxy::with_config(ae_gc::GcConfig::default())?;
+        // Allocate enough objects to cross the major-GC high-water threshold,
+        // then drop references and verify reclamation.
+        window.eval(
+            "var junk = []; \
+             for (var i = 0; i < 20000; i++) { junk.push({ a: i, b: 's' + i }); } \
+             junk = null;",
+        )?;
+        let before = window.gc_stats();
+        assert!(
+            before.live_cells >= super::MAJOR_GC_INITIAL_CELLS || before.minor_collections > 0,
+            "expected GC activity during allocation burst"
+        );
+        window.maybe_collect_major();
+        let after = window.gc_stats();
+        if before.live_cells >= super::MAJOR_GC_INITIAL_CELLS {
+            assert!(
+                after.major_collections > before.major_collections,
+                "expected major GC to run above threshold"
+            );
+            assert!(
+                after.live_cells < before.live_cells,
+                "expected major GC to reclaim dead cells ({} -> {})",
+                before.live_cells,
+                after.live_cells
+            );
+        }
         Ok(())
     }
 }

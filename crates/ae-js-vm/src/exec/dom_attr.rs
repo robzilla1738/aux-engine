@@ -153,7 +153,7 @@ impl<'gc> Interp<'gc> {
             let mut cell = JsCell::blank(KIND_DOM_ATTR);
             cell.proto = token.field(proto);
             cell.name = parts.name;
-            cell.keys = vec![
+            cell.extra_mut().keys = vec![
                 parts.local_name,
                 parts.prefix.unwrap_or_default(),
                 parts.namespace.unwrap_or_default(),
@@ -192,7 +192,7 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_attr_parts(&mut self, cell: Gc<'gc, JsCell>) -> Result<AttrParts, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        let mut keys = object.keys.iter();
+        let mut keys = object.keys_slice().iter();
         let local_name = keys.next().cloned().unwrap_or_default();
         let prefix = keys.next().filter(|part| !part.is_empty()).cloned();
         let namespace = keys.next().filter(|part| !part.is_empty()).cloned();
@@ -270,8 +270,9 @@ impl<'gc> Interp<'gc> {
             .mutate_cell(cell, |object, _| {
                 object.primitive_id = ATTR_DETACHED;
                 object.text = value;
-                object.keys.truncate(3);
-                object.keys.push(
+                let keys = &mut object.extra_mut().keys;
+                keys.truncate(3);
+                keys.push(
                     document
                         .map(|handle| handle.to_string())
                         .unwrap_or_default(),
@@ -693,7 +694,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<usize, Fail<'gc>> {
         let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
         let previous = self.scope.get(map).map_err(fail_gc)?.primitive_id as usize;
-        let previous_names = self.scope.get(map).map_err(fail_gc)?.keys.clone();
+        let previous_names = self.scope.get(map).map_err(fail_gc)?.keys_slice().to_vec();
         for index in names.len()..previous {
             // The refresh is engine bookkeeping: Web IDL §3.9.4 would report a
             // supported index undeletable, so remove the stale slot directly.
@@ -734,7 +735,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(map, |object, _| {
                 object.primitive_id = count;
-                object.keys = supported;
+                object.extra_mut().keys = supported;
             })
             .map_err(fail_gc)?;
         Ok(length)

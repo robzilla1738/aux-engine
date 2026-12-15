@@ -576,7 +576,7 @@ pub(crate) fn create<'gc>(
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_TEMPORAL);
         cell.proto = token.field(proto);
-        cell.temporal = Some(Box::new(slot));
+        cell.extra_mut().temporal = Some(Box::new(slot));
         cell
     })?;
     Ok(Val::from_cell(cell))
@@ -607,7 +607,7 @@ pub(crate) fn create_from_ctor<'gc>(
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_TEMPORAL);
         cell.proto = token.field(proto_cell);
-        cell.temporal = Some(Box::new(slot));
+        cell.extra_mut().temporal = Some(Box::new(slot));
         cell
     })?;
     Ok(Val::from_cell(cell))

@@ -8094,6 +8094,33 @@ mod language_edge_tests {
         Ok(())
     }
 
+    /// Spec: WHATWG HTML §8.6.1 step 11 — nested timers with nesting level > 5
+    /// clamp timeout < 4 ms to 4 ms so recursive zero-delay timers yield.
+    #[test]
+    fn nested_zero_delay_timers_clamp_to_4ms_after_nesting_level_5() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var count = 0;
+             function step() {
+               count += 1;
+               if (count < 8) setTimeout(step, 0);
+             }
+             setTimeout(step, 0);",
+        )?;
+        // Nesting levels 1..=5 run at t=0; nesting level 6 clamps to t=4 ms.
+        let at_zero = realm.run_due_timers(0)?;
+        assert_eq!(at_zero.fired, 5);
+        assert_eq!(eval(&mut realm, "count")?, "5");
+        assert_eq!(realm.next_timer_deadline()?, Some(4));
+        // Advancing to t=4 fires level 6 and schedules level 7 at t=8 ms.
+        let at_four = realm.run_due_timers(4)?;
+        assert_eq!(at_four.fired, 1);
+        assert_eq!(eval(&mut realm, "count")?, "6");
+        assert_eq!(realm.next_timer_deadline()?, Some(8));
+        Ok(())
+    }
+
     #[test]
     fn timer_callback_exceptions_are_data_and_do_not_stop_the_pump() -> Result<(), VmError> {
         let mut realm = realm()?;

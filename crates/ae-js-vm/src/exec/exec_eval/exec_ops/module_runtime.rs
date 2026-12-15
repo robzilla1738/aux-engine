@@ -92,7 +92,7 @@ impl<'gc> Interp<'gc> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
         let mut indexed = Vec::new();
         let mut named = Vec::new();
-        for binding in &object.bindings {
+        for binding in object.bindings_slice() {
             match crate::exec::exec_run::parse_key(&binding.name) {
                 PKey::Index(index) => indexed.push(index),
                 _ => named.push(PKey::Str(binding.name.clone())),
@@ -703,7 +703,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(cell, |object, token| {
                 let binding = object
-                    .bindings
+                    .bindings_slice_mut()
                     .get_mut(slot)
                     .ok_or_else(|| host("missing import binding"))?;
                 binding.kind = BIND_IMPORT;

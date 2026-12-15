@@ -167,6 +167,9 @@ temporal_rs = { version = "0.2.6", default-features = false, features = ["compil
 jpeg-decoder = { version = "0.3.2", default-features = false }
 gif = { version = "0.14.2", default-features = false, features = ["std", "raii_no_panic"] }
 image-webp = "0.2.5"
+# ae-codec RFC 7932 Brotli decompression (WOFF 2.0 streams + HTTP Content-Encoding: br):
+# 100% pure-Rust, no unsafe API, BSD-3-Clause/MIT.
+brotli-decompressor = { version = "5.0.0", default-features = false, features = ["std"] }
 
 
 [workspace.lints.rust]

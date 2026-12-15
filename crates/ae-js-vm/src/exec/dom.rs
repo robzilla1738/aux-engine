@@ -696,7 +696,7 @@ impl<'gc> Interp<'gc> {
                 object.iter_index,
                 object.text.clone(),
                 object.name.clone(),
-                object.keys.first().cloned().unwrap_or_default(),
+                object.keys_slice().first().cloned().unwrap_or_default(),
             )
         };
         if source == COLLECTION_SNAPSHOT {
@@ -1004,7 +1004,7 @@ impl<'gc> Interp<'gc> {
             cell.proto = token.field(proto);
             cell.text = scope.to_string();
             namespace.clone_into(&mut cell.name);
-            cell.keys = vec![local_name];
+            cell.extra_mut().keys = vec![local_name];
             cell.iter_index = COLLECTION_TAG_NAME_NS;
             cell.primitive_id = 1;
             cell

@@ -399,7 +399,7 @@ impl<'gc> Interp<'gc> {
             }
             KIND_REGEXP => {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
-                format!("/{}/{}", object.text, object.flags)
+                format!("/{}/{}", object.text, object.flags_str())
             }
             KIND_ERROR => {
                 let object = self.scope.get(cell).map_err(fail_gc)?;
@@ -452,7 +452,7 @@ impl<'gc> Interp<'gc> {
             } else {
                 0
             };
-            (length, object.elements.is_empty())
+            (length, object.elements_is_empty())
         };
         if empty {
             // An array with no own elements at all reports its holes once
@@ -531,11 +531,11 @@ impl<'gc> Interp<'gc> {
         depth: usize,
         seen: &mut Vec<u32>,
     ) -> Result<String, Fail<'gc>> {
-        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut parts = Vec::with_capacity(count.min(PREVIEW_ENTRIES));
         let mut live = 0_usize;
         for index in 0..count {
-            let empty = self.scope.get(cell).map_err(fail_gc)?.entries[index].empty;
+            let empty = self.scope.get(cell).map_err(fail_gc)?.entries_slice()[index].empty;
             if empty {
                 continue;
             }
@@ -559,11 +559,11 @@ impl<'gc> Interp<'gc> {
         depth: usize,
         seen: &mut Vec<u32>,
     ) -> Result<String, Fail<'gc>> {
-        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut parts = Vec::with_capacity(count.min(PREVIEW_ENTRIES));
         let mut live = 0_usize;
         for index in 0..count {
-            let empty = self.scope.get(cell).map_err(fail_gc)?.entries[index].empty;
+            let empty = self.scope.get(cell).map_err(fail_gc)?.entries_slice()[index].empty;
             if empty {
                 continue;
             }

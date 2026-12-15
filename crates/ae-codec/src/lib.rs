@@ -8,6 +8,7 @@
 //! Tier 0: no unchecked byte reads. JPEG, GIF, and WebP delegate to pure-Rust
 //! crates that expose no C dependencies and no `unsafe` API.
 
+mod brotli;
 mod error;
 mod gif_image;
 mod icc;
@@ -17,6 +18,7 @@ mod jpeg;
 mod png;
 mod webp;
 
+pub use brotli::decompress_brotli;
 pub use error::CodecError;
 pub use icc::{IccMatrixProfile, MAX_PROFILE_BYTES, extract_icc_profile, parse_icc_profile};
 pub use image::decode_image;

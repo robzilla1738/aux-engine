@@ -201,7 +201,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .get(cell)
             .map_err(fail_gc)?
-            .keys
+            .keys_slice()
             .get(slot)
             .cloned()
             .unwrap_or_default())
@@ -215,10 +215,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {
-                while object.keys.len() <= slot {
-                    object.keys.push(String::new());
+                let keys = &mut object.extra_mut().keys;
+                while keys.len() <= slot {
+                    keys.push(String::new());
                 }
-                if let Some(text) = object.keys.get_mut(slot) {
+                if let Some(text) = keys.get_mut(slot) {
                     text.clear();
                     if let Some(key) = key {
                         text.push_str(key);
@@ -235,10 +236,10 @@ impl<'gc> Interp<'gc> {
 
     /// `CustomEvent.detail`; `undefined` for a plain `Event`.
     fn dom_event_detail(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
-        let imm = self.scope.get(cell).map_err(fail_gc)?.promise_result.imm;
+        let imm = self.scope.get(cell).map_err(fail_gc)?.promise_result_imm();
         match self
             .scope
-            .read_field(cell, |object| &object.promise_result.edge)
+            .read_field(cell, JsCell::promise_result_field)
             .map_err(fail_gc)?
         {
             Some(detail) => Ok(Val::from_cell(detail)),
@@ -253,7 +254,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, token| {
-                write_slot(token, &mut object.promise_result, detail);
+                write_slot(token, &mut object.extra_mut().promise_result, detail);
             })
             .map_err(fail_gc)
     }

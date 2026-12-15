@@ -536,6 +536,7 @@ impl WindowProxy {
         if let Err(error) = self.fire_element_load(item.slot) {
             report.errors.push(error.to_string());
         }
+        self.maybe_collect_major();
         report
     }
 
@@ -626,6 +627,7 @@ impl WindowProxy {
                 }
             }
         }
+        self.maybe_collect_major();
         report
     }
 

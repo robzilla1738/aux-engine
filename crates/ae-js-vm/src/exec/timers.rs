@@ -162,10 +162,22 @@ impl<'gc> Interp<'gc> {
             } else {
                 1
             };
-            let deadline = now.saturating_add(requested);
-            // A repeating timer's interval never drops below 1 ms: a zero-delay
-            // interval would otherwise be due again inside the same pump.
-            let interval = if repeat { requested.max(1) } else { 0 };
+            // Spec: WHATWG HTML §8.6.1 steps 10–11 ("timer initialization steps"):
+            // increment the nesting level from the currently executing timer; if
+            // the resulting nesting level is greater than 5 and timeout is less
+            // than 4 ms, clamp timeout to 4 ms so recursive zero-delay timers
+            // yield instead of starving the event loop at a single timestamp.
+            let nesting = vm.timer_nesting.saturating_add(1);
+            let effective_delay = if nesting > 5 && requested < 4 {
+                4
+            } else {
+                requested
+            };
+            let deadline = now.saturating_add(effective_delay);
+            // A repeating timer's interval never drops below 1 ms (or 4 ms once
+            // nested past 5): a zero-delay interval would otherwise fire forever
+            // inside one pump.
+            let interval = if repeat { effective_delay.max(1) } else { 0 };
             let args = vm.new_array()?;
             for (index, value) in extra.iter().enumerate() {
                 vm.set_str(args, &index.to_string(), value.get(vm), true)?;
@@ -179,8 +191,18 @@ impl<'gc> Interp<'gc> {
             vm.timer_set_number(record, "deadline", deadline as f64)?;
             #[allow(clippy::cast_precision_loss)]
             vm.timer_set_number(record, "interval", interval as f64)?;
-            let index = vm.timer_len(registry.get(vm))?;
-            vm.set_str(registry.get(vm), &index.to_string(), record, true)?;
+            vm.timer_set_number(record, "nesting", f64::from(nesting))?;
+            // Reuse the first cleared slot so long-lived timer queues stay O(live).
+            let length = vm.timer_len(registry.get(vm))?;
+            let mut target_index = length;
+            for slot in 0..length {
+                let existing = vm.get_str(registry.get(vm), &slot.to_string())?;
+                if existing.cell.is_none() {
+                    target_index = slot;
+                    break;
+                }
+            }
+            vm.set_str(registry.get(vm), &target_index.to_string(), record, true)?;
             #[allow(clippy::cast_precision_loss)]
             vm.timer_set_number(registry.get(vm), "next", (id + 1) as f64)?;
             #[allow(clippy::cast_precision_loss)]
@@ -290,6 +312,13 @@ impl<'gc> Interp<'gc> {
                 let interval = vm.timer_number(record.get(vm), "interval")?;
                 let callback = vm.get_str(record.get(vm), "callback")?;
                 let args = vm.get_str(record.get(vm), "args")?;
+                let nesting_val = vm.timer_number(record.get(vm), "nesting")?;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let record_nesting = if nesting_val.is_finite() && nesting_val >= 1.0 {
+                    nesting_val as u32
+                } else {
+                    1
+                };
                 let repeating = interval >= 1.0;
                 if !repeating {
                     // Spec §8.6.1: a one-shot timer is removed before its steps run.
@@ -303,7 +332,11 @@ impl<'gc> Interp<'gc> {
                 let step_budget = task_fuel.min(pump_fuel_remaining);
                 vm.fuel = step_budget;
                 let this = Val::from_cell(vm.global);
-                match vm.call_value(callback, this, &call_args, CallMode::Call) {
+                let prev_nesting = vm.timer_nesting;
+                vm.timer_nesting = record_nesting;
+                let call_outcome = vm.call_value(callback, this, &call_args, CallMode::Call);
+                vm.timer_nesting = prev_nesting;
+                match call_outcome {
                     Ok(_) => {}
                     Err(Fail::Throw(reason)) => {
                         let reported = vm.fail_to_vm(Fail::Throw(reason));
@@ -316,11 +349,20 @@ impl<'gc> Interp<'gc> {
                     // while the same record still occupies the slot.
                     let current = vm.get_str(registry.get(vm), &index.to_string())?;
                     if current.same_object(record.get(vm)) {
+                        // Spec: WHATWG HTML §8.6.1 step 11 — once a repeating
+                        // timer exceeds nesting level 5, clamp interval < 4 ms to 4 ms.
+                        let next_nesting = record_nesting.saturating_add(1);
+                        let effective_interval = if next_nesting > 5 && ms(interval) < 4 {
+                            4
+                        } else {
+                            ms(interval)
+                        };
+                        vm.timer_set_number(record.get(vm), "nesting", f64::from(next_nesting))?;
                         #[allow(clippy::cast_precision_loss)]
                         vm.timer_set_number(
                             record.get(vm),
                             "deadline",
-                            now.saturating_add(ms(interval)) as f64,
+                            now.saturating_add(effective_interval) as f64,
                         )?;
                     }
                 }

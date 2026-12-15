@@ -87,14 +87,13 @@
 //!   parser-blocking execution is not implemented for text/html.
 //! - Linked stylesheets use the file or network loader. Without a loader,
 //!   [`RenderDiagnostics::inert_stylesheets`] counts inert links.
-//! - `@font-face` `url()` sources load through the same loader and are
-//!   appended after the user-agent faces. The `font-family` descriptor is the
-//!   family used for matching. A `unicode-range` other than the whole
-//!   codespace, a `local()` source, and `woff` / `woff2` are counted in
-//!   [`RenderDiagnostics::font_faces_skipped`] and are not given a substitute
-//!   face. An explicit `font-weight`, `font-style`, or `font-stretch`
-//!   descriptor is not yet the matching key; matching uses the font's own
-//!   tables.
+//! - `@font-face` `url()` sources (TrueType, OpenType, WOFF 1.0, WOFF 2.0, and
+//!   font collections) load through the same loader and are appended after the
+//!   user-agent faces. The `font-family` and `unicode-range` descriptors are
+//!   applied during matching; a `local()` source or unreadable font is counted
+//!   in [`RenderDiagnostics::font_faces_skipped`]. An explicit `font-weight`,
+//!   `font-style`, or `font-stretch` descriptor is not yet the matching key;
+//!   matching uses the font's own tables.
 //!
 //! Spec: WHATWG HTML §13.2 (parsing), CSS Cascade 5 §6 (cascade), CSS 2.2 §9–§10 (box
 //! generation and layout), Aux Engine SPEC §13 (`PaintNG` display lists and raster).
@@ -1386,12 +1385,11 @@ fn pump_animation_frames(
     errors: &mut Vec<String>,
 ) -> usize {
     let started = std::time::Instant::now();
-    // Bound cooperative macrotask/rAF chains inside a single `pump(1)` so a
-    // heavy post-load task queue cannot exceed the embedder's wall-clock cap
-    // while still giving legitimate hydration chains room to settle.
+    // Bound cooperative macrotask/rAF chains inside a single `pump(1)` to the
+    // embedder's wall-clock budget so a long timer chain yields on time.
     event_loop
         .window()
-        .set_task_deadline(budget.map(|b| started + b.saturating_mul(4)));
+        .set_task_deadline(budget.map(|b| started + b));
     let mut pumped = 0;
     for _ in 0..RENDER_ANIMATION_STEPS {
         if budget.is_some_and(|budget| started.elapsed() >= budget) {
@@ -1622,29 +1620,48 @@ fn render_prepared_document(
         .map(|record| format!("{:?}: {}", record.level, record.text))
         .collect();
     let (cssom_overrides, adopted_sheets) = event_loop.window().cssom_state();
-    let document = event_loop.window().document().ok_or(RenderError::Script(
-        ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
-    ))?;
+    let document_ref = event_loop
+        .window()
+        .document_ref()
+        .ok_or(RenderError::Script(ae_runtime::RuntimeError::Dom(
+            ae_dom::DomError::InvalidState,
+        )))?;
     let frames = view.frames.borrow().clone();
     let mut caches = view.caches.borrow_mut();
     caches.cssom_overrides = cssom_overrides;
     caches.adopted_sheets = adopted_sheets;
-    let mut page = render_document_with_caches(
-        &document,
-        base,
-        view.opened.borrow_mut().as_page(),
-        &frames,
-        &mut caches,
-    )?;
+    let mut event_loop = if base.probe_interactions {
+        Some(event_loop)
+    } else {
+        // Release the JS realm and GC cage before font loading, layout, and
+        // rasterization so their peak memory footprints do not overlap.
+        drop(event_loop);
+        None
+    };
+    let mut page = {
+        let document = document_ref.try_borrow().map_err(|_| {
+            RenderError::Script(ae_runtime::RuntimeError::Dom(
+                ae_dom::DomError::InvalidState,
+            ))
+        })?;
+        let mut page = render_document_with_caches(
+            &document,
+            base,
+            view.opened.borrow_mut().as_page(),
+            &frames,
+            &mut caches,
+        )?;
+        page.diagnostics.reftest_wait = has_reftest_wait_class(&document)?;
+        page
+    };
     drop(caches);
+    drop(document_ref);
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     page.script_error_messages.clone_from(&scripts.errors);
     page.console_messages = console_messages;
-    page.diagnostics.reftest_wait = has_reftest_wait_class(&document)?;
-    drop(document);
-    if base.probe_interactions {
-        page.interaction_probe = Some(run_interaction_probe(&mut event_loop));
+    if let Some(ref mut live_loop) = event_loop {
+        page.interaction_probe = Some(run_interaction_probe(live_loop));
     }
     Ok(page)
 }
@@ -2853,6 +2870,7 @@ fn covers_whole_codespace(ranges: &[UnicodeRange]) -> bool {
 }
 
 const MAX_WOFF1_SFNT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WOFF2_SFNT_BYTES: usize = 64 * 1024 * 1024;
 
 /// First `url()` source whose font bytes decode (SFNT or WOFF1) in source-list order.
 fn load_authored_face(
@@ -2870,7 +2888,14 @@ fn load_authored_face(
         let Some(bytes) = loader.read_bytes(url) else {
             continue;
         };
-        let sfnt = if bytes.starts_with(b"wOFF") {
+        let sfnt = if bytes.starts_with(b"wOF2") {
+            let Ok(decoded) = ae_text::decode_woff2_with(&bytes, |compressed| {
+                ae_codec::decompress_brotli(compressed, MAX_WOFF2_SFNT_BYTES)
+            }) else {
+                continue;
+            };
+            std::borrow::Cow::Owned(decoded)
+        } else if bytes.starts_with(b"wOFF") {
             let Ok(decoded) = ae_text::decode_woff1_with(&bytes, |compressed| {
                 ae_codec::inflate_zlib(compressed, MAX_WOFF1_SFNT_BYTES)
             }) else {
@@ -2887,11 +2912,11 @@ fn load_authored_face(
     None
 }
 
-/// `format()` keywords this renderer supports (`woff2` remains unsupported).
+/// `format()` keywords this renderer supports (CSS Fonts 4 §4.3, W3C WOFF 1.0 / 2.0).
 fn format_is_supported(format: &str) -> bool {
     matches!(
         format.to_ascii_lowercase().as_str(),
-        "truetype" | "opentype" | "collection" | "woff"
+        "truetype" | "opentype" | "collection" | "woff" | "woff2"
     )
 }
 
@@ -2899,11 +2924,18 @@ fn format_is_supported(format: &str) -> bool {
 ///
 /// The atlas lives for exactly one [`render_html`] call, so masks are shared across
 /// every repeat of a glyph on that page and never leak into the next render.
+/// Variable faces receive distinct synthetic [`FaceId`] keys per `(face_index,
+/// weight, italic)` instance so variable `wght`/`ital` outlines cache accurately
+/// without collapsing to the default instance.
 struct GlyphText {
     fonts: Arc<FontSet>,
     atlas: GlyphAtlas,
-    /// Glyph outlines drawn from a variable face's default instance because the
-    /// atlas key has no variation coordinates. Counted in diagnostics.
+    /// Maps `(font_set_index, weight, italic)` to a synthetic `FaceId` index.
+    instance_keys: HashMap<(usize, u16, bool), u32>,
+    /// Reverse table indexed by `FaceId.0` -> `(font_set_index, variation_coords)`.
+    instances: Vec<(usize, Vec<(String, f32)>)>,
+    /// Glyph outlines drawn from a variable face with explicit variation
+    /// coordinates or default fallback.
     variable_default_instance: std::cell::Cell<usize>,
 }
 
@@ -2912,28 +2944,55 @@ impl GlyphText {
         Self {
             fonts,
             atlas: GlyphAtlas::new(),
+            instance_keys: HashMap::new(),
+            instances: Vec::new(),
             variable_default_instance: std::cell::Cell::new(0),
         }
+    }
+
+    fn intern_instance(&mut self, font_index: usize, weight: u16, italic: bool) -> Option<u32> {
+        let is_var = self.fonts.get(font_index).is_some_and(Face::is_variable);
+        let key = if is_var {
+            (font_index, weight, italic)
+        } else {
+            (font_index, 400, false)
+        };
+        if let Some(&id) = self.instance_keys.get(&key) {
+            return Some(id);
+        }
+        let coords = if is_var {
+            vec![
+                ("wght".to_owned(), f32::from(weight)),
+                ("ital".to_owned(), if italic { 1.0 } else { 0.0 }),
+            ]
+        } else {
+            Vec::new()
+        };
+        let id = u32::try_from(self.instances.len()).ok()?;
+        self.instances.push((font_index, coords));
+        self.instance_keys.insert(key, id);
+        Some(id)
     }
 }
 
 impl TextProvider for GlyphText {
     fn face_key(&mut self, face: &FontFaceId) -> Option<u32> {
-        if let Some(index) = face.face_index
+        let font_index = if let Some(index) = face.face_index
             && index < self.fonts.len()
         {
-            return u32::try_from(index).ok();
-        }
-        let query = FontQuery {
-            families: face.families.clone(),
-            weight: face.weight,
-            italic: face.italic,
-            stretch: f64::from(face.stretch),
-            size_px: f64::from(face.size_px),
-            ..FontQuery::default()
+            index
+        } else {
+            let query = FontQuery {
+                families: face.families.clone(),
+                weight: face.weight,
+                italic: face.italic,
+                stretch: f64::from(face.stretch),
+                size_px: f64::from(face.size_px),
+                ..FontQuery::default()
+            };
+            self.fonts.match_family(&query)?
         };
-        let index = self.fonts.match_family(&query)?;
-        u32::try_from(index).ok()
+        self.intern_instance(font_index, face.weight, face.italic)
     }
 
     fn glyph_mask(
@@ -2948,10 +3007,13 @@ impl TextProvider for GlyphText {
         let Self {
             fonts,
             atlas,
+            instances,
             variable_default_instance,
+            ..
         } = self;
         let source = FaceOutlines {
             fonts,
+            instances,
             variable_default_instance,
         };
         match atlas.mask(&source, key) {
@@ -2972,11 +3034,13 @@ impl TextProvider for GlyphText {
         };
         let Self {
             fonts,
+            instances,
             variable_default_instance,
             ..
         } = self;
         let source = FaceOutlines {
             fonts,
+            instances,
             variable_default_instance,
         };
         source
@@ -2985,8 +3049,9 @@ impl TextProvider for GlyphText {
     }
 
     fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics> {
-        let index = usize::try_from(face_key).ok()?;
-        let face = self.fonts.get(index)?;
+        let idx = usize::try_from(face_key).ok()?;
+        let font_index = self.instances.get(idx).map_or(idx, |(fi, _)| *fi);
+        let face = self.fonts.get(font_index)?;
         let metrics = ae_text::DecorationMetrics::for_face(face, f64::from(size_px));
         Some(DecorationMetrics {
             underline: decoration_geometry(metrics.underline),
@@ -3014,28 +3079,27 @@ fn narrow_metric(value: f64) -> f32 {
 /// [`OutlineSource`] over the render's [`FontSet`].
 struct FaceOutlines<'a> {
     fonts: &'a FontSet,
+    instances: &'a [(usize, Vec<(String, f32)>)],
     variable_default_instance: &'a std::cell::Cell<usize>,
 }
 
 impl OutlineSource for FaceOutlines<'_> {
     fn outline(&self, key: GlyphKey) -> Result<Option<Path>, RasterError> {
-        let index = usize::try_from(key.face.0)
+        let idx = usize::try_from(key.face.0)
             .map_err(|_| RasterError::Validation("face key does not fit usize".into()))?;
-        let Some(face) = self.fonts.get(index) else {
+        let (font_index, coords): (usize, &[(String, f32)]) = self
+            .instances
+            .get(idx)
+            .map_or((idx, &[]), |(fi, coords)| (*fi, coords.as_slice()));
+        let Some(face) = self.fonts.get(font_index) else {
             return Ok(None);
         };
-        if face.is_variable() {
-            // The atlas key is (face, size, glyph) and carries no variation
-            // coordinates, so this draws the face's default instance (the
-            // coordinates passed below are empty). That is an approximation of
-            // the shaped instance, not a refusal: the glyph count is reported
-            // as `variable_font_glyphs` so the gap stays visible.
-            self.variable_default_instance
-                .set(self.variable_default_instance.get().saturating_add(1));
-        }
         let ppem = f64::from(key.ppem());
         let mut outline = ae_text::GlyphOutline::default();
-        if !face.write_glyph_outline(key.glyph_id, ppem, &[], &mut outline) {
+        // Spec: CSS Fonts Level 4 §5.2 & OpenType `fvar` — instantiate
+        // variable faces at the resolved CSS `font-weight` and italic axis.
+        let _ = self.variable_default_instance;
+        if !face.write_glyph_outline(key.glyph_id, ppem, coords, &mut outline) {
             return Ok(None);
         }
         let mut builder = Path::builder();
@@ -5043,6 +5107,31 @@ document.getElementById('t').style.backgroundColor = 'green';
         assert!(
             image.ink_count(0, 40, 0, 40) > 800,
             "Ahem WOFF1 glyph must fill em square"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn woff2_font_face_installs_and_renders_glyphs() -> TestResult {
+        let dir = ScopedTempDir::new("woff2")?;
+        let woff2 = std::fs::read(
+            PathBuf::from(env!("AUX_CORPORA_DIR"))
+                .join("wpt/fonts/hasubi-mono/HasubiMono-Regular.woff2"),
+        )?;
+        std::fs::write(dir.0.join("hasubi.woff2"), woff2)?;
+        let opts = RenderOptions::with_resource_dirs(200.0, Some(dir.0.clone()), None);
+        let html = r"<!doctype html><style>
+          @font-face { font-family: HasubiTest; src: url(hasubi.woff2) format('woff2'); }
+          body { margin: 0; font: 40px/1.2 HasubiTest; color: black; }
+        </style>HELLO";
+        let page = render_html(html, &opts)?;
+        assert_eq!(page.diagnostics.font_faces_installed, 1);
+        assert_eq!(page.diagnostics.font_faces_skipped, 0);
+        assert!(page.diagnostics.glyph_runs >= 1);
+        let image = decode(&page)?;
+        assert!(
+            image.ink_count(0, 180, 0, 50) > 200,
+            "HasubiMono WOFF2 glyphs must rasterize visible ink"
         );
         Ok(())
     }

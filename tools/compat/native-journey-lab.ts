@@ -4,17 +4,11 @@
 // JSON kept strictly separate from headless PNG metrics.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
+import { detectChallengeUrl } from "./cdp-oracle.ts";
 import { loadJourneyManifest, type PinnedJourneySpec } from "./journey-lab.ts";
-import {
-  asArray,
-  asObject,
-  asString,
-  optionalString,
-  parseJsonValue,
-} from "./json-schema.ts";
 import {
   NATIVE_JOURNEY_REPORT_SCHEMA,
   parseNativeJourneyReport,
@@ -28,7 +22,6 @@ export interface NativeScriptTranslation {
   scriptText: string;
   beforeScreenshotPath: string;
   afterScreenshotPath: string;
-  linkTarget: string;
   expectsNavigation: boolean;
 }
 
@@ -44,6 +37,11 @@ export interface ParsedNativeReceipt {
   backingScale: number;
   journeySteps: number;
   journeyLog: string;
+  finalUrl: string;
+  visibleWords: number;
+  scrollY: number;
+  crashed: boolean;
+  errorPage: boolean;
 }
 
 function parseIntField(map: Map<string, string>, key: string): number {
@@ -81,47 +79,20 @@ export function parseNativeReceipt(stdout: string): ParsedNativeReceipt {
     backingScale: parseFloatField(fields, "backing_scale", 1),
     journeySteps: parseIntField(fields, "journey_steps"),
     journeyLog: fields.get("journey_log") ?? "",
+    finalUrl: fields.get("final_url") ?? "",
+    visibleWords: parseIntField(fields, "visible_words"),
+    scrollY: parseIntField(fields, "scroll_y"),
+    crashed: fields.get("crashed") === "true",
+    errorPage: fields.get("error_page") === "true",
   };
-}
-
-export function extractValidatedLinkHints(validationPath: string): Map<string, string> {
-  const hints = new Map<string, string>();
-  if (!validationPath || !existsSync(validationPath)) return hints;
-  const parsed = asObject(parseJsonValue(readFileSync(validationPath, "utf8"), validationPath), validationPath);
-  const results = asArray(parsed.results, "validation.results");
-  for (const item of results) {
-    const row = asObject(item, "validation.result");
-    const id = asString(row.id, "result.id");
-    const exec = asObject(row.execution, "result.execution");
-    if (optionalString(exec, "status", "") !== "passed") continue;
-    const loadedUrl = optionalString(exec, "loadedUrl", "");
-    const finalUrl = optionalString(exec, "finalUrl", "");
-    if (!finalUrl || finalUrl === loadedUrl) continue;
-    try {
-      const target = new URL(finalUrl);
-      const pathAndQuery = `${target.pathname}${target.search}`;
-      if (pathAndQuery && pathAndQuery !== "/") {
-        hints.set(id, pathAndQuery);
-      }
-    } catch {
-      // Ignore unparseable URLs cleanly.
-    }
-  }
-  return hints;
-}
-
-function hostToken(rawUrl: string): string {
-  const hostname = new URL(rawUrl).hostname;
-  return hostname.startsWith("www.") ? hostname.slice(4) : hostname;
 }
 
 export function translatePinnedJourneyToNativeScript(
   spec: PinnedJourneySpec,
   beforeScreenshotPath: string,
   afterScreenshotPath: string,
-  validatedLinkPath = "",
 ): NativeScriptTranslation {
-  const host = hostToken(spec.initialUrl);
+  const csvOrigins = spec.allowedOrigins.join(", ");
   const navWaitMs = Math.min(45_000, Math.max(15_000, spec.timeoutMs));
   const lines: string[] = [
     "click_omnibox",
@@ -129,39 +100,40 @@ export function translatePinnedJourneyToNativeScript(
     "key Enter",
     `wait_idle ${navWaitMs}`,
     "assert_no_error_page",
-    `assert_url ${host}`,
+    `assert_origin_allowed ${csvOrigins}`,
+    `assert_visible_words_gte ${spec.precondition.minVisibleWords}`,
+    "save_url",
     `screenshot ${beforeScreenshotPath}`,
   ];
 
   let expectsNavigation = false;
-  let linkTarget = "";
 
-  if (spec.input.kind === "navigate-same-origin-link" && validatedLinkPath) {
+  if (spec.input.kind === "navigate-same-origin-link") {
     expectsNavigation = true;
-    linkTarget = validatedLinkPath;
+    const minDestWords = spec.postcondition.minDestinationWords ?? 10;
     lines.push(
-      `click_link ${validatedLinkPath}`,
+      `click_same_origin_link ${csvOrigins}`,
       `wait_idle ${navWaitMs}`,
       "assert_no_error_page",
-      `assert_url ${validatedLinkPath}`,
+      "assert_url_changed",
+      `assert_origin_allowed ${csvOrigins}`,
+      `assert_visible_words_gte ${minDestWords}`,
       `screenshot ${afterScreenshotPath}`,
       "click_back",
       "wait_ms 300",
       "assert_no_error_page",
-      `assert_url ${host}`,
+      `assert_origin_allowed ${csvOrigins}`,
     );
   } else if (spec.input.kind === "text-input") {
     const query = spec.input.textValue ?? "aux engine";
-    const scrollPx = spec.input.scrollDeltaY ?? 280;
+    const expected = spec.postcondition.expectedTextFragment ?? query;
     lines.push(
-      "key Cmd+F",
+      "focus_text_input",
       `type ${query}`,
-      "key Enter",
       "wait_ms 250",
       "assert_no_error_page",
-      "key Escape",
-      `scroll_down ${scrollPx}`,
-      "wait_ms 250",
+      `assert_focused_value_contains ${expected}`,
+      `assert_origin_allowed ${csvOrigins}`,
       `screenshot ${afterScreenshotPath}`,
     );
   } else {
@@ -170,7 +142,9 @@ export function translatePinnedJourneyToNativeScript(
     lines.push(
       `scroll_down ${scrollPx}`,
       "wait_ms 300",
-      `assert_scroll_gt ${minScroll}`,
+      "assert_no_error_page",
+      `assert_scroll_or_focus_changed ${minScroll}`,
+      `assert_origin_allowed ${csvOrigins}`,
       `screenshot ${afterScreenshotPath}`,
     );
   }
@@ -180,7 +154,6 @@ export function translatePinnedJourneyToNativeScript(
     scriptText: `${lines.join("\n")}\n`,
     beforeScreenshotPath,
     afterScreenshotPath,
-    linkTarget,
     expectsNavigation,
   };
 }
@@ -202,8 +175,10 @@ export function classifyNativeJourneyOutcome(
   screenshotsValid: boolean,
   expectsNavigation: boolean,
 ): NativeJourneyClassification {
-  const combined = `${receipt.navigationFailure} ${stderr} ${receipt.journeyLog}`.toLowerCase();
+  const urlChallenge = receipt.finalUrl ? detectChallengeUrl(receipt.finalUrl) : "";
+  const combined = `${receipt.navigationFailure} ${stderr} ${receipt.journeyLog} ${receipt.finalUrl}`.toLowerCase();
   const externalGate =
+    urlChallenge !== "" ||
     combined.includes("http 403") ||
     combined.includes("http 429") ||
     combined.includes("http 401") ||
@@ -212,30 +187,31 @@ export function classifyNativeJourneyOutcome(
     combined.includes("err_cert") ||
     combined.includes("certificate");
 
-  const crashed = signal !== null && !timedOut;
-  const renderOk = !crashed && !timedOut && receipt.journeyLog.includes("assert_no_error_page:ok");
+  const crashed = (signal !== null && !timedOut) || receipt.crashed;
+  const renderOk =
+    !crashed && !timedOut && !receipt.errorPage && receipt.journeyLog.includes("assert_no_error_page:ok");
   const navigationOk = expectsNavigation
     ? exitCode === 0 && receipt.navigations >= 2
     : renderOk && receipt.navigations >= 1;
   const inputOk = !crashed && !timedOut && receipt.eventsHandled > 0 && receipt.journeySteps > 0;
 
-  if (externalGate && exitCode !== 0) {
+  if (externalGate && (exitCode !== 0 || urlChallenge !== "")) {
     return {
       status: "blocked-external",
       renderOk: false,
       navigationOk: false,
       inputOk: false,
-      detail: (receipt.navigationFailure || stderr || "external-gate").slice(0, 180),
+      detail: (urlChallenge || receipt.navigationFailure || stderr || "external-gate").slice(0, 180),
     };
   }
 
-  if (exitCode === 0 && !crashed && !timedOut && screenshotsValid) {
+  if (exitCode === 0 && !crashed && !timedOut && !receipt.errorPage && screenshotsValid) {
     return {
       status: "passed",
       renderOk: true,
       navigationOk,
       inputOk: true,
-      detail: `steps=${receipt.journeySteps}, scale=${receipt.backingScale}x, nav=${receipt.navigations}`,
+      detail: `steps=${receipt.journeySteps}, words=${receipt.visibleWords}, scale=${receipt.backingScale}x, nav=${receipt.navigations}`,
     };
   }
 
@@ -301,14 +277,13 @@ async function runSingleNativeJourney(
   width: number,
   height: number,
   theme: string,
-  linkHint: string,
 ): Promise<NativeJourneyEntry> {
   const prefix = `${String(spec.rank).padStart(3, "0")}-${spec.id}`;
   const beforeShot = join(shotsDir, `${prefix}.before.png`);
   const afterShot = join(shotsDir, `${prefix}.after.png`);
   const scriptPath = join(workDir, `${prefix}.journey`);
 
-  const translated = translatePinnedJourneyToNativeScript(spec, beforeShot, afterShot, linkHint);
+  const translated = translatePinnedJourneyToNativeScript(spec, beforeShot, afterShot);
   writeFileSync(scriptPath, translated.scriptText);
 
   const windowBudgetMs = Math.max(45_000, spec.timeoutMs * 2);
@@ -395,7 +370,7 @@ async function runSingleNativeJourney(
     scriptErrors: receipt.scriptErrors,
     navigationOk: classified.navigationOk,
     inputOk: classified.inputOk,
-    crashed: procResult.signal !== null && !procResult.timedOut,
+    crashed: (procResult.signal !== null && !procResult.timedOut) || receipt.crashed,
     timedOut: procResult.timedOut,
     elapsedMs,
     screenshotPath: isScreenshotValid(afterShot) ? afterShot : isScreenshotValid(beforeShot) ? beforeShot : "",
@@ -405,7 +380,6 @@ async function runSingleNativeJourney(
 
 interface CliOptions {
   manifestPath: string;
-  chromeValidationPath: string;
   binaryPath: string;
   priorityOnly: boolean;
   siteFilter: Set<string> | null;
@@ -420,10 +394,6 @@ interface CliOptions {
 function parseCli(repoRoot: string): CliOptions {
   const args = process.argv.slice(2);
   let manifestPath = join(repoRoot, "evidence/compat-lab/journeys-100.json");
-  let chromeValidationPath = join(
-    repoRoot,
-    "evidence/compat-lab/journeys-100-chrome-validation-2026-12-15.json",
-  );
   let binaryPath = "";
   let priorityOnly = false;
   let siteFilter: Set<string> | null = null;
@@ -438,8 +408,6 @@ function parseCli(repoRoot: string): CliOptions {
     const flag = args[i];
     if (flag === "--manifest" && i + 1 < args.length) {
       manifestPath = resolve(args[++i]);
-    } else if (flag === "--chrome-validation" && i + 1 < args.length) {
-      chromeValidationPath = resolve(args[++i]);
     } else if (flag === "--binary" && i + 1 < args.length) {
       binaryPath = resolve(args[++i]);
     } else if (flag === "--priority-only") {
@@ -472,7 +440,6 @@ function parseCli(repoRoot: string): CliOptions {
 
   return {
     manifestPath,
-    chromeValidationPath,
     binaryPath,
     priorityOnly,
     siteFilter,
@@ -491,7 +458,6 @@ async function runCli(): Promise<void> {
   const manifest = loadJourneyManifest(opts.manifestPath);
   const binaryPath = resolveAeShellBinary(repoRoot, opts.binaryPath);
   const engineSha = readEngineSha(repoRoot);
-  const linkHints = extractValidatedLinkHints(opts.chromeValidationPath);
 
   let selected = manifest.journeys;
   if (opts.priorityOnly) {
@@ -526,7 +492,6 @@ async function runCli(): Promise<void> {
       opts.width,
       opts.height,
       opts.theme,
-      linkHints.get(spec.id) ?? "",
     );
     entries.push(entry);
     console.log(

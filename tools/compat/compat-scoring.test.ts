@@ -13,7 +13,6 @@ import { loadJourneyManifest, summarizeJourneyValidation } from "./journey-lab.t
 import { asArray, asObject, asString, parseJsonValue } from "./json-schema.ts";
 import {
   classifyNativeJourneyOutcome,
-  extractValidatedLinkHints,
   parseNativeReceipt,
   translatePinnedJourneyToNativeScript,
 } from "./native-journey-lab.ts";
@@ -355,26 +354,19 @@ test("dashboard renders dual-series v2 table, Wave 3->4->5 transitions, and sepa
   }
 });
 
-test("native-journey-lab translates pinned journeys into valid window_journey.rs scripts and extracts link hints", () => {
+test("native-journey-lab translates all 3 pinned journey kinds to shell-ui Batch 2 directives", () => {
   const manifest = loadJourneyManifest(join(evidenceDir, "journeys-100.json"));
-  const hints = extractValidatedLinkHints(
-    join(evidenceDir, "journeys-100-chrome-validation-2026-12-15.json"),
-  );
-  assert.equal(hints.get("withaux-com"), "/features");
-  assert.equal(hints.get("stripe-com"), "/pricing");
 
   const withaux = manifest.journeys.find((j) => j.id === "withaux-com");
   assert.ok(withaux);
-  const navScript = translatePinnedJourneyToNativeScript(
-    withaux,
-    "/tmp/before.png",
-    "/tmp/after.png",
-    hints.get("withaux-com") ?? "",
-  );
+  const navScript = translatePinnedJourneyToNativeScript(withaux, "/tmp/before.png", "/tmp/after.png");
   assert.equal(navScript.expectsNavigation, true);
   assert.ok(navScript.scriptText.includes("click_omnibox\ntype https://withaux.com\nkey Enter\n"));
-  assert.ok(navScript.scriptText.includes("assert_no_error_page\n"));
-  assert.ok(navScript.scriptText.includes("click_link /features\n"));
+  assert.ok(navScript.scriptText.includes("assert_origin_allowed https://withaux.com, https://www.withaux.com\n"));
+  assert.ok(navScript.scriptText.includes("assert_visible_words_gte 10\n"));
+  assert.ok(navScript.scriptText.includes("save_url\n"));
+  assert.ok(navScript.scriptText.includes("click_same_origin_link https://withaux.com, https://www.withaux.com\n"));
+  assert.ok(navScript.scriptText.includes("assert_url_changed\n"));
   assert.ok(navScript.scriptText.includes("click_back\n"));
   assert.ok(navScript.scriptText.endsWith("close\n"));
 
@@ -382,16 +374,17 @@ test("native-journey-lab translates pinned journeys into valid window_journey.rs
   assert.ok(google);
   const textScript = translatePinnedJourneyToNativeScript(google, "/tmp/b.png", "/tmp/a.png");
   assert.equal(textScript.expectsNavigation, false);
-  assert.ok(textScript.scriptText.includes("key Cmd+F\ntype aux engine\n"));
+  assert.ok(textScript.scriptText.includes("focus_text_input\ntype aux engine\n"));
+  assert.ok(textScript.scriptText.includes("assert_focused_value_contains aux engine\n"));
 
   const archive = manifest.journeys.find((j) => j.id === "archive-org");
   assert.ok(archive);
   const scrollScript = translatePinnedJourneyToNativeScript(archive, "/tmp/b.png", "/tmp/a.png");
   assert.ok(scrollScript.scriptText.includes("scroll_down 360\n"));
-  assert.ok(scrollScript.scriptText.includes("assert_scroll_gt 80\n"));
+  assert.ok(scrollScript.scriptText.includes("assert_scroll_or_focus_changed 80\n"));
 });
 
-test("native-journey-lab parses ae-shell receipts and classifies pass, missing screenshot, and external gates", () => {
+test("native-journey-lab parses Batch 2 ae-shell receipts and classifies pass, missing screenshot, and challenge URLs", () => {
   const receipt = parseNativeReceipt(
     [
       "events_handled=42",
@@ -404,13 +397,23 @@ test("native-journey-lab parses ae-shell receipts and classifies pass, missing s
       "script_errors=0",
       "backing_scale=2",
       "journey_steps=16",
-      "journey_log=assert_no_error_page:ok | assert_url:ok",
+      "journey_log=assert_no_error_page:ok | assert_url_changed:ok",
+      "final_url=https://withaux.com/features",
+      "visible_words=984",
+      "scroll_y=120",
+      "crashed=false",
+      "error_page=false",
     ].join("\n"),
   );
   assert.equal(receipt.scriptsExecuted, 13);
   assert.equal(receipt.scriptErrors, 0);
   assert.equal(receipt.backingScale, 2);
   assert.equal(receipt.journeySteps, 16);
+  assert.equal(receipt.finalUrl, "https://withaux.com/features");
+  assert.equal(receipt.visibleWords, 984);
+  assert.equal(receipt.scrollY, 120);
+  assert.equal(receipt.crashed, false);
+  assert.equal(receipt.errorPage, false);
 
   const ok = classifyNativeJourneyOutcome(0, null, false, receipt, "", true, true);
   assert.equal(ok.status, "passed");
@@ -421,6 +424,18 @@ test("native-journey-lab parses ae-shell receipts and classifies pass, missing s
   const missingShot = classifyNativeJourneyOutcome(0, null, false, receipt, "", false, true);
   assert.equal(missingShot.status, "failed");
   assert.equal(missingShot.detail, "missing-or-empty-native-screenshot");
+
+  const challengeRedirect = classifyNativeJourneyOutcome(
+    0,
+    null,
+    false,
+    { ...receipt, finalUrl: "https://www.reddit.com/?js_challenge=1&jsc_token=abc" },
+    "",
+    true,
+    false,
+  );
+  assert.equal(challengeRedirect.status, "blocked-external");
+  assert.equal(challengeRedirect.detail, "url-js-challenge");
 
   const blocked = classifyNativeJourneyOutcome(
     1,

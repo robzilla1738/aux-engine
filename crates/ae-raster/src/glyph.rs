@@ -29,9 +29,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::RasterError;
-use crate::cpu::{REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS, sample_is_filled};
+use crate::cpu::{REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS};
 use crate::geometry::exact_u32_to_f32;
-use crate::path::{FillRule, Path};
+use crate::path::{FillRule, LineSegment, Path};
 
 /// Largest device size the atlas accepts, in pixels per em.
 ///
@@ -351,33 +351,15 @@ pub fn rasterize_outline(outline: &Path, fill_rule: FillRule) -> Result<GlyphMas
     let width_usize = usize::try_from(width)
         .map_err(|_| RasterError::Validation("glyph mask width does not fit usize".into()))?;
     let mut coverage = vec![0u8; pixel_count];
-    let samples = REFERENCE_SAMPLES_PER_AXIS * REFERENCE_SAMPLES_PER_AXIS;
-    for row in 0..height {
-        let row_offset = usize::try_from(row)
-            .map_err(|_| RasterError::Validation("glyph mask row does not fit usize".into()))?
-            .saturating_mul(width_usize);
-        let y_base = top + exact_u32_to_f32(row);
-        for column in 0..width {
-            let column_usize = usize::try_from(column).map_err(|_| {
-                RasterError::Validation("glyph mask column does not fit usize".into())
-            })?;
-            let x_base = left + exact_u32_to_f32(column);
-            let mut covered = 0u32;
-            for sample_y in 0..REFERENCE_SAMPLES_PER_AXIS {
-                let y = y_base + sample_offset(sample_y);
-                for sample_x in 0..REFERENCE_SAMPLES_PER_AXIS {
-                    let x = x_base + sample_offset(sample_x);
-                    if sample_is_filled(x, y, &segments, fill_rule) {
-                        covered = covered.saturating_add(1);
-                    }
-                }
-            }
-            let index = row_offset.saturating_add(column_usize);
-            if let Some(slot) = coverage.get_mut(index) {
-                *slot = coverage_byte(covered, samples);
-            }
-        }
-    }
+    rasterize_scanlines(
+        &segments,
+        fill_rule,
+        left,
+        top,
+        width_usize,
+        height,
+        &mut coverage,
+    )?;
     #[allow(clippy::cast_possible_truncation)] // bounded by MAX_MASK_EDGE above
     let left_px = left as i32;
     #[allow(clippy::cast_possible_truncation)]
@@ -389,6 +371,229 @@ pub fn rasterize_outline(outline: &Path, fill_rule: FillRule) -> Result<GlyphMas
         height,
         coverage,
     })
+}
+
+/// Precomputed non-horizontal segment for exact 8x8 scanline evaluation.
+#[derive(Clone, Copy)]
+struct ScanEdge {
+    y_min: f32,
+    y_max: f32,
+    x0: f32,
+    y0: f32,
+    slope_x: f32,
+    winding: i32,
+}
+
+/// Evaluates the deterministic 8x8 sub-sample coverage grid via exact scanline
+/// crossings, producing coverage masks equivalent to per-sample winding/parity
+/// tests in `O(height * (edges + width))` instead of `O(height * width * 64 * edges)`.
+fn rasterize_scanlines(
+    segments: &[LineSegment],
+    fill_rule: FillRule,
+    left: f32,
+    top: f32,
+    width_usize: usize,
+    height: u32,
+    coverage: &mut [u8],
+) -> Result<(), RasterError> {
+    let mut edges = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let dy = seg.to.y - seg.from.y;
+        if dy == 0.0 {
+            continue;
+        }
+        let (y_min, y_max, winding) = if dy > 0.0 {
+            (seg.from.y, seg.to.y, 1)
+        } else {
+            (seg.to.y, seg.from.y, -1)
+        };
+        edges.push(ScanEdge {
+            y_min,
+            y_max,
+            x0: seg.from.x,
+            y0: seg.from.y,
+            slope_x: (seg.to.x - seg.from.x) / dy,
+            winding,
+        });
+    }
+    let samples = REFERENCE_SAMPLES_PER_AXIS * REFERENCE_SAMPLES_PER_AXIS;
+    let sub_axis = usize::try_from(REFERENCE_SAMPLES_PER_AXIS)
+        .map_err(|_| RasterError::Validation("sample axis does not fit usize".into()))?;
+    let max_sub = width_usize
+        .checked_mul(sub_axis)
+        .ok_or_else(|| RasterError::Validation("glyph sub-sample width overflow".into()))?;
+    let sub_scale = exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS);
+    let mut row_edges: Vec<ScanEdge> = Vec::with_capacity(edges.len());
+    let mut crossings: Vec<(f32, i32)> = Vec::with_capacity(16);
+    let mut row_counts = vec![0u32; width_usize];
+
+    for row in 0..height {
+        let y_base = top + exact_u32_to_f32(row);
+        let y_next = y_base + 1.0;
+        row_edges.clear();
+        for edge in &edges {
+            if edge.y_min < y_next && edge.y_max > y_base {
+                row_edges.push(*edge);
+            }
+        }
+        if row_edges.is_empty() {
+            continue;
+        }
+        row_counts.fill(0);
+        for sample_y in 0..REFERENCE_SAMPLES_PER_AXIS {
+            let y = y_base + sample_offset(sample_y);
+            crossings.clear();
+            for edge in &row_edges {
+                if edge.y_min <= y && y < edge.y_max {
+                    let x_cross = edge.x0 + (y - edge.y0) * edge.slope_x;
+                    crossings.push((x_cross, edge.winding));
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            accumulate_scanline(
+                &crossings,
+                fill_rule,
+                left,
+                sub_scale,
+                sub_axis,
+                max_sub,
+                &mut row_counts,
+            );
+        }
+        let row_offset = usize::try_from(row)
+            .map_err(|_| RasterError::Validation("glyph mask row does not fit usize".into()))?
+            .saturating_mul(width_usize);
+        if let Some(dst_row) = coverage.get_mut(row_offset..row_offset.saturating_add(width_usize))
+        {
+            for (dst, &count) in dst_row.iter_mut().zip(row_counts.iter()) {
+                if count != 0 {
+                    *dst = coverage_byte(count, samples);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sweeps sorted crossings right-to-left (where `x -> +inf` has zero winding)
+/// and adds covered sub-samples into `row_counts`.
+fn accumulate_scanline(
+    crossings: &[(f32, i32)],
+    fill_rule: FillRule,
+    left: f32,
+    sub_scale: f32,
+    sub_axis: usize,
+    max_sub: usize,
+    row_counts: &mut [u32],
+) {
+    let mut winding = 0_i32;
+    let mut parity = false;
+    let mut idx = crossings.len();
+    while idx > 0 {
+        idx -= 1;
+        let (x_right, delta) = crossings[idx];
+        winding = winding.saturating_add(delta);
+        parity = !parity;
+        let filled = match fill_rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => parity,
+        };
+        if !filled {
+            continue;
+        }
+        let x_left = if idx > 0 {
+            crossings[idx - 1].0
+        } else {
+            f32::NEG_INFINITY
+        };
+        let m_end = sub_index_strictly_below(x_right, left, sub_scale, max_sub);
+        let m_start = if x_left.is_finite() {
+            sub_index_strictly_below(x_left, left, sub_scale, max_sub)
+        } else {
+            0
+        };
+        if m_start < m_end {
+            add_subpixel_span(row_counts, sub_axis, m_start, m_end);
+        }
+    }
+}
+
+/// Count of sub-sample indices `m in 0..max_sub` whose sample coordinate
+/// `left + (m + 0.5) / sub_scale` is strictly less than `x_bound`.
+fn sub_index_strictly_below(x_bound: f32, left: f32, sub_scale: f32, max_sub: usize) -> usize {
+    let raw = (x_bound - left) * sub_scale - 0.5;
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let max_f = max_sub as f32;
+    if raw >= max_f {
+        return max_sub;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut m = (raw.ceil() as usize).min(max_sub);
+    while m > 0 {
+        let prev = m - 1;
+        let Ok(prev_u32) = u32::try_from(prev) else {
+            break;
+        };
+        let sample_x = left + (exact_u32_to_f32(prev_u32) + 0.5) / sub_scale;
+        if sample_x >= x_bound {
+            m = prev;
+        } else {
+            break;
+        }
+    }
+    while m < max_sub {
+        let Ok(cur_u32) = u32::try_from(m) else {
+            break;
+        };
+        let sample_x = left + (exact_u32_to_f32(cur_u32) + 0.5) / sub_scale;
+        if sample_x < x_bound {
+            m += 1;
+        } else {
+            break;
+        }
+    }
+    m
+}
+
+fn add_subpixel_span(row_counts: &mut [u32], sub_axis: usize, m_start: usize, m_end: usize) {
+    let first_col = m_start / sub_axis;
+    let last_col = (m_end - 1) / sub_axis;
+    let Ok(full) = u32::try_from(sub_axis) else {
+        return;
+    };
+    if first_col == last_col {
+        if let Some(slot) = row_counts.get_mut(first_col)
+            && let Ok(delta) = u32::try_from(m_end - m_start)
+        {
+            *slot = slot.saturating_add(delta);
+        }
+        return;
+    }
+    if let Some(slot) = row_counts.get_mut(first_col)
+        && let Ok(head) = u32::try_from(sub_axis - (m_start % sub_axis))
+    {
+        *slot = slot.saturating_add(head);
+    }
+    if let Some(middle) = row_counts.get_mut((first_col + 1)..last_col) {
+        for slot in middle {
+            *slot = slot.saturating_add(full);
+        }
+    }
+    let rem = m_end % sub_axis;
+    let tail = if rem == 0 {
+        full
+    } else {
+        u32::try_from(rem).unwrap_or(full)
+    };
+    if let Some(slot) = row_counts.get_mut(last_col) {
+        *slot = slot.saturating_add(tail);
+    }
 }
 
 /// Sub-sample offset `(index + 0.5) / 8` inside one pixel.
@@ -593,5 +798,60 @@ mod tests {
         assert_eq!(single.sample(0.5, 0.5), 1.0);
         assert!(single.sample(0.0, 0.0) > 0.0);
         assert_eq!(single.sample(5.0, 5.0), 0.0);
+    }
+
+    #[test]
+    fn scanline_rasterizer_matches_reference_grid_for_curves_and_holes() -> TestResult {
+        use crate::cpu::{
+            REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS, sample_is_filled,
+        };
+        use crate::geometry::exact_u32_to_f32;
+
+        // Build a curved ring ('O'-like shape) with an outer CW contour and inner CCW hole.
+        let mut builder = Path::builder();
+        builder.move_to(10.0, 1.5)?;
+        builder.cubic_to(16.0, 1.5, 19.5, 5.5, 19.5, 11.0)?;
+        builder.cubic_to(19.5, 16.5, 16.0, 20.5, 10.0, 20.5)?;
+        builder.cubic_to(4.0, 20.5, 0.5, 16.5, 0.5, 11.0)?;
+        builder.cubic_to(0.5, 5.5, 4.0, 1.5, 10.0, 1.5)?;
+        builder.close();
+        builder.move_to(10.0, 5.25)?;
+        builder.cubic_to(6.2, 5.25, 4.2, 7.5, 4.2, 11.0)?;
+        builder.cubic_to(4.2, 14.5, 6.2, 16.75, 10.0, 16.75)?;
+        builder.cubic_to(13.8, 16.75, 15.8, 14.5, 15.8, 11.0)?;
+        builder.cubic_to(15.8, 7.5, 13.8, 5.25, 10.0, 5.25)?;
+        builder.close();
+        let path = builder.finish();
+        let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
+
+        for fill_rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let mask = rasterize_outline(&path, fill_rule)?;
+            let samples = REFERENCE_SAMPLES_PER_AXIS * REFERENCE_SAMPLES_PER_AXIS;
+            let top_f32 = f32::from(i16::try_from(mask.top).unwrap_or(0));
+            let left_f32 = f32::from(i16::try_from(mask.left).unwrap_or(0));
+            for row in 0..mask.height {
+                let y_base = top_f32 + exact_u32_to_f32(row);
+                for col in 0..mask.width {
+                    let x_base = left_f32 + exact_u32_to_f32(col);
+                    let mut covered = 0u32;
+                    for sy in 0..REFERENCE_SAMPLES_PER_AXIS {
+                        let y = y_base + super::sample_offset(sy);
+                        for sx in 0..REFERENCE_SAMPLES_PER_AXIS {
+                            let x = x_base + super::sample_offset(sx);
+                            if sample_is_filled(x, y, &segments, fill_rule) {
+                                covered += 1;
+                            }
+                        }
+                    }
+                    let expected = super::coverage_byte(covered, samples);
+                    let got = mask.coverage_at(col, row);
+                    assert_eq!(
+                        got, expected,
+                        "mismatch at ({col}, {row}) for {fill_rule:?}: got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

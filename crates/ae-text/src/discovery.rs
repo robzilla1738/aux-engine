@@ -191,50 +191,24 @@ pub fn load_matching_face(fonts: &[SystemFont], query: &FontQuery) -> Result<Fac
 
 /// Loads a deduplicated set of standard host faces covering CSS generic families
 /// (regular/medium/semibold/bold, upright/italic), widely used web-safe named
-/// families, and symbol/arrow fallback faces.
+/// families, and a compact symbol/arrow fallback face.
 ///
-/// Spec: CSS Fonts 4 §2.1.5 (generic families) & §5.3 (system fallback).
+/// Broad CJK/pan-Unicode fallback faces are intentionally excluded from eager
+/// startup to avoid pulling multi-tens-of-megabytes collections into every
+/// Latin-only process; callers with CJK text (see [`needs_cjk_fallback`]) should
+/// load them lazily with [`load_cjk_fallback_faces`].
+///
+/// Spec: CSS Fonts 4 §2.1.5 (generic families), §5.2 (matching font styles), &
+/// §5.3 (system fallback).
 #[must_use]
 pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
+    if fonts.is_empty() {
+        return Vec::new();
+    }
+    let index = FontIndex::build(fonts);
     let mut loaded = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut blobs: HashMap<String, Option<Blob>> = HashMap::new();
-    let mut try_load = |family: &str, weight: u16, italic: bool| -> bool {
-        let query = FontQuery {
-            families: vec![family.to_owned()],
-            weight,
-            italic,
-            ..Default::default()
-        };
-        for index in candidate_order(fonts, &query) {
-            let Some(font) = fonts.get(index) else {
-                continue;
-            };
-            // For named families, only load an actual family match so missing optional
-            // fonts do not pull unrelated fallback faces into the cache.
-            if GenericFamily::parse(family).is_none() && !matches_family(font, family) {
-                break;
-            }
-            let key = (
-                font.family.to_ascii_lowercase(),
-                font.postscript.to_ascii_lowercase(),
-            );
-            if !seen.insert(key) {
-                return false;
-            }
-            let blob = blobs
-                .entry(font.path.clone())
-                .or_insert_with(|| std::fs::read(&font.path).ok().map(Blob::from))
-                .as_ref();
-            if let Some(blob) = blob
-                && let Ok(face) = font.load_from_blob(blob)
-            {
-                loaded.push(face);
-                return true;
-            }
-        }
-        false
-    };
 
     for family in [
         "sans-serif",
@@ -251,20 +225,58 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
     ] {
         for weight in [400u16, 500u16, 600u16, 700u16] {
             for italic in [false, true] {
-                try_load(family, weight, italic);
+                try_load_indexed(
+                    fonts,
+                    &index,
+                    family,
+                    weight,
+                    italic,
+                    &mut seen,
+                    &mut blobs,
+                    &mut loaded,
+                );
             }
         }
     }
+    // Load at most one compact symbol/arrow fallback face (e.g., Apple Symbols
+    // on macOS ~0.9 MB) so arrows and UI symbols render without pulling multiple
+    // multi-megabyte fallback collections into every process.
     for symbol_family in [
         "Apple Symbols",
-        "Lucida Grande",
         "DejaVu Sans",
         "Noto Sans Symbols",
+        "Lucida Grande",
     ] {
-        try_load(symbol_family, 400, false);
+        if try_load_indexed(
+            fonts,
+            &index,
+            symbol_family,
+            400,
+            false,
+            &mut seen,
+            &mut blobs,
+            &mut loaded,
+        ) {
+            break;
+        }
     }
-    // Load at most one broad CJK/pan-Unicode fallback face so CJK scripts
-    // (Hanzi, Kana, Hangul) render cleanly without multiplying collection RSS.
+    loaded
+}
+
+/// Loads at most one broad CJK/pan-Unicode host fallback face so CJK scripts
+/// (Hanzi, Kana, Hangul) render cleanly when a document actually contains CJK
+/// text (see [`needs_cjk_fallback`]).
+///
+/// Spec: CSS Fonts 4 §5.3 (system fallback).
+#[must_use]
+pub fn load_cjk_fallback_faces(fonts: &[SystemFont]) -> Vec<Face> {
+    if fonts.is_empty() {
+        return Vec::new();
+    }
+    let index = FontIndex::build(fonts);
+    let mut loaded = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut blobs: HashMap<String, Option<Blob>> = HashMap::new();
     for cjk_family in [
         "Arial Unicode MS",
         "Hiragino Sans GB",
@@ -272,11 +284,140 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
         "Noto Sans CJK SC",
         "WenQuanYi Zen Hei",
     ] {
-        if try_load(cjk_family, 400, false) {
+        if try_load_indexed(
+            fonts,
+            &index,
+            cjk_family,
+            400,
+            false,
+            &mut seen,
+            &mut blobs,
+            &mut loaded,
+        ) {
             break;
         }
     }
     loaded
+}
+
+/// Whether `ch` belongs to a CJK, Kana, Hangul, or fullwidth Unicode block that
+/// requires a CJK fallback face beyond standard Latin system fonts.
+///
+/// Spec: CSS Fonts 4 §5.3 (system fallback) and Unicode Han/Kana/Hangul blocks.
+#[must_use]
+pub const fn char_needs_cjk_fallback(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x1100..=0x11FF
+            | 0x2E80..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x323AF
+    )
+}
+
+/// Whether `text` contains any scalar requiring CJK fallback faces.
+///
+/// Fast-paths pure ASCII strings in `O(n)` byte scans without decoding UTF-8.
+///
+/// Spec: CSS Fonts 4 §5.3 (system fallback).
+#[must_use]
+pub fn needs_cjk_fallback(text: &str) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
+    text.chars().any(char_needs_cjk_fallback)
+}
+
+struct FontIndex {
+    by_family: HashMap<String, Vec<usize>>,
+    by_generic: [Vec<usize>; GenericFamily::ALL.len()],
+}
+
+impl FontIndex {
+    fn build(fonts: &[SystemFont]) -> Self {
+        let mut by_family: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_generic: [Vec<usize>; GenericFamily::ALL.len()] =
+            std::array::from_fn(|_| Vec::new());
+        for (idx, font) in fonts.iter().enumerate() {
+            by_family
+                .entry(font.family.to_ascii_lowercase())
+                .or_default()
+                .push(idx);
+            for generic in font.generic_families() {
+                by_generic[generic.index()].push(idx);
+            }
+        }
+        Self {
+            by_family,
+            by_generic,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_load_indexed(
+    fonts: &[SystemFont],
+    index: &FontIndex,
+    family: &str,
+    weight: u16,
+    italic: bool,
+    seen: &mut HashSet<(String, String)>,
+    blobs: &mut HashMap<String, Option<Blob>>,
+    loaded: &mut Vec<Face>,
+) -> bool {
+    let trimmed = family.trim();
+    let generic = GenericFamily::parse(trimmed);
+    let literal = crate::face::family_name(trimmed).to_ascii_lowercase();
+    let mut candidates = Vec::new();
+    if let Some(named) = index.by_family.get(&literal) {
+        candidates.extend_from_slice(named);
+    }
+    if let Some(gen_family) = generic {
+        for &idx in &index.by_generic[gen_family.index()] {
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let query = FontQuery {
+        families: vec![trimmed.to_owned()],
+        weight,
+        italic,
+        ..Default::default()
+    };
+    sort_group(fonts, &mut candidates, &query, generic);
+    for idx in candidates {
+        let Some(font) = fonts.get(idx) else {
+            continue;
+        };
+        let key = (
+            font.family.to_ascii_lowercase(),
+            font.postscript.to_ascii_lowercase(),
+        );
+        if !seen.insert(key) {
+            return false;
+        }
+        let blob = blobs
+            .entry(font.path.clone())
+            .or_insert_with(|| std::fs::read(&font.path).ok().map(Blob::from))
+            .as_ref();
+        if let Some(blob) = blob
+            && let Ok(face) = font.load_from_blob(blob)
+        {
+            loaded.push(face);
+            return true;
+        }
+    }
+    false
 }
 
 fn matches_family(font: &SystemFont, family: &str) -> bool {
@@ -330,17 +471,19 @@ fn sort_group(
     query: &FontQuery,
     generic: Option<GenericFamily>,
 ) {
+    // Spec: CSS Fonts 4 §5.2 — generic family keywords map to the user agent's
+    // preferred family first, then match italic/weight/stretch within that family
+    // rather than jumping to an unrelated family (e.g. a CJK collection) that
+    // happens to define an intermediate static weight.
     group.sort_by(|left, right| {
         let (left, right) = (&fonts[*left], &fonts[*right]);
-        (left.italic != query.italic)
-            .cmp(&(right.italic != query.italic))
+        generic_default_rank(left, generic)
+            .cmp(&generic_default_rank(right, generic))
+            .then_with(|| (left.italic != query.italic).cmp(&(right.italic != query.italic)))
             .then_with(|| {
                 weight_rank(query.weight, left.weight).cmp(&weight_rank(query.weight, right.weight))
             })
             .then_with(|| stretch_gap(left, query).total_cmp(&stretch_gap(right, query)))
-            .then_with(|| {
-                generic_default_rank(left, generic).cmp(&generic_default_rank(right, generic))
-            })
             .then_with(|| {
                 left.family
                     .to_ascii_lowercase()
@@ -614,18 +757,58 @@ mod tests {
     #[test]
     fn load_standard_system_faces_handles_empty_and_deduplicates() {
         assert!(super::load_standard_system_faces(&[]).is_empty());
+        assert!(super::load_cjk_fallback_faces(&[]).is_empty());
         #[cfg(target_vendor = "apple")]
         if let Ok(system) = super::discover_system_fonts() {
             let faces = super::load_standard_system_faces(&system);
             assert!(!faces.is_empty());
             assert!(
                 faces.iter().any(|face| face.covers("↗")),
-                "expected at least one host fallback face covering U+2197"
+                "expected at least one compact host fallback face covering U+2197"
             );
             assert!(
-                faces.iter().any(|face| face.covers("中")),
-                "expected at least one host CJK fallback face covering U+4E2D"
+                !faces
+                    .iter()
+                    .any(|face| face.family().eq_ignore_ascii_case("Arial Unicode MS")),
+                "standard startup faces must not eagerly load multi-tens-of-MB CJK collections"
             );
         }
+    }
+
+    #[test]
+    fn load_cjk_fallback_faces_covers_hanzi_on_demand() {
+        assert!(super::load_cjk_fallback_faces(&[]).is_empty());
+        #[cfg(target_vendor = "apple")]
+        if let Ok(system) = super::discover_system_fonts() {
+            let cjk = super::load_cjk_fallback_faces(&system);
+            assert!(
+                cjk.iter().any(|face| face.covers("中")),
+                "expected lazy CJK fallback face covering U+4E2D"
+            );
+        }
+    }
+
+    #[test]
+    fn needs_cjk_fallback_detects_cjk_and_skips_latin() {
+        assert!(!super::needs_cjk_fallback(""));
+        assert!(!super::needs_cjk_fallback("The quick brown fox 123 !@#"));
+        assert!(!super::needs_cjk_fallback("Café naïve résumé — ↗ €"));
+        assert!(!super::needs_cjk_fallback("Привет мир العربية"));
+        assert!(super::needs_cjk_fallback("Hello 中文"));
+        assert!(super::needs_cjk_fallback("日本語テスト"));
+        assert!(super::needs_cjk_fallback("한국어"));
+        assert!(super::needs_cjk_fallback("カタカナ"));
+        assert!(super::needs_cjk_fallback("全角Ａ"));
+    }
+
+    #[test]
+    fn candidate_order_keeps_preferred_generic_family_across_weights() {
+        let fonts = vec![
+            font("Helvetica", "Regular", 400, 100.0, false, "/helvetica.ttc"),
+            font("Hiragino Sans", "W5", 500, 100.0, false, "/hiragino.ttc"),
+        ];
+        let mut q = query(&["sans-serif"]);
+        q.weight = 500;
+        assert_eq!(candidate_order(&fonts, &q)[0], 0);
     }
 }

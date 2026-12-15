@@ -278,7 +278,7 @@ pub enum GenericFamily {
 impl GenericFamily {
     /// Every keyword, in the order CSS lists them. `classify` reports matches
     /// in this order so the result is deterministic.
-    const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::Serif,
         Self::SansSerif,
         Self::Monospace,
@@ -361,7 +361,7 @@ impl GenericFamily {
         }
     }
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Serif => 0,
             Self::SansSerif => 1,

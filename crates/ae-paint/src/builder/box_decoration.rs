@@ -4926,20 +4926,20 @@ fn rounded_rect_pixel_coverage(rect: BoxRect, corners: Corners, px: f64, py: f64
     {
         return 0.0;
     }
-    if corners.is_zero() {
+    let in_corner = !corners.is_zero()
+        && ((px < rect.x0 + corners.top_left.x && py < rect.y0 + corners.top_left.y)
+            || (px + 1.0 > rect.x1 - corners.top_right.x && py < rect.y0 + corners.top_right.y)
+            || (px + 1.0 > rect.x1 - corners.bottom_right.x
+                && py + 1.0 > rect.y1 - corners.bottom_right.y)
+            || (px < rect.x0 + corners.bottom_left.x
+                && py + 1.0 > rect.y1 - corners.bottom_left.y));
+    if !in_corner {
         let ox = (px + 1.0).min(rect.x1) - px.max(rect.x0);
         let oy = (py + 1.0).min(rect.y1) - py.max(rect.y0);
         if ox <= 0.0 || oy <= 0.0 {
             return 0.0;
         }
         return (ox * oy).clamp(0.0, 1.0) as f32;
-    }
-    if px >= rect.x0 + corners.top_left.x.max(corners.bottom_left.x)
-        && px + 1.0 <= rect.x1 - corners.top_right.x.max(corners.bottom_right.x)
-        && py >= rect.y0 + corners.top_left.y.max(corners.top_right.y)
-        && py + 1.0 <= rect.y1 - corners.bottom_left.y.max(corners.bottom_right.y)
-    {
-        return 1.0;
     }
     let mut hits = 0u32;
     for sy in 0..4 {
@@ -5113,21 +5113,35 @@ fn box_blur_vertical_alpha(
     height: usize,
     radius: usize,
 ) {
+    if width == 0 || height == 0 {
+        return;
+    }
     let inv_window = 1.0 / (radius * 2 + 1) as f32;
-    for x in 0..width {
-        let mut sum = 0.0_f32;
-        for sample in 0..=radius.min(height - 1) {
-            sum += src[sample * width + x];
+    let mut col_sums = vec![0.0_f32; width];
+    let init_end = radius.min(height - 1);
+    for sample in 0..=init_end {
+        let row = &src[sample * width..(sample + 1) * width];
+        for (sum, &val) in col_sums.iter_mut().zip(row) {
+            *sum += val;
         }
-        for y in 0..height {
-            dst[y * width + x] = sum * inv_window;
-            if let Some(added) = y.checked_add(radius + 1)
-                && added < height
-            {
-                sum += src[added * width + x];
+    }
+    for y in 0..height {
+        let dst_row = &mut dst[y * width..(y + 1) * width];
+        for (out, &sum) in dst_row.iter_mut().zip(&col_sums) {
+            *out = sum * inv_window;
+        }
+        if let Some(added) = y.checked_add(radius + 1)
+            && added < height
+        {
+            let add_row = &src[added * width..(added + 1) * width];
+            for (sum, &val) in col_sums.iter_mut().zip(add_row) {
+                *sum += val;
             }
-            if let Some(removed) = y.checked_sub(radius) {
-                sum -= src[removed * width + x];
+        }
+        if let Some(removed) = y.checked_sub(radius) {
+            let rem_row = &src[removed * width..(removed + 1) * width];
+            for (sum, &val) in col_sums.iter_mut().zip(rem_row) {
+                *sum -= val;
             }
         }
     }
@@ -5326,6 +5340,46 @@ mod tests {
             assert!(item.is_some());
         }
         assert_eq!(diagnostics.svg_surface_pixels, 10 * 10 + 202 * 202);
+    }
+
+    #[test]
+    fn rounded_rect_coverage_and_vertical_blur_match_reference() {
+        // Pill geometry: radius equals half-height, so straight middle strip must
+        // take the exact rectangular coverage path while rounded ends stay smooth.
+        let pill = BoxRect {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 70.0,
+            y1: 30.0,
+        };
+        let corners = Corners::all(Radius { x: 10.0, y: 10.0 });
+        assert_eq!(rounded_rect_pixel_coverage(pill, corners, 35.0, 10.0), 1.0);
+        assert_eq!(rounded_rect_pixel_coverage(pill, corners, 35.0, 29.0), 1.0);
+        assert_eq!(rounded_rect_pixel_coverage(pill, corners, 10.0, 10.0), 0.0);
+        assert!(rounded_rect_pixel_coverage(pill, corners, 13.0, 12.0) > 0.0);
+        assert!(rounded_rect_pixel_coverage(pill, corners, 13.0, 12.0) < 1.0);
+
+        let (w, h, r) = (7, 9, 2);
+        let src: Vec<f32> = (0..(w * h)).map(|i| (i % 5) as f32 * 0.25).collect();
+        let mut dst = vec![0.0_f32; w * h];
+        box_blur_vertical_alpha(&src, &mut dst, w, h, r);
+        let inv = 1.0 / (r * 2 + 1) as f32;
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0.0_f32;
+                let y0 = y.saturating_sub(r);
+                let y1 = (y + r).min(h - 1);
+                for sy in y0..=y1 {
+                    sum += src[sy * w + x];
+                }
+                let expected = sum * inv;
+                assert!(
+                    (dst[y * w + x] - expected).abs() < 1e-6,
+                    "vertical blur mismatch at ({x}, {y}): got {}, expected {expected}",
+                    dst[y * w + x]
+                );
+            }
+        }
     }
 
     #[test]

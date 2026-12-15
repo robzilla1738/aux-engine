@@ -5207,6 +5207,9 @@ fn content_intrinsic_used(
     if matches!(used.display, Display::Grid | Display::InlineGrid) {
         return crate::grid::inline_intrinsic_cached(element, fonts, inherited, cache);
     }
+    if matches!(used.display, Display::Table | Display::InlineTable) {
+        return crate::table::inline_intrinsic(element, used, fonts, inherited);
+    }
     let memo = cache.and_then(|c| {
         c.get_intrinsic(element, 1, inherited)
             .map(Ok)
@@ -5246,6 +5249,8 @@ pub(crate) fn flow_content_intrinsic_cached(
     // containment treats inner intrinsic inline sizes as zero).
     let size = if used.container.is_some() {
         (0.0, 0.0)
+    } else if matches!(used.display, Display::Table | Display::InlineTable) {
+        crate::table::inline_intrinsic(element, &used, fonts, inherited)?
     } else {
         let mut acc = InlineIntrinsicAcc::new();
         collect_inline_intrinsic(element, &used, fonts, inherited, cache, &mut acc)?;

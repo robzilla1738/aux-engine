@@ -15875,3 +15875,97 @@ fn border_box_applies_to_min_and_max_width_and_height() -> Result<(), String> {
     )?;
     Ok(())
 }
+
+#[test]
+fn table_caption_max_content_does_not_widen_table_with_columns() -> Result<(), String> {
+    // Spec: CSS Table 3 §4.7.1 — `CAPMIN` is a minimum width floor on a table,
+    // while caption `max-content` never widens a table that has columns (captions
+    // wrap to the solved table width, as in floated `<figure>` thumbnails).
+    let root_style = styles(&[("display", "block"), ("width", "800px")]);
+    let fig_style = styles(&[
+        ("display", "table"),
+        ("float", "right"),
+        ("padding-left", "3px"),
+        ("padding-right", "3px"),
+        ("border-left-width", "1px"),
+        ("border-right-width", "1px"),
+        ("border-left-style", "solid"),
+        ("border-right-style", "solid"),
+        ("border-spacing", "0px"),
+    ]);
+    let img_box = styles(&[
+        ("display", "block"),
+        ("width", "250px"),
+        ("height", "160px"),
+    ]);
+    let cap_style = styles(&[
+        ("display", "table-caption"),
+        ("caption-side", "bottom"),
+        ("font-family", "monospace"),
+        ("font-size", "14px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(
+            &fig_style,
+            vec![
+                Node::Element(element(&img_box, Vec::new())),
+                Node::Element(element(
+                    &cap_style,
+                    vec![Node::Text(
+                        "A web browser displaying a long multi word caption that should wrap inside the thumbnail width",
+                    )],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let floats = kinds(
+        &laid.fragment_tree.root,
+        &FragmentKind::Float {
+            side: ae_layout::FloatSide::Right,
+        },
+    );
+    if floats.is_empty() {
+        return Err("expected floated table fragment".to_owned());
+    }
+    // 250px image + 6px padding + 2px border = 258px (must NOT inflate to ~700px caption max-content).
+    near(
+        "floated table stays at grid width + chrome",
+        floats[0].rect.width,
+        258.0,
+    )?;
+
+    // Also verify a table inside a flex container computes intrinsic size from its grid,
+    // not caption max-content.
+    let flex_style = styles(&[("display", "flex"), ("width", "800px")]);
+    let table_style = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let flex_root = element(
+        &flex_style,
+        vec![Node::Element(element(
+            &table_style,
+            vec![
+                Node::Element(element(&img_box, Vec::new())),
+                Node::Element(element(
+                    &cap_style,
+                    vec![Node::Text(
+                        "A long multi word caption that must wrap instead of expanding the flex item table",
+                    )],
+                )),
+            ],
+        ))],
+    );
+    let laid_flex = layout(&flex_root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let flex_tables = kinds(&laid_flex.fragment_tree.root, &FragmentKind::Table);
+    if flex_tables.is_empty() {
+        return Err("expected flex item table fragment".to_owned());
+    }
+    near(
+        "flex item table stays at grid width",
+        flex_tables[0].rect.width,
+        250.0,
+    )?;
+    Ok(())
+}

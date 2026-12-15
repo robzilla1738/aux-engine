@@ -14,9 +14,12 @@ pub const UA_STYLESHEET_TEXT: &str = r#"
 @namespace html "http://www.w3.org/1999/xhtml";
 
 /* WHATWG HTML §15.3.1: hidden elements */
-[hidden], template, script, style, head, title, meta, link, base, param, source, track {
+[hidden], template, script, style, head, title, meta, link, base, param, source, track,
+datalist, area, noframes {
     display: none;
 }
+dialog:not([open]) { display: none; }
+[popover]:not(:popover-open) { display: none; }
 
 /* WHATWG HTML §15.3.1: slot elements expose their assigned children */
 html|slot { display: contents; }
@@ -27,9 +30,9 @@ html, body { display: block; }
 html { color: CanvasText; }
 body { margin: 8px; }
 
-/* WHATWG HTML §15.3.3: flow content */
-article, aside, details, div, dt, figcaption, footer, form, header, hgroup, hr, main, nav,
-section, summary { display: block; }
+/* WHATWG HTML §15.3.3 & §15.3.13: flow content */
+article, aside, details, dialog, div, dt, figcaption, footer, form, header, hgroup, hr, main, nav,
+search, section, summary { display: block; }
 center { display: block; text-align: center; }
 address { display: block; font-style: italic; }
 h1 { display: block; font-size: 2em; margin-block: 0.67em; font-weight: bold; }
@@ -113,6 +116,8 @@ button, input[type=button i], input[type=submit i], input[type=reset i], input[t
   border: 1px solid ButtonBorder; padding: 2px 6px; background-color: ButtonFace; color: ButtonText;
 }
 input[type=file i] { border: none; padding: 0; background-color: transparent; }
+/* WHATWG HTML §15.3.1: hidden input controls render nothing. */
+input[type=hidden i] { display: none; }
 img { display: inline; }
 iframe { border: 2px solid #767676; }
 /* Spec: WHATWG HTML §15.3.1 — hidden when scripting is enabled. */
@@ -203,5 +208,37 @@ mod tests {
                 "expected UA rule {selector} to set direction: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn ua_sheet_hides_closed_dialog_popover_and_hidden_inputs() {
+        // Spec: WHATWG HTML §15.3.1 — closed `<dialog>`, closed `[popover]`,
+        // `<datalist>`, and `<input type="hidden">` default to `display: none`.
+        let sheet = ua_stylesheet();
+        for selector in [
+            "dialog:not([open])",
+            "[popover]:not(:popover-open)",
+            "input[type=hidden i]",
+        ] {
+            let rule = sheet
+                .style_rules
+                .iter()
+                .find(|rule| rule.selector_text.trim() == selector);
+            assert!(rule.is_some(), "missing UA rule for {selector}");
+            assert!(
+                rule.is_some_and(|rule| rule.declarations.iter().any(|decl| {
+                    decl.name == "display"
+                        && ae_css::parser::serialize_component_values(&decl.value).trim() == "none"
+                })),
+                "expected UA rule {selector} to set display: none"
+            );
+        }
+        assert!(
+            sheet
+                .style_rules
+                .iter()
+                .any(|rule| rule.selector_text.split(',').any(|p| p.trim() == "search")),
+            "expected UA block rule for <search>"
+        );
     }
 }

@@ -63,6 +63,7 @@ struct CachedPage {
     zoom_percent: u32,
     width: u32,
     page_height: u32,
+    dpr_bits: u64,
 }
 
 struct Tab {
@@ -268,19 +269,21 @@ impl Session {
         let width = self.width;
         let page_h = self.page_height_pts();
         let zoom = self.active().zoom_percent;
+        let dpr = self.dpr;
+        let dpr_bits = dpr.to_bits();
         if let Some(cached) = &self.active().cached_page
             && cached.width == width
             && cached.page_height == page_h
             && cached.zoom_percent == zoom
+            && cached.dpr_bits == dpr_bits
         {
             return Ok(cached.frame.clone());
         }
-        let scale = f64::from(zoom) / 100.0;
-        let logical_w = (f64::from(width) / scale).max(64.0);
-        let logical_h = (f64::from(page_h) / scale).max(64.0);
+        let (logical_w, logical_h, device_scale) = page_render_dimensions(width, page_h, dpr, zoom);
         let tab = self.active();
         let mut options = ae_shell_headless::render::RenderOptions::new(logical_w);
         options.viewport_height = logical_h;
+        options.device_scale = device_scale;
         options.canvas_covers_viewport = true;
         options.system_fonts = true;
         if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
@@ -301,6 +304,7 @@ impl Session {
             zoom_percent: zoom,
             width,
             page_height: page_h,
+            dpr_bits,
         });
         Ok(frame)
     }
@@ -1292,6 +1296,19 @@ impl Session {
     }
 }
 
+fn page_render_dimensions(width: u32, page_h: u32, dpr: f64, zoom_percent: u32) -> (f64, f64, f64) {
+    let scale = (f64::from(zoom_percent) / 100.0).clamp(0.5, 2.5);
+    let logical_w = (f64::from(width) / scale).max(64.0);
+    let logical_h = (f64::from(page_h) / scale).max(64.0);
+    let effective_dpr = if dpr.is_finite() && dpr >= 1.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let device_scale = (effective_dpr * scale).clamp(1.0, 4.0);
+    (logical_w, logical_h, device_scale)
+}
+
 /// Resizes/upscales `page` (`1x` or `zoom`-sized) into `(target_w, target_h)` and
 /// stacks it directly below `chrome`.
 fn composite_retina(
@@ -1435,17 +1452,28 @@ fn spawn_new_window() {
     }
 }
 
+/// Returns the first HTML `<title>` element text in document tree order,
+/// skipping foreign `<svg>` subtrees (WHATWG HTML §3.2.5).
 fn document_title(document: &ae_dom::Document) -> Option<String> {
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if document.node_type(slot).ok()? == 1 && document.element_local_name(slot).ok()? == "title"
-        {
-            return document.text_content(slot).ok();
+        if document.node_type(slot).ok()? == 1 {
+            let name = document.element_local_name(slot).ok()?;
+            if name.eq_ignore_ascii_case("title") {
+                return document.text_content(slot).ok();
+            }
+            if name.eq_ignore_ascii_case("svg") {
+                continue;
+            }
         }
+        let mut children = Vec::new();
         let mut child = document.first_child(slot).ok()?;
         while let Some(node) = child {
-            stack.push(node);
+            children.push(node);
             child = document.next_sibling(node).ok()?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
         }
     }
     None
@@ -1991,7 +2019,8 @@ mod tests {
     fn document_title_reads_the_title_element() -> TestResult {
         let mut document = ae_dom::Document::new()?;
         document.set_document_html(
-            "<!doctype html><html><head><title> Hello </title></head><body></body></html>",
+            "<!doctype html><html><head><title> Hello </title></head>\
+             <body><svg><title>Logo</title></svg></body></html>",
         )?;
         assert_eq!(document_title(&document).as_deref(), Some(" Hello "));
         Ok(())
@@ -2030,5 +2059,18 @@ mod tests {
         assert_eq!(cache, cloned);
         cloned.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn page_render_dimensions_combines_dpr_and_zoom_for_retina() {
+        let (lw, lh, ds) = super::page_render_dimensions(1120, 682, 2.0, 100);
+        assert!((lw * ds - 2240.0).abs() < 0.01);
+        assert!((lh * ds - 1364.0).abs() < 0.01);
+        assert!((ds - 2.0).abs() < f64::EPSILON);
+
+        let (zlw, zlh, zds) = super::page_render_dimensions(1120, 682, 2.0, 125);
+        assert!((zlw * zds - 2240.0).abs() < 0.01);
+        assert!((zlh * zds - 1364.0).abs() < 0.01);
+        assert!((zds - 2.5).abs() < f64::EPSILON);
     }
 }

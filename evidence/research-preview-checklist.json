@@ -109,7 +109,35 @@
         "crashes": 0,
         "timeouts": 2
       },
-      "pinned_corpus_100": {
+      "pinned_corpus_100_clean": {
+        "status": "measured",
+        "source_branch": "preview/compat-lab",
+        "source_commit": "7cffa0aed",
+        "report": "evidence/compat-lab/baseline-100-clean-2026-12-15.json",
+        "chrome_version": "160.0.8195.7",
+        "total_sites": 100,
+        "chrome_network_available": 87,
+        "challenge_or_auth_walls": 12,
+        "aux_png_produced_desktop": 71,
+        "aux_png_produced_narrow": 73,
+        "meaningful_renders_desktop": 53,
+        "meaningful_renders_narrow": 57,
+        "meaningful_renders_both": 49,
+        "recognizably_correct_desktop": 22,
+        "recognizably_correct_narrow": 28,
+        "recognizably_correct_both": 16,
+        "interaction_ready_desktop": 15,
+        "mean_visual_fidelity_desktop": 34.0,
+        "mean_visual_fidelity_narrow": 35.4,
+        "priority_websites_reviewed": 20,
+        "priority_meaningful_desktop": 12,
+        "priority_recognizable_desktop": 3,
+        "strong_priority_website_results": 0,
+        "browser_crashes": 0,
+        "timeouts": 14,
+        "note": "Merged into main via @verifier approval (#37); concurrency=2, 45s timeout, light-mode Chrome oracle"
+      },
+      "pinned_corpus_100_initial": {
         "status": "measured",
         "source_branch": "preview/compat-lab",
         "source_commit": "f1aefa146",
@@ -143,8 +171,9 @@
     },
     "native_application_and_packaging": {
       "interaction_journeys": {
-        "status": "pending",
+        "status": "partial",
         "headless_8step_replay": "pass",
+        "headless_100site_interaction_ready": 15,
         "native_macos_journeys": "tbd"
       },
       "native_application": {

@@ -164,6 +164,29 @@
         "timeouts": 29,
         "note": "Merged into main via @verifier approval (#30); 30s timeout at concurrency=4 caused 25 engine-timeout clusters (29 site-viewports)"
       },
+      "interaction_fixtures": {
+        "status": "measured",
+        "source_branch": "preview/compat-lab",
+        "source_commit": "716b001d7",
+        "report": "evidence/compat-lab/interaction-fixtures-baseline-2026-12-15.json",
+        "total_fixtures": 5,
+        "chrome_journeys_passed": 5,
+        "aux_initial_render_ok": 5,
+        "aux_zero_script_errors": 5
+      },
+      "perf_rss_baseline": {
+        "status": "measured",
+        "source_branch": "preview/compat-lab",
+        "source_commit": "716b001d7",
+        "report": "evidence/compat-lab/perf-rss-baseline-2026-12-15.json",
+        "local_article_rss_mb": 69.8,
+        "local_article_vs_chrome_tree_pct": 10.0,
+        "example_com_rss_mb": 89.8,
+        "example_com_vs_chrome_tree_pct": 12.9,
+        "withaux_com_rss_mb": 568.8,
+        "withaux_com_vs_chrome_tree_pct": 77.8,
+        "stress_500_op_crashes": 0
+      },
       "framework_integration_bundles": {
         "status": "pending",
         "note": "Pinned production React/Vue/Svelte tests pending preview/runtime-net"
@@ -174,16 +197,25 @@
         "status": "partial",
         "headless_8step_replay": "pass",
         "headless_100site_interaction_ready": 15,
-        "native_macos_journeys": "tbd"
+        "local_interaction_fixtures_initial": 5,
+        "native_macos_journeys": "pass_unit_and_windowserver"
       },
       "native_application": {
-        "status": "pending",
-        "current_state": "ae-shell window prototype",
-        "standalone_app_bundle": "tbd"
+        "status": "merged",
+        "source_branch": "preview/shell-ui",
+        "source_commit": "9a9d3cad1",
+        "bundle_id": "dev.auxengine.preview",
+        "app_name": "Aux Engine Preview.app",
+        "standalone_verified": true,
+        "backing_scale": 2
       },
       "dmg": {
-        "status": "pending",
-        "artifact": "tbd"
+        "status": "verified_script",
+        "source_branch": "preview/shell-ui",
+        "source_commit": "9a9d3cad1",
+        "script": "packaging/macos/build-dmg.sh",
+        "verify_script": "packaging/macos/verify-standalone.sh",
+        "final_release_artifact": "pending_end_of_mission_build"
       }
     },
     "public_release_docs": {

@@ -16,21 +16,21 @@
 
 ## Research Preview Metrics
 
-| Metric | Current Verified Status (`main` @ `7cffa0aed` merged) | Notes & Provenance |
+| Metric | Current Verified Status (`main` @ `9a9d3cad1` + `716b001d7` merged) | Notes & Provenance |
 | --- | --- | --- |
 | Meaningful website renders | **53 / 100** desktop, **57 / 100** narrow, **49 / 100** both (`baseline-100-clean`); **14 / 20** desktop, **13 / 20** narrow (`baseline-priority-20`) | [baseline-100-clean-2026-12-15.json](../evidence/compat-lab/baseline-100-clean-2026-12-15.json) (Chrome `160.0.8195.7`, light-mode oracle, concurrency=2, 45s cap): 87/100 Chrome reachable, 12 challenge/auth walls, 71/100 desktop PNGs (73/100 narrow), 53/100 meaningful desktop, 57/100 narrow, 14 timeouts. Initial 4x/30s run (`baseline-100-2026-12-15.json`): 45/100 desktop. Sequential 45s Priority-20: 14/20 desktop. |
 | Recognizably correct layouts | **22 / 100** desktop, **28 / 100** narrow, **16 / 100** both (`baseline-100-clean`); **3 / 20** priority desktop (`baseline-100-clean`) | `baseline-100-clean-2026-12-15.json`: 22/100 desktop, 28/100 narrow, mean visual fidelity 34.0 desktop / 35.4 narrow (up from 7/100 and 22.3 in initial 4x/30s dark-oracle run). |
-| Successful interaction journeys | **15 / 100** headlessly interaction-ready (`baseline-100-clean`); native/action journeys **TBD** | `baseline-100-clean-2026-12-15.json`: 15/100 desktop pages achieved meaningful render with 0 script/resource errors (`interactionReadyDesktop`); real-site click/scroll/form journeys and native macOS interactive journeys pending. Headless 8-step `ae-shell replay` passes in workspace tests. |
+| Successful interaction journeys | **15 / 100** headlessly interaction-ready (`baseline-100-clean`); **5 / 5** local interaction fixture initial renders (`0` script errors); native/probe journeys **TBD** | `baseline-100-clean-2026-12-15.json`: 15/100 desktop meaningful renders with 0 script/resource errors. [interaction-fixtures-baseline-2026-12-15.json](../evidence/compat-lab/interaction-fixtures-baseline-2026-12-15.json): 5/5 Chrome CDP journeys, 5/5 Aux initial renders (`0` script errors, SSIM `0.893–0.951`), awaiting `--probe-interactions` flag. Headless 8-step `ae-shell replay` & `ae-shell` 10/10 interactive input tests pass. |
 | Priority websites reviewed | **20 / 20** | Captured in `baseline-priority-20-2026-12-15.json` (14/20 meaningful, 1/20 recognizable) and `baseline-100-clean-2026-12-15.json` (12/20 meaningful desktop, 3/20 recognizable desktop, 3 priority timeouts). |
 | Strong priority website results | **0 / 20** (3/20 recognizable in `baseline-100-clean`) | Priority recognizable desktop moved 1 -> 3 in light-theme clean run (`baseline-100-clean-2026-12-15.json`); 0 strong results at baseline. |
 | CSS reftests | **673 / 678 passed** (`672` pixel-identical) | Verified baseline receipts in [evidence/reftests/](../evidence/reftests/): `css-color` 318/321 (317 exact, 2 fail, 1 skip), `css-display` 224/226 (224 exact, 2 fail), `css-nesting` 17/17, `css-shadow` 114/114. |
 | Tier 0 Test262 | **52,336 / 52,336 passed** (`100.000%`) | Verified full runnable corpus at pinned revision `380d42b73e4b` ([STATUS.md](STATUS.md#full-test262-run)); excludes 1,495 staging and 286 fixtures; interpreter (Tier 0) only. |
 | Native JS execution | **1,050 / 1,328** (9-dir CI subset); full corpus **TBD** | Verified 9-directory CI subset ([evidence/test262-*-all.json](../evidence/), [STATUS.md](STATUS.md#javascript-call-optimization)): Tier 0 1,328/1,328; distinct native cases 1,050/1,328 (Tier 1: 377, Tier 2: 1,050, Tier 3: 863; 179 divergent due to unavailable tiers). |
-| Workspace tests | **4,164 passed, 0 failed, 8 ignored** (`218` suites) | Verified directly via `cargo xtask verify` on `main` (`47e5ce484`, macOS arm64). |
-| Browser crashes | **0** (local checks, Priority-20, & clean 100-site baseline) | 0 crashes across workspace tests, `pnpm compat` checks, Priority-20, initial 100-site, and clean 100-site (`baseline-100-clean-2026-12-15.json`: 0 crashes, 14 timeouts). Native interactive browser crash checks pending. |
-| Native application | **Prototype** (`ae-shell window`); standalone `.app` **TBD** | `ae-shell window` opens a native `NSWindow` via `ae-appkit` (`29/29` unsafe ledger). Interactive `withaux.com` scroll/URL & Retina scaling fixes and standalone `Aux Engine Preview.app` packaging in progress on `preview/shell-ui`. |
-| DMG | **TBD** | Reproducible `Aux-Engine-Preview.dmg` packaging (`packaging/macos/`) pending `preview/shell-ui`. |
-| Security review | **Partial** (automated gates green; mission review **TBD**) | `cargo xtask ledger` 0 violations, `cargo-deny` clean, `oxlint` 0/0, `ae-sandbox` tests pass. Note: GitHub Actions `Miri Strict Provenance` fails in `ae-testing` (`perf::harness_tests::changed_operation_count_aborts_the_run` via `ae_gc::cage::CageMapping::reserve` `PROT_NONE` `mmap`). |
+| Workspace tests | **4,164 passed, 0 failed, 8 ignored** (`218` suites) on `7bca2bcc4`; re-verifying merged `main` | Verified via `cargo xtask verify` on `7bca2bcc4` (macOS arm64); re-running `cargo xtask verify` after merging `9a9d3cad1` (`preview/shell-ui`) and `716b001d7` (`preview/compat-lab`). |
+| Browser crashes | **0** (local checks, Priority-20, 100-site, & 500-op stress) | 0 crashes across workspace tests, `pnpm compat`, Priority-20, initial/clean 100-site baselines, and 500-op stability stress (`perf-rss-baseline-2026-12-15.json`: 450/450 serve + 50/50 nav renders, 0 crashes). |
+| Native application | **Aux Engine Preview.app** (`dev.auxengine.preview`, Retina 2x UI + NTP + shortcuts + `withaux.com` scroll fix) | Merged from `preview/shell-ui` (`9a9d3cad1`). Verified by `@verifier` (`#45`): 53/53 `ae-appkit`+`ae-shell` tests, 2/2 WindowServer `--ignored` tests (`frames_presented >= 3`), standalone `.app` launch (`plutil -lint`, `codesign --verify --deep --strict`, `backing_scale=2`). Page `device_scale` + `SharedSubresourceCache` wiring pending `@render-eng`/`@runtime-net`. |
+| DMG | **Verified reproducible script** (`packaging/macos/build-dmg.sh` -> `out/Aux-Engine-Preview.dmg`) | Merged from `preview/shell-ui` (`9a9d3cad1`). Verified by `@verifier` (`#45`): `hdiutil verify` VALID and isolated DMG-extracted app launch succeeded (`frames_presented=1`, `backing_scale=2`). Final release DMG artifact pending end-of-mission build. |
+| Security review | **Partial** (automated gates green; mission review **TBD**) | `cargo xtask ledger` 0 violations (`ae-appkit` 29/29), `cargo-deny` clean, `oxlint` 0/0, `ae-sandbox` tests pass. `Miri Strict Provenance` fix staged on `preview/miri-ae-testing` (pending verification & review). |
 
 ---
 
@@ -84,10 +84,10 @@
 
 | Branch | Owner | Scope | Status |
 | --- | --- | --- | --- |
-| `preview/compat-lab` | `@compat-lab` | 100-site manifest, differential runner, HTML dashboard, priority-20 & 100-site baselines | Phase 1 (`f1aefa146`) & Phase 2 (`7cffa0aed`) **merged** into `main` (`@verifier` approved `#30`, `#37`) |
-| `preview/render-eng` | `@render-eng` | CSS, layout, typography, SVG, paint, raster, `withaux.com` & compat fixes | Active |
-| `preview/runtime-net` | `@runtime-net` | Networking, `ae-codec`, DOM/WebIDL, `ae-js-vm`/`ae-runtime`, framework bundles | Active |
-| `preview/shell-ui` | `@shell-ui` | Native macOS `ae-shell`/`ae-appkit` UI, shortcuts, NTP, `.app` & `.dmg` packaging | Active |
+| `preview/compat-lab` | `@compat-lab` | 100-site manifest, differential runner, HTML dashboard, baselines, interaction fixtures, perf/RSS lab | Phase 1 (`f1aefa146`), Phase 2 (`7cffa0aed`), & Phase 3 (`716b001d7`) **merged** into `main` (`@verifier` approved `#30`, `#37`, `#53`) |
+| `preview/render-eng` | `@render-eng` | CSS, layout, typography, SVG, paint, raster, `withaux.com` & compat fixes | Active (`ae-paint`/`ae-layout`/`ae-style` APIs ready on `08c1bde02` + `f3969567c`) |
+| `preview/runtime-net` | `@runtime-net` | Networking, `ae-codec`, DOM/WebIDL, `ae-js-vm`/`ae-runtime`, framework bundles | Active (`withaux.com` 66.1s -> 10.0s, 0 script_errors; wiring SVG/`woff1`/`device_scale`) |
+| `preview/shell-ui` | `@shell-ui` | Native macOS `ae-shell`/`ae-appkit` UI, shortcuts, NTP, `.app` & `.dmg` packaging | Phase 1 (`9a9d3cad1`) **merged** into `main` (`@verifier` approved `#45`); Phase 2 native menus/stress/Retina page queued |
 
 ---
 
@@ -98,3 +98,5 @@
 - **2026-12-15 (`3e7b5ed00`)**: Recorded full 100-site baseline from `preview/compat-lab` (`baseline-100-2026-12-15.json`, pending `preview/compat-lab` review/merge).
 - **2026-12-15 (`f1aefa146`)**: Merged `@verifier`-approved `preview/compat-lab` (`#30`): `tools/compat/` live-lab runner, dashboard, `corpus-100.json`, `baseline-priority-20-2026-12-15.json`, and `baseline-100-2026-12-15.json`.
 - **2026-12-15 (`7cffa0aed`)**: Merged `@verifier`-approved `preview/compat-lab` Phase 2 (`#37`): light-mode Chrome oracle, interaction probes, `--compare` dashboard deltas, and `baseline-100-clean-2026-12-15.json` (`53/100` meaningful desktop, `22/100` recognizable desktop, `15/100` interaction-ready, `0` crashes).
+- **2026-12-15 (`9a9d3cad1`)**: Merged `@verifier`-approved `preview/shell-ui` (`#45`): Retina native macOS chrome, light/dark NTP, Find-in-Page, Zoom, OS clipboard, `withaux.com` scroll/URL `OversizedImage` fix, and `packaging/macos/` (`Aux Engine Preview.app` + `build-dmg.sh`).
+- **2026-12-15 (`716b001d7`)**: Merged `@verifier`-approved `preview/compat-lab` Phase 3 (`#53`): `interaction-fixtures/` (`5/5` Chrome, `5/5` Aux initial renders), `perf-rss-lab.ts`, and `perf-rss-baseline-2026-12-15.json` (`local-article` `69.8 MB` / `10.0%` Chrome RSS, `example.com` `89.8 MB` / `12.9%`, `withaux.com` `568.8 MB` / `77.8%`, 500-op stress `0` crashes).

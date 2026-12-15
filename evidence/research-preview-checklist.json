@@ -4,14 +4,14 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
-  "updated_utc": "2026-12-15T09:38:00Z",
+  "updated_utc": "2026-12-15T09:54:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "b69817e8b",
+        "commit": "199d4e53f",
         "workspace_suites": 219,
-        "workspace_passed": 4224,
+        "workspace_passed": 4229,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
@@ -19,12 +19,12 @@
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
         "wpt_exclusions": "pass",
-        "note": "b69817e8b passed (4224 passed, 219 suites) and pushed; verifying merged compat-lab e64b8fe60 + render-eng c61d61636 + shell-ui f27b4b184"
+        "note": "199d4e53f passed (4229 passed, 219 suites) and pushed; verifying merged preview/runtime-net Increment 2B d4b46c2cd"
       },
       "github_actions": {
         "ci_run_id": 49499170296,
-        "perf_lab_run_id": 49494945265,
-        "commit": "5609ce7a9 / 939903636",
+        "perf_lab_run_id": 49507254439,
+        "commit": "5609ce7a9 / b69817e8b",
         "verify_macos_arm64": "success",
         "verify_linux_x86_64": "success",
         "verify_linux_arm64": "success",
@@ -272,8 +272,14 @@
         "stress_500_op_crashes": 0
       },
       "framework_integration_bundles": {
-        "status": "in_progress",
-        "note": "spa_frameworks 6/6 + Test262 1,320/1,320 verified in preview/runtime-net 9cc24516c (merged); Wave 2 real-site compat sweep pending @compat-lab"
+        "status": "pass",
+        "source_branch": "preview/runtime-net",
+        "merged_commit": "d4b46c2cd",
+        "test_suite": "crates/ae-runtime/tests/production_frameworks.rs",
+        "frameworks_tested": ["react@19.3.1", "react-dom@19.3.1", "vue@3.5.47", "svelte@5.61.1"],
+        "production_frameworks_passed": 3,
+        "spa_frameworks_passed": 6,
+        "test262_9dir_ci_passed": 1320
       }
     },
     "native_application_and_packaging": {

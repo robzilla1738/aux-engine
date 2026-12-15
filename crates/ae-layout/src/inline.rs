@@ -234,7 +234,10 @@ impl VerticalAlign {
             Self::Super => basis.font_size / 3.0,
             Self::TextTop => basis.parent_ascent - box_ascent,
             Self::TextBottom => box_descent - basis.parent_descent,
-            Self::Middle => -(box_ascent - box_descent) / 2.0 - 0.25 * basis.parent_font_size,
+            // Spec: CSS 2.2 §10.8.1 — align the vertical midpoint of the box with
+            // the parent's baseline plus half the parent's x-height (above the
+            // baseline, so positive upward shift).
+            Self::Middle => 0.25 * basis.parent_font_size - (box_ascent - box_descent) / 2.0,
             Self::Top => basis.line_ascent - box_ascent,
             Self::Bottom => box_descent - (basis.line_height - basis.line_ascent),
         }

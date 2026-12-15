@@ -3747,18 +3747,27 @@ fn axis_lines(
     end: &str,
 ) -> Result<(RawLine, RawLine), LayoutError> {
     // Spec: CSS Grid 1 §8.4. The `grid-area` shorthand sets row-start,
-    // column-start, row-end, and column-end in that order.
+    // column-start, row-end, and column-end in that order; omitted values
+    // duplicate a bare `<custom-ident>` or default to `auto`.
     if let Some(value) = style.get("grid-area") {
         let parts = area_parts(value)?;
-        let first = parts.first().cloned().unwrap_or(RawLine::Auto);
-        let column_start = parts.get(1).cloned().unwrap_or_else(|| first.clone());
+        let row_start = parts.first().cloned().unwrap_or(RawLine::Auto);
+        let column_start = parts
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| omitted_grid_line(&row_start));
+        let row_end = parts
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| omitted_grid_line(&row_start));
+        let column_end = parts
+            .get(3)
+            .cloned()
+            .unwrap_or_else(|| omitted_grid_line(&column_start));
         let (from, to) = if shorthand == "grid-column" {
-            (
-                column_start.clone(),
-                parts.get(3).cloned().unwrap_or(column_start),
-            )
+            (column_start, column_end)
         } else {
-            (first.clone(), parts.get(2).cloned().unwrap_or(first))
+            (row_start, row_end)
         };
         return Ok((from, to));
     }
@@ -3828,16 +3837,30 @@ fn parse_single(value: Option<&PropertyValue>, name: &str) -> Result<RawLine, La
     }
 }
 
+/// Spec: CSS Grid 1 §8.4 — when an end (or `grid-area` secondary) `<grid-line>`
+/// is omitted, it copies a bare `<custom-ident>` from its paired start line;
+/// otherwise it defaults to `auto`.
+fn omitted_grid_line(source: &RawLine) -> RawLine {
+    match source {
+        RawLine::Name { nth: None, name } => RawLine::Name {
+            nth: None,
+            name: name.clone(),
+        },
+        _ => RawLine::Auto,
+    }
+}
+
 fn parse_axis_value(value: &PropertyValue, name: &str) -> Result<(RawLine, RawLine), LayoutError> {
     match value {
         PropertyValue::Keyword(keyword) if keyword == "auto" => Ok((RawLine::Auto, RawLine::Auto)),
-        PropertyValue::Keyword(keyword) => Ok((
-            RawLine::Name {
+        PropertyValue::Keyword(keyword) => {
+            let start = RawLine::Name {
                 nth: None,
                 name: keyword.clone(),
-            },
-            RawLine::Auto,
-        )),
+            };
+            let end = omitted_grid_line(&start);
+            Ok((start, end))
+        }
         PropertyValue::Number(number) => {
             Ok((RawLine::Index(finite_i32(*number, name)?), RawLine::Auto))
         }
@@ -3853,7 +3876,8 @@ fn parse_axis_tokens(
     let (first, mut index) = read_line(tokens, 0, name)?;
     index = skip_ws(tokens, index);
     if index == tokens.len() {
-        return Ok((first, RawLine::Auto));
+        let second = omitted_grid_line(&first);
+        return Ok((first, second));
     }
     if !matches!(
         tokens.get(index),

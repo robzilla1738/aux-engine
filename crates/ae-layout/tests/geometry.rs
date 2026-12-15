@@ -10308,14 +10308,15 @@ fn vertical_align_middle_centers_the_box_on_half_the_x_height() -> Result<(), St
     let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
     let glyphs = glyph_boxes(&tree.fragment_tree.root);
-    // The box midpoint lands on the baseline plus half the 0.5em x-height, so
-    // the 20px box is lowered by 6 (its own half difference) + 5.
+    // Spec: CSS 2.2 §10.8.1 — align the vertical midpoint of the box with the
+    // parent's baseline plus half the 0.5em x-height (+5px above baseline). The
+    // 20px box's midpoint is 6px above its baseline, so it lowers by 6 - 5 = 1px.
     expect_numbers(
         "middle baseline",
         &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
-        &[16.0, 27.0],
+        &[16.0, 17.0],
     )?;
-    near("root height", tree.fragment_tree.root.rect.height, 31.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 21.0)?;
     Ok(())
 }
 
@@ -16175,5 +16176,91 @@ fn single_line_row_flex_clamps_line_cross_size_to_min_height() -> Result<(), Str
     near("row height", laid.fragment_tree.root.rect.height, 80.0)?;
     let item = &laid.fragment_tree.root.children[0];
     near("item y", item.rect.y, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_column_named_ident_shorthand_spans_implicit_start_to_end() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.4 — `grid-column: extended-full` sets both start and
+    // end to `extended-full`, resolving `[extended-full-start] / [extended-full-end]`,
+    // so a following item in `grid-column: content` auto-places on row 2 without
+    // overlapping row 1.
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("width", "1000px"),
+        (
+            "grid-template-columns",
+            "[extended-full-start] 100px [content-start] 800px [content-end] 100px [extended-full-end]",
+        ),
+    ]);
+    let banner_style = styles(&[
+        ("display", "block"),
+        ("grid-column", "extended-full"),
+        ("height", "120px"),
+    ]);
+    let body_style = styles(&[
+        ("display", "block"),
+        ("grid-column", "content"),
+        ("height", "200px"),
+    ]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(&banner_style, Vec::new())),
+            Node::Element(element(&body_style, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1000.0))
+        .map_err(|err| err.to_string())?;
+    let banner = &laid.fragment_tree.root.children[0];
+    let body = &laid.fragment_tree.root.children[1];
+    near("banner x", banner.rect.x, 0.0)?;
+    near("banner width", banner.rect.width, 1000.0)?;
+    near("banner y", banner.rect.y, 0.0)?;
+    near("body x", body.rect.x, 100.0)?;
+    near("body width", body.rect.width, 800.0)?;
+    near("body y", body.rect.y, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_middle_inline_block_stays_above_following_block() -> Result<(), String> {
+    // Spec: CSS 2.2 §10.8.1 — a `vertical-align: middle` inline-block inside a
+    // large-font heading aligns its midpoint to baseline + 0.5ex (above the
+    // baseline) and must not be pushed down onto a following block sibling.
+    let wrap = styles(&[
+        ("display", "inline-block"),
+        ("font-size", "60px"),
+        ("line-height", "33px"),
+    ]);
+    let img = styles(&[
+        ("display", "inline-block"),
+        ("vertical-align", "middle"),
+        ("width", "176px"),
+        ("height", "32px"),
+    ]);
+    let slogan = styles(&[
+        ("display", "block"),
+        ("font-size", "15px"),
+        ("line-height", "34px"),
+        ("height", "34px"),
+    ]);
+    let root = element(
+        &wrap,
+        vec![
+            Node::Element(element(&img, Vec::new())),
+            Node::Element(element(&slogan, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(600.0))
+        .map_err(|err| err.to_string())?;
+    let wordmark = find_box(&laid.fragment_tree.root, 176.0, 32.0)?;
+    let slogan_box = find_box(&laid.fragment_tree.root, 600.0, 34.0)?;
+    if wordmark.rect.y + wordmark.rect.height > slogan_box.rect.y + 3.0 {
+        return Err(format!(
+            "wordmark {:?} overlapped slogan {:?}",
+            wordmark.rect, slogan_box.rect
+        ));
+    }
     Ok(())
 }

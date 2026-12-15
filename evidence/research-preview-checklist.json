@@ -1,0 +1,125 @@
+{
+  "schema": "aux-engine/research-preview-checklist@1",
+  "mission": "Aux Engine Public Research Preview",
+  "repository": "https://github.com/robzilla1738/aux-engine.git",
+  "branch": "main",
+  "baseline_commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
+  "updated_utc": "2026-12-15T05:35:00Z",
+  "gates": {
+    "ci_and_safety": {
+      "cargo_xtask_verify": {
+        "status": "pass",
+        "commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
+        "workspace_suites": 218,
+        "workspace_passed": 4164,
+        "workspace_failed": 0,
+        "workspace_ignored": 8,
+        "cargo_deny": "pass",
+        "unsafe_ledger_violations": 0,
+        "oxlint_warnings": 0,
+        "oxlint_errors": 0,
+        "wpt_exclusions": "pass"
+      },
+      "github_actions": {
+        "ci_run_id": 49458202045,
+        "perf_lab_run_id": 49458201999,
+        "verify_macos_arm64": "success",
+        "verify_linux_x86_64": "success",
+        "verify_linux_arm64": "success",
+        "corpora_oracles_macos_arm64": "success",
+        "corpora_oracles_linux_x86_64": "success",
+        "perf_lab": "success",
+        "miri_strict_provenance": "failure",
+        "miri_failure_detail": "ae-testing perf::harness_tests::changed_operation_count_aborts_the_run hits unsupported PROT_NONE mmap in ae_gc::cage::CageMapping::reserve"
+      },
+      "security_review": {
+        "status": "pending",
+        "automated_gates": "pass",
+        "manual_adversarial_audit": "tbd"
+      }
+    },
+    "conformance_non_regression": {
+      "css_reftests": {
+        "status": "pass",
+        "passed": 673,
+        "total": 678,
+        "pixel_identical": 672,
+        "failed": 4,
+        "errors": 0,
+        "skipped": 1,
+        "suites": {
+          "css-color": { "passed": 318, "total": 321, "pixel_identical": 317 },
+          "css-display": { "passed": 224, "total": 226, "pixel_identical": 224 },
+          "css-nesting": { "passed": 17, "total": 17, "pixel_identical": 17 },
+          "css-shadow": { "passed": 114, "total": 114, "pixel_identical": 114 }
+        }
+      },
+      "test262_tier0": {
+        "status": "pass",
+        "corpus_revision": "380d42b73e4b386bdd4364655ca130b03c3ba735",
+        "passed": 52336,
+        "total": 52336,
+        "note": "Tier 0 interpreter only; excludes 1495 staging and 286 fixtures; measured in docs/STATUS.md"
+      },
+      "native_js_execution": {
+        "status": "partial",
+        "ci_9dir_total": 1328,
+        "ci_9dir_tier0_passed": 1328,
+        "ci_9dir_distinct_native": 1050,
+        "ci_9dir_tier1": 377,
+        "ci_9dir_tier2": 1050,
+        "ci_9dir_tier3": 863,
+        "ci_9dir_divergent": 179,
+        "full_corpus_native": "tbd"
+      },
+      "pnpm_compat_fixtures": {
+        "status": "partial",
+        "chrome_version": "160.0.8195.7",
+        "controls_passed": 3,
+        "controls_total": 3,
+        "pages_checked": {
+          "article": "pixel-difference",
+          "cart": "match",
+          "dashboard": "chrome-etimedout-30s",
+          "gallery": "not-reached-after-dashboard-timeout"
+        }
+      }
+    },
+    "real_world_compatibility": {
+      "pinned_corpus_100": {
+        "status": "pending",
+        "meaningful_renders": null,
+        "recognizably_correct_layouts": null,
+        "priority_websites_reviewed": null,
+        "strong_priority_website_results": null,
+        "browser_crashes": null,
+        "note": "Pending preview/compat-lab verification and merge"
+      },
+      "framework_integration_bundles": {
+        "status": "pending",
+        "note": "Pinned production React/Vue/Svelte tests pending preview/runtime-net"
+      }
+    },
+    "native_application_and_packaging": {
+      "interaction_journeys": {
+        "status": "pending",
+        "headless_8step_replay": "pass",
+        "native_macos_journeys": "tbd"
+      },
+      "native_application": {
+        "status": "pending",
+        "current_state": "ae-shell window prototype",
+        "standalone_app_bundle": "tbd"
+      },
+      "dmg": {
+        "status": "pending",
+        "artifact": "tbd"
+      }
+    },
+    "public_release_docs": {
+      "readme": "pending",
+      "release_notes_preview": "pending",
+      "compatibility_matrix": "pending"
+    }
+  }
+}

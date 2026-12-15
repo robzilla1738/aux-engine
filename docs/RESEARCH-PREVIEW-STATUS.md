@@ -1,0 +1,96 @@
+# Aux Engine — Public Research Preview Status
+
+> Live integration and release readiness dashboard for the **Aux Engine Public Research Preview** (`main` branch, `/Volumes/1TB/aux-engine`).
+>
+> Policy: Only directly verified measurements from `main` (or explicitly labeled interim/historical baselines) are recorded here. Any unmeasured or unmerged target is marked **TBD**.
+
+## Current Baseline Snapshot
+
+- **Branch**: `main`
+- **Verified Commit**: `47e5ce48465267034b8d2faf1e1cc2f7cf5acc48` (`47e5ce484`)
+- **Remote**: `https://github.com/robzilla1738/aux-engine.git` (`origin/main`)
+- **Host**: macOS arm64 (`rustc 1.99.0`, `cargo-deny`, `node`, `pnpm 11.28.12`, `oxlint 1.95.0`)
+- **Last Full `cargo xtask verify` on `main`**: **PASS** (`4,164` passed, `0` failed, `8` ignored across `218` suites; `0` unsafe-ledger violations; `0` oxlint warnings/errors; `cargo-deny` clean)
+
+---
+
+## Research Preview Metrics
+
+| Metric | Current Verified Status (`main` @ `47e5ce484`) | Notes & Provenance |
+| --- | --- | --- |
+| Meaningful website renders | **TBD** | 100-site `compat-lab` baseline in progress on `preview/compat-lab` (not yet merged). Historical snapshot in [STATUS.md](STATUS.md#live-site-rendering-breadth) at `8d4a5b7`: 39/100 non-blank PNGs (46/100 PNGs). Interim priority-20 report on `preview/compat-lab`: 14/20 desktop (13/20 narrow) meaningful renders. |
+| Recognizably correct layouts | **TBD** | Full 100-site differential measurement pending `preview/compat-lab`. Interim priority-20 report on `preview/compat-lab`: 1/20 (`withaux.com` combined 62.3, degraded). |
+| Successful interaction journeys | **TBD** | Headless 8-step replay (`ae-shell replay`) passes in workspace tests. Real-site and native macOS interactive journeys pending `preview/shell-ui` and `preview/runtime-net`. |
+| Priority websites reviewed | **TBD** | 20 priority sites captured on `preview/compat-lab` (19/20 reachable; `openai.com` Cloudflare-gated); pending branch verification and merge. |
+| Strong priority website results | **TBD** | Interim priority-20 report on `preview/compat-lab`: 0/20 strong results yet. |
+| CSS reftests | **673 / 678 passed** (`672` pixel-identical) | Verified baseline receipts in [evidence/reftests/](../evidence/reftests/): `css-color` 318/321 (317 exact, 2 fail, 1 skip), `css-display` 224/226 (224 exact, 2 fail), `css-nesting` 17/17, `css-shadow` 114/114. |
+| Tier 0 Test262 | **52,336 / 52,336 passed** (`100.000%`) | Verified full runnable corpus at pinned revision `380d42b73e4b` ([STATUS.md](STATUS.md#full-test262-run)); excludes 1,495 staging and 286 fixtures; interpreter (Tier 0) only. |
+| Native JS execution | **1,050 / 1,328** (9-dir CI subset); full corpus **TBD** | Verified 9-directory CI subset ([evidence/test262-*-all.json](../evidence/), [STATUS.md](STATUS.md#javascript-call-optimization)): Tier 0 1,328/1,328; distinct native cases 1,050/1,328 (Tier 1: 377, Tier 2: 1,050, Tier 3: 863; 179 divergent due to unavailable tiers). |
+| Workspace tests | **4,164 passed, 0 failed, 8 ignored** (`218` suites) | Verified directly via `cargo xtask verify` on `main` (`47e5ce484`, macOS arm64). |
+| Browser crashes | **0** (in local baseline checks); live corpus **TBD** | 0 crashes across workspace tests and `pnpm compat` baseline checks; interim priority-20 run on `preview/compat-lab` reported 0 crashes (2 timeouts on `youtube.com`, `notion.com`). |
+| Native application | **Prototype** (`ae-shell window`); standalone `.app` **TBD** | `ae-shell window` opens a native `NSWindow` via `ae-appkit` (`29/29` unsafe ledger). Interactive `withaux.com` scroll/URL & Retina scaling fixes and standalone `Aux Engine Preview.app` packaging in progress on `preview/shell-ui`. |
+| DMG | **TBD** | Reproducible `Aux-Engine-Preview.dmg` packaging (`packaging/macos/`) pending `preview/shell-ui`. |
+| Security review | **Partial** (automated gates green; mission review **TBD**) | `cargo xtask ledger` 0 violations, `cargo-deny` clean, `oxlint` 0/0, `ae-sandbox` tests pass. Note: GitHub Actions `Miri Strict Provenance` fails in `ae-testing` (`perf::harness_tests::changed_operation_count_aborts_the_run` via `ae_gc::cage::CageMapping::reserve` `PROT_NONE` `mmap`). |
+
+---
+
+## Baseline Gate & Infrastructure Checks (`47e5ce484`)
+
+### Local Verification (`cargo xtask verify`)
+
+- **Command**: `CARGO_TARGET_DIR=/Volumes/1TB/aux-engine/target TMPDIR=/Volumes/1TB/aux-engine/target/tmp cargo xtask verify`
+- **Outcome**: `EXIT 0` (24m44s under concurrent swarm load)
+- **Gates Passed**:
+  - `provision-corpora.ts --workspace-tests --verify-only`: 2 corpora (`wpt`, `html5lib-tests`), 0 failures
+  - `cargo fmt --all -- --check`
+  - `cargo build --workspace --all-targets`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --workspace`: 4,164 passed, 0 failed, 8 ignored (218 suites)
+  - `ae-specgen --emit` / `--check` determinism gate
+  - Corpus smokes (`wpt`, `test262`, `html5lib-tree`, `html5lib-tokenizer`)
+  - Parse audits (`test262-parse`, `html5lib-parse`, `wasm-parse`)
+  - Differential pixel-rgba8 oracle smoke
+  - `cargo check --manifest-path fuzz/Cargo.toml --bins`
+  - `cargo-deny check` (`advisories ok, bans ok, licenses ok, sources ok`)
+  - `cargo xtask ledger` (`0 violations` across all 54 workspace crates)
+  - `pnpm lint` (`oxlint`: 0 warnings, 0 errors across 28 files)
+  - `pnpm check:wpt-exclusions`
+
+### Chromium Differential Fixture Smoke (`pnpm compat`)
+
+- **Reference Oracle**: Chrome for Testing `160.0.8195.7` (800×600, 1×)
+- **Observed on `47e5ce484`**:
+  - `controls/blank`: `blank` (expected `blank`)
+  - `controls/match`: `match` (expected `match`)
+  - `controls/script-error`: `script-error` (expected `script-error`)
+  - `pages/article`: `pixel-difference`
+  - `pages/cart`: `match`
+  - `pages/dashboard` & `pages/gallery`: `pages/dashboard` hit Chrome `spawnSync` `ETIMEDOUT` at 30s due to concurrent host/Chrome load (`pages/dashboard.chrome.png` was written before timeout; `pages/gallery` did not run after abort). Historical `docs/STATUS.md` record: `cart` match, `gallery` match, `article` 74,467px (delta 238), `dashboard` 1,070px (delta 71).
+
+### GitHub Actions Status (`47e5ce484`)
+
+- **Workflow `CI` (`49458202045`)**:
+  - `Verify (macOS arm64)`: **success**
+  - `Verify (Linux x86-64)`: **success**
+  - `Verify (Linux arm64)`: **success**
+  - `Pinned corpora & reference oracles (macOS arm64)`: **success**
+  - `Pinned corpora & reference oracles (Linux x86-64)`: **success**
+  - `Miri Strict Provenance`: **failure** — `ae-testing --lib` `perf::harness_tests::changed_operation_count_aborts_the_run` failed because Miri does not support `mmap`/`mprotect` with `PROT_NONE` in `ae_gc::cage::CageMapping::reserve`.
+- **Workflow `Perf Lab` (`49458201999`)**: **success**
+
+---
+
+## Active Workstreams & Integration Queue
+
+| Branch | Owner | Scope | Status |
+| --- | --- | --- | --- |
+| `preview/compat-lab` | `@compat-lab` | 100-site manifest, differential runner, HTML dashboard, priority-20 & 100-site baselines | In progress (priority-20 baseline posted; 100-site baseline running) |
+| `preview/render-eng` | `@render-eng` | CSS, layout, typography, SVG, paint, raster, `withaux.com` & compat fixes | Active |
+| `preview/runtime-net` | `@runtime-net` | Networking, `ae-codec`, DOM/WebIDL, `ae-js-vm`/`ae-runtime`, framework bundles | Active |
+| `preview/shell-ui` | `@shell-ui` | Native macOS `ae-shell`/`ae-appkit` UI, shortcuts, NTP, `.app` & `.dmg` packaging | Active |
+
+---
+
+## Integrated Merges Log
+
+- **2026-12-15 (`47e5ce484`)**: Initial Phase 1 baseline recorded on `main`.

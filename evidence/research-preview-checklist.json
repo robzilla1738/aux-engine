@@ -9,16 +9,17 @@
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "47e5ce48465267034b8d2faf1e1cc2f7cf5acc48",
+        "commit": "dbebc2e93",
         "workspace_suites": 218,
-        "workspace_passed": 4164,
+        "workspace_passed": 4169,
         "workspace_failed": 0,
         "workspace_ignored": 8,
         "cargo_deny": "pass",
         "unsafe_ledger_violations": 0,
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
-        "wpt_exclusions": "pass"
+        "wpt_exclusions": "pass",
+        "note": "Re-verifying after merging preview/render-eng 65cd9728a"
       },
       "github_actions": {
         "ci_run_id": 49458202045,

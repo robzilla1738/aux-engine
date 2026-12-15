@@ -269,8 +269,15 @@ impl<'gc> Interp<'gc> {
             // `task_fuel` budget while bounding cumulative instructions across
             // one pump so an infinite zero-delay chain still terminates.
             let task_fuel = vm.fuel;
-            let mut pump_fuel_remaining = task_fuel.saturating_mul(16);
+            let mut pump_fuel_remaining = task_fuel.saturating_mul(4);
             while outcome.fired < TIMER_PUMP_LIMIT {
+                if outcome.fired > 0
+                    && vm
+                        .task_deadline
+                        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    break;
+                }
                 let Some(index) = vm.timer_due_index(registry.get(vm), now)? else {
                     break;
                 };

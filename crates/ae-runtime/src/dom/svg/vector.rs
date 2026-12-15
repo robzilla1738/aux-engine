@@ -2,14 +2,16 @@
 //!
 //! Spec: SVG 2 §§5.5, 6.1, 8.5, 9.3, 10, 13.4–13.6 and CSS Images 3 §4.3.1.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_css::parser::serialize_component_values;
-use ae_css::{Rgba, parse_declaration_list};
+use ae_css::{Rgba, Stylesheet, parse_declaration_list};
 use ae_dom::DomError;
 use ae_layout::{ConstraintSpace, SvgDraw, SvgSizing, ViewBox, collect_svg_node_draws};
 use ae_style::computed::PropertyValue;
+use ae_style::{Element as StyleElement, ElementState, MatchingContext, matches_complex};
 use ae_xml::{XmlDocument, XmlParser};
 
 use super::{SVG_NAMESPACE_URI, Viewport};
@@ -205,16 +207,229 @@ pub fn rasterizable_svg_draws(bytes: &[u8]) -> Option<(u32, u32, Vec<SvgDraw>)> 
         return None;
     }
 
+    let stylesheets = collect_xml_stylesheets(&doc, root_id);
     let mut arena = SvgArena::new();
-    let root_idx = push_xml_subtree(&doc, root_id, &mut arena, 0)?;
+    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, 0)?;
     let (width, height) = resolve_xml_svg_size(&arena.nodes[root_idx].attrs)?;
     let draws = arena.collect_draws(root_idx, f64::from(width), f64::from(height), Rgba::BLACK);
     Some((width, height, draws))
 }
 
+/// Lightweight [`ae_style::Element`] adapter over an [`XmlDocument`] element so
+/// standalone `.svg` `<style>` blocks use the full CSS Selectors 4 matcher.
+///
+/// Spec: SVG 2 §6.2 & Selectors Level 4.
+#[derive(Clone, Copy)]
+struct XmlSvgElement<'a> {
+    doc: &'a XmlDocument,
+    id: usize,
+    root_id: usize,
+}
+
+impl PartialEq for XmlSvgElement<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && std::ptr::eq(self.doc, other.doc)
+    }
+}
+
+impl StyleElement for XmlSvgElement<'_> {
+    fn tag_name(&self) -> String {
+        self.doc
+            .element(self.id)
+            .map(|el| el.name.local.clone())
+            .unwrap_or_default()
+    }
+
+    fn namespace(&self) -> String {
+        self.doc
+            .element(self.id)
+            .and_then(|el| el.name.namespace.clone())
+            .unwrap_or_else(|| SVG_NAMESPACE_URI.to_owned())
+    }
+
+    fn id(&self) -> Option<String> {
+        self.doc.attribute(self.id, None, "id").map(str::to_owned)
+    }
+
+    fn has_class(&self, class: &str) -> bool {
+        self.doc
+            .attribute(self.id, None, "class")
+            .is_some_and(|raw| raw.split_ascii_whitespace().any(|tok| tok == class))
+    }
+
+    fn class_attr(&self) -> Option<String> {
+        self.doc
+            .attribute(self.id, None, "class")
+            .map(str::to_owned)
+    }
+
+    fn attribute(&self, name: &str) -> Option<String> {
+        self.doc.attribute(self.id, None, name).map(str::to_owned)
+    }
+
+    fn parent_element(&self) -> Option<Self> {
+        let mut cursor = self.doc.parent(self.id);
+        while let Some(pid) = cursor {
+            if self.doc.element(pid).is_some() {
+                return Some(Self {
+                    doc: self.doc,
+                    id: pid,
+                    root_id: self.root_id,
+                });
+            }
+            cursor = self.doc.parent(pid);
+        }
+        None
+    }
+
+    fn prev_sibling_element(&self) -> Option<Self> {
+        let parent = self.doc.parent(self.id)?;
+        let siblings = self.doc.children(parent);
+        let pos = siblings.iter().position(|&child| child == self.id)?;
+        siblings[..pos]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&child| self.doc.element(child).is_some())
+            .map(|id| Self {
+                doc: self.doc,
+                id,
+                root_id: self.root_id,
+            })
+    }
+
+    fn next_sibling_element(&self) -> Option<Self> {
+        let parent = self.doc.parent(self.id)?;
+        let siblings = self.doc.children(parent);
+        let pos = siblings.iter().position(|&child| child == self.id)?;
+        siblings[pos + 1..]
+            .iter()
+            .copied()
+            .find(|&child| self.doc.element(child).is_some())
+            .map(|id| Self {
+                doc: self.doc,
+                id,
+                root_id: self.root_id,
+            })
+    }
+
+    fn first_child_element(&self) -> Option<Self> {
+        self.doc
+            .children(self.id)
+            .iter()
+            .copied()
+            .find(|&child| self.doc.element(child).is_some())
+            .map(|id| Self {
+                doc: self.doc,
+                id,
+                root_id: self.root_id,
+            })
+    }
+
+    fn is_empty_element(&self) -> bool {
+        self.doc.children(self.id).is_empty()
+    }
+
+    fn is_root(&self) -> bool {
+        self.id == self.root_id
+    }
+
+    fn state(&self) -> ElementState {
+        ElementState::default()
+    }
+}
+
+/// Parses every CSS `<style>` element inside a standalone `.svg` document in
+/// tree order (SVG 2 §6.2).
+fn collect_xml_stylesheets(doc: &XmlDocument, root_id: usize) -> Vec<Arc<Stylesheet>> {
+    let mut sheets = Vec::new();
+    for id in doc.descendants(root_id) {
+        let Some(el) = doc.element(id) else {
+            continue;
+        };
+        if el.name.local != "style" {
+            continue;
+        }
+        if let Some(ty) = doc.attribute(id, None, "type") {
+            let trimmed = ty.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("text/css") {
+                continue;
+            }
+        }
+        let css = doc.string_value(id);
+        if !css.trim().is_empty() {
+            sheets.push(Stylesheet::parse(&css));
+        }
+    }
+    sheets
+}
+
+type SvgDeclPairs = Vec<(String, String)>;
+
+/// Collects `<style>` declarations matching `el` split into `(!important, normal)`
+/// lists ordered highest-precedence first per CSS Cascade 4 §6.
+fn collect_matched_svg_style_decls(
+    el: &XmlSvgElement<'_>,
+    stylesheets: &[Arc<Stylesheet>],
+) -> (SvgDeclPairs, SvgDeclPairs) {
+    let mut important = Vec::new();
+    let mut normal = Vec::new();
+    let empty_ns: HashMap<String, String> = HashMap::new();
+    for (sheet_idx, sheet) in stylesheets.iter().enumerate() {
+        let ns = if sheet.namespaces.is_empty() {
+            &empty_ns
+        } else {
+            &sheet.namespaces
+        };
+        let mut ctx = MatchingContext::unscoped(ns);
+        ctx.default_namespace = ns.get("").map(String::as_str);
+        for rule in &sheet.style_rules {
+            if !rule.conditions.is_empty() {
+                continue;
+            }
+            let best_spec = rule
+                .selectors
+                .selectors
+                .iter()
+                .filter(|sel| matches_complex(sel, el, &ctx))
+                .map(ae_css::ComplexSelector::specificity)
+                .max();
+            let Some(spec) = best_spec else {
+                continue;
+            };
+            for (decl_idx, decl) in rule.declarations.iter().enumerate() {
+                let entry = (
+                    spec,
+                    sheet_idx,
+                    rule.source_order,
+                    decl_idx,
+                    decl.name.to_ascii_lowercase(),
+                    serialize_component_values(&decl.value),
+                );
+                if decl.important {
+                    important.push(entry);
+                } else {
+                    normal.push(entry);
+                }
+            }
+        }
+    }
+    let sort_desc = |list: &mut Vec<(_, usize, u32, usize, String, String)>| {
+        list.sort_by_key(|a| std::cmp::Reverse((a.0, a.1, a.2, a.3)));
+    };
+    sort_desc(&mut important);
+    sort_desc(&mut normal);
+    (
+        important.into_iter().map(|e| (e.4, e.5)).collect(),
+        normal.into_iter().map(|e| (e.4, e.5)).collect(),
+    )
+}
+
 fn push_xml_subtree(
     doc: &XmlDocument,
     node_id: usize,
+    root_id: usize,
+    stylesheets: &[Arc<Stylesheet>],
     arena: &mut SvgArena,
     depth: usize,
 ) -> Option<usize> {
@@ -223,18 +438,42 @@ fn push_xml_subtree(
     }
     let el = doc.element(node_id)?;
     let mut attrs = Vec::new();
+    // Spec: CSS Cascade 4 §6 & SVG 2 §6.2 — precedence order (first match wins
+    // in `ae_layout::SvgNode`): inline `!important` > `<style>` `!important` >
+    // inline normal > `<style>` normal > XML presentation attributes.
+    let mut inline_important = Vec::new();
+    let mut inline_normal = Vec::new();
     if let Some(style_attr) = el
         .attributes
         .iter()
         .find(|attr| attr.name.local == "style" && attr.name.namespace.is_none())
     {
-        for decl in parse_declaration_list(&style_attr.value) {
-            attrs.push((
+        for decl in parse_declaration_list(&style_attr.value).into_iter().rev() {
+            let pair = (
                 decl.name.to_ascii_lowercase(),
                 serialize_component_values(&decl.value),
-            ));
+            );
+            if decl.important {
+                inline_important.push(pair);
+            } else {
+                inline_normal.push(pair);
+            }
         }
     }
+    let (sheet_important, sheet_normal) = if stylesheets.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let xml_el = XmlSvgElement {
+            doc,
+            id: node_id,
+            root_id,
+        };
+        collect_matched_svg_style_decls(&xml_el, stylesheets)
+    };
+    attrs.extend(inline_important);
+    attrs.extend(sheet_important);
+    attrs.extend(inline_normal);
+    attrs.extend(sheet_normal);
     for attr in &el.attributes {
         let key = if attr.name.local == "href"
             && (attr.name.namespace.as_deref() == Some("http://www.w3.org/1999/xlink")
@@ -249,7 +488,9 @@ fn push_xml_subtree(
     let arena_idx = arena.push(el.name.local.as_str(), attrs);
     let mut children = Vec::new();
     for &child in doc.children(node_id) {
-        if let Some(child_idx) = push_xml_subtree(doc, child, arena, depth + 1) {
+        if let Some(child_idx) =
+            push_xml_subtree(doc, child, root_id, stylesheets, arena, depth + 1)
+        {
             children.push(child_idx);
         }
     }

@@ -604,6 +604,159 @@ impl<'gc> Interp<'gc> {
         )))
     }
 
+    /// `HTMLSelectElement.prototype.add(element, before = null)` (WHATWG HTML §4.10.7).
+    pub(crate) fn dom_select_add(
+        &mut self,
+        this: Val<'gc>,
+        element: Val<'gc>,
+        before: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let select = self.form_receiver(this, &[FormInterface::Select])?;
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let elem_handle = self.dom_node_argument(element)?;
+        let tag = self.dom_host_call(|host| host.tag_name(elem_handle))?;
+        let is_option_or_optgroup = self.dom_host_call(|host| host.node_type(elem_handle))? == 1
+            && (tag.eq_ignore_ascii_case("option") || tag.eq_ignore_ascii_case("optgroup"));
+        if !is_option_or_optgroup {
+            return Err(self.type_error(
+                "parameter 1 is not of type 'HTMLOptionElement' or 'HTMLOptGroupElement'",
+            ));
+        }
+        let before_node = if let Some(cell) = before.cell
+            && self.kind(cell)? == crate::cell::KIND_DOM_NODE
+        {
+            Some(self.dom_cell_handle(cell)?)
+        } else {
+            None
+        };
+        let (parent, reference) = if arg_count < 2 || self.is_nullish(before) {
+            (select, None)
+        } else if let Some(before_handle) = before_node {
+            if before_handle == elem_handle {
+                return Ok(Val::undef());
+            }
+            if !self.dom_host_call(|host| host.contains(select, before_handle))?
+                || before_handle == select
+            {
+                return Err(self.dom_exception(
+                    "NotFoundError",
+                    "The node before which the new node is to be inserted is not a child of this select.",
+                ));
+            }
+            let target_parent = self
+                .dom_host_call(|host| host.parent(before_handle))?
+                .unwrap_or(select);
+            (target_parent, Some(before_handle))
+        } else {
+            let index = self.to_integer(before)?;
+            let options = self.select_options(select)?;
+            let target = if index >= 0.0 {
+                usize::try_from(index as u64)
+                    .ok()
+                    .and_then(|idx| options.get(idx).copied())
+            } else {
+                None
+            };
+            match target {
+                Some(ref_opt) if ref_opt == elem_handle => return Ok(Val::undef()),
+                Some(ref_opt) => {
+                    let target_parent = self
+                        .dom_host_call(|host| host.parent(ref_opt))?
+                        .unwrap_or(select);
+                    (target_parent, Some(ref_opt))
+                }
+                None => (select, None),
+            }
+        };
+        if self
+            .dom_host_call(|host| host.parent(elem_handle))?
+            .is_some()
+        {
+            self.dom_pre_remove_node(elem_handle)?;
+        }
+        self.dom_host_call(|host| host.insert_before(parent, elem_handle, reference))?;
+        Ok(Val::undef())
+    }
+
+    /// `HTMLSelectElement.prototype.remove()` / `remove(index)` (WHATWG HTML §4.10.7).
+    ///
+    /// With 0 arguments, behaves as `ChildNode.prototype.remove()` (removes the
+    /// `<select>` element itself). With an index argument, removes the option at
+    /// that index when in bounds.
+    pub(crate) fn dom_select_remove(
+        &mut self,
+        this: Val<'gc>,
+        index: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let select = self.form_receiver(this, &[FormInterface::Select])?;
+        if arg_count == 0 {
+            return self.dom_remove(this);
+        }
+        let idx = self.to_integer(index)?;
+        if idx >= 0.0
+            && let Ok(u) = usize::try_from(idx as u64)
+        {
+            let options = self.select_options(select)?;
+            if let Some(&option) = options.get(u)
+                && let Some(parent) = self.dom_host_call(|host| host.parent(option))?
+            {
+                self.dom_pre_remove_node(option)?;
+                self.dom_host_call(|host| host.remove_child(parent, option))?;
+            }
+        }
+        Ok(Val::undef())
+    }
+
+    /// `HTMLSelectElement.prototype.item(index)` (WHATWG HTML §4.10.7).
+    pub(crate) fn dom_select_item(
+        &mut self,
+        this: Val<'gc>,
+        index: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let select = self.form_receiver(this, &[FormInterface::Select])?;
+        let idx = self.to_integer(index)?;
+        if idx < 0.0 {
+            return Ok(Val::null());
+        }
+        let options = self.select_options(select)?;
+        match usize::try_from(idx as u64)
+            .ok()
+            .and_then(|u| options.get(u).copied())
+        {
+            Some(option) => self.dom_wrap(option),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `HTMLSelectElement.prototype.namedItem(name)` (WHATWG HTML §4.10.7).
+    pub(crate) fn dom_select_named_item(
+        &mut self,
+        this: Val<'gc>,
+        name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let select = self.form_receiver(this, &[FormInterface::Select])?;
+        let target = self.to_string(name)?;
+        if target.is_empty() {
+            return Ok(Val::null());
+        }
+        let options = self.select_options(select)?;
+        for option in options {
+            let id = self.dom_host_call(|host| host.get_attribute(option, "id"))?;
+            if id.as_deref() == Some(target.as_str()) {
+                return self.dom_wrap(option);
+            }
+            let attr_name = self.dom_host_call(|host| host.get_attribute(option, "name"))?;
+            if attr_name.as_deref() == Some(target.as_str()) {
+                return self.dom_wrap(option);
+            }
+        }
+        Ok(Val::null())
+    }
+
     /// `HTMLOptionElement.value` getter.
     pub(crate) fn dom_option_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let option = self.form_receiver(this, &[FormInterface::Option])?;

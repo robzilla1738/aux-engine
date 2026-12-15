@@ -413,6 +413,16 @@ pub(crate) const N_DOM_DEFAULT_VIEW: u32 = 3167;
 pub(crate) const N_DOM_DOMAIN: u32 = 24_002;
 /// `Document.domain` setter (WHATWG HTML §7.5.1).
 pub(crate) const N_DOM_DOMAIN_SET: u32 = 24_003;
+/// `Document.scrollingElement` getter (CSSOM View §6.2).
+pub(crate) const N_DOM_SCROLLING_ELEMENT: u32 = 24_004;
+/// `HTMLSelectElement.add(element, before)` (WHATWG HTML §4.10.7).
+pub(crate) const N_DOM_SELECT_ADD: u32 = 24_005;
+/// `HTMLSelectElement.remove(index)` (WHATWG HTML §4.10.7).
+pub(crate) const N_DOM_SELECT_REMOVE: u32 = 24_006;
+/// `HTMLSelectElement.item(index)` (WHATWG HTML §4.10.7).
+pub(crate) const N_DOM_SELECT_ITEM: u32 = 24_007;
+/// `HTMLSelectElement.namedItem(name)` (WHATWG HTML §4.10.7).
+pub(crate) const N_DOM_SELECT_NAMED_ITEM: u32 = 24_008;
 /// `Element.relList` getter (WHATWG HTML §4.6).
 pub(crate) const N_DOM_REL_LIST: u32 = 3170;
 /// `Element.sizes` getter (WHATWG HTML §4.6).
@@ -6124,6 +6134,10 @@ pub(crate) fn call<'gc>(
         N_DOM_SELECT_SELECTED_INDEX_SET => vm.dom_set_select_selected_index(this, arg(0)),
         N_DOM_SELECT_OPTIONS => vm.dom_select_options(this),
         N_DOM_SELECT_LENGTH => vm.dom_select_length(this),
+        N_DOM_SELECT_ADD => vm.dom_select_add(this, arg(0), arg(1), args.len()),
+        N_DOM_SELECT_REMOVE => vm.dom_select_remove(this, arg(0), args.len()),
+        N_DOM_SELECT_ITEM => vm.dom_select_item(this, arg(0)),
+        N_DOM_SELECT_NAMED_ITEM => vm.dom_select_named_item(this, arg(0)),
         N_DOM_OPTION_VALUE => vm.dom_option_value(this),
         N_DOM_OPTION_VALUE_SET => vm.dom_set_option_value(this, arg(0)),
         N_DOM_OPTION_TEXT => vm.dom_option_text(this),
@@ -6225,6 +6239,7 @@ pub(crate) fn call<'gc>(
         N_FONT_SET_CHECK => vm.font_set_check(this),
         N_FONT_SET_LOAD => vm.font_set_load(this),
         N_DOM_BODY => vm.dom_body(this),
+        N_DOM_SCROLLING_ELEMENT => vm.dom_scrolling_element(this),
         N_DOM_HEAD => vm.dom_document_head(this),
         N_DOM_DOCUMENT_CTOR => vm.dom_document_constructor(new_target, construct),
         N_DOM_URL => vm.dom_document_url(this),
@@ -17262,6 +17277,15 @@ pub(crate) fn install_dom(
             function_proto,
         )?;
     }
+    for (name, len, id) in [
+        ("add", 1u32, N_DOM_SELECT_ADD),
+        ("remove", 0u32, N_DOM_SELECT_REMOVE),
+        ("item", 1u32, N_DOM_SELECT_ITEM),
+        ("namedItem", 1u32, N_DOM_SELECT_NAMED_ITEM),
+    ] {
+        let method = make_fn(scope, name, len, id, function_proto, false)?;
+        def_gc(scope, html_select_proto, name, method, true, true, true)?;
+    }
 
     let html_option_proto = ordinary(scope)?;
     set_proto(scope, html_option_proto, html_element_proto)?;
@@ -18657,6 +18681,13 @@ pub(crate) fn install_dom(
         function_proto,
     )?;
     def_accessor(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
+    def_accessor(
+        scope,
+        document_proto,
+        "scrollingElement",
+        N_DOM_SCROLLING_ELEMENT,
+        function_proto,
+    )?;
     // `Document.head` answers from the receiver's own tree, so a second
     // document (`DOMParser`, `createHTMLDocument`) reports its own head.
     def_accessor(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
@@ -18948,6 +18979,8 @@ pub(crate) fn install_dom(
         find_html_proto("HTMLFrameSetElement"),
         find_html_proto("HTMLImageElement"),
         find_html_ctor("HTMLImageElement"),
+        html_option_proto,
+        html_option_ctor,
         string_proto,
         function_proto,
     )?;

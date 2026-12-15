@@ -594,6 +594,7 @@ impl<'gc> Interp<'gc> {
             module_parent: None,
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
+            task_deadline: None,
             prefix_stop: None,
             jit: jit::JitState::default(),
             module_this: false,

@@ -913,6 +913,12 @@ impl WindowProxy {
         self.realm.set_instruction_fuel(fuel);
     }
 
+    /// [`Realm::set_task_deadline`]'s embedder hook. `None` (the default) keeps
+    /// timer and animation-frame pumps strictly deterministic.
+    pub fn set_task_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.realm.set_task_deadline(deadline);
+    }
+
     /// Sets the document base URL relative `new URL(input)` / `URL.parse`
     /// calls resolve against (WHATWG URL §6.1.1).
     ///

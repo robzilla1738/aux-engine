@@ -1680,6 +1680,9 @@ fn parse_decimal(text: &str) -> Result<f64, SyntaxError> {
 }
 
 pub(crate) fn allows_regexp(kind: &Tok) -> bool {
+    // Spec: ECMA-262 §12 (InputElementRegExp) — after `TemplateHead` or
+    // `TemplateMiddle` (`tail == false`, ending in `${`), a new expression
+    // begins so `/` starts a RegularExpressionLiteral rather than division.
     !matches!(
         kind,
         Tok::Ident(_)
@@ -1689,7 +1692,7 @@ pub(crate) fn allows_regexp(kind: &Tok) -> bool {
             | Tok::BigInt(_)
             | Tok::String { .. }
             | Tok::Regex { .. }
-            | Tok::Template { .. }
+            | Tok::Template { tail: true, .. }
             | Tok::RParen
             | Tok::RBrack
             | Tok::Inc

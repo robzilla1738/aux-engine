@@ -2577,3 +2577,85 @@ fn cooperative_message_channel_tasks_get_per_task_fuel_while_runaway_stops()
     );
     Ok(())
 }
+
+/// Spec: ECMA-262 §12 (`InputElementRegExp`) — `/` immediately following a
+/// template interpolation opener (`TemplateHead`/`TemplateMiddle`, `${`) starts
+/// a regular expression literal, while `/` after a closing template tail stays
+/// division.
+#[test]
+fn template_literal_interpolation_allows_regexp_literals() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    assert_eq!(
+        window
+            .eval(r"`a:${/^[a-z]/.test('hello')}:b:${/thin/i.test('THIN')}`")?
+            .value,
+        "a:true:b:true"
+    );
+    assert_eq!(window.eval("`10` / 2")?.value, "5");
+    Ok(())
+}
+
+/// Spec: CSSOM View §6.2 — `document.scrollingElement` returns
+/// `document.documentElement` in standards mode and `document.body` in quirks
+/// mode.
+#[test]
+fn document_scrolling_element_respects_compat_mode() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    assert_eq!(
+        window
+            .eval("document.scrollingElement === document.documentElement")?
+            .value,
+        "true"
+    );
+    assert_eq!(
+        window
+            .eval("typeof document.scrollingElement.scrollTop")?
+            .value,
+        "number"
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §4.10.7 & §4.10.10 — `HTMLSelectElement.prototype.{add,
+/// remove, item, namedItem}` and `new Option(text, value, defaultSelected,
+/// selected)`.
+#[test]
+fn html_select_add_remove_item_named_item_and_option_ctor() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    assert_eq!(
+        window
+            .eval(
+                "(function () {
+                   var sel = document.createElement('select');
+                   document.body.appendChild(sel);
+                   var a = new Option('Alpha', 'a');
+                   a.id = 'opt-a';
+                   var b = new Option('Beta', 'b', true, true);
+                   b.setAttribute('name', 'opt-b');
+                   var c = document.createElement('option');
+                   c.textContent = 'Gamma';
+                   c.value = 'g';
+                   sel.add(a);
+                   sel.add(c);
+                   sel.add(b, 1);
+                   var order1 = [sel.item(0).value, sel.item(1).value, sel.item(2).value].join(',');
+                   var byId = sel.namedItem('opt-a') === a;
+                   var byName = sel.namedItem('opt-b') === b;
+                   var oob = sel.item(99) === null && sel.namedItem('missing') === null;
+                   var bText = b.text === 'Beta' && b.getAttribute('selected') === '';
+                   sel.remove(1);
+                   var order2 = [sel.options[0].value, sel.options[1].value].join(',');
+                   var count2 = sel.length;
+                   sel.remove();
+                   var detached = sel.parentNode === null;
+                   return order1 === 'a,b,g' && byId && byName && oob && bText && order2 === 'a,g' && count2 === 2 && detached;
+                 })()"
+            )?
+            .value,
+        "true"
+    );
+    Ok(())
+}

@@ -15348,4 +15348,54 @@ mod gc_native_root_tests {
         assert_eq!(value.value, "42");
         Ok(())
     }
+
+    /// `with (proxy)` triggers arbitrary JS inside `has`, `get`, and `set` traps
+    /// during identifier resolution (`lookup`, `read_found`, `set_name`,
+    /// `resolve_name_ref`, `get_name_ref`, `set_name_ref`, `call_name`,
+    /// `typeof_name`, `delete_name`). When those traps scavenge/compact the
+    /// nursery, the enclosing lexical environment chain, proxy target, receiver,
+    /// and assigned value must all remain rooted (ECMA-262 §8.1.1.2).
+    #[test]
+    fn with_proxy_identifier_ops_keep_roots_across_collecting_traps() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "function run() {{
+                   let outer = 'outer-ok';
+                   let target = {{ count: 10, tag: 'init', bump(v) {{ return this === proxy ? v + 1 : -1; }} }};
+                   let proxy = new Proxy(target, {{
+                     has(t, k) {{
+                       {ALLOCATE}
+                       return k in t;
+                     }},
+                     get(t, k, r) {{
+                       {ALLOCATE}
+                       return Reflect.get(t, k, r);
+                     }},
+                     set(t, k, v, r) {{
+                       {ALLOCATE}
+                       return Reflect.set(t, k, v, r);
+                     }}
+                   }});
+                   let out = [];
+                   with (proxy) {{
+                     // Miss on proxy -> must walk rooted parent env to read `outer`.
+                     out.push(outer);
+                     // Hit + compound assignment + object value write + method call.
+                     count += 5;
+                     tag = {{ nested: 'alive' }};
+                     out.push(String(count));
+                     out.push(tag.nested);
+                     out.push(String(bump(41)));
+                     out.push(typeof outer);
+                   }}
+                   return out.join('|');
+                 }}
+                 run()"
+            ),
+        )?;
+        assert_eq!(value, "outer-ok|15|alive|42|string");
+        Ok(())
+    }
 }

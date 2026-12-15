@@ -544,10 +544,13 @@ impl InteractiveBrowser {
         self.kernel.root_frame()
     }
 
-    /// The active history entry's URL.
+    /// The root frame's current URL (including same-document SPA `history.pushState`
+    /// updates synchronized via [`Self::sync_root_spa_url`]).
     #[must_use]
     pub fn current_url(&self) -> String {
-        self.history.current().url
+        self.frames
+            .get(&self.root_frame())
+            .map_or_else(|| self.history.current().url, |frame| frame.url.clone())
     }
 
     /// Process id currently owning `frame_id`.
@@ -826,6 +829,29 @@ impl InteractiveBrowser {
     /// Reads the frame's current script `location.href` when a JS realm exists.
     fn frame_location_href(&mut self, frame_id: FrameId) -> Option<String> {
         self.evaluate_in_frame(frame_id, "location.href").ok()
+    }
+
+    /// Synchronizes the root frame's displayed URL with `location.href` when a
+    /// same-origin client-side SPA transition (`history.pushState` /
+    /// `history.replaceState`, WHATWG HTML §7.2.2.2) updated `location.href`
+    /// without requesting a full document reload.
+    pub fn sync_root_spa_url(&mut self) -> Option<String> {
+        let root = self.root_frame();
+        let current = self.frame_ref(root).ok()?.url.clone();
+        let after = self.frame_location_href(root)?;
+        if after == current || after == "about:blank" {
+            return None;
+        }
+        let same_origin = geometry::url_origin(&current)
+            .zip(geometry::url_origin(&after))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b));
+        if !same_origin {
+            return None;
+        }
+        if let Ok(frame) = self.frame_mut(root) {
+            frame.url.clone_from(&after);
+        }
+        Some(after)
     }
 
     /// Detects a programmatic `Location` navigation (`location.href = ...`,
@@ -1438,7 +1464,7 @@ impl InteractiveBrowser {
         let document = frame.view.embed().document().ok_or_else(|| {
             InteractionError::InvalidState("root frame has no live document".into())
         })?;
-        Ok(geometry::collect_visible_text(&document)?)
+        Ok(geometry::collect_visible_text(&document, None)?)
     }
 
     fn layout_context<'a>(&'a self, frame_url: &'a str) -> geometry::LayoutContext<'a> {

@@ -938,14 +938,11 @@ fn union_rects(rects: &[PhysicalRect]) -> Option<A11yBounds> {
     })
 }
 
-/// Returns `true` for HTML subtrees whose text is not rendered to the user.
-pub(super) fn is_non_rendered_element(document: &Document, slot: NodeSlot) -> bool {
+/// Returns `true` for HTML tags whose text is never rendered to the user.
+fn is_non_rendered_tag(document: &Document, slot: NodeSlot) -> bool {
     let Ok(1) = document.node_type(slot) else {
         return false;
     };
-    if document.attribute(slot, "hidden").ok().flatten().is_some() {
-        return true;
-    }
     let Ok(name) = document.element_local_name(slot) else {
         return false;
     };
@@ -955,13 +952,49 @@ pub(super) fn is_non_rendered_element(document: &Document, slot: NodeSlot) -> bo
     )
 }
 
+/// Returns `true` when `slot` is non-rendered in the live cascade.
+///
+/// Spec: WHATWG HTML §15.3.1 & CSS Display 3 §2.6 — the `[hidden]` attribute
+/// maps to a UA-origin `display: none` rule, which author `display` rules
+/// (such as `.d-flex` / `.d-block` / custom elements) may override. Checking
+/// computed `display: none` when styles are available skips truly hidden
+/// subtrees while preserving rendered elements whose author CSS overrides
+/// `[hidden]`.
+fn is_non_rendered_in_layout(document: &Document, styles: &StyleMap, slot: NodeSlot) -> bool {
+    if is_non_rendered_tag(document, slot) {
+        return true;
+    }
+    let Ok(1) = document.node_type(slot) else {
+        return false;
+    };
+    if let Some(style) = styles.style(slot) {
+        if let Some(PropertyValue::Keyword(kw)) = style.get("display") {
+            return kw.eq_ignore_ascii_case("none");
+        }
+        return false;
+    }
+    document.attribute(slot, "hidden").ok().flatten().is_some()
+}
+
 /// Collects visible text from `document`, skipping non-rendered subtrees
-/// (`head`, `script`, `style`, `noscript`, `template`, `title`, and `hidden`).
-pub(super) fn collect_visible_text(document: &Document) -> Result<String, DomError> {
+/// (`head`, `script`, `style`, `noscript`, `template`, `title`, and computed
+/// `display: none` / `[hidden]` elements).
+pub(super) fn collect_visible_text(
+    document: &Document,
+    styles: Option<&StyleMap>,
+) -> Result<String, DomError> {
     let mut out = String::new();
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if is_non_rendered_element(document, slot) {
+        let skipped = match styles {
+            Some(map) => is_non_rendered_in_layout(document, map, slot),
+            None => {
+                is_non_rendered_tag(document, slot)
+                    || (document.node_type(slot).ok() == Some(1)
+                        && document.attribute(slot, "hidden").ok().flatten().is_some())
+            }
+        };
+        if skipped {
             continue;
         }
         if document.node_type(slot)? == TEXT_NODE {
@@ -1013,6 +1046,11 @@ fn is_unsafe_journey_href(href_lower: &str) -> bool {
         "/login",
         "/signin",
         "/sign-in",
+        "/signup",
+        "/sign-up",
+        "/register",
+        "/onboarding",
+        "/checkout",
         "/auth",
         ".dmg",
         ".pkg",
@@ -1025,9 +1063,21 @@ fn is_unsafe_journey_href(href_lower: &str) -> bool {
     .any(|token| href_lower.contains(token))
 }
 
-/// Locates a clickable viewport point `(vx, vy)` for the first visible safe
-/// `<a href>` navigating to a different URL within `allowed_origins` (or the
-/// current document's origin when `allowed_origins` is empty).
+fn normalized_pathname(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let pathname = parsed.pathname();
+    let trimmed = pathname.trim_end_matches('/');
+    Some(if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    })
+}
+
+/// Locates a clickable viewport point `(vx, vy)` for a visible safe `<a href>`
+/// navigating to a different URL within `allowed_origins` (or the current
+/// document's origin when `allowed_origins` is empty), preferring links with
+/// a distinct pathname and readable label over same-path query/logo links.
 pub(super) fn find_visible_same_origin_link_point(
     laid: &LaidDocument,
     document: &Document,
@@ -1038,14 +1088,17 @@ pub(super) fn find_visible_same_origin_link_point(
 ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
     let default_origin = url_origin(frame_url);
     let current_no_hash = frame_url.split('#').next().unwrap_or(frame_url);
+    let current_path = normalized_pathname(frame_url);
     let vw = f64::from(viewport.0);
     let vh = f64::from(viewport.1);
     let sx = f64::from(scroll.0);
     let sy = f64::from(scroll.1);
+    let mut fallback_distinct_path: Option<(f32, f32, String, String)> = None;
+    let mut fallback_same_path: Option<(f32, f32, String, String)> = None;
 
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if is_non_rendered_element(document, slot) {
+        if is_non_rendered_in_layout(document, &laid.styles, slot) {
             continue;
         }
         if document.node_type(slot)? == 1
@@ -1078,16 +1131,25 @@ pub(super) fn find_visible_same_origin_link_point(
             {
                 let text = document.text_content(slot).unwrap_or_default();
                 let text_trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let target_path = normalized_pathname(&resolved);
+                let distinct_path = current_path.is_some() && target_path != current_path;
                 if let Some((vx, vy)) =
                     clickable_slot_point(laid, document, slot, (vw, vh), (sx, sy))?
                 {
-                    return Ok(Some((vx, vy, resolved, text_trimmed)));
+                    if distinct_path && !text_trimmed.is_empty() {
+                        return Ok(Some((vx, vy, resolved, text_trimmed)));
+                    }
+                    if distinct_path && fallback_distinct_path.is_none() {
+                        fallback_distinct_path = Some((vx, vy, resolved, text_trimmed));
+                    } else if !distinct_path && fallback_same_path.is_none() {
+                        fallback_same_path = Some((vx, vy, resolved, text_trimmed));
+                    }
                 }
             }
         }
         push_children_reversed(document, slot, &mut stack)?;
     }
-    Ok(None)
+    Ok(fallback_distinct_path.or(fallback_same_path))
 }
 
 /// Locates a clickable viewport point `(vx, vy)` for the first visible enabled
@@ -1105,7 +1167,7 @@ pub(super) fn find_visible_text_input_point(
 
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if is_non_rendered_element(document, slot) {
+        if is_non_rendered_in_layout(document, &laid.styles, slot) {
             continue;
         }
         if document.node_type(slot)? == 1 && document.attribute(slot, "disabled")?.is_none() {
@@ -1238,7 +1300,7 @@ pub(super) fn find_visible_link_point(
 
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if is_non_rendered_element(document, slot) {
+        if is_non_rendered_in_layout(document, &laid.styles, slot) {
             continue;
         }
         if document.node_type(slot)? == 1

@@ -156,6 +156,24 @@ fn retina_scroll_and_animation_frame_deadlines_and_input_latency() -> TestResult
     let missed_60hz = frame_ms.iter().filter(|&&ms| ms > 16.67).count();
     let input_p50 = percentile_ms(&mut input_ms.clone(), 0.50);
     let input_p95 = percentile_ms(&mut input_ms.clone(), 0.95);
+    if let Ok(report_path) = std::env::var("AUX_PERF_REPORT_PATH") {
+        let frame_list = frame_ms
+            .iter()
+            .map(|v| format!("{v:.2}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let input_list = input_ms
+            .iter()
+            .map(|v| format!("{v:.2}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let json = format!(
+            "{{\n  \"viewport\": [{vw}, {vh}],\n  \"device_scale\": 2.0,\n  \"frames\": {},\n  \"missed_60hz\": {missed_60hz},\n  \"frame_p50_ms\": {frame_p50:.2},\n  \"frame_p95_ms\": {frame_p95:.2},\n  \"input_samples\": {},\n  \"input_p50_ms\": {input_p50:.2},\n  \"input_p95_ms\": {input_p95:.2},\n  \"frame_ms_samples\": [{frame_list}],\n  \"input_ms_samples\": [{input_list}]\n}}\n",
+            frame_ms.len(),
+            input_ms.len(),
+        );
+        std::fs::write(report_path, json)?;
+    }
     assert!(frame_p50 > 0.0 && input_p50 > 0.0);
     assert!(
         frame_p95 < 10_000.0 && input_p95 < 10_000.0,

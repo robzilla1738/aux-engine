@@ -104,6 +104,10 @@ struct Tab {
     /// Bounded LRU of recent scroll-position frames for the current DOM state,
     /// cleared on any DOM/navigation/animation/resize/zoom invalidation.
     scroll_frames: Vec<CachedPage>,
+    /// Per-document time origin (`0 ms` when the current document committed),
+    /// matching WHATWG HTML §8.1.4.2 so `tick(now_ms)` never fires long
+    /// `setTimeout` timers prematurely based on total window uptime.
+    nav_started: Instant,
     subresource_cache: SharedSubresourceCache,
 }
 
@@ -231,6 +235,7 @@ struct Session {
     content_height: Cell<f64>,
     animated: Cell<bool>,
     last_anim_present: Instant,
+    last_page_render_ms: u64,
     last_window_title: String,
     /// Set by `Cmd+Q` / closing last tab.
     should_close: bool,
@@ -359,6 +364,7 @@ impl Session {
         } else {
             options.document_dir.clone_from(&tab.base_dir);
         }
+        let render_started = Instant::now();
         let frame = Rc::new(
             tab.browser
                 .with_root_document(|document| {
@@ -367,6 +373,8 @@ impl Session {
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?,
         );
+        self.last_page_render_ms =
+            u64::try_from(render_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let entry = CachedPage {
             frame: Rc::clone(&frame),
             zoom_percent: zoom,
@@ -664,6 +672,7 @@ impl Session {
             zoom_percent: 100,
             cached_page: None,
             scroll_frames: Vec::new(),
+            nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
@@ -697,6 +706,7 @@ impl Session {
             zoom_percent: 100,
             cached_page: None,
             scroll_frames: Vec::new(),
+            nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
@@ -757,6 +767,7 @@ impl Session {
             zoom_percent: 100,
             cached_page: None,
             scroll_frames: Vec::new(),
+            nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
@@ -777,6 +788,7 @@ impl Session {
         tab.pending_reload_url = None;
         tab.base_dir = None;
         tab.crashed = false;
+        tab.nav_started = Instant::now();
         tab.invalidate_cache();
         Ok(())
     }
@@ -794,6 +806,7 @@ impl Session {
             tab.crashed = false;
             tab.loading = false;
             tab.loading_progress = None;
+            tab.nav_started = Instant::now();
             tab.invalidate_cache();
         }
         if tab_idx == self.active {
@@ -824,6 +837,7 @@ impl Session {
             tab.crashed = true;
             tab.loading = false;
             tab.loading_progress = None;
+            tab.nav_started = Instant::now();
             tab.invalidate_cache();
         }
     }
@@ -994,6 +1008,7 @@ impl Session {
                             tab.pending_reload_url = None;
                             tab.base_dir = base_dir_for_url(&tab.url);
                             tab.crashed = false;
+                            tab.nav_started = Instant::now();
                             tab.invalidate_cache();
                             self.counters.navigations = self.counters.navigations.saturating_add(1);
                         }
@@ -1030,6 +1045,7 @@ impl Session {
         tab.pending_reload_url = None;
         tab.base_dir = base_dir_for_url(&tab.url);
         tab.crashed = false;
+        tab.nav_started = Instant::now();
         tab.invalidate_cache();
         self.counters.navigations = self.counters.navigations.saturating_add(1);
         Ok(())
@@ -1361,6 +1377,10 @@ impl Session {
                 }
             }
         } else {
+            if let Some(spa_url) = self.active_mut().browser.sync_root_spa_url() {
+                self.active_mut().url = spa_url;
+                self.counters.navigations = self.counters.navigations.saturating_add(1);
+            }
             self.active_mut().invalidate_cache();
         }
         self.present(window)
@@ -2274,6 +2294,7 @@ fn open_initial_tabs(
                     zoom_percent: 100,
                     cached_page: None,
                     scroll_frames: Vec::new(),
+                    nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                 });
             }
@@ -2301,6 +2322,7 @@ fn open_initial_tabs(
                     zoom_percent: 100,
                     cached_page: None,
                     scroll_frames: Vec::new(),
+                    nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                 });
             }
@@ -2321,6 +2343,7 @@ fn open_initial_tabs(
                     zoom_percent: 100,
                     cached_page: None,
                     scroll_frames: Vec::new(),
+                    nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                 });
             }
@@ -2410,6 +2433,7 @@ fn build_session(
         content_height: Cell::new(0.0),
         animated: Cell::new(false),
         last_anim_present: Instant::now(),
+        last_page_render_ms: 0,
         last_window_title: String::new(),
         should_close: false,
     }
@@ -3149,7 +3173,6 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
     let pending_scroll: PendingScroll = Rc::new(Cell::new(None));
     let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let journey = Rc::new(RefCell::new(journey_steps.map(JourneyRunner::new)));
-    let started = Instant::now();
 
     let mut handle = window.clone();
     let handler_session = Rc::clone(&session);
@@ -3185,7 +3208,6 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
         if let Err(problem) = idle_tick(
             &mut session,
             &mut idle_handle,
-            started,
             &idle_scroll,
             runner.as_mut(),
         ) {
@@ -3324,7 +3346,6 @@ fn handle_rich_event(
 fn idle_tick(
     session: &mut Session,
     handle: &mut Window,
-    started: Instant,
     pending_scroll: &PendingScroll,
     journey: Option<&mut JourneyRunner>,
 ) -> Result<(), String> {
@@ -3338,8 +3359,15 @@ fn idle_tick(
             return Ok(());
         }
     }
-    let now_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let now_ms =
+        i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let ticked = session.active_mut().browser.tick(now_ms).unwrap_or(false);
+    let mut spa_url_changed = false;
+    if let Some(spa_url) = session.active_mut().browser.sync_root_spa_url() {
+        session.active_mut().url = spa_url;
+        session.counters.navigations = session.counters.navigations.saturating_add(1);
+        spa_url_changed = true;
+    }
     let mut scrolled = false;
     if let Some((x, y, dx, dy)) = pending_scroll.take()
         && (dx != 0.0 || dy != 0.0)
@@ -3349,15 +3377,26 @@ fn idle_tick(
     let is_network =
         session.active().url.starts_with("http://") || session.active().url.starts_with("https://");
     let reduced = session.motion == MotionPreference::Reduced;
-    let anim_interval = if reduced {
+    let base_interval = if reduced {
         Duration::from_millis(1200)
     } else {
         Duration::from_millis(500)
     };
+    let anim_interval = if is_network {
+        let adaptive_ms = session
+            .last_page_render_ms
+            .saturating_mul(2)
+            .clamp(500, 2500);
+        base_interval.max(Duration::from_millis(adaptive_ms))
+    } else {
+        base_interval
+    };
+    let interval_elapsed = session.last_anim_present.elapsed() >= anim_interval;
+    let tick_due = ticked && (!is_network || interval_elapsed);
     let anim_due = !session.active().loading
         && session.animated.get()
-        && ((!is_network && !reduced) || session.last_anim_present.elapsed() >= anim_interval);
-    if ticked || anim_due {
+        && ((!is_network && !reduced) || interval_elapsed);
+    if tick_due || anim_due || spa_url_changed {
         session.active_mut().invalidate_cache();
         session.last_anim_present = Instant::now();
         session.present(handle)?;

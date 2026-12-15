@@ -251,6 +251,20 @@ const MAX_FETCH_BUDGET: Duration = Duration::from_hours(24);
 /// references can be fetched ahead of the ordered read loop through
 /// [`PageLoader::prefetch`]; the cache, keys, and content-type decisions are the
 /// same ones a synchronous read uses.
+type ParsedSheetCacheKey = (Option<String>, u64, usize);
+type ParsedSheetCacheEntry = (String, Arc<ae_css::Stylesheet>);
+
+/// FNV-1a 64-bit hash used only to index `NetLoader::parsed_sheets` (verified
+/// by exact string equality on lookup).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 #[derive(Debug)]
 pub(crate) struct NetLoader {
     base: Url,
@@ -263,6 +277,7 @@ pub(crate) struct NetLoader {
     /// survive; only prefetch threads ever borrow one.
     workers: RefCell<Vec<HttpClient>>,
     cache: RefCell<HashMap<String, Slot>>,
+    parsed_sheets: RefCell<HashMap<ParsedSheetCacheKey, ParsedSheetCacheEntry>>,
     shared_cache: Option<SharedSubresourceCache>,
     failures: RefCell<Vec<ResourceFailure>>,
 }
@@ -381,8 +396,28 @@ impl NetLoader {
         policy: NetworkPolicy,
         shared_cache: Option<SharedSubresourceCache>,
     ) -> Result<Self, NetworkError> {
+        Self::open_with_client(document_url, policy, shared_cache, None)
+    }
+
+    /// Loader whose base is `document_url`, optionally seeded with an already-warm
+    /// [`HttpClient`] from the main document fetch so subresources reuse its TLS/H2 pool.
+    ///
+    /// # Errors
+    /// Returns [`NetworkError`] when the URL is not an `http` or `https` URL
+    /// with a tuple origin, or when the HTTP client cannot be built.
+    pub(crate) fn open_with_client(
+        document_url: &str,
+        policy: NetworkPolicy,
+        shared_cache: Option<SharedSubresourceCache>,
+        initial_client: Option<HttpClient>,
+    ) -> Result<Self, NetworkError> {
         let base = parse_http_url(document_url)?;
         let (client, partition) = session_for(&base, policy.resource_timeout)?;
+        let mut workers = Vec::new();
+        if let Some(mut warm) = initial_client {
+            warm.timeouts = bounded_timeouts(policy.resource_timeout);
+            workers.push(warm);
+        }
         let now = Instant::now();
         // An absurd policy (`Duration::MAX`) must not overflow `Instant`; it
         // becomes effectively unbounded rather than a panic.
@@ -395,8 +430,9 @@ impl NetLoader {
             policy,
             deadline: std::cell::Cell::new(deadline),
             client: RefCell::new(client),
-            workers: RefCell::new(Vec::new()),
+            workers: RefCell::new(workers),
             cache: RefCell::new(HashMap::new()),
+            parsed_sheets: RefCell::new(HashMap::new()),
             shared_cache,
             failures: RefCell::new(Vec::new()),
         })
@@ -791,6 +827,42 @@ impl StylesheetLoader for NetLoader {
     fn load(&mut self, request: &LinkRequest) -> Option<String> {
         self.read_text(&request.href)
     }
+
+    fn cached_parsed_stylesheet(
+        &self,
+        base_url: Option<&str>,
+        text: &str,
+    ) -> Option<Arc<ae_css::Stylesheet>> {
+        let key = (
+            base_url.map(str::to_owned),
+            fnv1a_64(text.as_bytes()),
+            text.len(),
+        );
+        let cache = self.parsed_sheets.try_borrow().ok()?;
+        let (stored_text, sheet) = cache.get(&key)?;
+        (stored_text == text).then(|| Arc::clone(sheet))
+    }
+
+    fn store_parsed_stylesheet(
+        &mut self,
+        base_url: Option<&str>,
+        text: &str,
+        sheet: &Arc<ae_css::Stylesheet>,
+    ) {
+        const MAX_PARSED_SHEETS: usize = 256;
+        let Ok(mut cache) = self.parsed_sheets.try_borrow_mut() else {
+            return;
+        };
+        if cache.len() >= MAX_PARSED_SHEETS {
+            return;
+        }
+        let key = (
+            base_url.map(str::to_owned),
+            fnv1a_64(text.as_bytes()),
+            text.len(),
+        );
+        cache.insert(key, (text.to_owned(), Arc::clone(sheet)));
+    }
 }
 
 impl PageLoader for NetLoader {
@@ -907,6 +979,19 @@ pub fn fetch_document(url: &str) -> Result<FetchedDocument, NetworkError> {
 /// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
 /// non-HTML response, a transport failure, or an expired budget.
 pub fn fetch_document_with(url: &str, budget: Duration) -> Result<FetchedDocument, NetworkError> {
+    fetch_document_with_client(url, budget).map(|(doc, _)| doc)
+}
+
+/// Fetches the main resource under an explicit overall deadline and returns the
+/// warm [`HttpClient`] so subsequent subresource fetches can reuse its pool.
+///
+/// # Errors
+/// Returns [`NetworkError`] for a bad URL or scheme, a non-success status, a
+/// non-HTML response, a transport failure, or an expired budget.
+pub(crate) fn fetch_document_with_client(
+    url: &str,
+    budget: Duration,
+) -> Result<(FetchedDocument, HttpClient), NetworkError> {
     let parsed = parse_http_url(url)?;
     let (mut client, partition) = session_for(&parsed, budget)?;
     let response = client
@@ -920,12 +1005,15 @@ pub fn fetch_document_with(url: &str, budget: Duration) -> Result<FetchedDocumen
     }
     let content_type = require_html(&response)?;
     let html = decode_document(&response.body, &content_type);
-    Ok(FetchedDocument {
-        html,
-        final_url: response.url,
-        status: response.status,
-        content_type,
-    })
+    Ok((
+        FetchedDocument {
+            html,
+            final_url: response.url,
+            status: response.status,
+            content_type,
+        },
+        client,
+    ))
 }
 
 /// Fetches a document with a form `POST` body.
@@ -1059,17 +1147,21 @@ fn session_for(
     Ok((client, partition))
 }
 
-/// Builds a client whose stage and total budgets cannot exceed `budget`.
-fn new_client(budget: Duration) -> Result<HttpClient, NetworkError> {
+fn bounded_timeouts(budget: Duration) -> Timeouts {
     let budget = budget.min(MAX_FETCH_BUDGET);
-    let mut client = HttpClient::new(user_agent())
-        .map_err(|error| NetworkError::Transport(error.to_string()))?;
-    client.timeouts = Timeouts {
+    Timeouts {
         connect: budget,
         read: budget,
         write: budget,
         total: Some(budget),
-    };
+    }
+}
+
+/// Builds a client whose stage and total budgets cannot exceed `budget`.
+fn new_client(budget: Duration) -> Result<HttpClient, NetworkError> {
+    let mut client = HttpClient::new(user_agent())
+        .map_err(|error| NetworkError::Transport(error.to_string()))?;
+    client.timeouts = bounded_timeouts(budget);
     Ok(client)
 }
 

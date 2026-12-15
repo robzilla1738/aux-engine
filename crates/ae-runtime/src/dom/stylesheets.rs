@@ -114,6 +114,25 @@ pub trait StylesheetLoader {
             None => Some(resolved),
         }
     }
+
+    /// Returns a previously parsed and URL-rewritten stylesheet for
+    /// `(base_url, text)` when the loader maintains a parsed-stylesheet cache.
+    fn cached_parsed_stylesheet(
+        &self,
+        _base_url: Option<&str>,
+        _text: &str,
+    ) -> Option<Arc<Stylesheet>> {
+        None
+    }
+
+    /// Stores a parsed and URL-rewritten stylesheet for `(base_url, text)`.
+    fn store_parsed_stylesheet(
+        &mut self,
+        _base_url: Option<&str>,
+        _text: &str,
+        _sheet: &Arc<Stylesheet>,
+    ) {
+    }
 }
 
 impl<F> StylesheetLoader for F
@@ -677,7 +696,7 @@ pub fn collect_stylesheets_with_overrides(
             return Ok(());
         }
         if local_name == "style" {
-            collect_style_element(document, node, host, overrides, &mut collected)
+            collect_style_element(document, node, host, loader, overrides, &mut collected)
         } else {
             collect_link_element(document, node, host, loader, overrides, &mut collected)
         }
@@ -691,10 +710,26 @@ pub fn collect_stylesheets_with_overrides(
 /// The sheet text is the element's child text content (or its active CSSOM override), so a
 /// nested element's text (reached only through DOM manipulation, never the parser's RAWTEXT
 /// tokenization) is not part of the sheet.
+/// Parses `text` and rewrites relative URLs against `base_url`, reusing a
+/// loader-owned parsed stylesheet cache when available.
+pub(super) fn parse_stylesheet_cached(
+    loader: &mut dyn StylesheetLoader,
+    base_url: Option<&str>,
+    text: &str,
+) -> Arc<Stylesheet> {
+    if let Some(cached) = loader.cached_parsed_stylesheet(base_url, text) {
+        return cached;
+    }
+    let parsed = rewrite_sheet_urls(Stylesheet::parse(text), base_url, loader);
+    loader.store_parsed_stylesheet(base_url, text, &parsed);
+    parsed
+}
+
 fn collect_style_element(
     document: &Document,
     element: NodeSlot,
     host: Option<NodeSlot>,
+    loader: &mut dyn StylesheetLoader,
     overrides: &std::collections::HashMap<NodeSlot, String>,
     collected: &mut CollectedStyles,
 ) -> Result<(), DomError> {
@@ -721,7 +756,7 @@ fn collect_style_element(
         source: SheetSource::StyleElement,
         ancestor_media: Vec::new(),
         media: media_attribute(document, element)?,
-        sheet: Stylesheet::parse(&css_text),
+        sheet: parse_stylesheet_cached(loader, None, &css_text),
     });
     Ok(())
 }
@@ -794,11 +829,7 @@ fn collect_link_element(
             source: SheetSource::LinkElement,
             ancestor_media: Vec::new(),
             media,
-            sheet: rewrite_sheet_urls(
-                Stylesheet::parse(override_text),
-                base_url.as_deref(),
-                loader,
-            ),
+            sheet: parse_stylesheet_cached(loader, base_url.as_deref(), override_text),
         });
         return Ok(());
     }
@@ -818,7 +849,7 @@ fn collect_link_element(
                 source: SheetSource::LinkElement,
                 ancestor_media: Vec::new(),
                 media,
-                sheet: rewrite_sheet_urls(Stylesheet::parse(&text), base_url.as_deref(), loader),
+                sheet: parse_stylesheet_cached(loader, base_url.as_deref(), &text),
             });
         }
         None => collected.inert.push(InertStyle::new(
@@ -1776,6 +1807,79 @@ mod resource_root_tests {
         );
         let separate = FileLoader::new(Some(directory), Some(root.join("tests")));
         assert_eq!(separate.resolve("../lib.rs"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn stylesheet_loader_parsed_cache_reuses_arc_for_identical_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{LinkRequest, StylesheetLoader, collect_stylesheets};
+        use ae_css::Stylesheet;
+        use ae_dom::Document;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        #[derive(Default)]
+        struct CachingLoader {
+            css: String,
+            cache: HashMap<(Option<String>, String), Arc<Stylesheet>>,
+            hits: std::cell::Cell<usize>,
+            stores: usize,
+        }
+
+        impl StylesheetLoader for CachingLoader {
+            fn load(&mut self, _request: &LinkRequest) -> Option<String> {
+                Some(self.css.clone())
+            }
+            fn cached_parsed_stylesheet(
+                &self,
+                base_url: Option<&str>,
+                text: &str,
+            ) -> Option<Arc<Stylesheet>> {
+                let hit = self
+                    .cache
+                    .get(&(base_url.map(str::to_owned), text.to_owned()))
+                    .cloned();
+                if hit.is_some() {
+                    self.hits.set(self.hits.get() + 1);
+                }
+                hit
+            }
+            fn store_parsed_stylesheet(
+                &mut self,
+                base_url: Option<&str>,
+                text: &str,
+                sheet: &Arc<Stylesheet>,
+            ) {
+                self.stores += 1;
+                self.cache.insert(
+                    (base_url.map(str::to_owned), text.to_owned()),
+                    Arc::clone(sheet),
+                );
+            }
+        }
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(
+            "<!doctype html><link rel=stylesheet href='a.css'><style>p{color:red}</style>",
+        )?;
+        let mut loader = CachingLoader {
+            css: "body { margin: 0; }".to_owned(),
+            ..CachingLoader::default()
+        };
+        let first = collect_stylesheets(&doc, &mut loader)?;
+        assert_eq!(loader.stores, 2);
+        assert_eq!(loader.hits.get(), 0);
+        let second = collect_stylesheets(&doc, &mut loader)?;
+        assert_eq!(loader.hits.get(), 2);
+        assert!(Arc::ptr_eq(
+            &first.sheets()[0].sheet,
+            &second.sheets()[0].sheet
+        ));
+        assert!(Arc::ptr_eq(
+            &first.sheets()[1].sheet,
+            &second.sheets()[1].sheet
+        ));
         Ok(())
     }
 }

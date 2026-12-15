@@ -8,7 +8,13 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { detectChallengeUrl } from "./cdp-oracle.ts";
-import { generateDashboardHtml } from "./dashboard.ts";
+import {
+  computeTimingSummary,
+  computeWaveRegressions,
+  generateDashboardHtml,
+  loadHistoryTrends,
+  summarizeFailureCategories,
+} from "./dashboard.ts";
 import { loadJourneyManifest, summarizeJourneyValidation } from "./journey-lab.ts";
 import { asArray, asObject, asString, parseJsonValue } from "./json-schema.ts";
 import {
@@ -555,4 +561,90 @@ test("Wave 7 evidence reports at 896f836bf pass dual-series and native schema in
   assert.ok(overlap.nativePassedOnRecognizableIds.includes("withaux-com"));
   assert.ok(overlap.nativePassedOnRecognizableIds.includes("tailwindcss-com"));
   assert.ok(overlap.nativePassedOnRecognizableIds.includes("threejs-org"));
+});
+
+test("Wave 10 release dashboard renders multi-wave progression, regressions, before/after pairs, native parity, failure breakdown, timings, exact SHAs, and copyable repros", () => {
+  const trends = loadHistoryTrends(evidenceDir);
+  const labels = trends.map((t) => t.label);
+  const idxClean = labels.indexOf("baseline-100-clean-2026-12-15");
+  const idxW3 = labels.indexOf("wave3-100-2026-12-15");
+  const idxW4 = labels.indexOf("wave4-100-2026-12-15");
+  const idxW5 = labels.indexOf("wave5-100-2026-12-15");
+  const idxW6 = labels.indexOf("wave6-100-2026-12-15");
+  const idxW7 = labels.indexOf("wave7-100-2026-12-15");
+  assert.ok(idxClean >= 0 && idxClean < idxW3 && idxW3 < idxW4 && idxW4 < idxW5 && idxW5 < idxW6 && idxW6 < idxW7);
+
+  const w6Trend = trends[idxW6];
+  const w7Trend = trends[idxW7];
+  const regressions = computeWaveRegressions(w6Trend, w7Trend);
+  assert.ok(regressions.length > 0);
+  const regById = new Map(regressions.map((r) => [r.id, r]));
+  assert.ok(regById.get("linear-app")?.kinds.includes("lost-recognizable"));
+  assert.ok(regById.get("withaux-com")?.kinds.includes("fidelity-drop"));
+
+  const w7Sites = [...w7Trend.sitesById.values()];
+  const failureBreakdown = summarizeFailureCategories(w7Sites);
+  const totalCategorized = failureBreakdown.reduce((sum, row) => sum + row.count, 0);
+  assert.equal(totalCategorized, 100);
+  assert.equal(failureBreakdown.find((r) => r.category === "recognizably-correct")?.count, 52);
+  assert.equal(failureBreakdown.find((r) => r.category === "process-crash")?.count, 0);
+
+  const timing = computeTimingSummary([100, 300, 200, 400, 500]);
+  assert.deepEqual(timing, { count: 5, minMs: 100, p50Ms: 300, p90Ms: 400, maxMs: 500, meanMs: 300 });
+
+  const outDir = mkdtempSync(join(tmpdir(), "aux-compat-rc-dash-"));
+  try {
+    const w7Dual = rescoreCompactEvidence(
+      readJsonObject(join(evidenceDir, "wave7-100-2026-12-15.json")),
+    );
+    const native35 = loadNativeJourneyReport(
+      join(evidenceDir, "native-journeys-wave7-2026-12-15.json"),
+    );
+    const htmlPath = generateDashboardHtml(
+      outDir,
+      evidenceDir,
+      "wave7-rc-dashboard-check",
+      "2026-12-15T19:55:00.000Z",
+      "160.0.8195.7",
+      w7Dual.legacyMetrics,
+      [],
+      [],
+      null,
+      [native35],
+      w7Dual.taskBasedMetrics,
+      {
+        engineSha: "896f836bf6f85a54997a3a399442fe531b8170ec",
+        reportPath: "evidence/compat-lab/wave7-100-2026-12-15.json",
+        screenshotPairs: [
+          {
+            id: "withaux-com",
+            label: "withaux.com Desktop (W6 vs W7)",
+            beforeLabel: "Wave 6 (b43213b4a)",
+            beforePath: "",
+            afterLabel: "Wave 7 (896f836bf)",
+            afterPath: "",
+            caption: "WOFF2 webfont load + 2.10x faster warm latency",
+          },
+        ],
+      },
+    );
+    const html = readFileSync(htmlPath, "utf8");
+    assert.ok(html.includes("Full Multi-Wave Progression (baseline-100-clean → Latest)"));
+    assert.ok(html.includes("baseline-100-clean-2026-12-15"));
+    assert.ok(html.includes("wave7-100-2026-12-15"));
+    assert.ok(html.includes("Regressions &amp; Losses (wave6-100-2026-12-15 → wave7-100-2026-12-15)"));
+    assert.ok(html.includes("Explicit Before / After Visual Comparison Pairs"));
+    assert.ok(html.includes("withaux.com Desktop (W6 vs W7)"));
+    assert.ok(html.includes("Site-Level Native vs Headless Task Table"));
+    assert.ok(html.includes("Verified on Recognizable"));
+    assert.ok(html.includes("Failure Category Breakdown (All 100 Sites)"));
+    assert.ok(html.includes("Timings &amp; Perf / RSS Summary"));
+    assert.ok(html.includes("live-withaux-com"));
+    assert.ok(html.includes("Engine &amp; Report Provenance (Exact SHAs)"));
+    assert.ok(html.includes("896f836bf6f85a54997a3a399442fe531b8170ec"));
+    assert.ok(html.includes("Copyable Reproduction Commands"));
+    assert.ok(html.includes("onclick=\"copyCmd(this)\""));
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });

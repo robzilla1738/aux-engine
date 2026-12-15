@@ -385,6 +385,12 @@ async function main(): Promise<void> {
     clusters,
     results,
     baseline,
+    null,
+    null,
+    {
+      engineSha,
+      reportPath: opts.saveEvidencePath || fullRunSummaryPath,
+    },
   );
 
   console.log(`--- SUMMARY (${opts.runLabel}) ---`);

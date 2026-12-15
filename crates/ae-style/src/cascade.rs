@@ -85,6 +85,9 @@ pub struct CascadeInput {
     ///
     /// Spec: CSS Custom Properties Level 1 §3.2.
     pub deferred_shorthand: Option<DeferredShorthand>,
+    /// Precomputed static value for grammar-validated, variable-free, keyword-free
+    /// stylesheet declarations. Avoids per-element re-validation and re-computation.
+    pub(crate) precomputed: Option<crate::computed::PropertyValue>,
 }
 
 /// Shorthand held until `var()` substitution can see the real value.
@@ -1691,6 +1694,7 @@ mod tests {
             order,
             css_wide_only: false,
             deferred_shorthand: None,
+            precomputed: None,
         }
     }
 

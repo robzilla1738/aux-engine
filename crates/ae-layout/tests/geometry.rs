@@ -15272,3 +15272,113 @@ fn viewport_units_resolve_against_computed_style_viewport() -> Result<(), String
     near("hero border-box height", hero.rect.height, 844.0 + 42.2)?;
     Ok(())
 }
+
+#[test]
+fn grid_maximize_tracks_runs_before_flexible_tracks() -> Result<(), String> {
+    // Spec: CSS Grid 1 §12.5–§12.7 — Maximize Tracks distributes free space up to
+    // finite growth limits (`minmax(0, 768px)`) before Expand Flexible Tracks (`1fr`).
+    let grid_style = styles(&[
+        ("display", "grid"),
+        (
+            "grid-template-columns",
+            "minmax(240px, 1fr) 32px minmax(0, 768px) 32px minmax(240px, 1fr)",
+        ),
+    ]);
+    let item_left = styles(&[("grid-column", "1"), ("height", "20px")]);
+    let item_mid = styles(&[("grid-column", "3"), ("height", "20px")]);
+    let item_right = styles(&[("grid-column", "5"), ("height", "20px")]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(&item_left, Vec::new())),
+            Node::Element(element(&item_mid, Vec::new())),
+            Node::Element(element(&item_right, Vec::new())),
+        ],
+    );
+    // At 1120px: 576px free space goes to minmax(0, 768px) first -> [240, 32, 576, 32, 240].
+    let laid_1120 = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1120.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "left 1120",
+        laid_1120.fragment_tree.root.children[0].rect.width,
+        240.0,
+    )?;
+    near(
+        "mid 1120",
+        laid_1120.fragment_tree.root.children[1].rect.width,
+        576.0,
+    )?;
+    near(
+        "right 1120",
+        laid_1120.fragment_tree.root.children[2].rect.width,
+        240.0,
+    )?;
+    // At 1440px: mid caps at 768px, leftover 608px splits across 2fr -> [304, 32, 768, 32, 304].
+    let laid_1440 = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1440.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "left 1440",
+        laid_1440.fragment_tree.root.children[0].rect.width,
+        304.0,
+    )?;
+    near(
+        "mid 1440",
+        laid_1440.fragment_tree.root.children[1].rect.width,
+        768.0,
+    )?;
+    near(
+        "right 1440",
+        laid_1440.fragment_tree.root.children[2].rect.width,
+        304.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn grid_item_max_width_and_min_width_clamp_used_size() -> Result<(), String> {
+    // Spec: CSS Grid 1 §6.2 & CSS Box Sizing 3 §4.1 — grid item used inline and block
+    // sizes (stretch, fit-content, and definite) clamp against min-*/max-* bounds.
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("justify-items", "center"),
+        ("grid-template-columns", "1fr"),
+    ]);
+    let centered_para = styles(&[("font-size", "16px"), ("max-width", "32ch")]);
+    let stretched_box = styles(&[
+        ("justify-self", "stretch"),
+        ("max-width", "300px"),
+        ("height", "100px"),
+        ("max-height", "60px"),
+    ]);
+    let root = element(
+        &grid_style,
+        vec![
+            Node::Element(element(
+                &centered_para,
+                vec![Node::Text(
+                    "Use Claude Code, Codex or your own API key in your signed-in tabs.",
+                )],
+            )),
+            Node::Element(element(&stretched_box, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(1000.0))
+        .map_err(|err| err.to_string())?;
+    // 32ch at 16px = 256px (0.5em * 32).
+    near(
+        "centered max-width",
+        laid.fragment_tree.root.children[0].rect.width,
+        256.0,
+    )?;
+    near(
+        "stretched max-width",
+        laid.fragment_tree.root.children[1].rect.width,
+        300.0,
+    )?;
+    near(
+        "clamped max-height",
+        laid.fragment_tree.root.children[1].rect.height,
+        60.0,
+    )?;
+    Ok(())
+}

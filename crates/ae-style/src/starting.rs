@@ -610,6 +610,7 @@ fn unset_input(input: &CascadeInput, name: &str) -> CascadeInput {
     };
     next.deferred_shorthand = None;
     next.css_wide_only = false;
+    next.precomputed = None;
     next
 }
 
@@ -734,6 +735,7 @@ mod tests {
             order,
             css_wide_only: false,
             deferred_shorthand: None,
+            precomputed: None,
         }
     }
 

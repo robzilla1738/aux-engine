@@ -273,6 +273,8 @@ struct PreExpandedInput {
     declaration_index: usize,
     css_wide_only: bool,
     deferred_shorthand: Option<DeferredShorthand>,
+    has_tree_counting: bool,
+    static_value: Option<crate::computed::PropertyValue>,
 }
 
 /// Per-sheet matching state. Namespace bindings are lexical to each stylesheet
@@ -288,6 +290,8 @@ struct SheetIndex {
     sheet_ord: u64,
     /// Pre-expanded and grammar-validated declarations indexed by `style_rules` index.
     rule_inputs: Vec<Vec<PreExpandedInput>>,
+    /// Whether any declaration in `style_rules[i]` contains a tree-counting function.
+    rule_has_tree_counting: Vec<bool>,
     /// Bitmask of target pseudo-element categories indexed by `style_rules` index.
     rule_pseudo_mask: Vec<u8>,
     /// Precomputed cascade layer positions indexed by `style_rules` index.
@@ -328,8 +332,22 @@ fn preexpand_declarations(declarations: &[RawDeclaration]) -> Vec<PreExpandedInp
             if !validate_declaration_value(&declaration.name, &declaration.value) {
                 continue;
             }
-            let deferred = if crate::properties::contains_var_reference_pub(&declaration.value) {
+            let has_var = crate::properties::contains_var_reference_pub(&declaration.value);
+            let deferred = if has_var {
                 deferred_shorthand(&declaration.name)
+            } else {
+                None
+            };
+            let has_tree_counting = tokens_contain_tree_counting(&declaration.value);
+            let static_value = if !from_all
+                && deferred.is_none()
+                && !has_var
+                && !has_tree_counting
+                && !declaration.name.starts_with("--")
+                && trim_keyword(&declaration.value).is_none()
+            {
+                let lower = declaration.name.to_ascii_lowercase();
+                Some(compute_value(&lower, &declaration.value))
             } else {
                 None
             };
@@ -338,6 +356,8 @@ fn preexpand_declarations(declarations: &[RawDeclaration]) -> Vec<PreExpandedInp
                 declaration_index,
                 css_wide_only: from_all,
                 deferred_shorthand: deferred,
+                has_tree_counting,
+                static_value,
             });
         }
     }
@@ -356,10 +376,13 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
     }
     let mut index = RuleIndex::new();
     let mut rule_inputs = Vec::with_capacity(sheet.style_rules.len());
+    let mut rule_has_tree_counting = Vec::with_capacity(sheet.style_rules.len());
     let mut rule_pseudo_mask_vec = Vec::with_capacity(sheet.style_rules.len());
     for (idx, rule) in sheet.style_rules.iter().enumerate() {
         index.insert(&rule.selectors, idx);
-        rule_inputs.push(preexpand_declarations(&rule.declarations));
+        let expanded = preexpand_declarations(&rule.declarations);
+        rule_has_tree_counting.push(expanded.iter().any(|pre| pre.has_tree_counting));
+        rule_inputs.push(expanded);
         rule_pseudo_mask_vec.push(rule_pseudo_mask(&rule.selectors));
     }
     let rule_layers = vec![Vec::new(); sheet.style_rules.len()];
@@ -371,6 +394,7 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
         default_namespace,
         sheet_ord,
         rule_inputs,
+        rule_has_tree_counting,
         rule_pseudo_mask: rule_pseudo_mask_vec,
         rule_layers,
     }
@@ -1346,15 +1370,33 @@ impl StyleResolver {
             &owned_bloom
         };
 
+        let can_share =
+            sampled.is_none() && shadow.is_none() && assignments.is_empty() && parts.is_empty();
         let mut inputs: Vec<CascadeInput> = Vec::new();
+        let mut matched_own: Vec<(
+            usize,
+            usize,
+            ae_css::selector::Specificity,
+            Option<u32>,
+            u64,
+        )> = Vec::new();
+        let mut has_rule_tree_counting = false;
         let mut steps: Vec<RuleStep> = Vec::new();
         let mut profile_parts: Vec<u8> = Vec::new();
         // Layer order and namespaces stay local to each tree. Only author
         // rules cross an encapsulation boundary: inward through `::slotted()`,
         // outward through `::part()`, and into a hosted shadow tree.
         let mut contexts = Vec::new();
-        for entry in &self.indices {
-            contexts.push((&*self, entry, host, element, CascadeBoundary::Own, 0_isize));
+        for (sheet_idx, entry) in self.indices.iter().enumerate() {
+            contexts.push((
+                &*self,
+                Some(sheet_idx),
+                entry,
+                host,
+                element,
+                CascadeBoundary::Own,
+                0_isize,
+            ));
         }
         // CSS Shadow 1 §5.4. Inside a shadow tree, `:host::part()` is not an
         // outward cascade crossing: the declaration's tree context is still the
@@ -1366,9 +1408,10 @@ impl StyleResolver {
                 part.originating_host == *originating_host && !part.requires_host_selector
             })
         {
-            for entry in &self.indices {
+            for (sheet_idx, entry) in self.indices.iter().enumerate() {
                 contexts.push((
                     &*self,
+                    Some(sheet_idx),
                     entry,
                     host,
                     originating_host,
@@ -1393,6 +1436,7 @@ impl StyleResolver {
             {
                 contexts.push((
                     assigned.resolver,
+                    None,
                     entry,
                     Some(&assigned.host),
                     &assigned.slot,
@@ -1411,6 +1455,7 @@ impl StyleResolver {
             {
                 contexts.push((
                     tree,
+                    None,
                     entry,
                     Some(element),
                     element,
@@ -1429,6 +1474,7 @@ impl StyleResolver {
             {
                 contexts.push((
                     part.resolver,
+                    None,
                     entry,
                     part.boundary_host.as_ref(),
                     &part.originating_host,
@@ -1449,7 +1495,9 @@ impl StyleResolver {
             Some(PseudoElement::FirstLetter) => RULE_MASK_FIRST_LETTER,
             Some(_) => RULE_MASK_OTHER_PSEUDO,
         };
-        for (tree, sheet_entry, matching_host, subject, boundary, context_depth) in contexts {
+        for (tree, own_sheet_idx, sheet_entry, matching_host, subject, boundary, context_depth) in
+            contexts
+        {
             let sheet_ord = sheet_entry.sheet_ord;
             let filter_own_pseudo =
                 matches!(boundary, CascadeBoundary::Own) && pseudo_chain.is_empty();
@@ -1492,30 +1540,84 @@ impl StyleResolver {
                 profile_parts.extend_from_slice(&specificity.classes.to_le_bytes());
                 profile_parts.extend_from_slice(&specificity.types.to_le_bytes());
                 profile_parts.extend_from_slice(&proximity.unwrap_or(u32::MAX).to_le_bytes());
-                let layer_position = &sheet_entry.rule_layers[rule_idx];
                 let order = (sheet_ord << 32) | u64::from(rule.source_order);
-                // Declarations are already expanded and grammar-validated per rule on `SheetIndex`.
-                for pre in &sheet_entry.rule_inputs[rule_idx] {
-                    inputs.push(CascadeInput {
-                        declaration: pre.declaration.clone(),
-                        origin: sheet_entry.origin,
-                        context_depth,
-                        element_attached: false,
-                        layer_position: layer_position.clone(),
-                        specificity,
-                        proximity,
-                        order,
-                        declaration_index: pre.declaration_index,
-                        css_wide_only: pre.css_wide_only,
-                        deferred_shorthand: pre.deferred_shorthand,
-                    });
+                has_rule_tree_counting |= sheet_entry.rule_has_tree_counting[rule_idx];
+                if can_share && let Some(sheet_idx) = own_sheet_idx {
+                    matched_own.push((sheet_idx, rule_idx, specificity, proximity, order));
+                } else {
+                    let layer_position = &sheet_entry.rule_layers[rule_idx];
+                    // Declarations are already expanded and grammar-validated per rule on `SheetIndex`.
+                    for pre in &sheet_entry.rule_inputs[rule_idx] {
+                        inputs.push(CascadeInput {
+                            declaration: pre.declaration.clone(),
+                            origin: sheet_entry.origin,
+                            context_depth,
+                            element_attached: false,
+                            layer_position: layer_position.clone(),
+                            specificity,
+                            proximity,
+                            order,
+                            declaration_index: pre.declaration_index,
+                            css_wide_only: pre.css_wide_only,
+                            deferred_shorthand: pre.deferred_shorthand,
+                            precomputed: pre.static_value.clone(),
+                        });
+                    }
                 }
             }
         }
         // HTML presentational hints: author origin, pre-layer, specificity 0, order 0
         // (WHATWG HTML §15.2 & CSS Cascade 5 §6.1). Loses to every author rule.
-        if pseudo.is_none() {
-            let hints = presentational::collect_hints(element);
+        let hints = if pseudo.is_none() {
+            presentational::collect_hints(element)
+        } else {
+            Vec::new()
+        };
+        if !hints.is_empty() {
+            profile_parts.push(b'H');
+            for hint in &hints {
+                profile_parts.extend_from_slice(hint.name.as_bytes());
+                profile_parts.push(b'=');
+                profile_parts.extend_from_slice(
+                    ae_css::parser::serialize_component_values(&hint.value).as_bytes(),
+                );
+                profile_parts.push(b';');
+            }
+        }
+        if pseudo.is_some_and(|p| {
+            !matches!(
+                p,
+                PseudoElement::DetailsContent
+                    | PseudoElement::Placeholder
+                    | PseudoElement::FileSelectorButton
+            )
+        }) && pseudo_chain.is_empty()
+            && steps.is_empty()
+            && inputs.is_empty()
+            && hints.is_empty()
+        {
+            return Arc::new(ComputedStyle::default());
+        }
+
+        let has_tree_counting = has_rule_tree_counting
+            || hints
+                .iter()
+                .any(|decl| tokens_contain_tree_counting(&decl.value))
+            || inline
+                .iter()
+                .any(|decl| tokens_contain_tree_counting(&decl.value))
+            || parent_style
+                .as_ref()
+                .is_some_and(|p| p.custom_properties.has_tree_counting());
+        let tree_counts = has_tree_counting.then(|| element_sibling_counts(element));
+        if let Some((si, sc)) = tree_counts {
+            profile_parts.extend_from_slice(&si.to_le_bytes());
+            profile_parts.extend_from_slice(&sc.to_le_bytes());
+        }
+
+        // A second rule tree has its own sheet ordinals. Its
+        // matched path cannot be interned in the outer tree's cache.
+        if !can_share {
             if !hints.is_empty() {
                 let hint_layer = vec![0];
                 append_expanded_inputs(
@@ -1531,71 +1633,33 @@ impl StyleResolver {
                         order: 0,
                     },
                 );
-                profile_parts.push(b'H');
-                for hint in &hints {
-                    profile_parts.extend_from_slice(hint.name.as_bytes());
-                    profile_parts.push(b'=');
-                    profile_parts.extend_from_slice(
-                        ae_css::parser::serialize_component_values(&hint.value).as_bytes(),
-                    );
-                    profile_parts.push(b';');
-                }
             }
-        }
-        if pseudo.is_some_and(|p| {
-            !matches!(
-                p,
-                PseudoElement::DetailsContent
-                    | PseudoElement::Placeholder
-                    | PseudoElement::FileSelectorButton
-            )
-        }) && pseudo_chain.is_empty()
-            && steps.is_empty()
-            && inputs.is_empty()
-        {
-            return Arc::new(ComputedStyle::default());
-        }
-        // Inline style: author origin, element-attached. The element-attached criterion
-        // outranks layers/specificity entirely, so specificity is correctly zero here.
-        if pseudo.is_none() {
-            let inline_layer = vec![LAYER_IMPLICIT];
-            append_expanded_inputs(
-                &mut inputs,
-                &inline,
-                &CascadeSlot {
-                    origin: CascadeOrigin::Author,
-                    context_depth: 0,
-                    element_attached: true,
-                    layer_position: &inline_layer,
-                    specificity: ae_css::selector::Specificity::ZERO,
-                    proximity: None,
-                    order: u64::MAX,
-                },
-            );
-        }
-
-        let has_tree_counting = inputs_contain_tree_counting(&inputs)
-            || parent_style
-                .as_ref()
-                .is_some_and(|p| p.custom_properties.has_tree_counting());
-        let tree_counts = has_tree_counting.then(|| element_sibling_counts(element));
-        if let Some((si, sc)) = tree_counts {
-            profile_parts.extend_from_slice(&si.to_le_bytes());
-            profile_parts.extend_from_slice(&sc.to_le_bytes());
-        }
-
-        // A second rule tree has its own sheet ordinals. Its
-        // matched path cannot be interned in the outer tree's cache.
-        if sampled.is_some() || shadow.is_some() || !assignments.is_empty() || !parts.is_empty() {
+            if pseudo.is_none() && !inline.is_empty() {
+                let inline_layer = vec![LAYER_IMPLICIT];
+                append_expanded_inputs(
+                    &mut inputs,
+                    &inline,
+                    &CascadeSlot {
+                        origin: CascadeOrigin::Author,
+                        context_depth: 0,
+                        element_attached: true,
+                        layer_position: &inline_layer,
+                        specificity: ae_css::selector::Specificity::ZERO,
+                        proximity: None,
+                        order: u64::MAX,
+                    },
+                );
+            }
             let inner: Vec<_> = assignments
                 .iter()
                 .map(|slot| slot.resolver.markers.as_ref())
                 .chain(shadow.map(|tree| tree.markers.as_ref()))
                 .collect();
             let outer = Self::outward_marker_scopes(parts);
+            let winners = cascade_declarations(&inputs);
             return self.compute_style(
                 &inputs,
-                &cascade_declarations(&inputs),
+                winners,
                 parent,
                 &self.property_registry,
                 pseudo,
@@ -1606,7 +1670,8 @@ impl StyleResolver {
         }
 
         // Style sharing: intern the matched-rule path and consult the cache before paying
-        // for cascade + computation. Equality confirms the original text and profile.
+        // for input materialization, cascade, and computation. Equality confirms the original
+        // text and profile.
         let path = self.rule_tree.path(&steps);
         let mut inline_hash = if inline_text.is_empty() {
             0
@@ -1662,10 +1727,64 @@ impl StyleResolver {
             return hit;
         }
 
+        // Cache miss: materialize CascadeInputs from matched own-tree rules, hints, and inline.
+        for (sheet_idx, rule_idx, specificity, proximity, order) in matched_own {
+            let sheet_entry = &self.indices[sheet_idx];
+            let layer_position = &sheet_entry.rule_layers[rule_idx];
+            for pre in &sheet_entry.rule_inputs[rule_idx] {
+                inputs.push(CascadeInput {
+                    declaration: pre.declaration.clone(),
+                    origin: sheet_entry.origin,
+                    context_depth: 0,
+                    element_attached: false,
+                    layer_position: layer_position.clone(),
+                    specificity,
+                    proximity,
+                    order,
+                    declaration_index: pre.declaration_index,
+                    css_wide_only: pre.css_wide_only,
+                    deferred_shorthand: pre.deferred_shorthand,
+                    precomputed: pre.static_value.clone(),
+                });
+            }
+        }
+        if !hints.is_empty() {
+            let hint_layer = vec![0];
+            append_expanded_inputs(
+                &mut inputs,
+                &hints,
+                &CascadeSlot {
+                    origin: CascadeOrigin::Author,
+                    context_depth: 0,
+                    element_attached: false,
+                    layer_position: &hint_layer,
+                    specificity: ae_css::selector::Specificity::ZERO,
+                    proximity: None,
+                    order: 0,
+                },
+            );
+        }
+        if pseudo.is_none() && !inline.is_empty() {
+            let inline_layer = vec![LAYER_IMPLICIT];
+            append_expanded_inputs(
+                &mut inputs,
+                &inline,
+                &CascadeSlot {
+                    origin: CascadeOrigin::Author,
+                    context_depth: 0,
+                    element_attached: true,
+                    layer_position: &inline_layer,
+                    specificity: ae_css::selector::Specificity::ZERO,
+                    proximity: None,
+                    order: u64::MAX,
+                },
+            );
+        }
+
         let winners = cascade_declarations(&inputs);
         let style = self.compute_style(
             &inputs,
-            &winners,
+            winners,
             parent_style.as_ref(),
             &self.property_registry,
             pseudo,
@@ -1695,7 +1814,7 @@ impl StyleResolver {
     fn compute_style(
         &self,
         inputs: &[CascadeInput],
-        winners: &[crate::cascade::CascadedProperty],
+        mut cascaded: Vec<crate::cascade::CascadedProperty>,
         parent_style: Option<&Arc<ComputedStyle>>,
         registry: &HashMap<String, RegisteredProperty>,
         pseudo: Option<&PseudoElement>,
@@ -1711,7 +1830,7 @@ impl StyleResolver {
         let empty_custom = CustomProperties::new();
         let inherited_custom: &CustomProperties =
             parent_style.map_or(&empty_custom, |parent| &parent.custom_properties);
-        for winner in winners {
+        for winner in &cascaded {
             let name = &winner.input.declaration.name;
             if !name.starts_with("--") {
                 continue;
@@ -1738,7 +1857,6 @@ impl StyleResolver {
             registry,
         );
         let mut had_invalid_var = false;
-        let mut cascaded = winners.to_vec();
         overlay_deferred_shorthands(&mut cascaded, &custom, &mut had_invalid_var);
         crate::cascade::apply_animation_resets(&mut cascaded);
         // Custom properties already ran from the unfiltered winners. Drop longhands
@@ -1773,12 +1891,12 @@ impl StyleResolver {
             had_invalid_var: false,
             ..ComputedStyle::default()
         };
-        let mut effective_winners: Vec<(String, CascadeInput)> = Vec::with_capacity(cascaded.len());
+        let mut effective_winners: Vec<(String, CascadeInput)> = Vec::new();
         for winner in &cascaded {
-            let name = winner.input.declaration.name.to_ascii_lowercase();
             if winner.input.declaration.name.starts_with("--") {
                 continue;
             }
+            let name = winner.input.declaration.name.to_ascii_lowercase();
             if let Some(effective) = Self::resolve_property_with_rollback(
                 &mut style,
                 &name,
@@ -1823,16 +1941,22 @@ impl StyleResolver {
         }
         self.markers
             .animate(&mut style, &cascaded, inner, outer, self.animation_time_ms);
-        project_logical_box_properties(&mut style, &effective_winners);
+        if !effective_winners.is_empty() {
+            project_logical_box_properties(&mut style, &effective_winners);
+        }
         // CSS Color 5 §7 and CSS Color Adjustment 1 §3.1. Select the
         // image before inheritance by descendants. Honor the user's
         // preference if the element supports both schemes.
-        let dark = style.get("color-scheme").is_some_and(|value| {
-            let scheme = value.serialize().to_ascii_lowercase();
-            scheme.split_ascii_whitespace().any(|s| s == "dark")
-                && (self.media.prefers_color_scheme.eq_ignore_ascii_case("dark")
-                    || !scheme.split_ascii_whitespace().any(|s| s == "light"))
-        });
+        let dark = if style.specified.contains("color-scheme") {
+            style.get("color-scheme").is_some_and(|value| {
+                let scheme = value.serialize().to_ascii_lowercase();
+                scheme.split_ascii_whitespace().any(|s| s == "dark")
+                    && (self.media.prefers_color_scheme.eq_ignore_ascii_case("dark")
+                        || !scheme.split_ascii_whitespace().any(|s| s == "light"))
+            })
+        } else {
+            parent_style.is_some_and(|parent| parent.dark_color_scheme)
+        };
         style.dark_color_scheme = dark;
         if let Some(crate::computed::PropertyValue::Tokens(values)) = style.get("list-style-image")
             && let Some(image) = ae_css::property::list_style_image(values, dark)
@@ -1934,7 +2058,8 @@ impl StyleResolver {
                     ));
                 }
                 *value = crate::computed::PropertyValue::Color(dynamic.resolve(own_current, dark));
-            } else if let Some(tokens) = style.cssom_color_tokens.get(name)
+            } else if !style.cssom_color_tokens.is_empty()
+                && let Some(tokens) = style.cssom_color_tokens.get(name)
                 && let [ComponentValue::PreservedToken(Token::Ident(ident))] =
                     ae_css::parser::trim_whitespace_slice(tokens)
                 && let Some(sys) =
@@ -1944,9 +2069,16 @@ impl StyleResolver {
                 resolved_sys_props.push(name.clone());
             } else if matches!(name.as_str(), "box-shadow" | "text-shadow")
                 && let crate::computed::PropertyValue::Tokens(tokens) = value
+                && tokens.iter().any(|cv| {
+                    matches!(cv, ComponentValue::PreservedToken(Token::Ident(ident))
+                        if ae_css::color::lookup_system_color_for_scheme(
+                            &ident.to_ascii_lowercase(),
+                            dark,
+                        )
+                        .is_some())
+                })
             {
                 let mut rewritten = Vec::with_capacity(tokens.len());
-                let mut changed = false;
                 for cv in tokens.iter() {
                     if let ComponentValue::PreservedToken(Token::Ident(ident)) = cv
                         && let Some(sys) = ae_css::color::lookup_system_color_for_scheme(
@@ -1957,14 +2089,11 @@ impl StyleResolver {
                         rewritten.extend(ae_css::parser::parse_component_values_str(
                             &ae_css::color::serialize_cssom_rgba(sys),
                         ));
-                        changed = true;
                     } else {
                         rewritten.push(cv.clone());
                     }
                 }
-                if changed {
-                    *tokens = rewritten;
-                }
+                *tokens = rewritten;
             }
         }
         for prop in resolved_sys_props {
@@ -2095,6 +2224,30 @@ impl StyleResolver {
         ),
         tree_counts: (i64, i64),
     ) -> Option<CascadeInput> {
+        // Fast path for precomputed static stylesheet declarations: already
+        // grammar-validated and free of var()/env()/tree-counting/CSS-wide keywords.
+        if let Some(static_val) = &winner.precomputed {
+            style.properties.insert(name.to_owned(), static_val.clone());
+            if crate::computed::is_color_property(name) {
+                style
+                    .cssom_color_tokens
+                    .insert(name.to_owned(), winner.declaration.value.clone());
+            }
+            if name == "list-style-type" {
+                scopes
+                    .0
+                    .at_depth(scopes.1, scopes.2, winner.context_depth)
+                    .bind(style);
+            } else if name == "font-family" {
+                scopes
+                    .0
+                    .at_depth(scopes.1, scopes.2, winner.context_depth)
+                    .bind_font_family(style);
+            }
+            Self::note_specified(style, name, false);
+            return is_box_logical_pair_property(name).then(|| winner.clone());
+        }
+
         let mut current = winner.clone();
         let mut remaining: Option<Vec<CascadeInput>> = None;
 
@@ -2232,7 +2385,7 @@ impl StyleResolver {
                     .bind_font_family(style);
             }
             Self::note_specified(style, name, false);
-            return Some(current);
+            return is_box_logical_pair_property(name).then_some(current);
         }
     }
 
@@ -2289,10 +2442,46 @@ impl StyleResolver {
     }
 }
 
-fn inputs_contain_tree_counting(inputs: &[CascadeInput]) -> bool {
-    inputs
-        .iter()
-        .any(|input| tokens_contain_tree_counting(&input.declaration.value))
+fn is_box_logical_pair_property(name: &str) -> bool {
+    matches!(
+        name,
+        "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "min-block-size"
+            | "max-inline-size"
+            | "max-block-size"
+    )
 }
 
 fn element_sibling_counts<E: Element>(element: &E) -> (i64, i64) {
@@ -2654,6 +2843,7 @@ fn append_expanded_inputs(
                 declaration_index,
                 css_wide_only: from_all,
                 deferred_shorthand: deferred,
+                precomputed: None,
             });
         }
     }
@@ -2691,6 +2881,7 @@ fn overlay_deferred_shorthands(
                 next.declaration = declaration;
                 next.deferred_shorthand = None;
                 next.css_wide_only = false;
+                next.precomputed = None;
                 upsert_cascaded(winners, next);
             }
             continue;
@@ -2737,6 +2928,7 @@ fn deferred_unset(input: &CascadeInput, name: &str) -> CascadeInput {
     };
     next.deferred_shorthand = None;
     next.css_wide_only = false;
+    next.precomputed = None;
     next
 }
 

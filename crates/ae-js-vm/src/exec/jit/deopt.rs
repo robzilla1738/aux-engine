@@ -2072,7 +2072,7 @@ impl<'gc> Interp<'gc> {
             .read_field(cell, move |object| {
                 object
                     .elements_map()
-                    .and_then(|map| map.get(&index))
+                    .and_then(|map| map.get(index))
                     .map_or(&ABSENT_SLOT_EDGE, |elem| &elem.slot.edge)
             })
             .map_err(fail_gc)?;
@@ -2113,7 +2113,7 @@ impl<'gc> Interp<'gc> {
                     });
                 let elem_hit = object
                     .elements_map()
-                    .and_then(|map| map.get(&index))
+                    .and_then(|map| map.get(index))
                     .map(|elem| (elem.slot.imm, elem.slot.edge.raw().raw()));
                 (prop_hit, elem_hit)
             };
@@ -2189,7 +2189,7 @@ impl<'gc> Interp<'gc> {
                 let elem_hit = index.and_then(|idx| {
                     object
                         .elements_map()
-                        .and_then(|map| map.get(&idx))
+                        .and_then(|map| map.get(idx))
                         .map(|elem| (idx, elem.slot.imm, elem.slot.edge.raw().raw()))
                 });
                 (prop_hit, elem_hit)

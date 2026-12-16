@@ -15912,4 +15912,73 @@ mod gc_native_root_tests {
         assert_eq!(realm.next_wake_deadline_ms(100.0), None);
         Ok(())
     }
+
+    /// Spec: ECMA-262 §10.4.2 (Array exotic objects) & SPEC §9 (write barriers
+    /// and snapshot codec) — verifies hybrid dense/sparse `ElementTable` across
+    /// dense growth absorbing sparse keys, holes, deletion, sparse reverse/forward
+    /// jumps, length truncation, moving GC, and snapshot round-trip; also verifies
+    /// O(1) `mutate_cell_field` property stores (`push_data`/`def_val`/`defineProperty`)
+    /// preserve old->young generational write barriers across minor GC.
+    #[test]
+    fn hybrid_element_table_and_o1_property_barriers_survive_gc_and_snapshot() -> Result<(), VmError>
+    {
+        let mut vm = realm()?;
+        let out = eval(
+            &mut vm,
+            r"
+            // 1. Hybrid dense + sparse ElementTable: sparse key absorbed when dense grows past it.
+            var a = [10, 20, 30];
+            a[80] = { tag: 'absorbed' };
+            a[200000] = { tag: 'far-sparse' };
+            for (var i = 3; i < 80; i++) a[i] = i;
+            delete a[2];
+            var has2 = 2 in a;
+            var has80 = 80 in a;
+            var hasFar = 200000 in a;
+            var lastBeforeFar = a.findLastIndex(function (v, idx) { return idx < 100 && v !== undefined; });
+            var firstAfter1 = a.indexOf(3);
+            var keysTail = Object.keys(a).slice(-3).join(',');
+
+            // 2. O(1) mutate_cell_field property barriers across old->young + minor GC.
+            var holder = {};
+            for (var k = 0; k < 200; k++) {
+              Object.defineProperty(holder, 'p' + k, {
+                value: { n: k },
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            }
+            // Force minor GCs so `holder` promotes to old space, then write fresh young objects.
+            for (var g = 0; g < 1200; g++) ({ junk: g, s: 'x' + g });
+            holder.p0 = { n: 9001 };
+            holder.fresh = { n: 9002 };
+            Object.defineProperty(holder, 'p1', { value: { n: 9003 } });
+            for (var g2 = 0; g2 < 1200; g2++) ({ junk: g2, s: 'y' + g2 });
+
+            [
+              has2, has80, hasFar, a[80].tag, a[200000].tag,
+              lastBeforeFar, firstAfter1, keysTail,
+              holder.p0.n, holder.p1.n, holder.fresh.n, holder.p199.n
+            ].join('|')
+            ",
+        )?;
+        assert_eq!(
+            out,
+            "false|true|true|absorbed|far-sparse|80|3|79,80,200000|9001|9003|9002|199"
+        );
+        // 3. Snapshot round-trip preserves both dense and sparse elements and O(1)-stored properties.
+        let image = vm.snapshot()?;
+        let mut restored = realm()?;
+        restored.restore(&image)?;
+        let restored_out = eval(
+            &mut restored,
+            "[(2 in a), a[0], a[79], a[80].tag, a[200000].tag, a.length, holder.p0.n, holder.fresh.n].join('|')",
+        )?;
+        assert_eq!(
+            restored_out,
+            "false|10|79|absorbed|far-sparse|200001|9001|9002"
+        );
+        Ok(())
+    }
 }

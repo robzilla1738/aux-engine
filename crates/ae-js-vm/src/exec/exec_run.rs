@@ -43,8 +43,20 @@ pub(crate) fn element_edge(object: &JsCell, index: u32) -> &GcField<JsCell> {
     static ABSENT_ELEMENT: GcField<JsCell> = GcField::null();
     object
         .elements_map()
-        .and_then(|map| map.get(&index))
+        .and_then(|map| map.get(index))
         .map_or(&ABSENT_ELEMENT, |element| &element.slot.edge)
+}
+
+/// The GC value edge of one own data property slot, or a null edge when absent.
+/// [`ae_gc::GcScope::mutate_cell_field`] reads it before and after a single
+/// property push/update so the barrier costs O(1) rather than tracing every
+/// property of wide objects (DOM cache, globals, module namespaces, FiberNodes).
+pub(crate) fn prop_value_edge(object: &JsCell, index: usize) -> &GcField<JsCell> {
+    static ABSENT_PROP: GcField<JsCell> = GcField::null();
+    object
+        .props
+        .get(index)
+        .map_or(&ABSENT_PROP, |prop| &prop.value.edge)
 }
 
 /// The canonical array index spelled by `text`, or `None` when the property

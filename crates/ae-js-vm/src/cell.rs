@@ -470,11 +470,211 @@ pub(crate) struct BindingIndex {
     names: HashMap<String, usize>,
 }
 
+/// Maximum gap allowed when growing the dense array backing [`ElementTable`].
+/// Larger jumps land in `sparse` so sparse arrays (`a[1e9] = 1`) use O(1) memory.
+const DENSE_GAP_LIMIT: usize = 64;
+/// Upper bound on dense element storage length before spilling to `sparse`.
+const DENSE_MAX_LEN: usize = 1_048_576;
+
 /// Indexed element table boxed off [`JsCell`] so non-array cells keep their
 /// nursery footprint compact.
+///
+/// Spec: ECMA-262 §10.4.2 (Array exotic objects). Contiguous dense indices
+/// `0..dense.len()` live in a flat `Vec<Option<Element>>` for O(1) lookup and
+/// cache-local GC scanning, while sparse indices `>= dense.len()` live in a
+/// sorted `BTreeMap<u32, Element>`. Invariant: every key in `sparse` is
+/// strictly `>= dense.len() as u32`.
 #[derive(Debug, Default)]
 pub(crate) struct ElementTable {
-    map: BTreeMap<u32, Element>,
+    dense: Vec<Option<Element>>,
+    sparse: BTreeMap<u32, Element>,
+}
+
+impl ElementTable {
+    /// Look up element at `index` in O(1) for dense arrays.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self, index: u32) -> Option<&Element> {
+        let idx = index as usize;
+        if let Some(slot) = self.dense.get(idx) {
+            return slot.as_ref();
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse.get(&index)
+    }
+
+    /// Look up or insert a default element at `index`.
+    #[inline]
+    pub(crate) fn get_or_insert_default(&mut self, index: u32) -> &mut Element {
+        let idx = index as usize;
+        if idx < self.dense.len() {
+            return self.dense[idx].get_or_insert_with(Element::default);
+        }
+        if idx < DENSE_MAX_LEN && idx <= self.dense.len().saturating_add(DENSE_GAP_LIMIT) {
+            self.grow_dense_to(idx + 1);
+            return self.dense[idx].get_or_insert_with(Element::default);
+        }
+        self.sparse.entry(index).or_default()
+    }
+
+    /// Insert or replace an element at `index`.
+    #[inline]
+    pub(crate) fn insert(&mut self, index: u32, element: Element) {
+        let idx = index as usize;
+        if idx < self.dense.len() {
+            self.dense[idx] = Some(element);
+            return;
+        }
+        if idx < DENSE_MAX_LEN && idx <= self.dense.len().saturating_add(DENSE_GAP_LIMIT) {
+            self.grow_dense_to(idx + 1);
+            self.dense[idx] = Some(element);
+            return;
+        }
+        self.sparse.insert(index, element);
+    }
+
+    /// Remove any element at `index`.
+    #[inline]
+    pub(crate) fn remove(&mut self, index: u32) -> Option<Element> {
+        let idx = index as usize;
+        if idx < self.dense.len() {
+            let removed = self.dense[idx].take();
+            while matches!(self.dense.last(), Some(None)) {
+                self.dense.pop();
+            }
+            return removed;
+        }
+        self.sparse.remove(&index)
+    }
+
+    /// True when no elements are stored in either dense or sparse storage.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sparse.is_empty() && self.dense.iter().all(Option::is_none)
+    }
+
+    /// Number of present elements across dense and sparse storage.
+    #[must_use]
+    pub(crate) fn present_len(&self) -> usize {
+        self.dense.iter().filter(|slot| slot.is_some()).count() + self.sparse.len()
+    }
+
+    /// Present indices in strict ascending order.
+    #[must_use]
+    pub(crate) fn keys_vec(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.dense.len() + self.sparse.len());
+        for (idx, slot) in self.dense.iter().enumerate() {
+            if slot.is_some()
+                && let Ok(index) = u32::try_from(idx)
+            {
+                out.push(index);
+            }
+        }
+        out.extend(self.sparse.keys().copied());
+        out
+    }
+
+    /// Visits all `(index, &Element)` pairs in strict ascending index order.
+    pub(crate) fn for_each_in_order(&self, mut f: impl FnMut(u32, &Element)) {
+        for (idx, slot) in self.dense.iter().enumerate() {
+            if let Some(element) = slot
+                && let Ok(index) = u32::try_from(idx)
+            {
+                f(index, element);
+            }
+        }
+        for (&index, element) in &self.sparse {
+            f(index, element);
+        }
+    }
+
+    /// Smallest present index in `start..end_excl`, if any.
+    #[must_use]
+    pub(crate) fn next_in_range(&self, start: u32, end_excl: u32) -> Option<u32> {
+        if start >= end_excl {
+            return None;
+        }
+        let dense_start = (start as usize).min(self.dense.len());
+        let dense_end = (end_excl as usize).min(self.dense.len());
+        for idx in dense_start..dense_end {
+            if self.dense[idx].is_some()
+                && let Ok(index) = u32::try_from(idx)
+            {
+                return Some(index);
+            }
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse
+            .range(start..end_excl)
+            .next()
+            .map(|(&index, _)| index)
+    }
+
+    /// Smallest present index `>= start`, if any.
+    #[must_use]
+    pub(crate) fn next_from(&self, start: u32) -> Option<u32> {
+        let dense_start = (start as usize).min(self.dense.len());
+        for idx in dense_start..self.dense.len() {
+            if self.dense[idx].is_some()
+                && let Ok(index) = u32::try_from(idx)
+            {
+                return Some(index);
+            }
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse.range(start..).next().map(|(&index, _)| index)
+    }
+
+    /// Largest present index `<= max`, if any.
+    #[must_use]
+    pub(crate) fn prev_at_most(&self, max: u32) -> Option<u32> {
+        if !self.sparse.is_empty()
+            && let Some((&index, _)) = self.sparse.range(..=max).next_back()
+        {
+            return Some(index);
+        }
+        if self.dense.is_empty() {
+            return None;
+        }
+        let top = (max as usize).min(self.dense.len() - 1);
+        for idx in (0..=top).rev() {
+            if self.dense[idx].is_some()
+                && let Ok(index) = u32::try_from(idx)
+            {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Grows `dense` to `new_len`, absorbing any `sparse` keys `< new_len` so
+    /// the disjointness invariant (`sparse` keys `>= dense.len()`) holds.
+    fn grow_dense_to(&mut self, new_len: usize) {
+        self.dense.resize_with(new_len, || None);
+        if self.sparse.is_empty() {
+            return;
+        }
+        let Ok(limit) = u32::try_from(new_len) else {
+            return;
+        };
+        let to_move: Vec<u32> = self
+            .sparse
+            .range(..limit)
+            .map(|(&index, _)| index)
+            .collect();
+        for index in to_move {
+            if let Some(element) = self.sparse.remove(&index) {
+                self.dense[index as usize] = Some(element);
+            }
+        }
+    }
 }
 
 /// Environment binding storage boxed off [`JsCell`] so non-environment cells
@@ -780,35 +980,31 @@ impl JsCell {
             .map_or(&[], |e| e.code_units.as_slice())
     }
 
-    /// Borrow indexed elements map if allocated.
+    /// Borrow indexed elements table if allocated.
     #[inline]
     #[must_use]
-    pub(crate) fn elements_map(&self) -> Option<&BTreeMap<u32, Element>> {
-        self.elements.as_deref().map(|table| &table.map)
+    pub(crate) fn elements_map(&self) -> Option<&ElementTable> {
+        self.elements.as_deref()
     }
 
-    /// Borrow indexed elements map mutably without allocating if absent.
+    /// Borrow indexed elements table mutably without allocating if absent.
     #[inline]
-    pub(crate) fn elements_map_mut_opt(&mut self) -> Option<&mut BTreeMap<u32, Element>> {
-        self.elements.as_deref_mut().map(|table| &mut table.map)
+    pub(crate) fn elements_map_mut_opt(&mut self) -> Option<&mut ElementTable> {
+        self.elements.as_deref_mut()
     }
 
-    /// Borrow indexed elements map mutably, allocating on first write.
+    /// Borrow indexed elements table mutably, allocating on first write.
     #[inline]
-    pub(crate) fn elements_map_mut(&mut self) -> &mut BTreeMap<u32, Element> {
-        &mut self
-            .elements
+    pub(crate) fn elements_map_mut(&mut self) -> &mut ElementTable {
+        self.elements
             .get_or_insert_with(|| Box::new(ElementTable::default()))
-            .map
     }
 
     /// True when no indexed elements are stored.
     #[inline]
     #[must_use]
     pub(crate) fn elements_is_empty(&self) -> bool {
-        self.elements
-            .as_deref()
-            .is_none_or(|table| table.map.is_empty())
+        self.elements.as_deref().is_none_or(ElementTable::is_empty)
     }
 
     /// Read environment bindings without allocating [`EnvBindings`].
@@ -1083,23 +1279,42 @@ impl JsCell {
     }
 }
 
+#[inline]
+fn mark_field_if_live(field: &GcField<JsCell>, tracer: &mut Tracer<'_>) {
+    if !field.raw().is_null() {
+        tracer.mark_field(field);
+    }
+}
+
+#[inline]
+fn update_field_if_live(field: &mut GcField<JsCell>, updater: &mut PointerUpdater<'_>) {
+    if !field.raw().is_null() {
+        updater.update_field(field);
+    }
+}
+
+#[inline]
 fn mark_slot(slot: &Slot, tracer: &mut Tracer<'_>) {
-    tracer.mark_field(&slot.edge);
+    mark_field_if_live(&slot.edge, tracer);
 }
 
+#[inline]
 fn update_slot(slot: &mut Slot, updater: &mut PointerUpdater<'_>) {
-    updater.update_field(&mut slot.edge);
+    update_field_if_live(&mut slot.edge, updater);
 }
 
-// SAFETY: Every `GcField` in `JsCell` (inline fields, `props`, optional
+// SAFETY: Every non-null `GcField` in `JsCell` (inline fields, `props`, optional
 // `elements`, optional `env_bindings`, and optional `extra` slots/reactions)
-// is visited in both `trace` and `update_pointers`. The `KIND_STRING` early
-// return runs only when `!derived && !extensible && props.is_empty()` and all
-// optional containers are `None`, where only `proto` is populated.
+// is visited in both `trace` and `update_pointers`. Null `GcField`s are a no-op
+// in both `Tracer::mark_field` and `PointerUpdater::update_field`, and
+// non-accessor `Prop`s always keep null `getter`/`setter` fields. The
+// `KIND_STRING` early return runs only when `!derived && !extensible &&
+// props.is_empty()` and all optional containers are `None`, where only `proto`
+// is populated.
 #[allow(unsafe_code)]
 unsafe impl Trace for JsCell {
     fn trace(&self, tracer: &mut Tracer<'_>) {
-        tracer.mark_field(&self.proto);
+        mark_field_if_live(&self.proto, tracer);
         if self.kind == KIND_STRING
             && !self.derived
             && !self.extensible
@@ -1112,29 +1327,34 @@ unsafe impl Trace for JsCell {
         }
         for prop in &self.props {
             mark_slot(&prop.value, tracer);
-            tracer.mark_field(&prop.getter);
-            tracer.mark_field(&prop.setter);
+            if prop.accessor {
+                mark_field_if_live(&prop.getter, tracer);
+                mark_field_if_live(&prop.setter, tracer);
+            }
         }
         if let Some(elements) = &self.elements {
-            for element in elements.map.values() {
+            for element in elements.dense.iter().flatten() {
+                mark_slot(&element.slot, tracer);
+            }
+            for element in elements.sparse.values() {
                 mark_slot(&element.slot, tracer);
             }
         }
-        tracer.mark_field(&self.env);
-        tracer.mark_field(&self.home);
-        tracer.mark_field(&self.parent);
-        tracer.mark_field(&self.target);
-        tracer.mark_field(&self.realm);
+        mark_field_if_live(&self.env, tracer);
+        mark_field_if_live(&self.home, tracer);
+        mark_field_if_live(&self.parent, tracer);
+        mark_field_if_live(&self.target, tracer);
+        mark_field_if_live(&self.realm, tracer);
         if let Some(env_bindings) = &self.env_bindings {
             for binding in &env_bindings.list {
                 mark_slot(&binding.slot, tracer);
-                tracer.mark_field(&binding.alias_env);
+                mark_field_if_live(&binding.alias_env, tracer);
             }
         }
         if let Some(extra) = &self.extra {
-            tracer.mark_field(&extra.captured_this);
-            tracer.mark_field(&extra.captured_target);
-            tracer.mark_field(&extra.captured_ctor);
+            mark_field_if_live(&extra.captured_this, tracer);
+            mark_field_if_live(&extra.captured_target, tracer);
+            mark_field_if_live(&extra.captured_ctor, tracer);
             for entry in &extra.entries {
                 mark_slot(&entry.key, tracer);
                 mark_slot(&entry.value, tracer);
@@ -1143,11 +1363,11 @@ unsafe impl Trace for JsCell {
             mark_slot(&extra.promise_result, tracer);
             for reaction in &extra.promise_fulfill_reactions {
                 mark_slot(&reaction.handler, tracer);
-                tracer.mark_field(&reaction.capability);
+                mark_field_if_live(&reaction.capability, tracer);
             }
             for reaction in &extra.promise_reject_reactions {
                 mark_slot(&reaction.handler, tracer);
-                tracer.mark_field(&reaction.capability);
+                mark_field_if_live(&reaction.capability, tracer);
             }
             mark_slot(&extra.capability_resolve, tracer);
             mark_slot(&extra.capability_reject, tracer);
@@ -1155,7 +1375,7 @@ unsafe impl Trace for JsCell {
     }
 
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
-        updater.update_field(&mut self.proto);
+        update_field_if_live(&mut self.proto, updater);
         if self.kind == KIND_STRING
             && !self.derived
             && !self.extensible
@@ -1168,29 +1388,34 @@ unsafe impl Trace for JsCell {
         }
         for prop in &mut self.props {
             update_slot(&mut prop.value, updater);
-            updater.update_field(&mut prop.getter);
-            updater.update_field(&mut prop.setter);
+            if prop.accessor {
+                update_field_if_live(&mut prop.getter, updater);
+                update_field_if_live(&mut prop.setter, updater);
+            }
         }
         if let Some(elements) = &mut self.elements {
-            for element in elements.map.values_mut() {
+            for element in elements.dense.iter_mut().flatten() {
+                update_slot(&mut element.slot, updater);
+            }
+            for element in elements.sparse.values_mut() {
                 update_slot(&mut element.slot, updater);
             }
         }
-        updater.update_field(&mut self.env);
-        updater.update_field(&mut self.home);
-        updater.update_field(&mut self.parent);
-        updater.update_field(&mut self.target);
-        updater.update_field(&mut self.realm);
+        update_field_if_live(&mut self.env, updater);
+        update_field_if_live(&mut self.home, updater);
+        update_field_if_live(&mut self.parent, updater);
+        update_field_if_live(&mut self.target, updater);
+        update_field_if_live(&mut self.realm, updater);
         if let Some(env_bindings) = &mut self.env_bindings {
             for binding in &mut env_bindings.list {
                 update_slot(&mut binding.slot, updater);
-                updater.update_field(&mut binding.alias_env);
+                update_field_if_live(&mut binding.alias_env, updater);
             }
         }
         if let Some(extra) = &mut self.extra {
-            updater.update_field(&mut extra.captured_this);
-            updater.update_field(&mut extra.captured_target);
-            updater.update_field(&mut extra.captured_ctor);
+            update_field_if_live(&mut extra.captured_this, updater);
+            update_field_if_live(&mut extra.captured_target, updater);
+            update_field_if_live(&mut extra.captured_ctor, updater);
             for entry in &mut extra.entries {
                 update_slot(&mut entry.key, updater);
                 update_slot(&mut entry.value, updater);
@@ -1199,11 +1424,11 @@ unsafe impl Trace for JsCell {
             update_slot(&mut extra.promise_result, updater);
             for reaction in &mut extra.promise_fulfill_reactions {
                 update_slot(&mut reaction.handler, updater);
-                updater.update_field(&mut reaction.capability);
+                update_field_if_live(&mut reaction.capability, updater);
             }
             for reaction in &mut extra.promise_reject_reactions {
                 update_slot(&mut reaction.handler, updater);
-                updater.update_field(&mut reaction.capability);
+                update_field_if_live(&mut reaction.capability, updater);
             }
             update_slot(&mut extra.capability_resolve, updater);
             update_slot(&mut extra.capability_reject, updater);
@@ -1250,15 +1475,15 @@ impl SnapshotCodec for JsCell {
             out.push(u8::from(prop.accessor));
         }
         if let Some(elements) = &self.elements {
-            push_u32(&mut out, u32_len(elements.map.len())?);
-            for (index, element) in &elements.map {
-                push_u32(&mut out, *index);
+            push_u32(&mut out, u32_len(elements.present_len())?);
+            elements.for_each_in_order(|index, element| {
+                push_u32(&mut out, index);
                 push_u64(&mut out, element.slot.imm);
                 push_u32(&mut out, element.slot.edge.raw().raw());
                 out.push(u8::from(element.writable));
                 out.push(u8::from(element.enumerable));
                 out.push(u8::from(element.configurable));
-            }
+            });
         } else {
             push_u32(&mut out, 0);
         }

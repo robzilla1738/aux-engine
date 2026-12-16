@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::ViewportRenderer;
 use ae_base::{FrameId, NodeSlot, ProcessId, StoragePartitionId};
 use ae_compositor::{
     CompositorError, ContentRect, FRAME_CENTER_RGBA, FrameSchedule, TILE_EDGE_PX, TileGrid,
@@ -799,6 +800,103 @@ impl InteractiveBrowser {
         })
     }
 
+    /// Hit-tests `(root_x, root_y)` reusing a painted [`ViewportRenderer`]'s
+    /// cached [`ae_paint::HitTestScene`] and live [`ae_paint::PaintPropertyTrees`]
+    /// when available (zero duplicate layout/CSS fetch), falling back cleanly
+    /// to [`Self::hit_test_point`] for uncached frames or child OOPIFs.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if coordinates are non-finite or hit-testing fails.
+    pub fn hit_test_point_with_renderer(
+        &self,
+        renderer: &ViewportRenderer,
+        root_x: f32,
+        root_y: f32,
+    ) -> Result<DomHit, InteractionError> {
+        let hit = self.kernel.hit_test(root_x, root_y)?;
+        let root_frame = self.root_frame();
+        if hit.frame_id == root_frame
+            && let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
+            && let Some(properties) = renderer.live_hit_test_properties()
+        {
+            let frame = self.frame_ref(root_frame)?;
+            let document = frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("root frame has no live document".into())
+            })?;
+            #[allow(clippy::cast_precision_loss)]
+            let (doc_x, doc_y) = if scroll_baked {
+                (root_x, root_y)
+            } else {
+                (root_x + scroll.0 as f32, root_y + scroll.1 as f32)
+            };
+            let element =
+                geometry::hit_test_element_with_scene(scene, properties, &document, doc_x, doc_y)?;
+            let tag_name = element
+                .map(|slot| document.element_local_name(slot).map(str::to_owned))
+                .transpose()?;
+            let element_id = match element {
+                Some(slot) => document.attribute(slot, "id")?.map(str::to_owned),
+                None => None,
+            };
+            let origin = self.kernel.viewport_to_root(root_frame, 0.0, 0.0)?;
+            let bounds_in_root = match element {
+                Some(slot) => geometry::node_bounds_with_scene(scene, properties, &document, slot)?
+                    .map(|bounds| bounds.offset(origin.x, origin.y)),
+                None => None,
+            };
+            return Ok(DomHit {
+                frame_id: hit.frame_id,
+                process_id: hit.process_id,
+                element,
+                tag_name,
+                element_id,
+                bounds_in_root,
+                frame_content_x: hit.content_x,
+                frame_content_y: hit.content_y,
+            });
+        }
+        self.hit_test_point(root_x, root_y)
+    }
+
+    /// Returns the resolved link URL at `(root_x, root_y)` reusing a painted
+    /// [`ViewportRenderer`]'s cached `HitTestScene`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing or DOM inspection fails.
+    pub fn link_at_point_with_renderer(
+        &self,
+        renderer: &ViewportRenderer,
+        root_x: f32,
+        root_y: f32,
+    ) -> Result<Option<String>, InteractionError> {
+        let hit = self.hit_test_point_with_renderer(renderer, root_x, root_y)?;
+        self.link_for_dom_hit(&hit)
+    }
+
+    fn link_for_dom_hit(&self, hit: &DomHit) -> Result<Option<String>, InteractionError> {
+        let Some(element) = hit.element else {
+            return Ok(None);
+        };
+        let frame = self.frame_ref(hit.frame_id)?;
+        let document =
+            frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("frame has no live document".into())
+            })?;
+        let Some((href, _)) = link_target_at(&document, element)? else {
+            return Ok(None);
+        };
+        let resolved = match resolve_click_navigation(&frame.url, &href, None) {
+            Some(
+                ClickNavigation::Load(url)
+                | ClickNavigation::Fragment(url)
+                | ClickNavigation::NewTab(url)
+                | ClickNavigation::Post { url, .. },
+            ) => Some(url),
+            None => None,
+        };
+        Ok(resolved)
+    }
+
     /// Returns the resolved link URL at `(root_x, root_y)` if the hit element
     /// is inside an `<a>` or `<area>` with a navigable `href` (for context menu
     /// actions such as "Open Link in New Tab" and "Copy Link Address").
@@ -834,6 +932,22 @@ impl InteractiveBrowser {
         Ok(resolved)
     }
 
+    /// Handles a genuine pointer-down event reusing a painted
+    /// [`ViewportRenderer`]'s cached `HitTestScene` (zero duplicate layout).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing, DOM focus, or event dispatch fails.
+    pub fn pointer_down_with_renderer(
+        &mut self,
+        renderer: &ViewportRenderer,
+        root_x: f32,
+        root_y: f32,
+        click_count: usize,
+    ) -> Result<PointerDownOutcome, InteractionError> {
+        let hit = self.hit_test_point_with_renderer(renderer, root_x, root_y)?;
+        self.finish_pointer_down(hit, root_x, root_y, click_count)
+    }
+
     /// Handles a genuine pointer-down event at `(root_x, root_y)` in viewport
     /// CSS coordinates: fires `mousedown`, focuses the hit element on default
     /// action, updates double/triple-click selection, and records the drag
@@ -850,6 +964,16 @@ impl InteractiveBrowser {
         click_count: usize,
     ) -> Result<PointerDownOutcome, InteractionError> {
         let hit = self.hit_test_point(root_x, root_y)?;
+        self.finish_pointer_down(hit, root_x, root_y, click_count)
+    }
+
+    fn finish_pointer_down(
+        &mut self,
+        hit: DomHit,
+        root_x: f32,
+        root_y: f32,
+        click_count: usize,
+    ) -> Result<PointerDownOutcome, InteractionError> {
         let frame_id = hit.frame_id;
         let before_loc = self.frame_location_href(frame_id);
         let Some(element) = hit.element else {
@@ -907,6 +1031,22 @@ impl InteractiveBrowser {
         })
     }
 
+    /// Updates CSS `:hover` state, link-hover preview, and drag text selection
+    /// reusing a painted [`ViewportRenderer`]'s cached `HitTestScene`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing or DOM updates fail.
+    pub fn pointer_move_with_renderer(
+        &mut self,
+        renderer: &ViewportRenderer,
+        root_x: f32,
+        root_y: f32,
+        dragging: bool,
+    ) -> Result<HoverOutcome, InteractionError> {
+        let hit = self.hit_test_point_with_renderer(renderer, root_x, root_y)?;
+        self.finish_pointer_move(&hit, root_x, root_y, dragging)
+    }
+
     /// Updates CSS `:hover` state, link-hover preview, and (when `dragging`)
     /// live text selection from the pointer-down anchor to `(root_x, root_y)`.
     ///
@@ -919,6 +1059,16 @@ impl InteractiveBrowser {
         dragging: bool,
     ) -> Result<HoverOutcome, InteractionError> {
         let hit = self.hit_test_point(root_x, root_y)?;
+        self.finish_pointer_move(&hit, root_x, root_y, dragging)
+    }
+
+    fn finish_pointer_move(
+        &mut self,
+        hit: &DomHit,
+        root_x: f32,
+        root_y: f32,
+        dragging: bool,
+    ) -> Result<HoverOutcome, InteractionError> {
         let frame_id = hit.frame_id;
         let mut outcome = HoverOutcome::default();
         let hover_changed = {
@@ -980,6 +1130,21 @@ impl InteractiveBrowser {
         Ok(outcome)
     }
 
+    /// Completes a genuine pointer press reusing a painted
+    /// [`ViewportRenderer`]'s cached `HitTestScene`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing, DOM dispatch, or activation fails.
+    pub fn pointer_up_with_renderer(
+        &mut self,
+        renderer: &ViewportRenderer,
+        root_x: f32,
+        root_y: f32,
+    ) -> Result<ClickOutcome, InteractionError> {
+        let hit = self.hit_test_point_with_renderer(renderer, root_x, root_y)?;
+        self.finish_pointer_up(hit)
+    }
+
     /// Completes a genuine pointer press at `(root_x, root_y)`: fires `mouseup`,
     /// and when the gesture was not a text-selection drag, fires `click` and
     /// runs link/control activation unless canceled by `preventDefault()`.
@@ -993,8 +1158,12 @@ impl InteractiveBrowser {
         root_x: f32,
         root_y: f32,
     ) -> Result<ClickOutcome, InteractionError> {
-        let down = self.pointer_down_state.take();
         let hit = self.hit_test_point(root_x, root_y)?;
+        self.finish_pointer_up(hit)
+    }
+
+    fn finish_pointer_up(&mut self, hit: DomHit) -> Result<ClickOutcome, InteractionError> {
+        let down = self.pointer_down_state.take();
         let target_element = hit
             .element
             .or_else(|| down.as_ref().and_then(|d| d.element));
@@ -2065,6 +2234,51 @@ impl InteractiveBrowser {
         })
     }
 
+    /// Scrolls the innermost nested `overflow: auto | scroll` container under
+    /// `(root_x, root_y)` (using `renderer`'s cached paint-order `HitTestScene`),
+    /// chaining to the root viewport scroll when the container is absent or
+    /// already at its scroll boundary (CSS Overflow 3 §3, CSS Overscroll Behavior).
+    ///
+    /// Returns `Ok(true)` when a nested element or root viewport scroll offset
+    /// changed.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if coordinates are non-finite or DOM scroll fails.
+    pub fn scroll_at_with_renderer(
+        &mut self,
+        renderer: &ViewportRenderer,
+        root_x: f32,
+        root_y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<bool, InteractionError> {
+        if let Ok(Some(container)) = renderer.scroll_container_at_viewport_point(root_x, root_y) {
+            let root = self.root_frame();
+            let consumed = {
+                let frame = self.frame_mut(root)?;
+                frame.view.embed_mut().with_document_mut(|document| {
+                    let (cur_x, cur_y) = document.element_scroll_offset(container.dom_node);
+                    let next_x = (cur_x + dx).clamp(0.0, container.max_scroll_x.max(0.0));
+                    let next_y = (cur_y + dy).clamp(0.0, container.max_scroll_y.max(0.0));
+                    if (next_x - cur_x).abs() > 0.25 || (next_y - cur_y).abs() > 0.25 {
+                        document.set_element_scroll_offset(container.dom_node, next_x, next_y);
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?
+            };
+            if consumed {
+                if let Ok(frame) = self.frame_mut(root) {
+                    frame.cached_layout.borrow_mut().take();
+                }
+                return Ok(true);
+            }
+        }
+        let _ = self.scroll_at(root_x, root_y, dx, dy)?;
+        Ok(true)
+    }
+
     /// Scrolls the frame under `(root_x, root_y)` by `(dx, dy)` CSS pixels.
     ///
     /// # Errors
@@ -2160,6 +2374,105 @@ impl InteractiveBrowser {
         })?;
         let laid = self.frame_layout(root)?;
         geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible `<a href>` matching `query`, reusing `renderer`'s cached
+    /// `HitTestScene` (zero duplicate layout).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_link_center_with_renderer(
+        &self,
+        renderer: &ViewportRenderer,
+        query: &str,
+    ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+        if let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
+            && let Some(properties) = renderer.live_hit_test_properties()
+        {
+            let root = self.root_frame();
+            let frame = self.frame_ref(root)?;
+            let document = frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("root frame has no live document".into())
+            })?;
+            return geometry::find_visible_link_point_with_scene(
+                scene,
+                properties,
+                None,
+                &document,
+                &frame.url,
+                (frame.viewport_width, frame.viewport_height),
+                scroll,
+                scroll_baked,
+                query,
+            );
+        }
+        self.visible_link_center(query)
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible safe same-origin `<a href>`, reusing `renderer`'s cached
+    /// `HitTestScene` (zero duplicate layout).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_same_origin_link_center_with_renderer(
+        &self,
+        renderer: &ViewportRenderer,
+        allowed_origins: &[String],
+    ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+        if let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
+            && let Some(properties) = renderer.live_hit_test_properties()
+        {
+            let root = self.root_frame();
+            let frame = self.frame_ref(root)?;
+            let document = frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("root frame has no live document".into())
+            })?;
+            return geometry::find_visible_same_origin_link_point_with_scene(
+                scene,
+                properties,
+                None,
+                &document,
+                &frame.url,
+                (frame.viewport_width, frame.viewport_height),
+                scroll,
+                scroll_baked,
+                allowed_origins,
+            );
+        }
+        self.visible_same_origin_link_center(allowed_origins)
+    }
+
+    /// Finds an on-screen clickable viewport point `(vx, vy)` for the first
+    /// visible enabled text/search `<input>` or `<textarea>`, reusing
+    /// `renderer`'s cached `HitTestScene` (zero duplicate layout).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or DOM inspection fails.
+    pub fn visible_text_input_center_with_renderer(
+        &self,
+        renderer: &ViewportRenderer,
+    ) -> Result<Option<(f32, f32, String)>, InteractionError> {
+        if let Some((scene, scroll, scroll_baked)) = renderer.cached_hit_test_scene()
+            && let Some(properties) = renderer.live_hit_test_properties()
+        {
+            let root = self.root_frame();
+            let frame = self.frame_ref(root)?;
+            let document = frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("root frame has no live document".into())
+            })?;
+            return geometry::find_visible_text_input_point_with_scene(
+                scene,
+                properties,
+                None,
+                &document,
+                (frame.viewport_width, frame.viewport_height),
+                scroll,
+                scroll_baked,
+            );
+        }
+        self.visible_text_input_center()
     }
 
     /// Finds an on-screen clickable viewport point `(vx, vy)` for the first

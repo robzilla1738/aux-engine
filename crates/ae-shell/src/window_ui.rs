@@ -19,6 +19,11 @@ use ae_compositor::{
     DamageKind, FrameDecision, FramePacer, MotionPreference as CompositorMotion,
     PresentationVisibility,
 };
+use ae_embed::navigation::{
+    ContentFailureKind, NavigationCoordinator, NavigationFailure, NavigationMethod,
+    NavigationStage, NavigationToken, NetworkFailureKind, RetryConsent, RetryPlan,
+    redact_url_for_trace,
+};
 use ae_embed::sdk::HostSurface;
 use ae_raster::Image;
 use ae_shell::chrome_icons::draw_rounded_pill;
@@ -36,10 +41,12 @@ use ae_shell::window_chrome::{
     scrollbar_offset_for_click, scrollbar_thumb, truncate,
 };
 use ae_shell::{
-    CaretMove, ClickNavigation, InteractiveBrowser, ProcessLauncher, ViewportRenderer,
-    locate_renderer_binary,
+    CaretMove, ClickNavigation, InteractionError, InteractiveBrowser, ProcessLauncher,
+    ViewportRenderer, locate_renderer_binary,
 };
-use ae_shell_headless::net_loader::FetchedDocument;
+use ae_shell_headless::net_loader::{
+    FetchedDocument, NetworkPolicy, fetch_document_navigation, fetch_document_post_navigation,
+};
 use ae_shell_headless::render::SharedSubresourceCache;
 
 use crate::window_journey::{self, JourneyStep};
@@ -90,12 +97,20 @@ struct CachedPageMeta {
 }
 
 struct PendingNavigation {
-    nav_id: u64,
-    request_id: u64,
+    token: NavigationToken,
     url: String,
-    rx: mpsc::Receiver<(u64, Result<FetchedDocument, String>)>,
+    method: NavigationMethod,
+    rx: mpsc::Receiver<(NavigationToken, Result<FetchedDocument, NavigationFailure>)>,
     started: Instant,
     last_spinner_tick: Instant,
+}
+
+struct CompletedNavigation {
+    tab_idx: usize,
+    token: NavigationToken,
+    requested_url: String,
+    method: NavigationMethod,
+    result: Result<FetchedDocument, NavigationFailure>,
 }
 
 #[derive(Debug)]
@@ -166,11 +181,12 @@ struct Tab {
     /// Stable monotonic tab identifier (`aux-engine/trace@1` `tab_id`).
     id: u64,
     browser: InteractiveBrowser,
+    /// Per-tab single-winner navigation coordinator (history preservation,
+    /// typed failures, and non-idempotent POST retry protection).
+    nav: NavigationCoordinator,
     url: String,
     /// Original URL requested when showing an error/crash page (`Reload` target).
     pending_reload_url: Option<String>,
-    /// Monotonic navigation generation for rejecting stale async completions.
-    nav_seq: u64,
     /// Active or most recent fetch request identifier for trace correlation.
     last_request_id: Option<u64>,
     /// In-flight background HTTP(S) document fetch (cancellable via Stop / Escape).
@@ -192,31 +208,73 @@ struct Tab {
 }
 
 impl Tab {
+    fn new(
+        id: u64,
+        browser: InteractiveBrowser,
+        url: String,
+        base_dir: Option<PathBuf>,
+        initial_failure: Option<NavigationFailure>,
+    ) -> Self {
+        let mut nav = NavigationCoordinator::new(id);
+        let mut last_request_id = None;
+        let pending_reload_url = if let Some(failure) = initial_failure {
+            if let Ok(token) = nav.begin(&url, NavigationMethod::Get) {
+                last_request_id = Some(token.request_id);
+                let _ = nav.fail(token, failure);
+            }
+            Some(url.clone())
+        } else {
+            if let Ok(token) = nav.begin(&url, NavigationMethod::Get) {
+                last_request_id = Some(token.request_id);
+                let _ = nav.commit(token, &url, 200, NavigationMethod::Get);
+            }
+            None
+        };
+        Self {
+            id,
+            browser,
+            nav,
+            url,
+            pending_reload_url,
+            last_request_id,
+            pending_nav: None,
+            loading_progress: None,
+            base_dir,
+            loading: false,
+            crashed: false,
+            zoom_percent: 100,
+            cached_page: None,
+            nav_started: Instant::now(),
+            subresource_cache: SharedSubresourceCache::new(),
+            viewport_renderer: ViewportRenderer::new(),
+            schedule: TabScheduleState::new(),
+        }
+    }
+
     fn trace_ids(&self) -> TraceIds {
+        let nav_gen = self.nav.navigation_generation();
         TraceIds {
             tab_id: Some(self.id),
-            document_id: Some(self.browser.history().current().document_id),
-            navigation_generation: (self.nav_seq > 0).then_some(self.nav_seq),
+            document_id: self
+                .nav
+                .committed_document_id()
+                .or_else(|| Some(self.browser.history().current().document_id)),
+            navigation_generation: (nav_gen > 0).then_some(nav_gen),
             request_id: self.last_request_id,
             input_event_id: None,
             presented_frame_id: None,
         }
     }
 
-    fn cancel_pending_nav(&mut self) -> Option<(u64, u64, String)> {
+    fn cancel_pending_nav(&mut self, reason: &str) -> Option<(NavigationToken, String)> {
         let cancelled = self
             .pending_nav
             .take()
-            .map(|pending| (pending.nav_id, pending.request_id, pending.url));
-        self.nav_seq = self.nav_seq.wrapping_add(1);
+            .map(|pending| (pending.token, pending.url));
+        self.nav.cancel_active(reason);
         self.loading = false;
         self.loading_progress = None;
         cancelled
-    }
-
-    fn next_nav_id(&mut self) -> u64 {
-        self.nav_seq = self.nav_seq.wrapping_add(1);
-        self.nav_seq
     }
     fn title(&self) -> String {
         if self.crashed {
@@ -392,7 +450,6 @@ struct Session {
     cpu_trace: Option<CpuTraceCollector>,
     trace: Option<SessionTrace>,
     next_tab_id: u64,
-    next_request_id: u64,
     next_input_event_id: u64,
     last_input_event_id: Option<u64>,
     next_presented_frame_id: u64,
@@ -412,12 +469,6 @@ impl Session {
     fn alloc_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.saturating_add(1);
-        id
-    }
-
-    fn alloc_request_id(&mut self) -> u64 {
-        let id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
         id
     }
 
@@ -669,7 +720,11 @@ impl Session {
             Ok(result) => result,
             Err(err) if self.active().pending_reload_url.is_none() => {
                 let failed_url = self.active().url.clone();
-                self.show_error_page(&failed_url, &err);
+                let failure = NavigationFailure::Paint {
+                    url: failed_url.clone(),
+                    detail: err,
+                };
+                self.show_error_page(&failed_url, &failure);
                 self.sync_window_title(window);
                 let err_state = self.chrome_state();
                 let (err_chrome, err_chrome_gen) = self.chrome_image(&err_state)?;
@@ -702,11 +757,41 @@ impl Session {
         }
         let uploaded_px = present_res?;
         let present_us = u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.record_present_telemetry(outcome, uploaded_px, present_us, queue_depth);
+        let tab_mut = self.active_mut();
+        tab_mut.schedule.dirty_while_hidden = false;
+        tab_mut.schedule.pending_damage = None;
+        let active_anim = meta.has_active_animations && tab_mut.schedule.settled_anim_frames < 2;
+        if let Some(pacer) = tab_mut.schedule.pacer.as_mut() {
+            pacer.set_active_animation(active_anim, None);
+        }
+        Ok(())
+    }
+
+    fn record_present_telemetry(
+        &mut self,
+        outcome: PresentOutcome,
+        uploaded_px: u64,
+        present_us: u64,
+        queue_depth: u64,
+    ) {
         if uploaded_px > 0
             && let Some(trace) = &mut self.cpu_trace
         {
             trace.record_present(self.visibility, uploaded_px, present_us, queue_depth);
         }
+        let presented_frame_id = if uploaded_px > 0 {
+            let frame_id = self.alloc_presented_frame_id();
+            let active_tab = self.active_mut();
+            if !active_tab.nav.has_first_visible_paint()
+                && let Some(doc_id) = active_tab.nav.committed_document_id()
+            {
+                let _ = active_tab.nav.record_first_visible_paint(doc_id, frame_id);
+            }
+            Some(frame_id)
+        } else {
+            None
+        };
         if self.trace.is_some() {
             let outcome_label = match outcome {
                 PresentOutcome::Unchanged => "unchanged",
@@ -714,9 +799,7 @@ impl Session {
                 PresentOutcome::Patch(_) => "patch",
             };
             let mut ids = self.active_trace_ids();
-            if uploaded_px > 0 {
-                ids.presented_frame_id = Some(self.alloc_presented_frame_id());
-            }
+            ids.presented_frame_id = presented_frame_id;
             self.record_trace(
                 ids,
                 &TraceEvent::FramePresent {
@@ -727,14 +810,6 @@ impl Session {
                 },
             );
         }
-        let tab_mut = self.active_mut();
-        tab_mut.schedule.dirty_while_hidden = false;
-        tab_mut.schedule.pending_damage = None;
-        let active_anim = meta.has_active_animations && tab_mut.schedule.settled_anim_frames < 2;
-        if let Some(pacer) = tab_mut.schedule.pacer.as_mut() {
-            pacer.set_active_animation(active_anim, None);
-        }
-        Ok(())
     }
 
     fn upload_present_outcome(
@@ -895,7 +970,13 @@ impl Session {
         let zoom = f64::from(self.active().zoom_percent) / 100.0;
         #[allow(clippy::cast_possible_truncation)]
         let (lx, ly) = ((x / zoom) as f32, ((y - chrome_h) / zoom) as f32);
-        let link_url = self.active().browser.link_at_point(lx, ly).ok().flatten();
+        let link_url = {
+            let tab = self.active();
+            tab.browser
+                .link_at_point_with_renderer(&tab.viewport_renderer, lx, ly)
+                .ok()
+                .flatten()
+        };
         let has_copyable = self
             .active_mut()
             .browser
@@ -1003,25 +1084,13 @@ impl Session {
             self.page_height_pts(),
         )?;
         let tab_id = self.alloc_tab_id();
-        self.tabs.push(Tab {
-            id: tab_id,
+        self.tabs.push(Tab::new(
+            tab_id,
             browser,
-            url: "about:newtab".to_owned(),
-            pending_reload_url: None,
-            nav_seq: 0,
-            last_request_id: None,
-            pending_nav: None,
-            loading_progress: None,
-            base_dir: None,
-            loading: false,
-            crashed: false,
-            zoom_percent: 100,
-            cached_page: None,
-            nav_started: Instant::now(),
-            subresource_cache: SharedSubresourceCache::new(),
-            viewport_renderer: ViewportRenderer::new(),
-            schedule: TabScheduleState::new(),
-        });
+            "about:newtab".to_owned(),
+            None,
+            None,
+        ));
         self.active = self.tabs.len().saturating_sub(1);
         self.focus = InputFocus::Omnibox;
         self.omnibox.focus_and_select_all("");
@@ -1050,25 +1119,13 @@ impl Session {
             self.page_height_pts(),
         )?;
         let tab_id = self.alloc_tab_id();
-        self.tabs.push(Tab {
-            id: tab_id,
+        self.tabs.push(Tab::new(
+            tab_id,
             browser,
-            url: "about:newtab".to_owned(),
-            pending_reload_url: None,
-            nav_seq: 0,
-            last_request_id: None,
-            pending_nav: None,
-            loading_progress: None,
-            base_dir: None,
-            loading: false,
-            crashed: false,
-            zoom_percent: 100,
-            cached_page: None,
-            nav_started: Instant::now(),
-            subresource_cache: SharedSubresourceCache::new(),
-            viewport_renderer: ViewportRenderer::new(),
-            schedule: TabScheduleState::new(),
-        });
+            "about:newtab".to_owned(),
+            None,
+            None,
+        ));
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
         if self.trace.is_some() {
@@ -1093,13 +1150,15 @@ impl Session {
             return Ok(());
         }
         let mut tab = self.tabs.remove(index);
+        let pre_close_ids = tab.trace_ids();
+        let closed_url = RedactedUrl::from_raw(&tab.url);
+        let cancelled = tab.cancel_pending_nav("tab_closed");
+        tab.nav.mark_tab_closed();
         if self.trace.is_some() {
-            let ids = tab.trace_ids();
-            let closed_url = RedactedUrl::from_raw(&tab.url);
-            if let Some((nav_id, req_id, pending_url)) = tab.cancel_pending_nav() {
-                let mut cancel_ids = ids;
-                cancel_ids.navigation_generation = Some(nav_id);
-                cancel_ids.request_id = Some(req_id);
+            if let Some((token, pending_url)) = cancelled {
+                let mut cancel_ids = pre_close_ids;
+                cancel_ids.navigation_generation = Some(token.navigation_generation);
+                cancel_ids.request_id = Some(token.request_id);
                 self.record_trace(
                     cancel_ids,
                     &TraceEvent::NavigationCancel {
@@ -1108,7 +1167,7 @@ impl Session {
                     },
                 );
             }
-            self.record_trace(ids, &TraceEvent::TabClose { url: closed_url });
+            self.record_trace(pre_close_ids, &TraceEvent::TabClose { url: closed_url });
         }
         tab.viewport_renderer.clear_caches();
         if tab.url != "about:newtab" {
@@ -1142,25 +1201,13 @@ impl Session {
             self.page_height_pts(),
         )?;
         let tab_id = self.alloc_tab_id();
-        self.tabs.push(Tab {
-            id: tab_id,
+        self.tabs.push(Tab::new(
+            tab_id,
             browser,
-            url: "about:newtab".to_owned(),
-            pending_reload_url: None,
-            nav_seq: 0,
-            last_request_id: None,
-            pending_nav: None,
-            loading_progress: None,
-            base_dir: closed.base_dir,
-            loading: false,
-            crashed: false,
-            zoom_percent: 100,
-            cached_page: None,
-            nav_started: Instant::now(),
-            subresource_cache: SharedSubresourceCache::new(),
-            viewport_renderer: ViewportRenderer::new(),
-            schedule: TabScheduleState::new(),
-        });
+            "about:newtab".to_owned(),
+            closed.base_dir,
+            None,
+        ));
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
         if self.trace.is_some() {
@@ -1181,9 +1228,15 @@ impl Session {
             _ => new_tab_html(self.theme, BUILD_COMMIT),
         };
         let tab = self.active_mut();
+        let token = tab
+            .nav
+            .begin(url, NavigationMethod::Get)
+            .map_err(|error| error.to_string())?;
+        tab.last_request_id = Some(token.request_id);
         tab.browser
             .navigate_root(url, &html)
             .map_err(|error| error.to_string())?;
+        let _ = tab.nav.commit(token, url, 200, NavigationMethod::Get);
         url.clone_into(&mut tab.url);
         tab.pending_reload_url = None;
         tab.base_dir = None;
@@ -1193,12 +1246,27 @@ impl Session {
         Ok(())
     }
 
-    fn show_error_page(&mut self, target_url: &str, err: &str) {
-        self.show_error_page_in_tab(self.active, target_url, err);
+    fn handle_navigation_failure_in_tab(&mut self, tab_idx: usize, failure: &NavigationFailure) {
+        let target_url = failure.url().to_owned();
+        if failure.is_renderer_loss() {
+            self.recover_into_crash_page_in_tab(tab_idx, &target_url, failure);
+        } else {
+            self.show_error_page_in_tab(tab_idx, &target_url, failure);
+        }
     }
 
-    fn show_error_page_in_tab(&mut self, tab_idx: usize, target_url: &str, err: &str) {
-        let html = error_page_html(target_url, err, self.theme);
+    fn show_error_page(&mut self, target_url: &str, failure: &NavigationFailure) {
+        self.show_error_page_in_tab(self.active, target_url, failure);
+    }
+
+    fn show_error_page_in_tab(
+        &mut self,
+        tab_idx: usize,
+        target_url: &str,
+        failure: &NavigationFailure,
+    ) {
+        let summary = failure.to_string();
+        let html = error_page_html(target_url, &summary, self.theme);
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             let _ = tab.browser.navigate_root("about:error", &html);
             target_url.clone_into(&mut tab.url);
@@ -1214,25 +1282,27 @@ impl Session {
                     ids,
                     &TraceEvent::NavigationFail {
                         url: RedactedUrl::from_raw(target_url),
-                        category: "network",
-                        status: None,
+                        category: failure.category_str(),
+                        status: failure_http_status(failure),
                         renderer_loss: false,
                     },
                 );
             }
         }
         if tab_idx == self.active {
-            self.status = truncate(err, 64);
+            self.status = truncate(&summary, 64);
         }
-        self.counters.navigation_failures.push(err.to_owned());
+        self.counters.navigation_failures.push(summary);
     }
 
-    fn recover_into_crash_page(&mut self, url: &str, reason: &str) {
-        self.recover_into_crash_page_in_tab(self.active, url, reason);
-    }
-
-    fn recover_into_crash_page_in_tab(&mut self, tab_idx: usize, url: &str, reason: &str) {
-        let html = crash_page_html(url, reason, self.theme);
+    fn recover_into_crash_page_in_tab(
+        &mut self,
+        tab_idx: usize,
+        url: &str,
+        failure: &NavigationFailure,
+    ) {
+        let reason = failure.to_string();
+        let html = crash_page_html(url, &reason, self.theme);
         if let Ok(fresh) = new_browser(
             &self.launcher,
             "about:crash",
@@ -1257,23 +1327,27 @@ impl Session {
                     ids,
                     &TraceEvent::NavigationFail {
                         url: RedactedUrl::from_raw(url),
-                        category: "renderer_loss",
-                        status: None,
+                        category: failure.category_str(),
+                        status: failure_http_status(failure),
                         renderer_loss: true,
                     },
                 );
             }
         }
+        if tab_idx == self.active {
+            self.status = truncate(&reason, 64);
+        }
+        self.counters.navigation_failures.push(reason);
     }
 
     fn cancel_active_pending_nav(&mut self, reason: &'static str) -> bool {
-        let Some((nav_id, req_id, pending_url)) = self.active_mut().cancel_pending_nav() else {
+        let Some((token, pending_url)) = self.active_mut().cancel_pending_nav(reason) else {
             return false;
         };
         if self.trace.is_some() {
             let mut ids = self.active_trace_ids();
-            ids.navigation_generation = Some(nav_id);
-            ids.request_id = Some(req_id);
+            ids.navigation_generation = Some(token.navigation_generation);
+            ids.request_id = Some(token.request_id);
             self.record_trace(
                 ids,
                 &TraceEvent::NavigationCancel {
@@ -1317,12 +1391,7 @@ impl Session {
 
     fn load_url_in_active(&mut self, url: &str, window: &mut Window) -> Result<(), String> {
         if url == "about:reload" {
-            let reload_target = self
-                .active()
-                .pending_reload_url
-                .clone()
-                .unwrap_or_else(|| self.active().url.clone());
-            return self.load_url_in_active(&reload_target, window);
+            return self.reload(false, window);
         }
         if !self.active().crashed
             && self.active().pending_reload_url.is_none()
@@ -1357,14 +1426,17 @@ impl Session {
 
         let lower = url.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            return self.load_http_url_in_active(url, window);
+            return self.start_http_navigation(url, NavigationMethod::Get, None, window);
         }
 
         // Local file navigation stays synchronous and immediate.
-        let request_id = self.alloc_request_id();
+        let token = self
+            .active_mut()
+            .nav
+            .begin(url, NavigationMethod::Get)
+            .map_err(|error| error.to_string())?;
         let tab = self.active_mut();
-        let _ = tab.next_nav_id();
-        tab.last_request_id = Some(request_id);
+        tab.last_request_id = Some(token.request_id);
         tab.loading = true;
         tab.loading_progress = Some(0.28);
         self.focus = InputFocus::Page;
@@ -1385,44 +1457,64 @@ impl Session {
         let tab = self.active_mut();
         tab.loading = false;
         tab.loading_progress = None;
-        if let Err(err) = result {
-            if err.contains("kernel") || err.contains("channel") || err.contains("renderer") {
-                self.recover_into_crash_page(url, &err);
-            } else {
-                self.show_error_page(url, &err);
+        match result {
+            Ok(()) => {
+                let committed_url = tab.url.clone();
+                let _ = tab
+                    .nav
+                    .commit(token, &committed_url, 200, NavigationMethod::Get);
+                if self.trace.is_some() {
+                    let ids = self.active_trace_ids();
+                    self.record_trace(
+                        ids,
+                        &TraceEvent::NavigationCommit {
+                            url: RedactedUrl::from_raw(&committed_url),
+                            same_document: false,
+                            restored_from_bfcache: false,
+                        },
+                    );
+                }
             }
-        } else if self.trace.is_some() {
-            let ids = self.active_trace_ids();
-            let committed_url = RedactedUrl::from_raw(&self.active().url);
-            self.record_trace(
-                ids,
-                &TraceEvent::NavigationCommit {
-                    url: committed_url,
-                    same_document: false,
-                    restored_from_bfcache: false,
-                },
-            );
+            Err(err) => {
+                let failure = interaction_error_to_navigation_failure(url, &err);
+                let _ = self.active_mut().nav.fail(token, failure.clone());
+                self.handle_navigation_failure_in_tab(self.active, &failure);
+            }
         }
         self.present(window)
     }
 
-    fn load_http_url_in_active(&mut self, url: &str, window: &mut Window) -> Result<(), String> {
-        let request_id = self.alloc_request_id();
-        let nav_id = self.active_mut().next_nav_id();
+    fn start_http_navigation(
+        &mut self,
+        url: &str,
+        method: NavigationMethod,
+        post_payload: Option<(Vec<u8>, String)>,
+        window: &mut Window,
+    ) -> Result<(), String> {
+        let token = self
+            .active_mut()
+            .nav
+            .begin(url, method)
+            .map_err(|error| error.to_string())?;
         let (tx, rx) = mpsc::channel();
         let target = url.to_owned();
+        let budget = NetworkPolicy::default().document_timeout;
         std::thread::spawn(move || {
-            let res = ae_shell_headless::net_loader::fetch_document(&target)
-                .map_err(|err| err.to_string());
-            let _ = tx.send((nav_id, res));
+            let res = match post_payload {
+                Some((body, content_type)) => {
+                    fetch_document_post_navigation(&target, &body, &content_type, budget)
+                }
+                None => fetch_document_navigation(&target, budget),
+            };
+            let _ = tx.send((token, res));
         });
         let now = Instant::now();
         let tab = self.active_mut();
-        tab.last_request_id = Some(request_id);
+        tab.last_request_id = Some(token.request_id);
         tab.pending_nav = Some(PendingNavigation {
-            nav_id,
-            request_id,
+            token,
             url: url.to_owned(),
+            method,
             rx,
             started: now,
             last_spinner_tick: now,
@@ -1437,7 +1529,7 @@ impl Session {
                 ids,
                 &TraceEvent::NavigationStart {
                     url: RedactedUrl::from_raw(url),
-                    method: "GET",
+                    method: method.as_str(),
                 },
             );
         }
@@ -1455,23 +1547,34 @@ impl Session {
     }
 
     fn poll_pending_navigation(&mut self, window: &mut Window) -> Result<(), String> {
-        let mut completed: Vec<(usize, u64, String, Result<FetchedDocument, String>)> = Vec::new();
+        let mut completed: Vec<CompletedNavigation> = Vec::new();
         let mut needs_repaint = false;
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             let Some(pending) = tab.pending_nav.as_mut() else {
                 continue;
             };
             match pending.rx.try_recv() {
-                Ok((completed_id, result)) => {
-                    completed.push((idx, completed_id, pending.url.clone(), result));
+                Ok((completed_token, result)) => {
+                    completed.push(CompletedNavigation {
+                        tab_idx: idx,
+                        token: completed_token,
+                        requested_url: pending.url.clone(),
+                        method: pending.method,
+                        result,
+                    });
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    completed.push((
-                        idx,
-                        pending.nav_id,
-                        pending.url.clone(),
-                        Err("network worker exited unexpectedly".to_owned()),
-                    ));
+                    completed.push(CompletedNavigation {
+                        tab_idx: idx,
+                        token: pending.token,
+                        requested_url: pending.url.clone(),
+                        method: pending.method,
+                        result: Err(NavigationFailure::Network {
+                            kind: NetworkFailureKind::WorkerDisconnected,
+                            url: pending.url.clone(),
+                            detail: "network worker exited unexpectedly".to_owned(),
+                        }),
+                    });
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     if pending.last_spinner_tick.elapsed() >= Duration::from_millis(120) {
@@ -1486,71 +1589,10 @@ impl Session {
         if needs_repaint && self.motion != MotionPreference::Reduced {
             self.spinner_phase = (self.spinner_phase + 0.55) % std::f32::consts::TAU;
         }
-        for (idx, completed_id, requested_url, result) in completed {
-            let Some(tab) = self.tabs.get_mut(idx) else {
-                continue;
-            };
-            // Reject stale/superseded async completions so a late response can
-            // never mutate a newer navigation or a different tab state.
-            if is_stale_navigation(tab.nav_seq, completed_id) {
-                continue;
+        for item in completed {
+            if self.complete_pending_navigation(item) {
+                needs_repaint = true;
             }
-            tab.pending_nav = None;
-            tab.loading = false;
-            tab.loading_progress = None;
-            if idx == self.active {
-                self.find_matches = FindMatches::default();
-            }
-            match result {
-                Ok(fetched) => {
-                    let final_url = fetched.final_url.clone();
-                    let commit_res = tab
-                        .browser
-                        .navigate_root(&fetched.final_url, &fetched.html)
-                        .map_err(|error| error.to_string());
-                    match commit_res {
-                        Ok(_) => {
-                            tab.url = tab.browser.current_url();
-                            tab.pending_reload_url = None;
-                            tab.base_dir = base_dir_for_url(&tab.url);
-                            tab.crashed = false;
-                            tab.reset_for_navigation();
-                            tab.viewport_renderer.notify_resource_arrival();
-                            tab.invalidate_cache();
-                            if idx != self.active {
-                                tab.schedule.dirty_while_hidden = true;
-                            }
-                            self.counters.navigations = self.counters.navigations.saturating_add(1);
-                            if self.trace.is_some() {
-                                let ids = tab.trace_ids();
-                                let committed_url = RedactedUrl::from_raw(&tab.url);
-                                self.record_trace(
-                                    ids,
-                                    &TraceEvent::NavigationCommit {
-                                        url: committed_url,
-                                        same_document: false,
-                                        restored_from_bfcache: false,
-                                    },
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            if err.contains("kernel")
-                                || err.contains("channel")
-                                || err.contains("renderer")
-                            {
-                                self.recover_into_crash_page_in_tab(idx, &final_url, &err);
-                            } else {
-                                self.show_error_page_in_tab(idx, &final_url, &err);
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.show_error_page_in_tab(idx, &requested_url, &err);
-                }
-            }
-            needs_repaint = true;
         }
         if needs_repaint {
             self.present(window)?;
@@ -1558,11 +1600,193 @@ impl Session {
         Ok(())
     }
 
-    fn navigate_active_to(&mut self, navigation: ClickNavigation) -> Result<(), String> {
+    fn record_stale_discard(&mut self, token: NavigationToken, url: &str) {
+        if self.trace.is_some() {
+            let ids = TraceIds {
+                tab_id: Some(token.tab_id),
+                document_id: None,
+                navigation_generation: Some(token.navigation_generation),
+                request_id: Some(token.request_id),
+                input_event_id: self.last_input_event_id,
+                presented_frame_id: None,
+            };
+            self.record_trace(
+                ids,
+                &TraceEvent::NavigationCancel {
+                    url: RedactedUrl::from_raw(url),
+                    reason: "stale_discarded",
+                },
+            );
+        }
+    }
+
+    fn complete_pending_navigation(&mut self, item: CompletedNavigation) -> bool {
+        let CompletedNavigation {
+            tab_idx: idx,
+            token,
+            requested_url,
+            method,
+            result,
+        } = item;
+        match result {
+            Ok(fetched) => {
+                self.commit_fetched_document(idx, token, &requested_url, method, &fetched)
+            }
+            Err(failure) => {
+                let Some(tab) = self.tabs.get_mut(idx) else {
+                    return false;
+                };
+                if tab.nav.fail(token, failure.clone()).is_err() {
+                    self.record_stale_discard(token, failure.url());
+                    return false;
+                }
+                tab.pending_nav = None;
+                tab.loading = false;
+                tab.loading_progress = None;
+                if idx == self.active {
+                    self.find_matches = FindMatches::default();
+                }
+                self.handle_navigation_failure_in_tab(idx, &failure);
+                true
+            }
+        }
+    }
+
+    fn accept_fetched_stages(
+        &mut self,
+        idx: usize,
+        token: NavigationToken,
+        requested_url: &str,
+        fetched: &FetchedDocument,
+    ) -> bool {
+        let mut redirect_traces = Vec::new();
+        {
+            let Some(tab) = self.tabs.get_mut(idx) else {
+                return false;
+            };
+            let mut prev_url = requested_url;
+            for (hop_idx, hop_url) in fetched.redirect_chain.iter().enumerate() {
+                let hop = u8::try_from(hop_idx.saturating_add(1)).unwrap_or(u8::MAX);
+                let stage = NavigationStage::Redirected {
+                    from_redacted: redact_url_for_trace(prev_url),
+                    to_redacted: redact_url_for_trace(hop_url),
+                    hop,
+                };
+                if tab.nav.accept_stage(token, stage, hop_url).is_err() {
+                    self.record_stale_discard(token, &fetched.final_url);
+                    return false;
+                }
+                if self.trace.is_some() {
+                    redirect_traces.push((
+                        RedactedUrl::from_raw(prev_url),
+                        RedactedUrl::from_raw(hop_url),
+                    ));
+                }
+                prev_url = hop_url.as_str();
+            }
+            let response_stage = NavigationStage::ResponseReceived {
+                status: fetched.status,
+                content_type: (!fetched.content_type.is_empty())
+                    .then(|| fetched.content_type.clone()),
+            };
+            if tab
+                .nav
+                .accept_stage(token, response_stage, &fetched.final_url)
+                .is_err()
+            {
+                self.record_stale_discard(token, &fetched.final_url);
+                return false;
+            }
+        }
+        for (from, to) in redirect_traces {
+            let ids = TraceIds {
+                tab_id: Some(token.tab_id),
+                document_id: None,
+                navigation_generation: Some(token.navigation_generation),
+                request_id: Some(token.request_id),
+                input_event_id: self.last_input_event_id,
+                presented_frame_id: None,
+            };
+            self.record_trace(
+                ids,
+                &TraceEvent::NavigationRedirect {
+                    from,
+                    to,
+                    status: 0,
+                },
+            );
+        }
+        true
+    }
+
+    fn commit_fetched_document(
+        &mut self,
+        idx: usize,
+        token: NavigationToken,
+        requested_url: &str,
+        method: NavigationMethod,
+        fetched: &FetchedDocument,
+    ) -> bool {
+        if !self.accept_fetched_stages(idx, token, requested_url, fetched) {
+            return false;
+        }
+
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return false;
+        };
+        tab.pending_nav = None;
+        tab.loading = false;
+        tab.loading_progress = None;
+        if idx == self.active {
+            self.find_matches = FindMatches::default();
+        }
+        let final_url = fetched.final_url.clone();
+        match tab.browser.navigate_root(&fetched.final_url, &fetched.html) {
+            Ok(_) => {
+                if tab
+                    .nav
+                    .commit(token, &final_url, fetched.status, method)
+                    .is_err()
+                {
+                    self.record_stale_discard(token, &final_url);
+                    return false;
+                }
+                tab.url = tab.browser.current_url();
+                tab.pending_reload_url = None;
+                tab.base_dir = base_dir_for_url(&tab.url);
+                tab.crashed = false;
+                tab.reset_for_navigation();
+                tab.viewport_renderer.notify_resource_arrival();
+                tab.invalidate_cache();
+                if idx != self.active {
+                    tab.schedule.dirty_while_hidden = true;
+                }
+                self.counters.navigations = self.counters.navigations.saturating_add(1);
+                if self.trace.is_some() {
+                    let ids = tab.trace_ids();
+                    let committed_url = RedactedUrl::from_raw(&tab.url);
+                    self.record_trace(
+                        ids,
+                        &TraceEvent::NavigationCommit {
+                            url: committed_url,
+                            same_document: false,
+                            restored_from_bfcache: false,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                let failure = interaction_error_to_navigation_failure(&final_url, &err);
+                let _ = tab.nav.fail(token, failure.clone());
+                self.handle_navigation_failure_in_tab(idx, &failure);
+            }
+        }
+        true
+    }
+
+    fn navigate_active_to(&mut self, navigation: ClickNavigation) -> Result<(), InteractionError> {
         let tab = self.active_mut();
-        tab.browser
-            .navigate(navigation)
-            .map_err(|error| error.to_string())?;
+        tab.browser.navigate(navigation)?;
         tab.url = tab.browser.current_url();
         tab.pending_reload_url = None;
         tab.base_dir = base_dir_for_url(&tab.url);
@@ -1591,8 +1815,13 @@ impl Session {
         let _ = self.cancel_active_pending_nav("superseded");
         self.find_matches = FindMatches::default();
         let tab = self.active_mut();
+        let was_error_page = tab.pending_reload_url.is_some() || tab.crashed;
         match tab.browser.go_back() {
             Ok((restored, _, _)) => {
+                let delta = if was_error_page { 0 } else { -1 };
+                if let Ok(Some(committed)) = tab.nav.traverse_history(delta) {
+                    tab.last_request_id = Some(committed.token.request_id);
+                }
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
                 tab.base_dir = base_dir_for_url(&tab.url);
@@ -1624,6 +1853,9 @@ impl Session {
         let tab = self.active_mut();
         match tab.browser.go_forward() {
             Ok((restored, _, _)) => {
+                if let Ok(Some(committed)) = tab.nav.traverse_history(1) {
+                    tab.last_request_id = Some(committed.token.request_id);
+                }
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
                 tab.base_dir = base_dir_for_url(&tab.url);
@@ -1650,6 +1882,21 @@ impl Session {
     }
 
     fn reload(&mut self, bypass_cache: bool, window: &mut Window) -> Result<(), String> {
+        let retry_url = match self.active().nav.plan_retry(RetryConsent::Implicit) {
+            Some(RetryPlan::RequiresResubmitConsent { method, .. }) => {
+                self.status = format!(
+                    "Reload paused: {} requires resubmission consent",
+                    method.as_str()
+                );
+                return self.present(window);
+            }
+            Some(RetryPlan::Execute { url, .. }) => url,
+            None => self
+                .active()
+                .pending_reload_url
+                .clone()
+                .unwrap_or_else(|| self.active().url.clone()),
+        };
         if bypass_cache {
             self.active().subresource_cache.clear();
             self.active().browser.clear_stylesheet_cache();
@@ -1659,12 +1906,7 @@ impl Session {
                 .viewport_renderer
                 .notify_resource_arrival();
         }
-        let url = self
-            .active()
-            .pending_reload_url
-            .clone()
-            .unwrap_or_else(|| self.active().url.clone());
-        self.load_url_in_active(&url, window)
+        self.load_url_in_active(&retry_url, window)
     }
 
     fn adjust_zoom(&mut self, delta: i32, reset: bool, window: &mut Window) -> Result<(), String> {
@@ -1890,11 +2132,16 @@ impl Session {
         let zoom = f64::from(self.active().zoom_percent) / 100.0;
         #[allow(clippy::cast_possible_truncation)]
         let (lx, ly) = ((x / zoom) as f32, (y / zoom) as f32);
-        let outcome = self
-            .active_mut()
-            .browser
-            .pointer_down(lx, ly, click_count)
-            .map_err(|error| error.to_string())?;
+        let outcome = {
+            let Tab {
+                browser,
+                viewport_renderer,
+                ..
+            } = self.active_mut();
+            browser
+                .pointer_down_with_renderer(viewport_renderer, lx, ly, click_count)
+                .map_err(|error| error.to_string())?
+        };
         if outcome.selection_changed || outcome.hit.element.is_some() {
             self.active_mut().invalidate_cache();
         }
@@ -1911,11 +2158,16 @@ impl Session {
         let zoom = f64::from(self.active().zoom_percent) / 100.0;
         #[allow(clippy::cast_possible_truncation)]
         let (lx, ly) = ((x / zoom) as f32, (y / zoom) as f32);
-        let outcome = self
-            .active_mut()
-            .browser
-            .pointer_move(lx, ly, dragging)
-            .map_err(|error| error.to_string())?;
+        let outcome = {
+            let Tab {
+                browser,
+                viewport_renderer,
+                ..
+            } = self.active_mut();
+            browser
+                .pointer_move_with_renderer(viewport_renderer, lx, ly, dragging)
+                .map_err(|error| error.to_string())?
+        };
         let link_changed = outcome.hovered_link != self.hovered_page_link;
         if link_changed {
             self.hovered_page_link = outcome.hovered_link;
@@ -1945,11 +2197,16 @@ impl Session {
         let zoom = f64::from(self.active().zoom_percent) / 100.0;
         #[allow(clippy::cast_possible_truncation)]
         let (lx, ly) = ((x / zoom) as f32, (y / zoom) as f32);
-        let outcome = self
-            .active_mut()
-            .browser
-            .pointer_up(lx, ly)
-            .map_err(|error| error.to_string())?;
+        let outcome = {
+            let Tab {
+                browser,
+                viewport_renderer,
+                ..
+            } = self.active_mut();
+            browser
+                .pointer_up_with_renderer(viewport_renderer, lx, ly)
+                .map_err(|error| error.to_string())?
+        };
         self.finish_activation_navigation(outcome.navigation, modifiers, window)
     }
 
@@ -1979,13 +2236,50 @@ impl Session {
                     self.active_mut().invalidate_for_scroll();
                     return self.navigate_active_fragment(&target, window);
                 }
-                ClickNavigation::Post { .. } => {
+                ClickNavigation::Post {
+                    url,
+                    body,
+                    content_type,
+                } => {
+                    let lower = url.to_ascii_lowercase();
+                    if lower.starts_with("http://") || lower.starts_with("https://") {
+                        return self.start_http_navigation(
+                            &url,
+                            NavigationMethod::Post,
+                            Some((body, content_type)),
+                            window,
+                        );
+                    }
+                    let token = self
+                        .active_mut()
+                        .nav
+                        .begin(&url, NavigationMethod::Post)
+                        .map_err(|error| error.to_string())?;
                     let tab = self.active_mut();
+                    tab.last_request_id = Some(token.request_id);
                     tab.loading = true;
                     tab.loading_progress = Some(0.35);
                     let _ = self.present(window);
-                    if let Err(err) = self.navigate_active_to(navigation) {
-                        self.show_error_page(&self.active().url.clone(), &err);
+                    let post_nav = ClickNavigation::Post {
+                        url: url.clone(),
+                        body,
+                        content_type,
+                    };
+                    match self.navigate_active_to(post_nav) {
+                        Ok(()) => {
+                            let committed_url = self.active().url.clone();
+                            let _ = self.active_mut().nav.commit(
+                                token,
+                                &committed_url,
+                                200,
+                                NavigationMethod::Post,
+                            );
+                        }
+                        Err(err) => {
+                            let failure = interaction_error_to_navigation_failure(&url, &err);
+                            let _ = self.active_mut().nav.fail(token, failure.clone());
+                            self.handle_navigation_failure_in_tab(self.active, &failure);
+                        }
                     }
                     let tab = self.active_mut();
                     tab.loading = false;
@@ -2946,8 +3240,37 @@ fn detect_motion_preference() -> MotionPreference {
     MotionPreference::Full
 }
 
-const fn is_stale_navigation(current_seq: u64, completed_id: u64) -> bool {
-    current_seq != completed_id
+fn interaction_error_to_navigation_failure(url: &str, err: &InteractionError) -> NavigationFailure {
+    match err {
+        InteractionError::Kernel(_) => NavigationFailure::RendererLoss {
+            url: url.to_owned(),
+            detail: err.to_string(),
+        },
+        InteractionError::Render(_) | InteractionError::Compositor(_) => NavigationFailure::Paint {
+            url: url.to_owned(),
+            detail: err.to_string(),
+        },
+        InteractionError::Network(_) => NavigationFailure::Network {
+            kind: NetworkFailureKind::OfflineOrUnreachable,
+            url: url.to_owned(),
+            detail: err.to_string(),
+        },
+        InteractionError::Dom(_)
+        | InteractionError::Embed(_)
+        | InteractionError::History(_)
+        | InteractionError::InvalidState(_) => NavigationFailure::Content {
+            kind: ContentFailureKind::ParseFailed,
+            url: url.to_owned(),
+            detail: err.to_string(),
+        },
+    }
+}
+
+const fn failure_http_status(failure: &NavigationFailure) -> Option<u16> {
+    match failure {
+        NavigationFailure::HttpErrorStatus { status, .. } => Some(*status),
+        _ => None,
+    }
 }
 
 fn is_same_document_fragment(current_url: &str, target_url: &str) -> bool {
@@ -3841,80 +4164,36 @@ fn open_initial_tabs(
                 let base_dir = path.parent().map(Path::to_path_buf);
                 let browser =
                     new_browser(launcher, &url, &html, base_dir.clone(), width, page_height)?;
-                tabs.push(Tab {
-                    id: tab_id,
-                    browser,
-                    url,
-                    pending_reload_url: None,
-                    nav_seq: 0,
-                    last_request_id: None,
-                    pending_nav: None,
-                    loading_progress: None,
-                    base_dir,
-                    loading: false,
-                    crashed: false,
-                    zoom_percent: 100,
-                    cached_page: None,
-                    nav_started: Instant::now(),
-                    subresource_cache: SharedSubresourceCache::new(),
-                    viewport_renderer: ViewportRenderer::new(),
-                    schedule: TabScheduleState::new(),
-                });
+                tabs.push(Tab::new(tab_id, browser, url, base_dir, None));
             }
             LaunchTarget::Url(url) => {
-                let (final_url, html, pending_reload) =
-                    match ae_shell_headless::net_loader::fetch_document(url) {
+                let budget = NetworkPolicy::default().document_timeout;
+                let (final_url, html, initial_failure) =
+                    match fetch_document_navigation(url, budget) {
                         Ok(fetched) => (fetched.final_url, fetched.html, None),
-                        Err(err) => (
-                            url.clone(),
-                            error_page_html(url, &err.to_string(), theme),
-                            Some(url.clone()),
-                        ),
+                        Err(failure) => {
+                            let summary = failure.to_string();
+                            (
+                                url.clone(),
+                                error_page_html(url, &summary, theme),
+                                Some(failure),
+                            )
+                        }
                     };
                 let browser = new_browser(launcher, &final_url, &html, None, width, page_height)?;
-                tabs.push(Tab {
-                    id: tab_id,
-                    browser,
-                    url: final_url,
-                    pending_reload_url: pending_reload,
-                    nav_seq: 0,
-                    last_request_id: None,
-                    pending_nav: None,
-                    loading_progress: None,
-                    base_dir: None,
-                    loading: false,
-                    crashed: false,
-                    zoom_percent: 100,
-                    cached_page: None,
-                    nav_started: Instant::now(),
-                    subresource_cache: SharedSubresourceCache::new(),
-                    viewport_renderer: ViewportRenderer::new(),
-                    schedule: TabScheduleState::new(),
-                });
+                tabs.push(Tab::new(tab_id, browser, final_url, None, initial_failure));
             }
             LaunchTarget::NewTab => {
                 let html = new_tab_html(theme, BUILD_COMMIT);
                 let browser =
                     new_browser(launcher, "about:newtab", &html, None, width, page_height)?;
-                tabs.push(Tab {
-                    id: tab_id,
+                tabs.push(Tab::new(
+                    tab_id,
                     browser,
-                    url: "about:newtab".to_owned(),
-                    pending_reload_url: None,
-                    nav_seq: 0,
-                    last_request_id: None,
-                    pending_nav: None,
-                    loading_progress: None,
-                    base_dir: None,
-                    loading: false,
-                    crashed: false,
-                    zoom_percent: 100,
-                    cached_page: None,
-                    nav_started: Instant::now(),
-                    subresource_cache: SharedSubresourceCache::new(),
-                    viewport_renderer: ViewportRenderer::new(),
-                    schedule: TabScheduleState::new(),
-                });
+                    "about:newtab".to_owned(),
+                    None,
+                    None,
+                ));
             }
         }
     }
@@ -4032,7 +4311,6 @@ fn build_session(
         cpu_trace: CpuTraceCollector::from_env((width, height), dpr),
         trace,
         next_tab_id,
-        next_request_id: 1,
         next_input_event_id: 1,
         last_input_event_id: None,
         next_presented_frame_id: 1,
@@ -4521,11 +4799,12 @@ fn dispatch_click_link(
     pending_scroll: &PendingScroll,
     query: &str,
 ) -> Result<String, String> {
-    let target = session
-        .active()
-        .browser
-        .visible_link_center(query)
-        .map_err(|err| format!("click_link {query:?} layout failed: {err}"))?;
+    let target = {
+        let tab = session.active();
+        tab.browser
+            .visible_link_center_with_renderer(&tab.viewport_renderer, query)
+            .map_err(|err| format!("click_link {query:?} layout failed: {err}"))?
+    };
     let Some((vx, vy, href, text)) = target else {
         return Err(format!(
             "click_link {query:?} found no visible clickable link on {}",
@@ -4546,11 +4825,12 @@ fn dispatch_right_click_link(
     pending_scroll: &PendingScroll,
     query: &str,
 ) -> Result<String, String> {
-    let target = session
-        .active()
-        .browser
-        .visible_link_center(query)
-        .map_err(|err| format!("right_click_link {query:?} layout failed: {err}"))?;
+    let target = {
+        let tab = session.active();
+        tab.browser
+            .visible_link_center_with_renderer(&tab.viewport_renderer, query)
+            .map_err(|err| format!("right_click_link {query:?} layout failed: {err}"))?
+    };
     let Some((vx, vy, href, text)) = target else {
         return Err(format!(
             "right_click_link {query:?} found no visible clickable link on {}",
@@ -4589,11 +4869,12 @@ fn dispatch_hover_link(
     pending_scroll: &PendingScroll,
     query: &str,
 ) -> Result<String, String> {
-    let target = session
-        .active()
-        .browser
-        .visible_link_center(query)
-        .map_err(|err| format!("hover_link {query:?} layout failed: {err}"))?;
+    let target = {
+        let tab = session.active();
+        tab.browser
+            .visible_link_center_with_renderer(&tab.viewport_renderer, query)
+            .map_err(|err| format!("hover_link {query:?} layout failed: {err}"))?
+    };
     let Some((vx, vy, href, text)) = target else {
         return Err(format!(
             "hover_link {query:?} found no visible link on {}",
@@ -4627,11 +4908,12 @@ fn dispatch_click_same_origin_link(
     pending_scroll: &PendingScroll,
     allowed_origins: &[String],
 ) -> Result<String, String> {
-    let target = session
-        .active()
-        .browser
-        .visible_same_origin_link_center(allowed_origins)
-        .map_err(|err| format!("click_same_origin_link layout failed: {err}"))?;
+    let target = {
+        let tab = session.active();
+        tab.browser
+            .visible_same_origin_link_center_with_renderer(&tab.viewport_renderer, allowed_origins)
+            .map_err(|err| format!("click_same_origin_link layout failed: {err}"))?
+    };
     let Some((vx, vy, href, text)) = target else {
         return Err(format!(
             "click_same_origin_link found no visible safe same-origin link on {}",
@@ -4651,11 +4933,12 @@ fn dispatch_focus_text_input(
     handle: &mut Window,
     pending_scroll: &PendingScroll,
 ) -> Result<String, String> {
-    let target = session
-        .active()
-        .browser
-        .visible_text_input_center()
-        .map_err(|err| format!("focus_text_input layout failed: {err}"))?;
+    let target = {
+        let tab = session.active();
+        tab.browser
+            .visible_text_input_center_with_renderer(&tab.viewport_renderer)
+            .map_err(|err| format!("focus_text_input layout failed: {err}"))?
+    };
     let Some((vx, vy, label)) = target else {
         return Err(format!(
             "focus_text_input found no visible text input on {}",
@@ -5531,6 +5814,33 @@ fn schedule_next_visual_wakes(
     }
 }
 
+fn apply_pending_scroll(session: &mut Session, pending_scroll: &PendingScroll) -> bool {
+    let Some((x, y, dx, dy)) = pending_scroll.take() else {
+        return false;
+    };
+    if dx == 0.0 && dy == 0.0 {
+        return false;
+    }
+    let scrolled = {
+        let Tab {
+            browser,
+            viewport_renderer,
+            ..
+        } = session.active_mut();
+        browser
+            .scroll_at_with_renderer(viewport_renderer, x, y, dx, dy)
+            .is_ok()
+    };
+    if scrolled {
+        let tab = session.active_mut();
+        tab.schedule.note_activity();
+        if let Some(pacer) = tab.schedule.pacer.as_mut() {
+            pacer.mark_damage(DamageKind::CompositorOnly);
+        }
+    }
+    scrolled
+}
+
 fn idle_tick(
     session: &mut Session,
     handle: &mut Window,
@@ -5562,18 +5872,7 @@ fn idle_tick(
         );
     }
 
-    let mut scrolled = false;
-    if let Some((x, y, dx, dy)) = pending_scroll.take()
-        && (dx != 0.0 || dy != 0.0)
-    {
-        scrolled = session.active_mut().browser.scroll_at(x, y, dx, dy).is_ok();
-        if scrolled {
-            session.active_mut().schedule.note_activity();
-            if let Some(pacer) = session.active_mut().schedule.pacer.as_mut() {
-                pacer.mark_damage(DamageKind::CompositorOnly);
-            }
-        }
-    }
+    let scrolled = apply_pending_scroll(session, pending_scroll);
 
     if !session.visibility.should_paint() {
         if scrolled {
@@ -6037,9 +6336,66 @@ mod tests {
     }
 
     #[test]
-    fn stale_navigation_and_same_document_fragment_guards_hold() {
-        assert!(super::is_stale_navigation(4, 3));
-        assert!(!super::is_stale_navigation(4, 4));
+    fn navigation_coordinator_typed_errors_and_post_retry_guards_hold() -> TestResult {
+        use ae_embed::navigation::{
+            NavigationCoordinator, NavigationFailure, NavigationMethod, RetryConsent, RetryPlan,
+            StaleNavigation,
+        };
+        use ae_shell::InteractionError;
+
+        let mut nav = NavigationCoordinator::new(1);
+        let first = nav.begin("https://example.com/slow", NavigationMethod::Get)?;
+        let second = nav.begin("https://example.com/fast", NavigationMethod::Get)?;
+        assert!(matches!(
+            nav.commit(
+                first,
+                "https://example.com/slow",
+                200,
+                NavigationMethod::Get
+            ),
+            Err(StaleNavigation::Superseded { .. })
+        ));
+        let committed = nav.commit(
+            second,
+            "https://example.com/fast",
+            200,
+            NavigationMethod::Get,
+        )?;
+        assert_eq!(committed.final_url, "https://example.com/fast");
+
+        // A network error whose text mentions "renderer" must remain a typed
+        // Network failure rather than triggering crash recovery via substring match.
+        let net_err = InteractionError::Network("upstream renderer proxy timed out".to_owned());
+        let failure =
+            super::interaction_error_to_navigation_failure("https://example.com/", &net_err);
+        assert!(!failure.is_renderer_loss());
+        assert_eq!(failure.category_str(), "network");
+        assert_eq!(super::failure_http_status(&failure), None);
+
+        let http_err = NavigationFailure::HttpErrorStatus {
+            url: "https://example.com/missing".to_owned(),
+            status: 404,
+            content_type: Some("text/html".to_owned()),
+            error_body_html: None,
+        };
+        assert_eq!(super::failure_http_status(&http_err), Some(404));
+        assert!(!http_err.is_renderer_loss());
+
+        // POST reload must require explicit resubmission consent.
+        let post_tok = nav.begin("https://example.com/submit", NavigationMethod::Post)?;
+        let _ = nav.commit(
+            post_tok,
+            "https://example.com/submit",
+            200,
+            NavigationMethod::Post,
+        )?;
+        assert!(matches!(
+            nav.plan_retry(RetryConsent::Implicit),
+            Some(RetryPlan::RequiresResubmitConsent {
+                method: NavigationMethod::Post,
+                ..
+            })
+        ));
 
         assert!(super::is_same_document_fragment(
             "https://example.com/guide",
@@ -6057,5 +6413,6 @@ mod tests {
             "https://example.com/guide",
             "https://example.com/guide"
         ));
+        Ok(())
     }
 }

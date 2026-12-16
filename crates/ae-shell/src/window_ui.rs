@@ -26,6 +26,7 @@ use ae_shell::clipboard;
 use ae_shell::cpu_trace::{
     CpuTraceCollector, DamageRect, FrameRequest, RenderPath, WakeReason, WindowVisibility,
 };
+use ae_shell::trace::{RedactedTextMeta, RedactedUrl, SessionTrace, TraceEvent, TraceIds};
 use ae_shell::window_chrome::{
     CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, ContextMenuAction, ContextMenuItem,
     ContextMenuState, FindBarState, MotionPreference, OmniboxAction, OmniboxEditState,
@@ -89,6 +90,7 @@ struct CachedPageMeta {
 
 struct PendingNavigation {
     nav_id: u64,
+    request_id: u64,
     url: String,
     rx: mpsc::Receiver<(u64, Result<FetchedDocument, String>)>,
     started: Instant,
@@ -160,12 +162,16 @@ impl TabScheduleState {
 }
 
 struct Tab {
+    /// Stable monotonic tab identifier (`aux-engine/trace@1` `tab_id`).
+    id: u64,
     browser: InteractiveBrowser,
     url: String,
     /// Original URL requested when showing an error/crash page (`Reload` target).
     pending_reload_url: Option<String>,
     /// Monotonic navigation generation for rejecting stale async completions.
     nav_seq: u64,
+    /// Active or most recent fetch request identifier for trace correlation.
+    last_request_id: Option<u64>,
     /// In-flight background HTTP(S) document fetch (cancellable via Stop / Escape).
     pending_nav: Option<PendingNavigation>,
     /// Per-tab loading progress `[0.0, 1.0]`, independent across tabs.
@@ -185,11 +191,26 @@ struct Tab {
 }
 
 impl Tab {
-    fn cancel_pending_nav(&mut self) {
+    fn trace_ids(&self) -> TraceIds {
+        TraceIds {
+            tab_id: Some(self.id),
+            document_id: Some(self.browser.history().current().document_id),
+            navigation_generation: (self.nav_seq > 0).then_some(self.nav_seq),
+            request_id: self.last_request_id,
+            input_event_id: None,
+            presented_frame_id: None,
+        }
+    }
+
+    fn cancel_pending_nav(&mut self) -> Option<(u64, u64, String)> {
+        let cancelled = self
+            .pending_nav
+            .take()
+            .map(|pending| (pending.nav_id, pending.request_id, pending.url));
         self.nav_seq = self.nav_seq.wrapping_add(1);
-        self.pending_nav = None;
         self.loading = false;
         self.loading_progress = None;
+        cancelled
     }
 
     fn next_nav_id(&mut self) -> u64 {
@@ -359,6 +380,12 @@ struct Session {
     visibility: WindowVisibility,
     scheduled_wake_reason: WakeReason,
     cpu_trace: Option<CpuTraceCollector>,
+    trace: Option<SessionTrace>,
+    next_tab_id: u64,
+    next_request_id: u64,
+    next_input_event_id: u64,
+    last_input_event_id: Option<u64>,
+    next_presented_frame_id: u64,
     /// Set by `Cmd+Q` / closing last tab.
     should_close: bool,
 }
@@ -370,6 +397,43 @@ impl Session {
 
     fn active_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        id
+    }
+
+    fn alloc_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        id
+    }
+
+    fn alloc_input_event_id(&mut self) -> u64 {
+        let id = self.next_input_event_id;
+        self.next_input_event_id = self.next_input_event_id.saturating_add(1);
+        self.last_input_event_id = Some(id);
+        id
+    }
+
+    fn alloc_presented_frame_id(&mut self) -> u64 {
+        let id = self.next_presented_frame_id;
+        self.next_presented_frame_id = self.next_presented_frame_id.saturating_add(1);
+        id
+    }
+
+    fn active_trace_ids(&self) -> TraceIds {
+        let mut ids = self.active().trace_ids();
+        ids.input_event_id = self.last_input_event_id;
+        ids
+    }
+
+    fn record_trace(&mut self, ids: TraceIds, event: &TraceEvent) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.record(ids, event);
+        }
     }
 
     fn chrome_height_pts(&self) -> f64 {
@@ -627,12 +691,31 @@ impl Session {
             let _ = pacer.complete_frame();
         }
         let uploaded_px = present_res?;
-        if uploaded_px > 0 {
-            let present_us =
-                u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            if let Some(trace) = &mut self.cpu_trace {
-                trace.record_present(self.visibility, uploaded_px, present_us, queue_depth);
+        let present_us = u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if uploaded_px > 0
+            && let Some(trace) = &mut self.cpu_trace
+        {
+            trace.record_present(self.visibility, uploaded_px, present_us, queue_depth);
+        }
+        if self.trace.is_some() {
+            let outcome_label = match outcome {
+                PresentOutcome::Unchanged => "unchanged",
+                PresentOutcome::Full => "full",
+                PresentOutcome::Patch(_) => "patch",
+            };
+            let mut ids = self.active_trace_ids();
+            if uploaded_px > 0 {
+                ids.presented_frame_id = Some(self.alloc_presented_frame_id());
             }
+            self.record_trace(
+                ids,
+                &TraceEvent::FramePresent {
+                    outcome: outcome_label,
+                    pixels_uploaded: uploaded_px,
+                    present_us,
+                    visible: self.visibility.should_paint(),
+                },
+            );
         }
         let tab_mut = self.active_mut();
         tab_mut.schedule.dirty_while_hidden = false;
@@ -765,6 +848,11 @@ impl Session {
             self.animated.set(active_animated);
             self.tabs[index].schedule.note_activity();
             self.ensure_active_tab_visible();
+            if self.trace.is_some() {
+                let ids = self.active_trace_ids();
+                let url = RedactedUrl::from_raw(&self.tabs[index].url);
+                self.record_trace(ids, &TraceEvent::TabActivate { url });
+            }
         }
     }
 
@@ -904,11 +992,14 @@ impl Session {
             self.width,
             self.page_height_pts(),
         )?;
+        let tab_id = self.alloc_tab_id();
         self.tabs.push(Tab {
+            id: tab_id,
             browser,
             url: "about:newtab".to_owned(),
             pending_reload_url: None,
             nav_seq: 0,
+            last_request_id: None,
             pending_nav: None,
             loading_progress: None,
             base_dir: None,
@@ -926,6 +1017,15 @@ impl Session {
         self.omnibox.focus_and_select_all("");
         self.status.clear();
         self.ensure_active_tab_visible();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            self.record_trace(
+                ids,
+                &TraceEvent::TabOpen {
+                    url: RedactedUrl::from_raw("about:newtab"),
+                },
+            );
+        }
         self.present(window)
     }
 
@@ -939,11 +1039,14 @@ impl Session {
             self.width,
             self.page_height_pts(),
         )?;
+        let tab_id = self.alloc_tab_id();
         self.tabs.push(Tab {
+            id: tab_id,
             browser,
             url: "about:newtab".to_owned(),
             pending_reload_url: None,
             nav_seq: 0,
+            last_request_id: None,
             pending_nav: None,
             loading_progress: None,
             base_dir: None,
@@ -958,6 +1061,15 @@ impl Session {
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            self.record_trace(
+                ids,
+                &TraceEvent::TabOpen {
+                    url: RedactedUrl::from_raw(url),
+                },
+            );
+        }
         self.load_url_in_active(url, window)
     }
 
@@ -971,6 +1083,23 @@ impl Session {
             return Ok(());
         }
         let mut tab = self.tabs.remove(index);
+        if self.trace.is_some() {
+            let ids = tab.trace_ids();
+            let closed_url = RedactedUrl::from_raw(&tab.url);
+            if let Some((nav_id, req_id, pending_url)) = tab.cancel_pending_nav() {
+                let mut cancel_ids = ids;
+                cancel_ids.navigation_generation = Some(nav_id);
+                cancel_ids.request_id = Some(req_id);
+                self.record_trace(
+                    cancel_ids,
+                    &TraceEvent::NavigationCancel {
+                        url: RedactedUrl::from_raw(&pending_url),
+                        reason: "tab_closed",
+                    },
+                );
+            }
+            self.record_trace(ids, &TraceEvent::TabClose { url: closed_url });
+        }
         tab.viewport_renderer.clear_caches();
         if tab.url != "about:newtab" {
             self.closed_tabs.push(ClosedTab {
@@ -1002,11 +1131,14 @@ impl Session {
             self.width,
             self.page_height_pts(),
         )?;
+        let tab_id = self.alloc_tab_id();
         self.tabs.push(Tab {
+            id: tab_id,
             browser,
             url: "about:newtab".to_owned(),
             pending_reload_url: None,
             nav_seq: 0,
+            last_request_id: None,
             pending_nav: None,
             loading_progress: None,
             base_dir: closed.base_dir,
@@ -1021,6 +1153,15 @@ impl Session {
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            self.record_trace(
+                ids,
+                &TraceEvent::TabOpen {
+                    url: RedactedUrl::from_raw(&closed.url),
+                },
+            );
+        }
         self.load_url_in_active(&closed.url, window)
     }
 
@@ -1057,6 +1198,18 @@ impl Session {
             tab.loading_progress = None;
             tab.reset_for_navigation();
             tab.invalidate_cache();
+            if self.trace.is_some() {
+                let ids = tab.trace_ids();
+                self.record_trace(
+                    ids,
+                    &TraceEvent::NavigationFail {
+                        url: RedactedUrl::from_raw(target_url),
+                        category: "network",
+                        status: None,
+                        renderer_loss: false,
+                    },
+                );
+            }
         }
         if tab_idx == self.active {
             self.status = truncate(err, 64);
@@ -1088,7 +1241,38 @@ impl Session {
             tab.loading_progress = None;
             tab.reset_for_navigation();
             tab.invalidate_cache();
+            if self.trace.is_some() {
+                let ids = tab.trace_ids();
+                self.record_trace(
+                    ids,
+                    &TraceEvent::NavigationFail {
+                        url: RedactedUrl::from_raw(url),
+                        category: "renderer_loss",
+                        status: None,
+                        renderer_loss: true,
+                    },
+                );
+            }
         }
+    }
+
+    fn cancel_active_pending_nav(&mut self, reason: &'static str) -> bool {
+        let Some((nav_id, req_id, pending_url)) = self.active_mut().cancel_pending_nav() else {
+            return false;
+        };
+        if self.trace.is_some() {
+            let mut ids = self.active_trace_ids();
+            ids.navigation_generation = Some(nav_id);
+            ids.request_id = Some(req_id);
+            self.record_trace(
+                ids,
+                &TraceEvent::NavigationCancel {
+                    url: RedactedUrl::from_raw(&pending_url),
+                    reason,
+                },
+            );
+        }
+        true
     }
 
     fn navigate_active_fragment(
@@ -1096,7 +1280,7 @@ impl Session {
         target_url: &str,
         window: &mut Window,
     ) -> Result<(), String> {
-        self.active_mut().cancel_pending_nav();
+        let _ = self.cancel_active_pending_nav("superseded");
         self.find_matches = FindMatches::default();
         self.focus = InputFocus::Page;
         self.status.clear();
@@ -1106,6 +1290,18 @@ impl Session {
             .map_err(|error| error.to_string())?;
         tab.url = tab.browser.current_url();
         tab.invalidate_cache();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            let url = RedactedUrl::from_raw(&self.active().url);
+            self.record_trace(
+                ids,
+                &TraceEvent::NavigationCommit {
+                    url,
+                    same_document: true,
+                    restored_from_bfcache: false,
+                },
+            );
+        }
         self.present(window)
     }
 
@@ -1124,7 +1320,7 @@ impl Session {
         {
             return self.navigate_active_fragment(url, window);
         }
-        self.active_mut().cancel_pending_nav();
+        let _ = self.cancel_active_pending_nav("superseded");
         self.find_matches = FindMatches::default();
         if matches!(url, "about:newtab" | "about:aux" | "about:blank") {
             let canonical = if url == "about:blank" {
@@ -1135,41 +1331,44 @@ impl Session {
             self.load_internal_page(canonical)?;
             self.focus = InputFocus::Page;
             self.status.clear();
+            if self.trace.is_some() {
+                let ids = self.active_trace_ids();
+                self.record_trace(
+                    ids,
+                    &TraceEvent::NavigationCommit {
+                        url: RedactedUrl::from_raw(canonical),
+                        same_document: false,
+                        restored_from_bfcache: false,
+                    },
+                );
+            }
             return self.present(window);
         }
 
         let lower = url.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            let nav_id = self.active_mut().next_nav_id();
-            let (tx, rx) = mpsc::channel();
-            let target = url.to_owned();
-            std::thread::spawn(move || {
-                let res = ae_shell_headless::net_loader::fetch_document(&target)
-                    .map_err(|err| err.to_string());
-                let _ = tx.send((nav_id, res));
-            });
-            let now = Instant::now();
-            let tab = self.active_mut();
-            tab.pending_nav = Some(PendingNavigation {
-                nav_id,
-                url: url.to_owned(),
-                rx,
-                started: now,
-                last_spinner_tick: now,
-            });
-            tab.loading = true;
-            tab.loading_progress = Some(0.24);
-            self.focus = InputFocus::Page;
-            self.status.clear();
-            return self.present(window);
+            return self.load_http_url_in_active(url, window);
         }
 
         // Local file navigation stays synchronous and immediate.
+        let request_id = self.alloc_request_id();
         let tab = self.active_mut();
+        let _ = tab.next_nav_id();
+        tab.last_request_id = Some(request_id);
         tab.loading = true;
         tab.loading_progress = Some(0.28);
         self.focus = InputFocus::Page;
         self.status.clear();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            self.record_trace(
+                ids,
+                &TraceEvent::NavigationStart {
+                    url: RedactedUrl::from_raw(url),
+                    method: "FILE",
+                },
+            );
+        }
         let _ = self.present(window);
 
         let result = self.navigate_active_to(ClickNavigation::Load(url.to_owned()));
@@ -1182,16 +1381,64 @@ impl Session {
             } else {
                 self.show_error_page(url, &err);
             }
+        } else if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            let committed_url = RedactedUrl::from_raw(&self.active().url);
+            self.record_trace(
+                ids,
+                &TraceEvent::NavigationCommit {
+                    url: committed_url,
+                    same_document: false,
+                    restored_from_bfcache: false,
+                },
+            );
+        }
+        self.present(window)
+    }
+
+    fn load_http_url_in_active(&mut self, url: &str, window: &mut Window) -> Result<(), String> {
+        let request_id = self.alloc_request_id();
+        let nav_id = self.active_mut().next_nav_id();
+        let (tx, rx) = mpsc::channel();
+        let target = url.to_owned();
+        std::thread::spawn(move || {
+            let res = ae_shell_headless::net_loader::fetch_document(&target)
+                .map_err(|err| err.to_string());
+            let _ = tx.send((nav_id, res));
+        });
+        let now = Instant::now();
+        let tab = self.active_mut();
+        tab.last_request_id = Some(request_id);
+        tab.pending_nav = Some(PendingNavigation {
+            nav_id,
+            request_id,
+            url: url.to_owned(),
+            rx,
+            started: now,
+            last_spinner_tick: now,
+        });
+        tab.loading = true;
+        tab.loading_progress = Some(0.24);
+        self.focus = InputFocus::Page;
+        self.status.clear();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            self.record_trace(
+                ids,
+                &TraceEvent::NavigationStart {
+                    url: RedactedUrl::from_raw(url),
+                    method: "GET",
+                },
+            );
         }
         self.present(window)
     }
 
     fn stop_active_load(&mut self, window: &mut Window) -> Result<(), String> {
-        let tab = self.active_mut();
-        if !tab.loading && tab.pending_nav.is_none() {
+        if !self.active().loading && self.active().pending_nav.is_none() {
             return Ok(());
         }
-        tab.cancel_pending_nav();
+        let _ = self.cancel_active_pending_nav("user_stop");
         "Stopped loading".clone_into(&mut self.status);
         self.counters.navigations_stopped = self.counters.navigations_stopped.saturating_add(1);
         self.present(window)
@@ -1264,6 +1511,18 @@ impl Session {
                                 tab.schedule.dirty_while_hidden = true;
                             }
                             self.counters.navigations = self.counters.navigations.saturating_add(1);
+                            if self.trace.is_some() {
+                                let ids = tab.trace_ids();
+                                let committed_url = RedactedUrl::from_raw(&tab.url);
+                                self.record_trace(
+                                    ids,
+                                    &TraceEvent::NavigationCommit {
+                                        url: committed_url,
+                                        same_document: false,
+                                        restored_from_bfcache: false,
+                                    },
+                                );
+                            }
                         }
                         Err(err) => {
                             if err.contains("kernel")
@@ -1319,11 +1578,11 @@ impl Session {
     }
 
     fn go_back(&mut self, window: &mut Window) -> Result<(), String> {
-        self.active_mut().cancel_pending_nav();
+        let _ = self.cancel_active_pending_nav("superseded");
         self.find_matches = FindMatches::default();
         let tab = self.active_mut();
         match tab.browser.go_back() {
-            Ok(_) => {
+            Ok((restored, _, _)) => {
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
                 tab.base_dir = base_dir_for_url(&tab.url);
@@ -1331,6 +1590,18 @@ impl Session {
                 let _ = tab.browser.set_root_selection(None);
                 tab.invalidate_cache();
                 self.status.clear();
+                if self.trace.is_some() {
+                    let ids = self.active_trace_ids();
+                    let url = RedactedUrl::from_raw(&self.active().url);
+                    self.record_trace(
+                        ids,
+                        &TraceEvent::HistoryTraverse {
+                            direction: "back",
+                            url,
+                            restored_from_bfcache: restored,
+                        },
+                    );
+                }
             }
             Err(error) => self.status = truncate(&format!("back: {error}"), 64),
         }
@@ -1338,11 +1609,11 @@ impl Session {
     }
 
     fn go_forward(&mut self, window: &mut Window) -> Result<(), String> {
-        self.active_mut().cancel_pending_nav();
+        let _ = self.cancel_active_pending_nav("superseded");
         self.find_matches = FindMatches::default();
         let tab = self.active_mut();
         match tab.browser.go_forward() {
-            Ok(_) => {
+            Ok((restored, _, _)) => {
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
                 tab.base_dir = base_dir_for_url(&tab.url);
@@ -1350,6 +1621,18 @@ impl Session {
                 let _ = tab.browser.set_root_selection(None);
                 tab.invalidate_cache();
                 self.status.clear();
+                if self.trace.is_some() {
+                    let ids = self.active_trace_ids();
+                    let url = RedactedUrl::from_raw(&self.active().url);
+                    self.record_trace(
+                        ids,
+                        &TraceEvent::HistoryTraverse {
+                            direction: "forward",
+                            url,
+                            restored_from_bfcache: restored,
+                        },
+                    );
+                }
             }
             Err(error) => self.status = truncate(&format!("forward: {error}"), 64),
         }
@@ -3142,7 +3425,10 @@ fn open_initial_tabs(
         targets.to_vec()
     };
     let mut tabs = Vec::with_capacity(effective.len());
+    let mut next_tab_id = 1_u64;
     for target in &effective {
+        let tab_id = next_tab_id;
+        next_tab_id = next_tab_id.saturating_add(1);
         match target {
             LaunchTarget::File(path) => {
                 let html = std::fs::read_to_string(path)
@@ -3152,10 +3438,12 @@ fn open_initial_tabs(
                 let browser =
                     new_browser(launcher, &url, &html, base_dir.clone(), width, page_height)?;
                 tabs.push(Tab {
+                    id: tab_id,
                     browser,
                     url,
                     pending_reload_url: None,
                     nav_seq: 0,
+                    last_request_id: None,
                     pending_nav: None,
                     loading_progress: None,
                     base_dir,
@@ -3181,10 +3469,12 @@ fn open_initial_tabs(
                     };
                 let browser = new_browser(launcher, &final_url, &html, None, width, page_height)?;
                 tabs.push(Tab {
+                    id: tab_id,
                     browser,
                     url: final_url,
                     pending_reload_url: pending_reload,
                     nav_seq: 0,
+                    last_request_id: None,
                     pending_nav: None,
                     loading_progress: None,
                     base_dir: None,
@@ -3203,10 +3493,12 @@ fn open_initial_tabs(
                 let browser =
                     new_browser(launcher, "about:newtab", &html, None, width, page_height)?;
                 tabs.push(Tab {
+                    id: tab_id,
                     browser,
                     url: "about:newtab".to_owned(),
                     pending_reload_url: None,
                     nav_seq: 0,
+                    last_request_id: None,
                     pending_nav: None,
                     loading_progress: None,
                     base_dir: None,
@@ -3278,6 +3570,25 @@ fn build_session(
     theme: ThemeMode,
     theme_locked: bool,
 ) -> Session {
+    let next_tab_id = u64::try_from(tabs.len()).unwrap_or(0).saturating_add(1);
+    let mut trace = SessionTrace::from_env();
+    if let Some(t) = trace.as_mut() {
+        t.record(
+            TraceIds::default(),
+            &TraceEvent::SessionStart {
+                viewport_pts: (width, height),
+                backing_scale: dpr,
+            },
+        );
+        for tab in &tabs {
+            t.record(
+                tab.trace_ids(),
+                &TraceEvent::TabOpen {
+                    url: RedactedUrl::from_raw(&tab.url),
+                },
+            );
+        }
+    }
     Session {
         tabs,
         closed_tabs: Vec::new(),
@@ -3313,6 +3624,12 @@ fn build_session(
         visibility: WindowVisibility::Visible,
         scheduled_wake_reason: WakeReason::AppearanceOrResize,
         cpu_trace: CpuTraceCollector::from_env((width, height), dpr),
+        trace,
+        next_tab_id,
+        next_request_id: 1,
+        next_input_event_id: 1,
+        last_input_event_id: None,
+        next_presented_frame_id: 1,
         should_close: false,
     }
 }
@@ -3669,6 +3986,37 @@ impl JourneyRunner {
         self.index = self.index.saturating_add(1);
         session.counters.journey_steps = session.counters.journey_steps.saturating_add(1);
         session.counters.journey_log.push(note.to_owned());
+        if session.trace.is_some() {
+            let ids = session.active_trace_ids();
+            let command = match note.split(':').next().unwrap_or("step") {
+                "wait_idle" => "wait_idle",
+                "wait_loading" => "wait_loading",
+                "wait_ms" => "wait_ms",
+                "click_omnibox" => "click_omnibox",
+                "click_back" => "click_back",
+                "click_forward" => "click_forward",
+                "click_reload_or_stop" => "click_reload_or_stop",
+                "type" => "type",
+                "key" => "key",
+                "scroll_down" => "scroll_down",
+                "scroll_up" => "scroll_up",
+                "click_link" => "click_link",
+                "right_click_link" => "right_click_link",
+                "click_same_origin_link" => "click_same_origin_link",
+                "focus_text_input" => "focus_text_input",
+                "screenshot" => "screenshot",
+                "close" => "close",
+                _ => "assert",
+            };
+            session.record_trace(
+                ids,
+                &TraceEvent::JourneyStep {
+                    step_index: self.index,
+                    command,
+                    ok: true,
+                },
+            );
+        }
     }
 }
 
@@ -4126,8 +4474,144 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
         return Err(format!("window input failed: {problem}"));
     }
     let mut session = session.borrow_mut();
+    record_session_end_trace(&mut session, &pump_receipt);
     flush_session_cpu_trace(&mut session, backing_scale);
     Ok(format_receipt(&session, backing_scale, &pump_receipt))
+}
+
+fn record_session_end_trace(session: &mut Session, pump_receipt: &ae_appkit::Receipt) {
+    if session.trace.is_none() {
+        return;
+    }
+    let reason = match pump_receipt.close_reason {
+        ae_appkit::CloseReason::Timeout => "timeout",
+        ae_appkit::CloseReason::UserClosed => "user-closed",
+    };
+    let ids = session.active_trace_ids();
+    let event = TraceEvent::SessionEnd {
+        reason,
+        tabs: session.tabs.len(),
+        navigations: session.counters.navigations,
+        frames_presented: pump_receipt.frames_presented,
+    };
+    session.record_trace(ids, &event);
+    if let Some(trace) = session.trace.as_mut() {
+        trace.flush();
+    }
+}
+
+fn trace_rich_input_event(session: &mut Session, event: &RichEvent, total_h: f64, chrome_h: f64) {
+    if session.trace.is_none() {
+        return;
+    }
+    let input_id = match event {
+        RichEvent::MouseDown { .. }
+        | RichEvent::MouseUp { .. }
+        | RichEvent::KeyDown { .. }
+        | RichEvent::ScrollWheel { .. } => session.alloc_input_event_id(),
+        _ => return,
+    };
+    let mut ids = session.active().trace_ids();
+    ids.input_event_id = Some(input_id);
+    let trace_event = match event {
+        RichEvent::MouseDown {
+            point,
+            button,
+            click_count,
+            ..
+        } => {
+            let (_, y) = ae_appkit::content_point_to_css(*point, total_h);
+            TraceEvent::InputPointer {
+                action: "down",
+                button: match button {
+                    MouseButton::Left => "left",
+                    MouseButton::Right => "right",
+                },
+                region: if session.context_menu.is_some() {
+                    "context_menu"
+                } else if y < chrome_h {
+                    "chrome"
+                } else {
+                    "page"
+                },
+                click_count: *click_count,
+            }
+        }
+        RichEvent::MouseUp { point, button, .. } => {
+            let (_, y) = ae_appkit::content_point_to_css(*point, total_h);
+            TraceEvent::InputPointer {
+                action: "up",
+                button: match button {
+                    MouseButton::Left => "left",
+                    MouseButton::Right => "right",
+                },
+                region: if y < chrome_h { "chrome" } else { "page" },
+                click_count: 0,
+            }
+        }
+        RichEvent::ScrollWheel { point, .. } => {
+            let (_, y) = ae_appkit::content_point_to_css(*point, total_h);
+            TraceEvent::InputPointer {
+                action: "wheel",
+                button: "none",
+                region: if y < chrome_h { "chrome" } else { "page" },
+                click_count: 0,
+            }
+        }
+        RichEvent::KeyDown {
+            text,
+            key_code,
+            modifiers,
+            ..
+        } => classify_trace_key_event(session.focus, text, *key_code, *modifiers),
+        _ => return,
+    };
+    session.record_trace(ids, &trace_event);
+}
+
+fn classify_trace_key_event(
+    focus: InputFocus,
+    text: &str,
+    key_code: KeyCode,
+    modifiers: Modifiers,
+) -> TraceEvent {
+    let mod_bits = u8::from(modifiers.shift())
+        | (u8::from(modifiers.control()) << 1)
+        | (u8::from(modifiers.option()) << 2)
+        | (u8::from(modifiers.command()) << 3);
+    let key_class = if modifiers.command() {
+        "shortcut"
+    } else {
+        match key_code {
+            KeyCode::Enter => "enter",
+            KeyCode::Escape => "escape",
+            KeyCode::Backspace | KeyCode::ForwardDelete => "delete",
+            KeyCode::Tab => "tab",
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown => "navigation",
+            KeyCode::Space | KeyCode::Character(_) => "printable",
+            KeyCode::Unknown => "unknown",
+        }
+    };
+    let focus_label = match focus {
+        InputFocus::Page => "page",
+        InputFocus::Omnibox => "omnibox",
+        InputFocus::FindBar => "find_bar",
+    };
+    let text_meta = (!modifiers.command() && !text.is_empty())
+        .then(|| RedactedTextMeta::from_text(text, false));
+    TraceEvent::InputKey {
+        key_class,
+        focus: focus_label,
+        modifiers: mod_bits,
+        text: text_meta,
+    }
 }
 
 fn run_schedule_step(
@@ -4187,6 +4671,7 @@ fn handle_rich_event(
 ) -> Result<EventDisposition, String> {
     let total_h = f64::from(session.height);
     let chrome_h = session.chrome_height_pts();
+    trace_rich_input_event(session, &event, total_h, chrome_h);
     match event {
         RichEvent::MouseDown {
             point,

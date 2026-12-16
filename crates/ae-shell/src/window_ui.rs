@@ -36,7 +36,8 @@ use ae_shell::window_chrome::{
     scrollbar_offset_for_click, scrollbar_thumb, truncate,
 };
 use ae_shell::{
-    ClickNavigation, InteractiveBrowser, ProcessLauncher, ViewportRenderer, locate_renderer_binary,
+    CaretMove, ClickNavigation, InteractiveBrowser, ProcessLauncher, ViewportRenderer,
+    locate_renderer_binary,
 };
 use ae_shell_headless::net_loader::FetchedDocument;
 use ae_shell_headless::render::SharedSubresourceCache;
@@ -287,6 +288,13 @@ struct TabDrag {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PagePointerState {
+    #[default]
+    Idle,
+    Pressed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum InputFocus {
     #[default]
     Page,
@@ -352,6 +360,8 @@ struct Session {
     tab_scroll: usize,
     hovered: Option<ChromeHit>,
     dragging_tab: Option<TabDrag>,
+    page_pointer: PagePointerState,
+    hovered_page_link: Option<String>,
     launcher: ProcessLauncher,
     width: u32,
     height: u32,
@@ -363,7 +373,7 @@ struct Session {
     focus: InputFocus,
     omnibox: OmniboxEditState,
     find_open: bool,
-    find_query: String,
+    find_edit: OmniboxEditState,
     find_matches: FindMatches,
     status: String,
     spinner_phase: f32,
@@ -502,7 +512,7 @@ impl Session {
             find: FindBarState {
                 open: self.find_open,
                 focused: self.focus == InputFocus::FindBar,
-                query: self.find_query.clone(),
+                query: self.find_edit.text.clone(),
                 active_match,
                 total_matches: self.find_matches.hits.len(),
             },
@@ -1673,7 +1683,7 @@ impl Session {
     }
 
     fn run_find(&mut self, forward: bool, step: bool) {
-        let query = self.find_query.trim().to_ascii_lowercase();
+        let query = self.find_edit.text.trim().to_ascii_lowercase();
         if query.is_empty() {
             self.find_matches = FindMatches::default();
             let _ = self.active_mut().browser.set_root_selection(None);
@@ -1852,15 +1862,16 @@ impl Session {
         }
     }
 
-    fn handle_page_click(
+    fn handle_page_mouse_down(
         &mut self,
         x: f64,
         y: f64,
-        modifiers: Modifiers,
+        click_count: usize,
         window: &mut Window,
     ) -> Result<(), String> {
         self.focus = InputFocus::Page;
         if x >= f64::from(self.width) - ae_shell::window_chrome::SCROLLBAR_WIDTH {
+            self.page_pointer = PagePointerState::Idle;
             let content = self.content_height.get();
             let page_h = f64::from(self.page_height_pts());
             if let Some(offset) = scrollbar_offset_for_click(page_h, content, y) {
@@ -1875,15 +1886,80 @@ impl Session {
             }
             return self.present(window);
         }
+        self.page_pointer = PagePointerState::Pressed;
         let zoom = f64::from(self.active().zoom_percent) / 100.0;
         #[allow(clippy::cast_possible_truncation)]
         let (lx, ly) = ((x / zoom) as f32, (y / zoom) as f32);
         let outcome = self
             .active_mut()
             .browser
-            .click_at(lx, ly)
+            .pointer_down(lx, ly, click_count)
             .map_err(|error| error.to_string())?;
-        if let Some(navigation) = outcome.navigation {
+        if outcome.selection_changed || outcome.hit.element.is_some() {
+            self.active_mut().invalidate_cache();
+        }
+        self.present(window)
+    }
+
+    fn handle_page_pointer_move(
+        &mut self,
+        x: f64,
+        y: f64,
+        dragging: bool,
+        window: &mut Window,
+    ) -> Result<(), String> {
+        let zoom = f64::from(self.active().zoom_percent) / 100.0;
+        #[allow(clippy::cast_possible_truncation)]
+        let (lx, ly) = ((x / zoom) as f32, (y / zoom) as f32);
+        let outcome = self
+            .active_mut()
+            .browser
+            .pointer_move(lx, ly, dragging)
+            .map_err(|error| error.to_string())?;
+        let link_changed = outcome.hovered_link != self.hovered_page_link;
+        if link_changed {
+            self.hovered_page_link = outcome.hovered_link;
+            if let Some(url) = self.hovered_page_link.as_deref() {
+                self.status = truncate(url, 84);
+            } else if !self.active().loading {
+                self.status.clear();
+            }
+        }
+        if outcome.hover_changed || outcome.selection_changed {
+            self.active_mut().invalidate_cache();
+            return self.present(window);
+        }
+        if link_changed {
+            return self.present(window);
+        }
+        Ok(())
+    }
+
+    fn handle_page_mouse_up(
+        &mut self,
+        x: f64,
+        y: f64,
+        modifiers: Modifiers,
+        window: &mut Window,
+    ) -> Result<(), String> {
+        let zoom = f64::from(self.active().zoom_percent) / 100.0;
+        #[allow(clippy::cast_possible_truncation)]
+        let (lx, ly) = ((x / zoom) as f32, (y / zoom) as f32);
+        let outcome = self
+            .active_mut()
+            .browser
+            .pointer_up(lx, ly)
+            .map_err(|error| error.to_string())?;
+        self.finish_activation_navigation(outcome.navigation, modifiers, window)
+    }
+
+    fn finish_activation_navigation(
+        &mut self,
+        navigation: Option<ClickNavigation>,
+        modifiers: Modifiers,
+        window: &mut Window,
+    ) -> Result<(), String> {
+        if let Some(navigation) = navigation {
             match navigation {
                 ClickNavigation::NewTab(target) => {
                     self.active_mut().invalidate_cache();
@@ -1919,8 +1995,19 @@ impl Session {
             }
         } else {
             if let Some(spa_url) = self.active_mut().browser.sync_root_spa_url() {
-                self.active_mut().url = spa_url;
+                self.active_mut().url.clone_from(&spa_url);
                 self.counters.navigations = self.counters.navigations.saturating_add(1);
+                if self.trace.is_some() {
+                    let ids = self.active_trace_ids();
+                    self.record_trace(
+                        ids,
+                        &TraceEvent::NavigationCommit {
+                            url: RedactedUrl::from_raw(&spa_url),
+                            same_document: true,
+                            restored_from_bfcache: false,
+                        },
+                    );
+                }
             }
             self.active_mut().invalidate_cache();
         }
@@ -1995,8 +2082,24 @@ impl Session {
                 Ok(true)
             }
             (InputFocus::FindBar, KeyCode::Backspace) => {
-                self.find_query.clear();
+                self.find_edit.delete_to_start();
                 self.run_find(true, false);
+                self.present(window)?;
+                Ok(true)
+            }
+            (InputFocus::Page, KeyCode::Left) if self.active().browser.is_focused_text_entry() => {
+                let _ = self
+                    .active_mut()
+                    .browser
+                    .move_caret_in_focused(CaretMove::Home, modifiers.shift());
+                self.present(window)?;
+                Ok(true)
+            }
+            (InputFocus::Page, KeyCode::Right) if self.active().browser.is_focused_text_entry() => {
+                let _ = self
+                    .active_mut()
+                    .browser
+                    .move_caret_in_focused(CaretMove::End, modifiers.shift());
                 self.present(window)?;
                 Ok(true)
             }
@@ -2048,7 +2151,7 @@ impl Session {
                 self.focus = InputFocus::FindBar;
                 self.present(window)
             }
-            (Some('g'), _) if self.find_open && !self.find_query.is_empty() => {
+            (Some('g'), _) if self.find_open && !self.find_edit.text.is_empty() => {
                 self.run_find(!modifiers.shift(), true);
                 self.present(window)
             }
@@ -2085,17 +2188,60 @@ impl Session {
                 }
                 Ok(())
             }
-            (Some('a'), _) => {
-                if self.focus == InputFocus::Omnibox {
-                    self.omnibox.select_all();
-                    return self.present(window);
-                }
-                Ok(())
-            }
+            (Some('a'), _) => self.handle_select_all(window),
             (Some('c'), _) => self.handle_copy(window),
             (Some('x'), _) => self.handle_cut(window),
             (Some('v'), _) => self.handle_paste(window),
             _ => Ok(()),
+        }
+    }
+
+    fn handle_select_all(&mut self, window: &mut Window) -> Result<(), String> {
+        match self.focus {
+            InputFocus::Omnibox => {
+                self.omnibox.select_all();
+                self.present(window)
+            }
+            InputFocus::FindBar => {
+                self.find_edit.select_all();
+                self.present(window)
+            }
+            InputFocus::Page => {
+                if self
+                    .active_mut()
+                    .browser
+                    .select_all_in_root()
+                    .unwrap_or(false)
+                {
+                    self.active_mut().invalidate_cache();
+                    return self.present(window);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn focus_trace_label(&self) -> &'static str {
+        match self.focus {
+            InputFocus::Page => "page",
+            InputFocus::Omnibox => "omnibox",
+            InputFocus::FindBar => "find_bar",
+        }
+    }
+
+    fn record_clipboard_trace(&mut self, action: &'static str, text: &str, blocked_secure: bool) {
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            let focus = self.focus_trace_label();
+            self.record_trace(
+                ids,
+                &TraceEvent::InputClipboard {
+                    action,
+                    focus,
+                    text: RedactedTextMeta::from_text(text, blocked_secure),
+                    blocked_secure,
+                },
+            );
         }
     }
 
@@ -2105,23 +2251,34 @@ impl Session {
                 .omnibox
                 .selected_text()
                 .unwrap_or_else(|| self.omnibox.text.clone());
+            self.record_clipboard_trace("copy", &text, false);
             if let Err(err) = clipboard::write_text(&text) {
                 self.status = truncate(&err, 64);
                 return self.present(window);
             }
             return Ok(());
         }
-        if self.focus == InputFocus::FindBar && !self.find_query.is_empty() {
-            let _ = clipboard::write_text(&self.find_query);
+        if self.focus == InputFocus::FindBar && !self.find_edit.text.is_empty() {
+            let text = self
+                .find_edit
+                .selected_text()
+                .unwrap_or_else(|| self.find_edit.text.clone());
+            self.record_clipboard_trace("copy", &text, false);
+            let _ = clipboard::write_text(&text);
             return Ok(());
         }
-        let copied = self
+        let outcome = self
             .active_mut()
             .browser
-            .copy_root_selection_or_control()
+            .copy_root_selection_or_control_checked()
             .unwrap_or_default();
-        if !copied.is_empty() {
-            let _ = clipboard::write_text(&copied);
+        self.record_clipboard_trace("copy", &outcome.text, outcome.blocked_secure);
+        if outcome.blocked_secure {
+            "Copy disabled in password field".clone_into(&mut self.status);
+            return self.present(window);
+        }
+        if !outcome.text.is_empty() {
+            let _ = clipboard::write_text(&outcome.text);
         }
         Ok(())
     }
@@ -2133,6 +2290,7 @@ impl Session {
                 .selected_text()
                 .unwrap_or_else(|| self.omnibox.text.clone());
             if !text.is_empty() {
+                self.record_clipboard_trace("cut", &text, false);
                 let _ = clipboard::write_text(&text);
                 if !self.omnibox.delete_selection() {
                     self.omnibox.text.clear();
@@ -2140,11 +2298,35 @@ impl Session {
                 }
                 return self.present(window);
             }
+            return Ok(());
         }
-        if self.focus == InputFocus::FindBar && !self.find_query.is_empty() {
-            let _ = clipboard::write_text(&self.find_query);
-            self.find_query.clear();
+        if self.focus == InputFocus::FindBar && !self.find_edit.text.is_empty() {
+            let text = self
+                .find_edit
+                .selected_text()
+                .unwrap_or_else(|| self.find_edit.text.clone());
+            self.record_clipboard_trace("cut", &text, false);
+            let _ = clipboard::write_text(&text);
+            if !self.find_edit.delete_selection() {
+                self.find_edit.text.clear();
+                self.find_edit.caret = 0;
+            }
             self.run_find(true, false);
+            return self.present(window);
+        }
+        let outcome = self
+            .active_mut()
+            .browser
+            .cut_in_focused()
+            .unwrap_or_default();
+        self.record_clipboard_trace("cut", &outcome.text, outcome.blocked_secure);
+        if outcome.blocked_secure {
+            "Cut disabled in password field".clone_into(&mut self.status);
+            return self.present(window);
+        }
+        if !outcome.text.is_empty() {
+            let _ = clipboard::write_text(&outcome.text);
+            self.active_mut().invalidate_cache();
             return self.present(window);
         }
         Ok(())
@@ -2158,18 +2340,150 @@ impl Session {
         if clean.is_empty() {
             return Ok(());
         }
+        let is_secure =
+            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+        self.record_clipboard_trace("paste", &clean, is_secure);
         match self.focus {
             InputFocus::Omnibox => {
                 self.omnibox.insert_str(&clean);
                 self.present(window)
             }
             InputFocus::FindBar => {
-                self.find_query.push_str(&clean);
+                self.find_edit.insert_str(&clean);
                 self.run_find(true, false);
                 self.present(window)
             }
             InputFocus::Page => {
                 if self.active_mut().browser.type_into_focused(&clean).is_ok() {
+                    self.active_mut().invalidate_cache();
+                    return self.present(window);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_ime_preedit(
+        &mut self,
+        text: &str,
+        selection_utf16: (u32, u32),
+        window: &mut Window,
+    ) -> Result<(), String> {
+        let is_secure =
+            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            let focus = self.focus_trace_label();
+            self.record_trace(
+                ids,
+                &TraceEvent::InputIme {
+                    phase: "preedit",
+                    focus,
+                    text: RedactedTextMeta::from_text(text, is_secure),
+                },
+            );
+        }
+        match self.focus {
+            InputFocus::Omnibox => {
+                self.omnibox.set_marked_text(text);
+                self.present(window)
+            }
+            InputFocus::FindBar => {
+                self.find_edit.set_marked_text(text);
+                self.run_find(true, false);
+                self.present(window)
+            }
+            InputFocus::Page => {
+                if self
+                    .active_mut()
+                    .browser
+                    .ime_preedit_in_focused(text, selection_utf16)
+                    .is_ok()
+                {
+                    self.active_mut().invalidate_cache();
+                    return self.present(window);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_ime_commit(&mut self, text: &str, window: &mut Window) -> Result<(), String> {
+        let is_secure =
+            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            let focus = self.focus_trace_label();
+            self.record_trace(
+                ids,
+                &TraceEvent::InputIme {
+                    phase: "commit",
+                    focus,
+                    text: RedactedTextMeta::from_text(text, is_secure),
+                },
+            );
+        }
+        match self.focus {
+            InputFocus::Omnibox => {
+                self.omnibox.commit_marked_text(Some(text));
+                self.present(window)
+            }
+            InputFocus::FindBar => {
+                self.find_edit.commit_marked_text(Some(text));
+                self.run_find(true, false);
+                self.present(window)
+            }
+            InputFocus::Page => {
+                if self
+                    .active_mut()
+                    .browser
+                    .ime_commit_in_focused(Some(text))
+                    .is_ok()
+                {
+                    self.active_mut().invalidate_cache();
+                    return self.present(window);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_ime_cancel(&mut self, window: &mut Window) -> Result<(), String> {
+        let is_secure =
+            self.focus == InputFocus::Page && self.active().browser.is_focused_secure_field();
+        if self.trace.is_some() {
+            let ids = self.active_trace_ids();
+            let focus = self.focus_trace_label();
+            self.record_trace(
+                ids,
+                &TraceEvent::InputIme {
+                    phase: "cancel",
+                    focus,
+                    text: RedactedTextMeta::from_text("", is_secure),
+                },
+            );
+        }
+        match self.focus {
+            InputFocus::Omnibox => {
+                if self.omnibox.cancel_marked_text() {
+                    return self.present(window);
+                }
+                Ok(())
+            }
+            InputFocus::FindBar => {
+                if self.find_edit.cancel_marked_text() {
+                    self.run_find(true, false);
+                    return self.present(window);
+                }
+                Ok(())
+            }
+            InputFocus::Page => {
+                if self
+                    .active_mut()
+                    .browser
+                    .ime_cancel_in_focused()
+                    .unwrap_or(false)
+                {
                     self.active_mut().invalidate_cache();
                     return self.present(window);
                 }
@@ -2186,6 +2500,11 @@ impl Session {
         window: &mut Window,
     ) -> Result<(), String> {
         match key_code {
+            KeyCode::Escape if self.find_edit.has_marked_text() => {
+                let _ = self.find_edit.cancel_marked_text();
+                self.run_find(true, false);
+                return self.present(window);
+            }
             KeyCode::Escape => {
                 self.find_open = false;
                 self.focus = InputFocus::Page;
@@ -2194,19 +2513,37 @@ impl Session {
                 self.active_mut().invalidate_cache();
                 return self.present(window);
             }
+            KeyCode::Enter if self.find_edit.has_marked_text() => {
+                self.find_edit.commit_marked_text(None);
+                self.run_find(true, false);
+                return self.present(window);
+            }
             KeyCode::Enter => {
                 self.run_find(!modifiers.shift(), true);
                 return self.present(window);
             }
             KeyCode::Backspace => {
-                self.find_query.pop();
+                self.find_edit.backspace();
                 self.run_find(true, false);
+                return self.present(window);
+            }
+            KeyCode::ForwardDelete => {
+                self.find_edit.delete_forward();
+                self.run_find(true, false);
+                return self.present(window);
+            }
+            KeyCode::Left => {
+                self.find_edit.move_left(modifiers.shift());
+                return self.present(window);
+            }
+            KeyCode::Right => {
+                self.find_edit.move_right(modifiers.shift());
                 return self.present(window);
             }
             _ => {
                 let printable = ae_shell::printable_key_text(text);
                 if !printable.is_empty() {
-                    self.find_query.push_str(&printable);
+                    self.find_edit.insert_str(&printable);
                     self.run_find(true, false);
                     return self.present(window);
                 }
@@ -2224,7 +2561,15 @@ impl Session {
     ) -> Result<(), String> {
         let extend = modifiers.shift();
         match key_code {
+            KeyCode::Enter if self.omnibox.has_marked_text() => {
+                self.omnibox.commit_marked_text(None);
+                return self.present(window);
+            }
             KeyCode::Enter => return self.commit_address(window),
+            KeyCode::Escape if self.omnibox.has_marked_text() => {
+                let _ = self.omnibox.cancel_marked_text();
+                return self.present(window);
+            }
             KeyCode::Escape => {
                 self.focus = InputFocus::Page;
                 self.status.clear();
@@ -2298,6 +2643,36 @@ impl Session {
         Ok(())
     }
 
+    fn handle_page_escape(&mut self, window: &mut Window) -> Result<(), String> {
+        if self.active().browser.has_marked_text() {
+            return self.handle_ime_cancel(window);
+        }
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            return self.present(window);
+        }
+        if self.active().loading {
+            return self.stop_active_load(window);
+        }
+        if self.find_open {
+            self.find_open = false;
+            self.find_matches = FindMatches::default();
+            let _ = self.active_mut().browser.set_root_selection(None);
+            self.active_mut().invalidate_cache();
+            return self.present(window);
+        }
+        if self
+            .active_mut()
+            .browser
+            .clear_active_selection()
+            .unwrap_or(false)
+        {
+            self.active_mut().invalidate_cache();
+            return self.present(window);
+        }
+        Ok(())
+    }
+
     fn handle_page_key(
         &mut self,
         text: &str,
@@ -2306,17 +2681,7 @@ impl Session {
         window: &mut Window,
     ) -> Result<(), String> {
         match key_code {
-            KeyCode::Escape if self.context_menu.is_some() => {
-                self.context_menu = None;
-                return self.present(window);
-            }
-            KeyCode::Escape if self.active().loading => return self.stop_active_load(window),
-            KeyCode::Escape if self.find_open => {
-                self.find_open = false;
-                self.find_matches = FindMatches::default();
-                self.active_mut().invalidate_cache();
-                return self.present(window);
-            }
+            KeyCode::Escape => return self.handle_page_escape(window),
             KeyCode::Tab => {
                 let res = if modifiers.shift() {
                     self.active_mut().browser.tab_prev()
@@ -2336,31 +2701,64 @@ impl Session {
                 }
                 return Ok(());
             }
+            KeyCode::ForwardDelete => {
+                if self
+                    .active_mut()
+                    .browser
+                    .delete_forward_in_focused()
+                    .is_ok()
+                {
+                    self.active_mut().invalidate_cache();
+                    return self.present(window);
+                }
+                return Ok(());
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+                if self.active().browser.is_focused_text_entry() =>
+            {
+                let dir = match key_code {
+                    KeyCode::Left => CaretMove::Left,
+                    KeyCode::Right => CaretMove::Right,
+                    KeyCode::Home => CaretMove::Home,
+                    _ => CaretMove::End,
+                };
+                let _ = self
+                    .active_mut()
+                    .browser
+                    .move_caret_in_focused(dir, modifiers.shift());
+                return self.present(window);
+            }
+            KeyCode::Enter if self.active().browser.has_marked_text() => {
+                if self
+                    .active_mut()
+                    .browser
+                    .ime_commit_in_focused(None)
+                    .is_ok()
+                {
+                    self.active_mut().invalidate_cache();
+                    return self.present(window);
+                }
+                return Ok(());
+            }
             KeyCode::Enter => {
                 let nav = self
                     .active_mut()
                     .browser
-                    .submit_focused_form()
+                    .activate_focused_with_key(true)
                     .ok()
                     .flatten();
-                if let Some(navigation) = nav {
-                    match navigation {
-                        ClickNavigation::Load(url) => return self.load_url_in_active(&url, window),
-                        ClickNavigation::Fragment(url) => {
-                            return self.navigate_active_fragment(&url, window);
-                        }
-                        ClickNavigation::NewTab(url) => {
-                            return self.open_url_in_new_tab(&url, window);
-                        }
-                        ClickNavigation::Post { .. } => {
-                            if let Err(err) = self.navigate_active_to(navigation) {
-                                self.show_error_page(&self.active().url.clone(), &err);
-                            }
-                            return self.present(window);
-                        }
-                    }
+                return self.finish_activation_navigation(nav, modifiers, window);
+            }
+            KeyCode::Space if !self.active().browser.is_focused_text_entry() => {
+                if let Ok(nav) = self.active_mut().browser.activate_focused_with_key(false)
+                    && nav.is_some()
+                {
+                    return self.finish_activation_navigation(nav, modifiers, window);
                 }
-                return Ok(());
+                if self.active().browser.focused_element_id().is_some() {
+                    self.active_mut().invalidate_cache();
+                    return self.present(window);
+                }
             }
             _ => {}
         }
@@ -2516,7 +2914,13 @@ fn handle_mouse_moved(
     };
     if next_hover != session.hovered {
         session.hovered = next_hover;
+        if y < chrome_h && session.hovered_page_link.take().is_some() && !session.active().loading {
+            session.status.clear();
+        }
         session.present(handle)?;
+    }
+    if y >= chrome_h {
+        session.handle_page_pointer_move(x, y - chrome_h, false, handle)?;
     }
     Ok(EventDisposition::ForwardToAppKit)
 }
@@ -3596,6 +4000,8 @@ fn build_session(
         tab_scroll: 0,
         hovered: None,
         dragging_tab: None,
+        page_pointer: PagePointerState::Idle,
+        hovered_page_link: None,
         launcher,
         width,
         height,
@@ -3607,7 +4013,7 @@ fn build_session(
         focus: InputFocus::Page,
         omnibox: OmniboxEditState::default(),
         find_open: false,
-        find_query: String::new(),
+        find_edit: OmniboxEditState::default(),
         find_matches: FindMatches::default(),
         status: String::new(),
         spinner_phase: 0.0,
@@ -3701,8 +4107,12 @@ impl JourneyRunner {
             | JourneyStep::ScrollUp(_)
             | JourneyStep::ClickLink(_)
             | JourneyStep::RightClickLink(_)
+            | JourneyStep::HoverLink(_)
             | JourneyStep::ClickSameOriginLink(_)
-            | JourneyStep::FocusTextInput => self.step_input(step, session, handle, pending_scroll),
+            | JourneyStep::FocusTextInput
+            | JourneyStep::ImePreedit(_)
+            | JourneyStep::ImeCommit(_)
+            | JourneyStep::ImeCancel => self.step_input(step, session, handle, pending_scroll),
             JourneyStep::SaveScroll
             | JourneyStep::AssertScrollGt(_)
             | JourneyStep::AssertScrollOrFocusChanged(_)
@@ -3716,6 +4126,10 @@ impl JourneyRunner {
             | JourneyStep::AssertText(_)
             | JourneyStep::AssertVisibleWordsGte(_)
             | JourneyStep::AssertFocusedValueContains(_)
+            | JourneyStep::AssertFocusedId(_)
+            | JourneyStep::AssertSelectionContains(_)
+            | JourneyStep::AssertClipboardEquals(_)
+            | JourneyStep::AssertTabCount(_)
             | JourneyStep::AssertFindMatchesGt(_)
             | JourneyStep::AssertStopped
             | JourneyStep::AssertErrorPage
@@ -3860,6 +4274,10 @@ impl JourneyRunner {
                 let note = dispatch_right_click_link(session, handle, pending_scroll, &query)?;
                 self.advance(session, &note);
             }
+            JourneyStep::HoverLink(query) => {
+                let note = dispatch_hover_link(session, handle, pending_scroll, &query)?;
+                self.advance(session, &note);
+            }
             JourneyStep::ClickSameOriginLink(origins) => {
                 let note =
                     dispatch_click_same_origin_link(session, handle, pending_scroll, &origins)?;
@@ -3868,6 +4286,48 @@ impl JourneyRunner {
             JourneyStep::FocusTextInput => {
                 let note = dispatch_focus_text_input(session, handle, pending_scroll)?;
                 self.advance(session, &note);
+            }
+            JourneyStep::ImePreedit(_) | JourneyStep::ImeCommit(_) | JourneyStep::ImeCancel => {
+                self.step_ime_input(step, session, handle, pending_scroll)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn step_ime_input(
+        &mut self,
+        step: JourneyStep,
+        session: &mut Session,
+        handle: &mut Window,
+        pending_scroll: &PendingScroll,
+    ) -> Result<(), String> {
+        match step {
+            JourneyStep::ImePreedit(text) => {
+                let len_u16 = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+                let _ = handle_rich_event(
+                    session,
+                    RichEvent::ImePreedit {
+                        text,
+                        selection_utf16: (0, len_u16),
+                    },
+                    handle,
+                    pending_scroll,
+                )?;
+                self.advance(session, "ime_preedit");
+            }
+            JourneyStep::ImeCommit(text) => {
+                let _ = handle_rich_event(
+                    session,
+                    RichEvent::ImeCommit { text },
+                    handle,
+                    pending_scroll,
+                )?;
+                self.advance(session, "ime_commit");
+            }
+            JourneyStep::ImeCancel => {
+                let _ = handle_rich_event(session, RichEvent::ImeCancel, handle, pending_scroll)?;
+                self.advance(session, "ime_cancel");
             }
             _ => {}
         }
@@ -3972,6 +4432,12 @@ impl JourneyRunner {
             JourneyStep::AssertFocusedValueContains(needle) => {
                 check_focused_value(session, needle)?
             }
+            JourneyStep::AssertFocusedId(expected) => check_focused_id(session, expected)?,
+            JourneyStep::AssertSelectionContains(needle) => {
+                check_selection_contains(session, needle)?
+            }
+            JourneyStep::AssertClipboardEquals(expected) => check_clipboard_equals(expected)?,
+            JourneyStep::AssertTabCount(expected) => check_tab_count(session, *expected)?,
             JourneyStep::AssertFindMatchesGt(min_count) => check_find_matches(session, *min_count)?,
             JourneyStep::AssertStopped => check_stopped(session)?,
             JourneyStep::AssertErrorPage => check_error_page(session)?,
@@ -4002,8 +4468,12 @@ impl JourneyRunner {
                 "scroll_up" => "scroll_up",
                 "click_link" => "click_link",
                 "right_click_link" => "right_click_link",
+                "hover_link" => "hover_link",
                 "click_same_origin_link" => "click_same_origin_link",
                 "focus_text_input" => "focus_text_input",
+                "ime_preedit" => "ime_preedit",
+                "ime_commit" => "ime_commit",
+                "ime_cancel" => "ime_cancel",
                 "screenshot" => "screenshot",
                 "close" => "close",
                 _ => "assert",
@@ -4108,6 +4578,44 @@ fn dispatch_right_click_link(
     )?;
     Ok(format!(
         "right_click_link:{}->{}",
+        truncate(&text, 30),
+        truncate(&href, 48)
+    ))
+}
+
+fn dispatch_hover_link(
+    session: &mut Session,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+    query: &str,
+) -> Result<String, String> {
+    let target = session
+        .active()
+        .browser
+        .visible_link_center(query)
+        .map_err(|err| format!("hover_link {query:?} layout failed: {err}"))?;
+    let Some((vx, vy, href, text)) = target else {
+        return Err(format!(
+            "hover_link {query:?} found no visible link on {}",
+            session.active().url
+        ));
+    };
+    let zoom = f64::from(session.active().zoom_percent) / 100.0;
+    let total_h = f64::from(session.height);
+    let chrome_h = session.chrome_height_pts();
+    let point = css_to_content_point(
+        f64::from(vx) * zoom,
+        chrome_h + f64::from(vy) * zoom,
+        total_h,
+    );
+    let _ = handle_rich_event(
+        session,
+        RichEvent::MouseMoved { point },
+        handle,
+        pending_scroll,
+    )?;
+    Ok(format!(
+        "hover_link:{}->{}",
         truncate(&text, 30),
         truncate(&href, 48)
     ))
@@ -4262,12 +4770,64 @@ fn check_focused_value(session: &mut Session, needle: &str) -> Result<String, St
     Ok(format!("assert_focused_value:{}", truncate(&val, 40)))
 }
 
+fn check_focused_id(session: &Session, expected: &str) -> Result<String, String> {
+    let actual = session
+        .active()
+        .browser
+        .focused_element_id()
+        .unwrap_or_default();
+    if actual != expected {
+        return Err(format!(
+            "assert_focused_id failed: expected {expected:?}, got {actual:?}"
+        ));
+    }
+    Ok(format!("assert_focused_id:{actual}"))
+}
+
+fn check_selection_contains(session: &mut Session, needle: &str) -> Result<String, String> {
+    let selected = session
+        .active_mut()
+        .browser
+        .copy_root_selection_or_control_checked()
+        .map_err(|err| err.to_string())?
+        .text;
+    if !contains_ignore_case(&selected, needle) {
+        return Err(format!(
+            "assert_selection_contains failed: expected {needle:?} in {selected:?}"
+        ));
+    }
+    Ok(format!(
+        "assert_selection_contains:{}",
+        truncate(&selected, 40)
+    ))
+}
+
+fn check_clipboard_equals(expected: &str) -> Result<String, String> {
+    let actual = clipboard::read_text()?;
+    if actual != expected {
+        return Err(format!(
+            "assert_clipboard_equals failed: expected {expected:?}, got {actual:?}"
+        ));
+    }
+    Ok("assert_clipboard_equals:ok".to_owned())
+}
+
+fn check_tab_count(session: &Session, expected: usize) -> Result<String, String> {
+    let actual = session.tabs.len();
+    if actual != expected {
+        return Err(format!(
+            "assert_tab_count failed: expected {expected}, got {actual}"
+        ));
+    }
+    Ok(format!("assert_tab_count:{actual}"))
+}
+
 fn check_find_matches(session: &Session, min_count: usize) -> Result<String, String> {
     let count = session.find_matches.hits.len();
     if count <= min_count {
         return Err(format!(
             "assert_find_matches_gt failed: matches={count} is not > {min_count} (query={:?})",
-            session.find_query
+            session.find_edit.text
         ));
     }
     Ok(format!("assert_find_matches:{count}>{min_count}"))
@@ -4663,31 +5223,31 @@ fn flush_session_cpu_trace(session: &mut Session, backing_scale: f64) {
     }
 }
 
-fn handle_rich_event(
+fn handle_pointer_rich_event(
     session: &mut Session,
-    event: RichEvent,
+    event: &RichEvent,
+    total_h: f64,
+    chrome_h: f64,
     handle: &mut Window,
-    pending_scroll: &PendingScroll,
 ) -> Result<EventDisposition, String> {
-    let total_h = f64::from(session.height);
-    let chrome_h = session.chrome_height_pts();
-    trace_rich_input_event(session, &event, total_h, chrome_h);
-    match event {
+    match *event {
         RichEvent::MouseDown {
             point,
             button: MouseButton::Left,
             click_count,
-            modifiers,
+            ..
         } => {
             session.active_mut().schedule.note_activity();
             let (x, y) = ae_appkit::content_point_to_css(point, total_h);
             if session.handle_context_menu_click(x, y, handle)? {
+                session.page_pointer = PagePointerState::Idle;
                 return Ok(EventDisposition::Handled);
             }
             if y < chrome_h {
+                session.page_pointer = PagePointerState::Idle;
                 return session.handle_chrome_click(x, y, click_count, handle);
             }
-            session.handle_page_click(x, y - chrome_h, modifiers, handle)?;
+            session.handle_page_mouse_down(x, y - chrome_h, click_count, handle)?;
             Ok(EventDisposition::Handled)
         }
         RichEvent::MouseDown {
@@ -4703,19 +5263,48 @@ fn handle_rich_event(
             button: MouseButton::Right,
             ..
         } => Ok(EventDisposition::Handled),
-        RichEvent::MouseUp { .. } => {
+        RichEvent::MouseUp {
+            point, modifiers, ..
+        } => {
             session.dragging_tab = None;
+            if session.page_pointer == PagePointerState::Pressed {
+                session.page_pointer = PagePointerState::Idle;
+                let (x, y) = ae_appkit::content_point_to_css(point, total_h);
+                session.handle_page_mouse_up(x, (y - chrome_h).max(0.0), modifiers, handle)?;
+            }
             Ok(EventDisposition::Handled)
         }
         RichEvent::MouseDragged { point, .. } => {
             let (x, y) = ae_appkit::content_point_to_css(point, total_h);
-            if y < ae_shell::window_chrome::TAB_ROW_HEIGHT {
+            if session.dragging_tab.is_some() && y < ae_shell::window_chrome::TAB_ROW_HEIGHT {
                 session.handle_drag(x, handle)?;
+            } else if session.page_pointer == PagePointerState::Pressed && y >= chrome_h {
+                session.handle_page_pointer_move(x, y - chrome_h, true, handle)?;
             }
             Ok(EventDisposition::Handled)
         }
         RichEvent::MouseMoved { point } => {
             handle_mouse_moved(session, point, total_h, chrome_h, handle)
+        }
+        _ => Ok(EventDisposition::Handled),
+    }
+}
+
+fn handle_rich_event(
+    session: &mut Session,
+    event: RichEvent,
+    handle: &mut Window,
+    pending_scroll: &PendingScroll,
+) -> Result<EventDisposition, String> {
+    let total_h = f64::from(session.height);
+    let chrome_h = session.chrome_height_pts();
+    trace_rich_input_event(session, &event, total_h, chrome_h);
+    match event {
+        RichEvent::MouseDown { .. }
+        | RichEvent::MouseUp { .. }
+        | RichEvent::MouseDragged { .. }
+        | RichEvent::MouseMoved { .. } => {
+            handle_pointer_rich_event(session, &event, total_h, chrome_h, handle)
         }
         RichEvent::ScrollWheel { point, dx, dy, .. } => {
             if session.context_menu.take().is_some() {
@@ -4746,6 +5335,24 @@ fn handle_rich_event(
         } => {
             session.active_mut().schedule.note_activity();
             session.handle_key_down(&text, &unmodified, key_code, modifiers, handle)?;
+            Ok(EventDisposition::Handled)
+        }
+        RichEvent::ImePreedit {
+            text,
+            selection_utf16,
+        } => {
+            session.active_mut().schedule.note_activity();
+            session.handle_ime_preedit(&text, selection_utf16, handle)?;
+            Ok(EventDisposition::Handled)
+        }
+        RichEvent::ImeCommit { text } => {
+            session.active_mut().schedule.note_activity();
+            session.handle_ime_commit(&text, handle)?;
+            Ok(EventDisposition::Handled)
+        }
+        RichEvent::ImeCancel => {
+            session.active_mut().schedule.note_activity();
+            session.handle_ime_cancel(handle)?;
             Ok(EventDisposition::Handled)
         }
         RichEvent::Resized { content_pts } => {

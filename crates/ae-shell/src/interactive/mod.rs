@@ -2,6 +2,7 @@
 //! [`ae_compositor`], [`ae_a11y`], and [`ae_dom`].
 
 mod geometry;
+mod input_edit;
 mod replay;
 
 use std::cell::RefCell;
@@ -37,6 +38,7 @@ use ae_url::Url;
 pub use geometry::{
     A11yBounds, ClickNavigation, ClickOutcome, DomHit, FrameRenderReceipt, StitchedA11yNode,
 };
+pub use input_edit::CaretMove;
 pub use replay::{
     A11yLandmarkSummary, HitTargetSummary, InteractionDigest, InteractionStep,
     InteractionTelemetry, InteractionTrace, IsolationVerdicts, MemorySnapshot,
@@ -146,6 +148,56 @@ impl From<CompositorError> for InteractionError {
     fn from(err: CompositorError) -> Self {
         Self::Compositor(err)
     }
+}
+
+/// Result of a pointer-down event inside the page viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointerDownOutcome {
+    /// Element hit under the pointer.
+    pub hit: DomHit,
+    /// Whether `mousedown` was not cancelled by `preventDefault()`.
+    pub default_allowed: bool,
+    /// Whether text selection or focus visually changed.
+    pub selection_changed: bool,
+}
+
+/// Result of moving or dragging the pointer across the page viewport.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HoverOutcome {
+    /// Whether the CSS `:hover` element changed.
+    pub hover_changed: bool,
+    /// Resolved link URL currently under the pointer, if any.
+    pub hovered_link: Option<String>,
+    /// Whether drag text selection changed.
+    pub selection_changed: bool,
+}
+
+/// Result of a clipboard copy or cut attempt in the active document.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardCopyOutcome {
+    /// Extracted text safe to place on the clipboard (empty when blocked).
+    pub text: String,
+    /// Whether copying/cutting was blocked because the target is a secure field.
+    pub blocked_secure: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PointerDownState {
+    frame_id: FrameId,
+    element: Option<NodeSlot>,
+    text_anchor: Option<(NodeSlot, u32)>,
+    root_x: f32,
+    root_y: f32,
+    dragged: bool,
+    before_loc: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HistoryEntryViewState {
+    scroll_x: i32,
+    scroll_y: i32,
+    focused_id: Option<String>,
+    focused_stop_index: Option<usize>,
 }
 
 /// Result of selecting and copying text inside a frame.
@@ -360,6 +412,14 @@ pub struct InteractiveBrowser {
     /// `render_live_document_view` and `composite_frame` skips duplicate CPU
     /// rasterization.
     external_presenter: bool,
+    /// Active primary-button press state for pointer-down -> drag -> up lifecycles.
+    pointer_down_state: Option<PointerDownState>,
+    /// Per-control caret, selection, and IME composition state.
+    control_edits: HashMap<(FrameId, NodeSlot), input_edit::ControlEditSession>,
+    /// Per-history-entry saved scroll and keyboard focus state for Back/Forward.
+    entry_view_states: HashMap<u64, HistoryEntryViewState>,
+    /// Last observed JS `history.length` to distinguish `pushState` vs `replaceState`.
+    last_js_history_len: usize,
 }
 
 impl InteractiveBrowser {
@@ -536,8 +596,13 @@ impl InteractiveBrowser {
             scripts,
             system_fonts,
             external_presenter,
+            pointer_down_state: None,
+            control_edits: HashMap::new(),
+            entry_view_states: HashMap::new(),
+            last_js_history_len: 1,
         };
         let _ = browser.composite_frame(root_frame)?;
+        browser.sync_js_history_len();
         browser.startup_us = elapsed_us(started);
         Ok(browser)
     }
@@ -769,6 +834,315 @@ impl InteractiveBrowser {
         Ok(resolved)
     }
 
+    /// Handles a genuine pointer-down event at `(root_x, root_y)` in viewport
+    /// CSS coordinates: fires `mousedown`, focuses the hit element on default
+    /// action, updates double/triple-click selection, and records the drag
+    /// anchor for subsequent [`Self::pointer_move`] / [`Self::pointer_up`].
+    ///
+    /// Spec: UI Events §5.3 (`mousedown`), WHATWG HTML §6.6.3 (focusing).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing, DOM focus, or event dispatch fails.
+    pub fn pointer_down(
+        &mut self,
+        root_x: f32,
+        root_y: f32,
+        click_count: usize,
+    ) -> Result<PointerDownOutcome, InteractionError> {
+        let hit = self.hit_test_point(root_x, root_y)?;
+        let frame_id = hit.frame_id;
+        let before_loc = self.frame_location_href(frame_id);
+        let Some(element) = hit.element else {
+            self.pointer_down_state = Some(PointerDownState {
+                frame_id,
+                element: None,
+                text_anchor: None,
+                root_x,
+                root_y,
+                dragged: false,
+                before_loc,
+            });
+            return Ok(PointerDownOutcome {
+                hit,
+                default_allowed: true,
+                selection_changed: false,
+            });
+        };
+        let (client_x, client_y) =
+            self.client_coords(frame_id, hit.frame_content_x, hit.frame_content_y)?;
+        let down_allowed =
+            self.fire_mouse_event(frame_id, element, HostMouseEvent::Down, client_x, client_y)?;
+        let mut selection_changed = false;
+        let mut text_anchor = None;
+        if down_allowed {
+            let _ = self.refresh_frame_focusables(frame_id);
+            let local_stop = self
+                .frame_ref(frame_id)?
+                .focus_map
+                .iter()
+                .find_map(|(stop_id, candidate)| (*candidate == element).then_some(*stop_id));
+            if let Some(target_stop) = local_stop {
+                self.advance_focus_until(frame_id, target_stop)?;
+            } else {
+                self.apply_dom_focus(frame_id, Some(element))?;
+            }
+            self.set_focus_visible(false)?;
+            selection_changed =
+                self.apply_pointer_down_selection(frame_id, element, click_count)?;
+            text_anchor = self.first_text_anchor(frame_id, element)?;
+        }
+        self.pointer_down_state = Some(PointerDownState {
+            frame_id,
+            element: Some(element),
+            text_anchor,
+            root_x,
+            root_y,
+            dragged: false,
+            before_loc,
+        });
+        Ok(PointerDownOutcome {
+            hit,
+            default_allowed: down_allowed,
+            selection_changed,
+        })
+    }
+
+    /// Updates CSS `:hover` state, link-hover preview, and (when `dragging`)
+    /// live text selection from the pointer-down anchor to `(root_x, root_y)`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing or DOM updates fail.
+    pub fn pointer_move(
+        &mut self,
+        root_x: f32,
+        root_y: f32,
+        dragging: bool,
+    ) -> Result<HoverOutcome, InteractionError> {
+        let hit = self.hit_test_point(root_x, root_y)?;
+        let frame_id = hit.frame_id;
+        let mut outcome = HoverOutcome::default();
+        let hover_changed = {
+            let frame = self.frame_mut(frame_id)?;
+            let current_hover = frame
+                .view
+                .embed()
+                .document()
+                .and_then(|doc| doc.hovered_element());
+            if current_hover == hit.element {
+                false
+            } else {
+                frame.view.embed_mut().with_document_mut(|document| {
+                    document.set_hovered_element(hit.element);
+                    Ok(())
+                })?;
+                frame.cached_layout.borrow_mut().take();
+                true
+            }
+        };
+        outcome.hover_changed = hover_changed;
+        if let Some(element) = hit.element {
+            let frame = self.frame_ref(frame_id)?;
+            if let Some(document) = frame.view.embed().document()
+                && let Ok(Some((href, _))) = link_target_at(&document, element)
+            {
+                outcome.hovered_link = match resolve_click_navigation(&frame.url, &href, None) {
+                    Some(
+                        ClickNavigation::Load(url)
+                        | ClickNavigation::Fragment(url)
+                        | ClickNavigation::NewTab(url)
+                        | ClickNavigation::Post { url, .. },
+                    ) => Some(url),
+                    None => None,
+                };
+            }
+        }
+        if dragging
+            && let Some(mut down) = self.pointer_down_state.clone()
+            && down.frame_id == frame_id
+        {
+            let dx = root_x - down.root_x;
+            let dy = root_y - down.root_y;
+            if dx * dx + dy * dy >= 16.0 {
+                down.dragged = true;
+                if let (Some((anchor_node, anchor_off)), Some(target_el)) =
+                    (down.text_anchor, hit.element)
+                    && let Some((end_node, end_len)) = self.last_text_anchor(frame_id, target_el)?
+                {
+                    let frame = self.frame_mut(frame_id)?;
+                    let _ = frame.view.embed_mut().with_document_mut(|document| {
+                        document.set_selection(anchor_node, anchor_off, end_node, end_len)
+                    });
+                    outcome.selection_changed = true;
+                }
+            }
+            self.pointer_down_state = Some(down);
+        }
+        Ok(outcome)
+    }
+
+    /// Completes a genuine pointer press at `(root_x, root_y)`: fires `mouseup`,
+    /// and when the gesture was not a text-selection drag, fires `click` and
+    /// runs link/control activation unless canceled by `preventDefault()`.
+    ///
+    /// Spec: UI Events §5.3 (`mouseup`, `click`), WHATWG HTML §6.5.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing, DOM dispatch, or activation fails.
+    pub fn pointer_up(
+        &mut self,
+        root_x: f32,
+        root_y: f32,
+    ) -> Result<ClickOutcome, InteractionError> {
+        let down = self.pointer_down_state.take();
+        let hit = self.hit_test_point(root_x, root_y)?;
+        let target_element = hit
+            .element
+            .or_else(|| down.as_ref().and_then(|d| d.element));
+        let Some(element) = target_element else {
+            return Ok(ClickOutcome {
+                hit,
+                navigation: None,
+                activated: false,
+            });
+        };
+        let frame_id = hit.frame_id;
+        let (client_x, client_y) =
+            self.client_coords(frame_id, hit.frame_content_x, hit.frame_content_y)?;
+        self.fire_mouse_event(frame_id, element, HostMouseEvent::Up, client_x, client_y)?;
+
+        let has_drag_selection = down.as_ref().is_some_and(|d| d.dragged)
+            && self
+                .frame_ref(frame_id)
+                .ok()
+                .and_then(|f| f.view.embed().document())
+                .and_then(|doc| doc.extract_selection().ok())
+                .is_some_and(|sel| !sel.is_empty());
+        if has_drag_selection {
+            return Ok(ClickOutcome {
+                hit,
+                navigation: None,
+                activated: false,
+            });
+        }
+
+        let before_loc = down
+            .and_then(|d| d.before_loc)
+            .or_else(|| self.frame_location_href(frame_id));
+        let activated =
+            self.fire_mouse_event(frame_id, element, HostMouseEvent::Click, client_x, client_y)?;
+        let mut navigation = if activated {
+            self.activation_target(frame_id, element)?
+        } else {
+            None
+        };
+        if navigation.is_none() {
+            navigation = self.script_location_navigation(frame_id, before_loc.as_deref())?;
+        }
+        Ok(ClickOutcome {
+            hit,
+            navigation,
+            activated,
+        })
+    }
+
+    fn client_coords(
+        &self,
+        frame_id: FrameId,
+        frame_content_x: f32,
+        frame_content_y: f32,
+    ) -> Result<(f64, f64), InteractionError> {
+        let (scroll_x, scroll_y) = self.frame_scroll(frame_id)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let sx = scroll_x as f32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let sy = scroll_y as f32;
+        Ok((
+            f64::from(frame_content_x - sx),
+            f64::from(frame_content_y - sy),
+        ))
+    }
+
+    fn apply_pointer_down_selection(
+        &mut self,
+        frame_id: FrameId,
+        element: NodeSlot,
+        click_count: usize,
+    ) -> Result<bool, InteractionError> {
+        let is_control = {
+            let frame = self.frame_ref(frame_id)?;
+            frame
+                .view
+                .embed()
+                .document()
+                .is_some_and(|doc| is_text_entry_control(&doc, element).unwrap_or(false))
+        };
+        if is_control {
+            let dom_val = self
+                .frame_mut(frame_id)?
+                .view
+                .embed_mut()
+                .with_document_mut(|doc| doc.control_value(element))
+                .unwrap_or_default();
+            let edit = self.control_edits.entry((frame_id, element)).or_default();
+            edit.sync_with_dom(&dom_val);
+            if click_count >= 2 {
+                edit.select_all();
+                return Ok(true);
+            }
+            return Ok(edit.clear_selection());
+        }
+        if click_count >= 2
+            && let Some((node, end)) = self.last_text_anchor(frame_id, element)?
+        {
+            let frame = self.frame_mut(frame_id)?;
+            let _ = frame
+                .view
+                .embed_mut()
+                .with_document_mut(|doc| doc.set_selection(node, 0, node, end));
+            return Ok(true);
+        }
+        let frame = self.frame_mut(frame_id)?;
+        let had = frame
+            .view
+            .embed()
+            .document()
+            .is_some_and(|doc| doc.selection().range().is_some());
+        if had {
+            let _ = frame.view.embed_mut().with_document_mut(|doc| {
+                doc.clear_selection();
+                Ok(())
+            });
+        }
+        Ok(had)
+    }
+
+    fn first_text_anchor(
+        &self,
+        frame_id: FrameId,
+        element: NodeSlot,
+    ) -> Result<Option<(NodeSlot, u32)>, InteractionError> {
+        let frame = self.frame_ref(frame_id)?;
+        let Some(doc) = frame.view.embed().document() else {
+            return Ok(None);
+        };
+        if let Some(node) = first_descendant_text_node(&doc, element)? {
+            return Ok(Some((node, 0)));
+        }
+        Ok(None)
+    }
+
+    fn last_text_anchor(
+        &self,
+        frame_id: FrameId,
+        element: NodeSlot,
+    ) -> Result<Option<(NodeSlot, u32)>, InteractionError> {
+        let frame = self.frame_ref(frame_id)?;
+        let Some(doc) = frame.view.embed().document() else {
+            return Ok(None);
+        };
+        Ok(last_filled_text_node(&doc, element)?)
+    }
+
     /// Clicks at `(root_x, root_y)` in viewport coordinates: dispatches trusted
     /// `mousedown`, `mouseup`, and `click` events at the hit element, focuses
     /// it on the mouse-down default action, and runs the click activation
@@ -850,7 +1224,9 @@ impl InteractiveBrowser {
     /// Synchronizes the root frame's displayed URL with `location.href` when a
     /// same-origin client-side SPA transition (`history.pushState` /
     /// `history.replaceState`, WHATWG HTML §7.2.2.2) updated `location.href`
-    /// without requesting a full document reload.
+    /// without requesting a full document reload, and records the corresponding
+    /// same-document entry in [`SessionHistory`] so Back/Forward traverses SPA
+    /// routes cleanly.
     pub fn sync_root_spa_url(&mut self) -> Option<String> {
         let root = self.root_frame();
         let current = self.frame_ref(root).ok()?.url.clone();
@@ -864,10 +1240,36 @@ impl InteractiveBrowser {
         if !same_origin {
             return None;
         }
+        self.save_current_entry_view_state();
+        let js_len = self
+            .evaluate_in_frame(root, "history.length")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(self.last_js_history_len.saturating_add(1));
+        let history_res = if js_len > self.last_js_history_len {
+            self.history.push_state(&after, NavigateDisposition::Allow)
+        } else {
+            self.history
+                .replace_state(&after, NavigateDisposition::Allow)
+        };
+        if history_res.is_ok() {
+            self.last_js_history_len = js_len;
+        }
         if let Ok(frame) = self.frame_mut(root) {
             frame.url.clone_from(&after);
         }
         Some(after)
+    }
+
+    fn sync_js_history_len(&mut self) {
+        let root = self.root_frame();
+        if let Some(len) = self
+            .evaluate_in_frame(root, "history.length")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+        {
+            self.last_js_history_len = len;
+        }
     }
 
     /// Detects a programmatic `Location` navigation (`location.href = ...`,
@@ -975,6 +1377,138 @@ impl InteractiveBrowser {
         ))
     }
 
+    /// Activates the currently focused element with `Enter` (`is_enter == true`)
+    /// or `Space` (`is_enter == false`):
+    /// - `Enter` on `<a href>`, `<button>`, or `<input type="submit|button">`
+    ///   dispatches trusted `click` (respecting `preventDefault()`) and follows
+    ///   any link/form navigation.
+    /// - `Enter` inside `<textarea>` inserts a newline.
+    /// - `Enter` inside a form text field runs implicit form submission.
+    /// - `Space` on `<button>` or `<input type="checkbox|radio|submit|button">`
+    ///   dispatches trusted `click` and runs activation (toggling checkedness).
+    ///
+    /// Spec: WHATWG HTML §6.5, §4.10.22.2, UI Events §5.6.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if DOM inspection or event dispatch fails.
+    pub fn activate_focused_with_key(
+        &mut self,
+        is_enter: bool,
+    ) -> Result<Option<ClickNavigation>, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame_id = focused.frame_id;
+        let info = {
+            let frame = self.frame_ref(frame_id)?;
+            let Some(doc) = frame.view.embed().document() else {
+                return Ok(None);
+            };
+            let Some(slot) = doc.focused_element() else {
+                return Ok(None);
+            };
+            let tag = doc.element_local_name(slot)?.to_ascii_lowercase();
+            let input_type = doc
+                .attribute(slot, "type")?
+                .map_or_else(|| "text".to_owned(), str::to_ascii_lowercase);
+            let has_link = link_target_at(&doc, slot)?.is_some();
+            (slot, tag, input_type, has_link)
+        };
+        let (slot, tag, input_type, has_link) = info;
+        if is_enter && tag == "textarea" {
+            let _ = self.type_into_focused("\n")?;
+            return Ok(None);
+        }
+        let clickable = if is_enter {
+            has_link
+                || tag == "button"
+                || (tag == "input" && matches!(input_type.as_str(), "submit" | "button" | "reset"))
+        } else {
+            tag == "button"
+                || (tag == "input"
+                    && matches!(
+                        input_type.as_str(),
+                        "checkbox" | "radio" | "submit" | "button" | "reset"
+                    ))
+        };
+        if clickable {
+            let before_loc = self.frame_location_href(frame_id);
+            let activated =
+                self.fire_mouse_event(frame_id, slot, HostMouseEvent::Click, 0.0, 0.0)?;
+            let mut navigation = if activated {
+                self.activation_target(frame_id, slot)?
+            } else {
+                None
+            };
+            if navigation.is_none() {
+                navigation = self.script_location_navigation(frame_id, before_loc.as_deref())?;
+            }
+            return Ok(navigation);
+        }
+        if is_enter {
+            return self.submit_focused_form().or(Ok(None));
+        }
+        Ok(None)
+    }
+
+    /// Whether the currently focused DOM element is an `<input type="password">`.
+    #[must_use]
+    pub fn is_focused_secure_field(&self) -> bool {
+        let focused = self.kernel.focused();
+        let Ok(frame) = self.frame_ref(focused.frame_id) else {
+            return false;
+        };
+        let Some(doc) = frame.view.embed().document() else {
+            return false;
+        };
+        doc.focused_element()
+            .is_some_and(|slot| is_password_input(&doc, slot).unwrap_or(false))
+    }
+
+    /// Whether the currently focused DOM element accepts typed text input.
+    #[must_use]
+    pub fn is_focused_text_entry(&self) -> bool {
+        let focused = self.kernel.focused();
+        let Ok(frame) = self.frame_ref(focused.frame_id) else {
+            return false;
+        };
+        let Some(doc) = frame.view.embed().document() else {
+            return false;
+        };
+        doc.focused_element().is_some_and(|slot| {
+            is_text_entry_control(&doc, slot).unwrap_or(false)
+                || doc.is_editable(slot).unwrap_or(false)
+        })
+    }
+
+    /// Whether the currently focused control has an active marked-text (IME) range.
+    #[must_use]
+    pub fn has_marked_text(&self) -> bool {
+        let focused = self.kernel.focused();
+        let Ok(frame) = self.frame_ref(focused.frame_id) else {
+            return false;
+        };
+        let Some(slot) = frame
+            .view
+            .embed()
+            .document()
+            .and_then(|doc| doc.focused_element())
+        else {
+            return false;
+        };
+        self.control_edits
+            .get(&(focused.frame_id, slot))
+            .is_some_and(input_edit::ControlEditSession::has_marked_text)
+    }
+
+    /// Returns the `id` attribute of the currently focused DOM element, if any.
+    #[must_use]
+    pub fn focused_element_id(&self) -> Option<String> {
+        let focused = self.kernel.focused();
+        let frame = self.frame_ref(focused.frame_id).ok()?;
+        let doc = frame.view.embed().document()?;
+        let slot = doc.focused_element()?;
+        doc.attribute(slot, "id").ok().flatten().map(str::to_owned)
+    }
+
     /// Runs the implicit submission algorithm for the focused field
     /// (`Enter` in a text control) and returns the navigation it requests.
     ///
@@ -1037,6 +1571,7 @@ impl InteractiveBrowser {
     ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
         let root = self.root_frame();
         if target_url != self.current_url() {
+            self.save_current_entry_view_state();
             self.refresh_active_history_snapshot()?;
             let _ = self
                 .history
@@ -1114,12 +1649,15 @@ impl InteractiveBrowser {
 
     /// Advances `Tab` focus to the next stop across root and cross-site child frames.
     ///
-    /// Tab is a keyboard interaction, so the new focus matches
-    /// `:focus-visible` (Selectors 4 §8.2).
+    /// Refreshes focusable elements before stepping so dynamically added,
+    /// hidden, or disabled elements follow WHATWG HTML §6.6.3 sequential
+    /// navigation order. Tab is a keyboard interaction, so the new focus
+    /// matches `:focus-visible` (Selectors 4 §8.2).
     ///
     /// # Errors
     /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
     pub fn tab_next(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
+        self.refresh_all_focusables()?;
         let target = self.kernel.focus_next()?;
         let focused_id = self.sync_dom_focus_to_target(target)?;
         self.set_focus_visible(true)?;
@@ -1146,31 +1684,76 @@ impl InteractiveBrowser {
     /// # Errors
     /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
     pub fn tab_prev(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
+        self.refresh_all_focusables()?;
         let target = self.kernel.focus_prev()?;
         let focused_id = self.sync_dom_focus_to_target(target)?;
         self.set_focus_visible(true)?;
         Ok((target, focused_id))
     }
 
+    fn refresh_all_focusables(&mut self) -> Result<(), InteractionError> {
+        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
+        for frame_id in frame_ids {
+            self.refresh_frame_focusables(frame_id)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_frame_focusables(&mut self, frame_id: FrameId) -> Result<(), InteractionError> {
+        let (new_map, current_focused) = {
+            let frame = self.frame_ref(frame_id)?;
+            let new_map = collect_focusables(&frame.view)?;
+            let current_focused = frame
+                .view
+                .embed()
+                .document()
+                .and_then(|doc| doc.focused_element());
+            (new_map, current_focused)
+        };
+        let changed = self.frame_ref(frame_id)?.focus_map != new_map;
+        if !changed {
+            return Ok(());
+        }
+        let stops: Vec<u32> = new_map.iter().map(|(id, _)| *id).collect();
+        self.frame_mut(frame_id)?.focus_map = new_map;
+        self.kernel.set_focusables(frame_id, &stops)?;
+        if let Some(slot) = current_focused
+            && let Some(local_id) = self
+                .frame_ref(frame_id)?
+                .focus_map
+                .iter()
+                .find_map(|(id, candidate)| (*candidate == slot).then_some(*id))
+        {
+            let _ = self.advance_focus_until(frame_id, local_id);
+        }
+        Ok(())
+    }
+
     /// Types `text` into the currently focused form control (`<input>`/`<textarea>`)
-    /// or `contenteditable` element, re-compositing the owning frame.
+    /// or `contenteditable` element, honoring caret position and active selection,
+    /// and re-compositing the owning frame.
     ///
     /// # Errors
     /// Returns [`InteractionError`] if no editable element is focused or paint fails.
     pub fn type_into_focused(&mut self, text: &str) -> Result<String, InteractionError> {
         let focused = self.kernel.focused();
-        let frame = self.frame_mut(focused.frame_id)?;
+        let frame_id = focused.frame_id;
+        let control_info = self.focused_text_control_info(frame_id)?;
+        if let Some((slot, dom_value, is_password)) = control_info {
+            let next_value = {
+                let edit = self.control_edits.entry((frame_id, slot)).or_default();
+                edit.sync_with_dom(&dom_value);
+                edit.insert_text(text).to_owned()
+            };
+            self.write_control_value(frame_id, slot, &next_value, is_password)?;
+            let _ = self.composite_frame(frame_id)?;
+            return Ok(next_value);
+        }
+        let frame = self.frame_mut(frame_id)?;
         let resulting_value = frame.view.embed_mut().with_document_mut(|document| {
             let Some(slot) = document.focused_element() else {
                 return Err(DomError::InvalidState);
             };
-            if is_text_entry_control(document, slot)? {
-                let mut value = document.control_value(slot)?;
-                value.push_str(text);
-                document.set_control_value_from_user(slot, &value)?;
-                document.set_attribute(slot, "value", &value)?;
-                return Ok(value);
-            }
             if document.is_editable(slot)? {
                 let end = document.node_length(slot)?;
                 document.set_selection(slot, end, slot, end)?;
@@ -1181,17 +1764,12 @@ impl InteractiveBrowser {
             Err(DomError::InvalidState)
         })?;
         frame.cached_layout.borrow_mut().take();
-        let _ = self.composite_frame(focused.frame_id)?;
+        let _ = self.composite_frame(frame_id)?;
         Ok(resulting_value)
     }
 
-    /// Deletes one character before the caret in the focused control and
-    /// returns the resulting value or element text.
-    ///
-    /// This interactive tier keeps an end-of-value caret: `<input>` and
-    /// `<textarea>` lose their last scalar value, and a `contenteditable` host
-    /// loses the last scalar in its last non-empty text node. Mid-text caret
-    /// movement and selection-aware deletion are not implemented yet.
+    /// Deletes the active selection or one character before the caret in the
+    /// focused control and returns the resulting value or element text.
     ///
     /// Spec: WHATWG HTML §4.10.5.5 (`input` value sanitization runs on each
     /// edit) and §6.6.5 (Backspace deletes backward in an editing host).
@@ -1201,20 +1779,22 @@ impl InteractiveBrowser {
     /// paint fails.
     pub fn backspace_in_focused(&mut self) -> Result<String, InteractionError> {
         let focused = self.kernel.focused();
-        let frame = self.frame_mut(focused.frame_id)?;
+        let frame_id = focused.frame_id;
+        if let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? {
+            let next_value = {
+                let edit = self.control_edits.entry((frame_id, slot)).or_default();
+                edit.sync_with_dom(&dom_value);
+                edit.backspace().to_owned()
+            };
+            self.write_control_value(frame_id, slot, &next_value, is_password)?;
+            let _ = self.composite_frame(frame_id)?;
+            return Ok(next_value);
+        }
+        let frame = self.frame_mut(frame_id)?;
         let resulting = frame.view.embed_mut().with_document_mut(|document| {
             let Some(slot) = document.focused_element() else {
                 return Err(DomError::InvalidState);
             };
-            if is_text_entry_control(document, slot)? {
-                let mut value = document.control_value(slot)?;
-                if value.pop().is_none() {
-                    return Ok(value);
-                }
-                document.set_control_value_from_user(slot, &value)?;
-                document.set_attribute(slot, "value", &value)?;
-                return Ok(value);
-            }
             if document.is_editable(slot)? {
                 if let Some((node, length)) = last_filled_text_node(document, slot)?
                     && length > 0
@@ -1226,8 +1806,215 @@ impl InteractiveBrowser {
             Err(DomError::InvalidState)
         })?;
         frame.cached_layout.borrow_mut().take();
-        let _ = self.composite_frame(focused.frame_id)?;
+        let _ = self.composite_frame(frame_id)?;
         Ok(resulting)
+    }
+
+    /// Deletes the active selection or one character after the caret (`ForwardDelete`).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when no editable control is focused.
+    pub fn delete_forward_in_focused(&mut self) -> Result<String, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame_id = focused.frame_id;
+        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
+            return Err(InteractionError::Dom(DomError::InvalidState));
+        };
+        let next_value = {
+            let edit = self.control_edits.entry((frame_id, slot)).or_default();
+            edit.sync_with_dom(&dom_value);
+            edit.delete_forward().to_owned()
+        };
+        self.write_control_value(frame_id, slot, &next_value, is_password)?;
+        let _ = self.composite_frame(frame_id)?;
+        Ok(next_value)
+    }
+
+    /// Moves the caret inside the currently focused text control, optionally
+    /// extending selection (`Shift`).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when reading the focused control fails.
+    pub fn move_caret_in_focused(
+        &mut self,
+        dir: CaretMove,
+        extend: bool,
+    ) -> Result<bool, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame_id = focused.frame_id;
+        let Some((slot, dom_value, _)) = self.focused_text_control_info(frame_id)? else {
+            return Ok(false);
+        };
+        let edit = self.control_edits.entry((frame_id, slot)).or_default();
+        edit.sync_with_dom(&dom_value);
+        edit.move_caret(dir, extend);
+        Ok(true)
+    }
+
+    /// Updates or begins marked-text (IME) composition inside the focused control.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if no text control is focused or DOM write fails.
+    pub fn ime_preedit_in_focused(
+        &mut self,
+        marked: &str,
+        selection_utf16: (u32, u32),
+    ) -> Result<String, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame_id = focused.frame_id;
+        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
+            return Err(InteractionError::Dom(DomError::InvalidState));
+        };
+        let next_value = {
+            let edit = self.control_edits.entry((frame_id, slot)).or_default();
+            edit.sync_with_dom(&dom_value);
+            edit.set_marked_text(marked, selection_utf16).to_owned()
+        };
+        self.write_control_value(frame_id, slot, &next_value, is_password)?;
+        let _ = self.composite_frame(frame_id)?;
+        Ok(next_value)
+    }
+
+    /// Commits marked-text (IME) composition inside the focused control.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if no text control is focused or DOM write fails.
+    pub fn ime_commit_in_focused(
+        &mut self,
+        committed: Option<&str>,
+    ) -> Result<String, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame_id = focused.frame_id;
+        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
+            return Err(InteractionError::Dom(DomError::InvalidState));
+        };
+        let next_value = {
+            let edit = self.control_edits.entry((frame_id, slot)).or_default();
+            edit.sync_with_dom(&dom_value);
+            edit.commit_marked_text(committed).to_owned()
+        };
+        self.write_control_value(frame_id, slot, &next_value, is_password)?;
+        let _ = self.composite_frame(frame_id)?;
+        Ok(next_value)
+    }
+
+    /// Cancels active marked-text (IME) composition inside the focused control,
+    /// removing uncommitted text while preserving focus.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if DOM write fails.
+    pub fn ime_cancel_in_focused(&mut self) -> Result<bool, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame_id = focused.frame_id;
+        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
+            return Ok(false);
+        };
+        let cancelled = {
+            let edit = self.control_edits.entry((frame_id, slot)).or_default();
+            edit.sync_with_dom(&dom_value);
+            if !edit.cancel_marked_text() {
+                return Ok(false);
+            }
+            edit.text().to_owned()
+        };
+        self.write_control_value(frame_id, slot, &cancelled, is_password)?;
+        let _ = self.composite_frame(frame_id)?;
+        Ok(true)
+    }
+
+    /// Selects all text in the focused text control, or selects all visible
+    /// text in the root document when no text control is focused (`Cmd+A`).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if DOM selection fails.
+    pub fn select_all_in_root(&mut self) -> Result<bool, InteractionError> {
+        let focused = self.kernel.focused();
+        if let Some((slot, dom_value, _)) = self.focused_text_control_info(focused.frame_id)? {
+            let edit = self
+                .control_edits
+                .entry((focused.frame_id, slot))
+                .or_default();
+            edit.sync_with_dom(&dom_value);
+            edit.select_all();
+            return Ok(true);
+        }
+        let root = self.root_frame();
+        let frame = self.frame_mut(root)?;
+        let selected = frame.view.embed_mut().with_document_mut(|document| {
+            let Some((first_node, last_node, last_len)) = visible_text_endpoints(document)? else {
+                return Ok(false);
+            };
+            document.set_selection(first_node, 0, last_node, last_len)?;
+            Ok(true)
+        })?;
+        Ok(selected)
+    }
+
+    /// Clears any active selection in the focused control or root document.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the document borrow fails.
+    pub fn clear_active_selection(&mut self) -> Result<bool, InteractionError> {
+        let focused = self.kernel.focused();
+        if let Some((slot, _, _)) = self.focused_text_control_info(focused.frame_id)?
+            && let Some(edit) = self.control_edits.get_mut(&(focused.frame_id, slot))
+            && edit.clear_selection()
+        {
+            return Ok(true);
+        }
+        let root = self.root_frame();
+        let frame = self.frame_mut(root)?;
+        let had = frame
+            .view
+            .embed()
+            .document()
+            .is_some_and(|doc| doc.selection().range().is_some());
+        if had {
+            frame.view.embed_mut().with_document_mut(|doc| {
+                doc.clear_selection();
+                Ok(())
+            })?;
+        }
+        Ok(had)
+    }
+
+    fn focused_text_control_info(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<Option<(NodeSlot, String, bool)>, InteractionError> {
+        let frame = self.frame_mut(frame_id)?;
+        let info = frame.view.embed_mut().with_document_mut(|document| {
+            let Some(slot) = document.focused_element() else {
+                return Ok(None);
+            };
+            if !is_text_entry_control(document, slot)? {
+                return Ok(None);
+            }
+            let value = document.control_value(slot)?;
+            let is_password = is_password_input(document, slot)?;
+            Ok(Some((slot, value, is_password)))
+        })?;
+        Ok(info)
+    }
+
+    fn write_control_value(
+        &mut self,
+        frame_id: FrameId,
+        slot: NodeSlot,
+        value: &str,
+        is_password: bool,
+    ) -> Result<(), InteractionError> {
+        let frame = self.frame_mut(frame_id)?;
+        frame.view.embed_mut().with_document_mut(|document| {
+            document.set_control_value_from_user(slot, value)?;
+            // Never reflect password plaintext into the HTML `value` attribute.
+            if !is_password {
+                document.set_attribute(slot, "value", value)?;
+            }
+            Ok(())
+        })?;
+        frame.cached_layout.borrow_mut().take();
+        Ok(())
     }
 
     /// Moves focus to the next stop (`Tab`) and returns the focused id.
@@ -1704,11 +2491,44 @@ impl InteractiveBrowser {
     }
 
     /// Returns the currently selected text or focused form control value in the
-    /// root document for copying to the OS clipboard.
+    /// root document for copying to the OS clipboard, blocking secure password
+    /// fields from leaking plaintext.
     ///
     /// # Errors
     /// Returns [`InteractionError`] if the document borrow fails.
     pub fn copy_root_selection_or_control(&mut self) -> Result<String, InteractionError> {
+        Ok(self.copy_root_selection_or_control_checked()?.text)
+    }
+
+    /// Returns clipboard-copy text and whether copying was blocked because the
+    /// focused element is a secure `<input type="password">` field.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the document borrow fails.
+    pub fn copy_root_selection_or_control_checked(
+        &mut self,
+    ) -> Result<ClipboardCopyOutcome, InteractionError> {
+        let focused = self.kernel.focused();
+        if let Some((slot, dom_value, is_password)) =
+            self.focused_text_control_info(focused.frame_id)?
+        {
+            if is_password {
+                return Ok(ClipboardCopyOutcome {
+                    text: String::new(),
+                    blocked_secure: true,
+                });
+            }
+            let edit = self
+                .control_edits
+                .entry((focused.frame_id, slot))
+                .or_default();
+            edit.sync_with_dom(&dom_value);
+            let text = edit.selected_text().unwrap_or(dom_value);
+            return Ok(ClipboardCopyOutcome {
+                text,
+                blocked_secure: false,
+            });
+        }
         let root = self.root_frame();
         let frame = self.frame_mut(root)?;
         let text = frame.view.embed_mut().with_document_mut(|document| {
@@ -1717,14 +2537,45 @@ impl InteractiveBrowser {
             {
                 return Ok(sel);
             }
-            if let Some(slot) = document.focused_element()
-                && let Ok(val) = document.control_value(slot)
-            {
-                return Ok(val);
-            }
             Ok(String::new())
         })?;
-        Ok(text)
+        Ok(ClipboardCopyOutcome {
+            text,
+            blocked_secure: false,
+        })
+    }
+
+    /// Cuts selected text (or full value) from the focused editable control,
+    /// blocking secure `<input type="password">` fields from leaking plaintext.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if DOM updates fail.
+    pub fn cut_in_focused(&mut self) -> Result<ClipboardCopyOutcome, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame_id = focused.frame_id;
+        let Some((slot, dom_value, is_password)) = self.focused_text_control_info(frame_id)? else {
+            return Ok(ClipboardCopyOutcome::default());
+        };
+        if is_password {
+            return Ok(ClipboardCopyOutcome {
+                text: String::new(),
+                blocked_secure: true,
+            });
+        }
+        let (cut_text, remaining) = {
+            let edit = self.control_edits.entry((frame_id, slot)).or_default();
+            edit.sync_with_dom(&dom_value);
+            let cut = edit.cut_selection_or_all();
+            (cut, edit.text().to_owned())
+        };
+        if !cut_text.is_empty() {
+            self.write_control_value(frame_id, slot, &remaining, false)?;
+            let _ = self.composite_frame(frame_id)?;
+        }
+        Ok(ClipboardCopyOutcome {
+            text: cut_text,
+            blocked_secure: false,
+        })
     }
 
     /// Computes the OOPIF-stitched accessibility tree across the root document
@@ -2013,7 +2864,10 @@ impl InteractiveBrowser {
         html: &str,
     ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
         let root = self.root_frame();
+        self.save_current_entry_view_state();
         self.refresh_active_history_snapshot()?;
+        self.control_edits.clear();
+        self.pointer_down_state = None;
         let outcome = self.history.navigate(url, NavigateDisposition::Allow)?;
         match outcome {
             HistoryOutcome::Aborted => Err(InteractionError::InvalidState(
@@ -2078,6 +2932,7 @@ impl InteractiveBrowser {
                     },
                 );
                 let receipt = self.composite_frame(root)?;
+                self.sync_js_history_len();
                 if url.contains('#') {
                     let _ = self.scroll_to_url_fragment(url);
                 }
@@ -2092,6 +2947,7 @@ impl InteractiveBrowser {
     /// # Errors
     /// Returns [`InteractionError`] if history cannot go back or restore fails.
     pub fn go_back(&mut self) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
+        self.save_current_entry_view_state();
         self.refresh_active_history_snapshot()?;
         let outcome = self.history.back(NavigateDisposition::Allow)?;
         self.finish_traversal(outcome)
@@ -2105,6 +2961,7 @@ impl InteractiveBrowser {
     pub fn go_forward(
         &mut self,
     ) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
+        self.save_current_entry_view_state();
         self.refresh_active_history_snapshot()?;
         let outcome = self.history.forward(NavigateDisposition::Allow)?;
         self.finish_traversal(outcome)
@@ -2185,16 +3042,26 @@ impl InteractiveBrowser {
         &mut self,
         outcome: HistoryOutcome,
     ) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
-        let target_url = self.history.current().url;
+        let entry = self.history.current();
+        let target_url = entry.url;
+        let saved_view = self.entry_view_states.get(&entry.id).cloned();
         match outcome {
             HistoryOutcome::Restored { snapshot, .. } => {
                 let (pid, receipt) = self.restore_root_snapshot(&target_url, &snapshot)?;
+                if let Some(view_state) = saved_view {
+                    let _ = self.restore_entry_focus(&view_state);
+                }
                 Ok((true, pid, receipt))
             }
             HistoryOutcome::SameDocument { .. } => {
                 let root = self.root_frame();
                 self.frame_mut(root)?.url.clone_from(&target_url);
-                let _ = self.scroll_to_url_fragment(&target_url)?;
+                if let Some(view_state) = saved_view {
+                    let _ = self.sync_root_scroll(view_state.scroll_x, view_state.scroll_y);
+                    let _ = self.restore_entry_focus(&view_state);
+                } else {
+                    let _ = self.scroll_to_url_fragment(&target_url)?;
+                }
                 let pid = self.kernel.root_process()?;
                 let receipt = self.composite_frame(root)?;
                 Ok((false, pid, receipt))
@@ -2207,6 +3074,72 @@ impl InteractiveBrowser {
                 "history traversal was aborted".to_owned(),
             )),
         }
+    }
+
+    fn save_current_entry_view_state(&mut self) {
+        let entry_id = self.history.current().id;
+        let root = self.root_frame();
+        let (scroll_x, scroll_y) = self.frame_scroll(root).unwrap_or((0, 0));
+        let (focused_id, focused_stop_index) =
+            self.frame_ref(root).ok().map_or((None, None), |f| {
+                let Some(doc) = f.view.embed().document() else {
+                    return (None, None);
+                };
+                let Some(slot) = doc.focused_element() else {
+                    return (None, None);
+                };
+                let id = doc.attribute(slot, "id").ok().flatten().map(str::to_owned);
+                let stop_idx = f.focus_map.iter().position(|(_, s)| *s == slot);
+                (id, stop_idx)
+            });
+        self.entry_view_states.insert(
+            entry_id,
+            HistoryEntryViewState {
+                scroll_x,
+                scroll_y,
+                focused_id,
+                focused_stop_index,
+            },
+        );
+    }
+
+    fn restore_entry_focus(
+        &mut self,
+        state: &HistoryEntryViewState,
+    ) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        self.refresh_frame_focusables(root)?;
+        let target_slot = if let Some(target_id) = state.focused_id.as_deref() {
+            self.frame_ref(root)?
+                .view
+                .embed()
+                .document()
+                .and_then(|doc| find_element_by_id(&doc, target_id).ok().flatten())
+        } else {
+            None
+        }
+        .or_else(|| {
+            let idx = state.focused_stop_index?;
+            self.frame_ref(root)
+                .ok()?
+                .focus_map
+                .get(idx)
+                .map(|(_, slot)| *slot)
+        });
+        let Some(slot) = target_slot else {
+            return Ok(());
+        };
+        if let Some(local_id) = self
+            .frame_ref(root)?
+            .focus_map
+            .iter()
+            .find_map(|(id, candidate)| (*candidate == slot).then_some(*id))
+        {
+            self.advance_focus_until(root, local_id)?;
+        } else {
+            let _ = self.apply_dom_focus(root, Some(slot))?;
+        }
+        Ok(())
     }
 
     fn restore_root_snapshot(
@@ -2537,13 +3470,23 @@ fn collect_focusables(view: &WebView) -> Result<Vec<(u32, NodeSlot)>, Interactio
         .embed()
         .document()
         .ok_or_else(|| InteractionError::InvalidState("view has no live document".into()))?;
-    let mut list = Vec::new();
+    let mut positive: Vec<(i32, usize, NodeSlot)> = Vec::new();
+    let mut normal: Vec<NodeSlot> = Vec::new();
     let mut stack = vec![document.root()];
-    let mut next_id = 1_u32;
+    let mut order = 0_usize;
     while let Some(slot) = stack.pop() {
-        if document.node_type(slot)? == 1 && is_element_tab_focusable(&document, slot)? {
-            list.push((next_id, slot));
-            next_id = next_id.saturating_add(1);
+        if document.node_type(slot)? == 1 {
+            if document.attribute(slot, "hidden")?.is_some() {
+                continue;
+            }
+            if let Some(tabindex) = element_sequential_tabindex(&document, slot)? {
+                if tabindex > 0 {
+                    positive.push((tabindex, order, slot));
+                } else {
+                    normal.push(slot);
+                }
+                order = order.saturating_add(1);
+            }
         }
         let mut children = Vec::new();
         let mut child = document.first_child(slot)?;
@@ -2555,12 +3498,30 @@ fn collect_focusables(view: &WebView) -> Result<Vec<(u32, NodeSlot)>, Interactio
             stack.push(node);
         }
     }
+    positive.sort_by_key(|(tabindex, doc_order, _)| (*tabindex, *doc_order));
+    let mut list = Vec::with_capacity(positive.len() + normal.len());
+    let mut next_id = 1_u32;
+    for (_, _, slot) in positive {
+        list.push((next_id, slot));
+        next_id = next_id.saturating_add(1);
+    }
+    for slot in normal {
+        list.push((next_id, slot));
+        next_id = next_id.saturating_add(1);
+    }
     Ok(list)
 }
 
-fn is_element_tab_focusable(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
+/// Returns the sequential `tabindex` (`>= 0`) for elements participating in
+/// `Tab` order, or `None` when disabled, hidden, or excluded (`tabindex < 0`).
+///
+/// Spec: WHATWG HTML §6.6.3 (sequential focus navigation order).
+fn element_sequential_tabindex(
+    document: &Document,
+    element: NodeSlot,
+) -> Result<Option<i32>, DomError> {
     if document.attribute(element, "disabled")?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     let name = document.element_local_name(element)?;
     if name == "input"
@@ -2568,15 +3529,23 @@ fn is_element_tab_focusable(document: &Document, element: NodeSlot) -> Result<bo
             .attribute(element, "type")?
             .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
     {
-        return Ok(false);
+        return Ok(None);
+    }
+    if let Some(raw_tabindex) = document.attribute(element, "tabindex")?
+        && let Ok(parsed) = raw_tabindex.trim().parse::<i32>()
+    {
+        return Ok((parsed >= 0).then_some(parsed));
     }
     if matches!(name, "button" | "input" | "select" | "textarea" | "summary") {
-        return Ok(true);
+        return Ok(Some(0));
     }
     if matches!(name, "a" | "area") && document.attribute(element, "href")?.is_some() {
-        return Ok(true);
+        return Ok(Some(0));
     }
-    Ok(document.attribute(element, "tabindex")?.is_some())
+    if document.is_editable(element)? {
+        return Ok(Some(0));
+    }
+    Ok(None)
 }
 
 /// Collects unique external HTTP(S) `<script src="...">` URLs from `document`
@@ -2827,6 +3796,15 @@ fn resolve_click_navigation(
     Some(ClickNavigation::Load(resolved))
 }
 
+fn is_password_input(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
+    if document.element_local_name(element)? != "input" {
+        return Ok(false);
+    }
+    Ok(document
+        .attribute(element, "type")?
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("password")))
+}
+
 fn is_text_entry_control(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
     let tag = document.element_local_name(element)?;
     if tag == "textarea" {
@@ -2957,6 +3935,72 @@ fn find_element_by_id(document: &Document, target_id: &str) -> Result<Option<Nod
         }
     }
     Ok(None)
+}
+
+fn first_descendant_text_node(
+    document: &Document,
+    root: NodeSlot,
+) -> Result<Option<NodeSlot>, DomError> {
+    let mut stack = vec![root];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 3 && document.node_length(slot)? > 0 {
+            return Ok(Some(slot));
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
+}
+
+fn visible_text_endpoints(
+    document: &Document,
+) -> Result<Option<(NodeSlot, NodeSlot, u32)>, DomError> {
+    let mut first: Option<NodeSlot> = None;
+    let mut last: Option<(NodeSlot, u32)> = None;
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 {
+            if document.attribute(slot, "hidden")?.is_some() {
+                continue;
+            }
+            if matches!(
+                document
+                    .element_local_name(slot)?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "head" | "title" | "script" | "style" | "noscript" | "template"
+            ) {
+                continue;
+            }
+        }
+        if document.node_type(slot)? == 3 {
+            let len = document.node_length(slot)?;
+            if len > 0 && !document.character_data(slot)?.trim().is_empty() {
+                if first.is_none() {
+                    first = Some(slot);
+                }
+                last = Some((slot, len));
+            }
+            continue;
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(first.zip(last).map(|(f, (l, len))| (f, l, len)))
 }
 
 fn first_text_child(document: &Document, element: NodeSlot) -> Result<Option<NodeSlot>, DomError> {

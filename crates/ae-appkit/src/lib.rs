@@ -835,6 +835,34 @@ impl Window {
         Ok(())
     }
 
+    /// Presents one opaque, tightly packed native macOS BGRA8 frame
+    /// (`kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst`) using the
+    /// window's display color space to avoid per-frame `vImage` color-space
+    /// and alpha-premultiplication conversions inside Core Animation.
+    ///
+    /// # Errors
+    /// [`AppKitError::InvalidDimensions`] or [`AppKitError::InvalidPixelLength`]
+    /// for bad input, [`AppKitError::WindowBusy`] if called re-entrantly, or a
+    /// typed framework failure.
+    pub fn present_bgra_opaque(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), AppKitError> {
+        validate_rgba(pixels, width, height)?;
+        {
+            let mut platform = self
+                .platform
+                .try_borrow_mut()
+                .map_err(|_| AppKitError::WindowBusy)?;
+            platform::present_platform_bgra_opaque(&mut platform, pixels, width, height)?;
+        }
+        self.frames_presented
+            .set(self.frames_presented.get().saturating_add(1));
+        Ok(())
+    }
+
     /// The window's backing scale factor (device pixels per point), queried
     /// live from `NSWindow backingScaleFactor`.
     ///

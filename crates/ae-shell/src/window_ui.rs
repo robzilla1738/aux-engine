@@ -21,17 +21,18 @@ use ae_compositor::{
 };
 use ae_embed::sdk::HostSurface;
 use ae_raster::Image;
+use ae_shell::chrome_icons::draw_rounded_pill;
 use ae_shell::clipboard;
 use ae_shell::cpu_trace::{
-    CpuTraceCollector, FrameRequest, RenderPath, WakeReason, WindowVisibility,
+    CpuTraceCollector, DamageRect, FrameRequest, RenderPath, WakeReason, WindowVisibility,
 };
 use ae_shell::window_chrome::{
     CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, ContextMenuAction, ContextMenuItem,
     ContextMenuState, FindBarState, MotionPreference, OmniboxAction, OmniboxEditState,
     SecurityKind, ThemeMode, about_page_html, address_rect, badge_char_for_url, chrome_html_scaled,
-    composite_overlay, compute_tab_strip_layout, context_menu_html_scaled, crash_page_html,
-    error_page_html, hit_test_state, new_tab_html, paint_chrome_overlays, paint_overlay_scrollbar,
-    resolve_omnibox_input, scrollbar_offset_for_click, truncate,
+    compute_tab_strip_layout, context_menu_html_scaled, crash_page_html, error_page_html,
+    hit_test_state, new_tab_html, paint_chrome_overlays, resolve_omnibox_input,
+    scrollbar_offset_for_click, scrollbar_thumb, truncate,
 };
 use ae_shell::{
     ClickNavigation, InteractiveBrowser, ProcessLauncher, ViewportRenderer, locate_renderer_binary,
@@ -104,6 +105,7 @@ struct TabScheduleState {
     last_tick_at: Instant,
     last_input_at: Instant,
     had_rendered_frame: bool,
+    page_generation: u64,
     pacer_origin: Instant,
     pacer: Option<FramePacer>,
 }
@@ -120,6 +122,7 @@ impl TabScheduleState {
             last_tick_at: now,
             last_input_at: now,
             had_rendered_frame: false,
+            page_generation: 0,
             pacer_origin: now,
             pacer: FramePacer::new(0, 60, 2).ok(),
         }
@@ -145,6 +148,7 @@ impl TabScheduleState {
         self.last_tick_at = now;
         self.last_input_at = now;
         self.had_rendered_frame = false;
+        self.page_generation = self.page_generation.wrapping_add(1);
         self.pacer_origin = now;
         self.pacer = FramePacer::new(0, 60, 2).ok();
     }
@@ -278,7 +282,36 @@ enum InputFocus {
 struct CachedChrome {
     state: ChromeState,
     dpr_bits: u64,
+    generation: u64,
     image: Rc<Image>,
+}
+
+type ScrollbarCacheKey = (u32, u32, u32, u64, u64, u64, ThemeMode);
+
+#[derive(Debug, Clone)]
+struct CachedScrollbar {
+    key: ScrollbarCacheKey,
+    rect: Option<(u32, u32, u32, u32)>,
+    pill: Option<Image>,
+}
+
+/// Persistent native macOS opaque BGRA8 window buffer that patches only
+/// dirty page rectangles, caches the overlay scrollbar pill, and skips
+/// redundant `Core Animation` uploads when zero window pixels changed.
+#[derive(Debug, Default)]
+struct PresentBuffer {
+    width: u32,
+    height: u32,
+    chrome_height: u32,
+    bgra: Vec<u8>,
+    surface_valid: bool,
+    last_chrome_gen: u64,
+    last_page_gen: u64,
+    last_tab: usize,
+    last_scroll: (i32, i32),
+    had_context_menu: bool,
+    scrollbar: Option<CachedScrollbar>,
+    scrollbar_drawn_rect: Option<(u32, u32, u32, u32)>,
 }
 
 #[derive(Debug, Default)]
@@ -311,7 +344,9 @@ struct Session {
     spinner_phase: f32,
     counters: Counters,
     cached_chrome: Option<CachedChrome>,
+    chrome_generation: u64,
     chrome_renderer: ViewportRenderer,
+    present_buffer: PresentBuffer,
     content_height: Cell<f64>,
     animated: Cell<bool>,
     last_anim_present: Instant,
@@ -486,6 +521,7 @@ impl Session {
             0
         };
         tab_mut.schedule.had_rendered_frame = true;
+        tab_mut.schedule.page_generation = tab_mut.schedule.page_generation.wrapping_add(1);
         if !frame.has_active_animations {
             tab_mut.scroll_frames.retain(|e| {
                 !(e.width == width
@@ -502,14 +538,14 @@ impl Session {
         Ok(frame)
     }
 
-    fn chrome_image(&mut self, state: &ChromeState) -> Result<Rc<Image>, String> {
+    fn chrome_image(&mut self, state: &ChromeState) -> Result<(Rc<Image>, u64), String> {
         let dpr = self.dpr;
         let dpr_bits = dpr.to_bits();
         if let Some(cached) = &self.cached_chrome
             && cached.dpr_bits == dpr_bits
             && &cached.state == state
         {
-            return Ok(Rc::clone(&cached.image));
+            return Ok((Rc::clone(&cached.image), cached.generation));
         }
         let html = chrome_html_scaled(state, dpr);
         let mut img = self
@@ -517,13 +553,16 @@ impl Session {
             .render_static_html_rgba(&html, state.width * dpr, state.total_height() * dpr, true)
             .map_err(|error| format!("chrome render failed: {error}"))?;
         paint_chrome_overlays(&mut img, state, dpr);
+        self.chrome_generation = self.chrome_generation.wrapping_add(1);
+        let generation = self.chrome_generation;
         let shared = Rc::new(img);
         self.cached_chrome = Some(CachedChrome {
             state: state.clone(),
             dpr_bits,
+            generation,
             image: Rc::clone(&shared),
         });
-        Ok(shared)
+        Ok((shared, generation))
     }
 
     fn present(&mut self, window: &mut Window) -> Result<(), String> {
@@ -561,53 +600,57 @@ impl Session {
         self.animated.set(page.has_active_animations);
 
         let state = self.chrome_state();
-        let chrome = self.chrome_image(&state)?;
+        let (chrome, chrome_gen) = self.chrome_image(&state)?;
         let target_w = scale_u32(self.width, self.dpr);
         let target_page_h = scale_u32(page_h_pts, self.dpr);
-        let mut frame = composite_retina(&page.image, &chrome, target_w, target_page_h)?;
-        paint_overlay_scrollbar(
-            &mut frame,
-            chrome.height,
-            f64::from(page_h_pts),
-            page.content_height * zoom,
-            f64::from(page.scroll.1) * zoom,
-            self.dpr,
-            self.theme,
-        );
-        if let Some(menu) = &self.context_menu {
-            let (rect, html) = context_menu_html_scaled(
-                menu,
-                f64::from(self.width),
-                f64::from(self.height),
-                self.dpr,
-                self.theme,
-            );
-            if let Ok(overlay) = self.chrome_renderer.render_static_html_rgba(
-                &html,
-                rect.2 * self.dpr,
-                rect.3 * self.dpr,
-                true,
-            ) {
-                composite_overlay(
-                    &mut frame,
-                    &overlay,
-                    scale_u32(pts_to_u32(rect.0), self.dpr),
-                    scale_u32(pts_to_u32(rect.1), self.dpr),
-                );
-            }
-        }
+        let damage_report = self.active().viewport_renderer.last_damage_report().clone();
+        let context_overlay = self.render_context_menu_overlay();
+        let force_upload = self.active().schedule.dirty_while_hidden;
+        let window_changed = self.present_buffer.update(
+            PresentFrameInput {
+                active_tab: self.active,
+                chrome_gen,
+                page_gen: self.active().schedule.page_generation,
+                chrome: &chrome,
+                page: &page.image,
+                target_w,
+                target_page_h,
+                page_h_pts,
+                content_height_pts: page.content_height * zoom,
+                scroll_px: page.scroll,
+                scroll_y_pts: f64::from(page.scroll.1) * zoom,
+                dpr: self.dpr,
+                theme: self.theme,
+                damage_path: damage_report.path,
+                dirty_rects: &damage_report.dirty_rects,
+                context_overlay: context_overlay.as_ref(),
+            },
+            force_upload,
+        )?;
         let present_started = Instant::now();
-        let present_res = window
-            .present_rgba(&frame.pixels, frame.width, frame.height)
-            .map_err(|error| error.to_string());
+        let present_res = if window_changed {
+            window
+                .present_bgra_opaque(
+                    &self.present_buffer.bgra,
+                    self.present_buffer.width,
+                    self.present_buffer.height,
+                )
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(())
+        };
         if pacer_submitted && let Some(pacer) = self.active_mut().schedule.pacer.as_mut() {
             let _ = pacer.complete_frame();
         }
         present_res?;
-        let present_us = u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let uploaded_px = u64::from(frame.width).saturating_mul(u64::from(frame.height));
-        if let Some(trace) = &mut self.cpu_trace {
-            trace.record_present(self.visibility, uploaded_px, present_us, queue_depth);
+        if window_changed {
+            let present_us =
+                u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let uploaded_px = u64::from(self.present_buffer.width)
+                .saturating_mul(u64::from(self.present_buffer.height));
+            if let Some(trace) = &mut self.cpu_trace {
+                trace.record_present(self.visibility, uploaded_px, present_us, queue_depth);
+            }
         }
         let tab_mut = self.active_mut();
         tab_mut.schedule.dirty_while_hidden = false;
@@ -617,6 +660,26 @@ impl Session {
             pacer.set_active_animation(active_anim, None);
         }
         Ok(())
+    }
+
+    fn render_context_menu_overlay(&mut self) -> Option<(u32, u32, Image)> {
+        let menu = self.context_menu.as_ref()?;
+        let (rect, html) = context_menu_html_scaled(
+            menu,
+            f64::from(self.width),
+            f64::from(self.height),
+            self.dpr,
+            self.theme,
+        );
+        let overlay = self
+            .chrome_renderer
+            .render_static_html_rgba(&html, rect.2 * self.dpr, rect.3 * self.dpr, true)
+            .ok()?;
+        Some((
+            scale_u32(pts_to_u32(rect.0), self.dpr),
+            scale_u32(pts_to_u32(rect.1), self.dpr),
+            overlay,
+        ))
     }
 
     fn begin_pacer_present(&mut self) -> Option<(bool, u64)> {
@@ -2213,6 +2276,471 @@ fn page_render_dimensions(width: u32, page_h: u32, dpr: f64, zoom_percent: u32) 
 
 /// Resizes/upscales `page` (`1x` or `zoom`-sized) into `(target_w, target_h)` and
 /// stacks it directly below `chrome`.
+#[derive(Clone, Copy)]
+struct PresentFrameInput<'a> {
+    active_tab: usize,
+    chrome_gen: u64,
+    page_gen: u64,
+    chrome: &'a Image,
+    page: &'a Image,
+    target_w: u32,
+    target_page_h: u32,
+    page_h_pts: u32,
+    content_height_pts: f64,
+    scroll_px: (i32, i32),
+    scroll_y_pts: f64,
+    dpr: f64,
+    theme: ThemeMode,
+    damage_path: RenderPath,
+    dirty_rects: &'a [DamageRect],
+    context_overlay: Option<&'a (u32, u32, Image)>,
+}
+
+impl PresentBuffer {
+    fn update(&mut self, input: PresentFrameInput<'_>, force_upload: bool) -> Result<bool, String> {
+        if input.chrome.width != input.target_w {
+            return Err(format!(
+                "chrome width {} does not match target {}",
+                input.chrome.width, input.target_w
+            ));
+        }
+        let chrome_h = input.chrome.height;
+        let total_h = chrome_h.saturating_add(input.target_page_h);
+        let has_menu = input.context_overlay.is_some();
+
+        let sb_changed = self.sync_cached_scrollbar(&input, chrome_h);
+
+        let same_surface = self.surface_valid
+            && self.width == input.target_w
+            && self.height == total_h
+            && self.chrome_height == chrome_h
+            && self.last_tab == input.active_tab
+            && !has_menu
+            && !self.had_context_menu
+            && input.page.width == input.target_w
+            && input.page.height == input.target_page_h;
+
+        let chrome_changed = input.chrome_gen != self.last_chrome_gen;
+        let same_scroll = input.scroll_px == self.last_scroll;
+        let page_same_gen = input.page_gen == self.last_page_gen;
+        let page_unchanged =
+            same_surface && same_scroll && (page_same_gen || input.damage_path == RenderPath::NoOp);
+        if page_unchanged && !chrome_changed && !sb_changed {
+            self.last_page_gen = input.page_gen;
+            return Ok(force_upload);
+        }
+
+        let can_dirty_patch = same_surface
+            && same_scroll
+            && (page_same_gen
+                || input.damage_path == RenderPath::NoOp
+                || (input.damage_path == RenderPath::Incremental && !input.dirty_rects.is_empty()));
+
+        if can_dirty_patch {
+            self.apply_dirty_patch(&input, chrome_h, chrome_changed, sb_changed, !page_same_gen);
+            self.last_chrome_gen = input.chrome_gen;
+            self.last_page_gen = input.page_gen;
+            return Ok(true);
+        }
+
+        self.write_full_bgra(&input, chrome_h, total_h, same_surface, chrome_changed)?;
+        self.surface_valid = true;
+        self.last_chrome_gen = input.chrome_gen;
+        self.last_page_gen = input.page_gen;
+        self.last_tab = input.active_tab;
+        self.last_scroll = input.scroll_px;
+        self.had_context_menu = has_menu;
+        Ok(true)
+    }
+
+    fn sync_cached_scrollbar(&mut self, input: &PresentFrameInput<'_>, chrome_h: u32) -> bool {
+        let sb_key: ScrollbarCacheKey = (
+            chrome_h,
+            input.target_w,
+            input.page_h_pts,
+            input.content_height_pts.to_bits(),
+            input.scroll_y_pts.to_bits(),
+            input.dpr.to_bits(),
+            input.theme,
+        );
+        let changed = self
+            .scrollbar
+            .as_ref()
+            .is_none_or(|cached| cached.key != sb_key);
+        if changed {
+            self.scrollbar = Some(build_cached_scrollbar(
+                sb_key,
+                input.target_w,
+                chrome_h,
+                f64::from(input.page_h_pts),
+                input.content_height_pts,
+                input.scroll_y_pts,
+                input.dpr,
+                input.theme,
+            ));
+        }
+        changed
+    }
+
+    fn restore_scrollbar_region_from_page(&mut self, page: &Image, chrome_h: u32) {
+        let Some((ox, oy, ow, oh)) = self.scrollbar_drawn_rect.take() else {
+            return;
+        };
+        if oy < chrome_h {
+            return;
+        }
+        let py = oy - chrome_h;
+        let rx = ox.min(page.width);
+        let ry = py.min(page.height);
+        let rw = ow.min(page.width.saturating_sub(rx));
+        let rh = oh.min(page.height.saturating_sub(ry));
+        if rw == 0 || rh == 0 {
+            return;
+        }
+        rgba_to_bgra_rect(
+            page,
+            rx,
+            ry,
+            rw,
+            rh,
+            &mut self.bgra,
+            self.width,
+            rx,
+            chrome_h + ry,
+        );
+    }
+
+    fn apply_dirty_patch(
+        &mut self,
+        input: &PresentFrameInput<'_>,
+        chrome_h: u32,
+        chrome_changed: bool,
+        sb_changed: bool,
+        page_changed: bool,
+    ) {
+        if chrome_changed {
+            rgba_to_bgra_rect(
+                input.chrome,
+                0,
+                0,
+                input.target_w,
+                chrome_h,
+                &mut self.bgra,
+                self.width,
+                0,
+                0,
+            );
+        }
+        let mut sb_needs_reblend = sb_changed;
+        if sb_changed {
+            self.restore_scrollbar_region_from_page(input.page, chrome_h);
+        }
+        if page_changed && input.damage_path == RenderPath::Incremental {
+            let sb_rect = self
+                .scrollbar_drawn_rect
+                .or_else(|| self.scrollbar.as_ref().and_then(|s| s.rect));
+            for rect in input.dirty_rects {
+                let rx = rect.x.min(input.page.width);
+                let ry = rect.y.min(input.page.height);
+                let rw = rect.width.min(input.page.width.saturating_sub(rx));
+                let rh = rect.height.min(input.page.height.saturating_sub(ry));
+                if rw == 0 || rh == 0 {
+                    continue;
+                }
+                rgba_to_bgra_rect(
+                    input.page,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    &mut self.bgra,
+                    self.width,
+                    rx,
+                    chrome_h + ry,
+                );
+                if let Some(sr) = sb_rect
+                    && rects_overlap((rx, chrome_h + ry, rw, rh), sr)
+                {
+                    sb_needs_reblend = true;
+                }
+            }
+        }
+        if sb_needs_reblend {
+            // Restore any un-patched portion of the translucent scrollbar pill
+            // before re-blending so partial dirty-rect overlaps never double-blend.
+            self.restore_scrollbar_region_from_page(input.page, chrome_h);
+            self.blend_cached_scrollbar();
+        }
+    }
+
+    fn write_full_bgra(
+        &mut self,
+        input: &PresentFrameInput<'_>,
+        chrome_h: u32,
+        total_h: u32,
+        same_surface: bool,
+        chrome_changed: bool,
+    ) -> Result<(), String> {
+        let needed_bytes = usize::try_from(input.target_w)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(total_h).unwrap_or(0))
+            .saturating_mul(4);
+        if self.bgra.len() != needed_bytes {
+            self.bgra.resize(needed_bytes, 0);
+        }
+        self.width = input.target_w;
+        self.height = total_h;
+        self.chrome_height = chrome_h;
+
+        if !same_surface || chrome_changed {
+            rgba_to_bgra_rect(
+                input.chrome,
+                0,
+                0,
+                input.target_w,
+                chrome_h,
+                &mut self.bgra,
+                self.width,
+                0,
+                0,
+            );
+        }
+        if input.page.width == input.target_w && input.page.height == input.target_page_h {
+            rgba_to_bgra_rect(
+                input.page,
+                0,
+                0,
+                input.target_w,
+                input.target_page_h,
+                &mut self.bgra,
+                self.width,
+                0,
+                chrome_h,
+            );
+        } else {
+            let scaled = composite_retina(
+                input.page,
+                input.chrome,
+                input.target_w,
+                input.target_page_h,
+            )?;
+            rgba_to_bgra_rect(
+                &scaled,
+                0,
+                0,
+                scaled.width,
+                scaled.height,
+                &mut self.bgra,
+                self.width,
+                0,
+                0,
+            );
+        }
+        self.scrollbar_drawn_rect = None;
+        self.blend_cached_scrollbar();
+        if let Some((ox, oy, overlay)) = input.context_overlay {
+            blend_rgba_overlay_onto_bgra(
+                overlay,
+                &mut self.bgra,
+                self.width,
+                self.height,
+                *ox,
+                *oy,
+            );
+        }
+        Ok(())
+    }
+
+    fn blend_cached_scrollbar(&mut self) {
+        let Some(cached) = self.scrollbar.as_ref() else {
+            self.scrollbar_drawn_rect = None;
+            return;
+        };
+        let (Some((rx, ry, _, _)), Some(pill)) = (cached.rect, cached.pill.as_ref()) else {
+            self.scrollbar_drawn_rect = None;
+            return;
+        };
+        blend_rgba_overlay_onto_bgra(pill, &mut self.bgra, self.width, self.height, rx, ry);
+        self.scrollbar_drawn_rect = cached.rect;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cached_scrollbar(
+    key: ScrollbarCacheKey,
+    frame_w: u32,
+    chrome_rows_px: u32,
+    viewport_height_pts: f64,
+    content_height_pts: f64,
+    scroll_y_pts: f64,
+    dpr: f64,
+    theme: ThemeMode,
+) -> CachedScrollbar {
+    let Some((thumb_top, thumb_height)) =
+        scrollbar_thumb(viewport_height_pts, content_height_pts, scroll_y_pts)
+    else {
+        return CachedScrollbar {
+            key,
+            rect: None,
+            pill: None,
+        };
+    };
+    let dpr_f = f64_to_f32(if dpr.is_finite() && dpr >= 1.0 {
+        dpr
+    } else {
+        1.0
+    });
+    let bar_w = 6.0 * dpr_f;
+    let right_pad = 3.0 * dpr_f;
+    let x = (u32_to_f32(frame_w) - bar_w - right_pad).max(0.0);
+    let y = u32_to_f32(chrome_rows_px) + f64_to_f32(thumb_top) * dpr_f;
+    let h = (f64_to_f32(thumb_height) * dpr_f).max(16.0 * dpr_f);
+    let color = match theme {
+        ThemeMode::Light => [24, 24, 27, 92],
+        ThemeMode::Dark => [244, 244, 245, 96],
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rx = x.floor().max(0.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ry = y.floor().max(0.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rw = ((x + bar_w).ceil() as u32)
+        .saturating_sub(rx)
+        .saturating_add(1)
+        .max(1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rh = ((y + h).ceil() as u32)
+        .saturating_sub(ry)
+        .saturating_add(1)
+        .max(1);
+    let pill_len = usize::try_from(rw)
+        .unwrap_or(0)
+        .saturating_mul(usize::try_from(rh).unwrap_or(0))
+        .saturating_mul(4);
+    let Ok(mut pill) = Image::new(rw, rh, vec![0_u8; pill_len]) else {
+        return CachedScrollbar {
+            key,
+            rect: None,
+            pill: None,
+        };
+    };
+    draw_rounded_pill(
+        &mut pill,
+        x - u32_to_f32(rx),
+        y - u32_to_f32(ry),
+        bar_w,
+        h,
+        bar_w * 0.5,
+        color,
+    );
+    CachedScrollbar {
+        key,
+        rect: Some((rx, ry, pill.width, pill.height)),
+        pill: Some(pill),
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn f64_to_f32(val: f64) -> f32 {
+    val as f32
+}
+
+const fn rects_overlap(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+    let a_r = a.0.saturating_add(a.2);
+    let a_b = a.1.saturating_add(a.3);
+    let b_r = b.0.saturating_add(b.2);
+    let b_b = b.1.saturating_add(b.3);
+    a.0 < b_r && b.0 < a_r && a.1 < b_b && b.1 < a_b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rgba_to_bgra_rect(
+    src: &Image,
+    src_x: u32,
+    src_y: u32,
+    width: u32,
+    height: u32,
+    dst_bgra: &mut [u8],
+    dst_stride_px: u32,
+    dst_x: u32,
+    dst_y: u32,
+) {
+    let w = usize::try_from(width).unwrap_or(0);
+    let h = usize::try_from(height).unwrap_or(0);
+    let src_stride = usize::try_from(src.width).unwrap_or(0) * 4;
+    let dst_stride = usize::try_from(dst_stride_px).unwrap_or(0) * 4;
+    let sx = usize::try_from(src_x).unwrap_or(0) * 4;
+    let dx = usize::try_from(dst_x).unwrap_or(0) * 4;
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let sy = usize::try_from(src_y).unwrap_or(0) + row;
+        let dy = usize::try_from(dst_y).unwrap_or(0) + row;
+        let s_off = sy * src_stride + sx;
+        let d_off = dy * dst_stride + dx;
+        if s_off + row_bytes > src.pixels.len() || d_off + row_bytes > dst_bgra.len() {
+            break;
+        }
+        let s_row = &src.pixels[s_off..s_off + row_bytes];
+        let d_row = &mut dst_bgra[d_off..d_off + row_bytes];
+        let (s_chunks, _) = s_row.as_chunks::<4>();
+        let (d_chunks, _) = d_row.as_chunks_mut::<4>();
+        for (s, d) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    }
+}
+
+fn blend_rgba_overlay_onto_bgra(
+    overlay: &Image,
+    dst_bgra: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    offset_x: u32,
+    offset_y: u32,
+) {
+    let dst_stride = usize::try_from(dst_w).unwrap_or(0) * 4;
+    let ov_stride = usize::try_from(overlay.width).unwrap_or(0) * 4;
+    let max_x = dst_w.saturating_sub(offset_x).min(overlay.width);
+    let max_y = dst_h.saturating_sub(offset_y).min(overlay.height);
+    let row_px = usize::try_from(max_x).unwrap_or(0);
+    for row in 0..usize::try_from(max_y).unwrap_or(0) {
+        let s_off = row * ov_stride;
+        let d_off = (usize::try_from(offset_y).unwrap_or(0) + row) * dst_stride
+            + usize::try_from(offset_x).unwrap_or(0) * 4;
+        if s_off + row_px * 4 > overlay.pixels.len() || d_off + row_px * 4 > dst_bgra.len() {
+            break;
+        }
+        let s_row = &overlay.pixels[s_off..s_off + row_px * 4];
+        let d_row = &mut dst_bgra[d_off..d_off + row_px * 4];
+        let (s_chunks, _) = s_row.as_chunks::<4>();
+        let (d_chunks, _) = d_row.as_chunks_mut::<4>();
+        for (s, d) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+            let a = u16::from(s[3]);
+            if a == 0 {
+                continue;
+            }
+            if a == 255 {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+                continue;
+            }
+            let inv = 255 - a;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                d[0] = ((u16::from(s[2]) * a + u16::from(d[0]) * inv + 127) / 255) as u8;
+                d[1] = ((u16::from(s[1]) * a + u16::from(d[1]) * inv + 127) / 255) as u8;
+                d[2] = ((u16::from(s[0]) * a + u16::from(d[2]) * inv + 127) / 255) as u8;
+                d[3] = 255;
+            }
+        }
+    }
+}
+
 fn composite_retina(
     page: &Image,
     chrome: &Image,
@@ -2600,7 +3128,9 @@ fn build_session(
         spinner_phase: 0.0,
         counters: Counters::default(),
         cached_chrome: None,
+        chrome_generation: 0,
         chrome_renderer: ViewportRenderer::new(),
+        present_buffer: PresentBuffer::default(),
         content_height: Cell::new(0.0),
         animated: Cell::new(false),
         last_anim_present: Instant::now(),
@@ -4021,6 +4551,120 @@ mod tests {
             .pixel(72, CHROME_HEIGHT_PX * 2 + 30)
             .unwrap_or([255, 255, 255, 255]);
         assert!(right[0] < 250);
+        Ok(())
+    }
+
+    fn test_present_input<'a>(
+        chrome_gen: u64,
+        page_gen: u64,
+        chrome: &'a Image,
+        page: &'a Image,
+        damage_path: super::RenderPath,
+        dirty_rects: &'a [super::DamageRect],
+    ) -> super::PresentFrameInput<'a> {
+        super::PresentFrameInput {
+            active_tab: 0,
+            chrome_gen,
+            page_gen,
+            chrome,
+            page,
+            target_w: 80,
+            target_page_h: 120,
+            page_h_pts: 60,
+            content_height_pts: 240.0,
+            scroll_px: (0, 0),
+            scroll_y_pts: 0.0,
+            dpr: 2.0,
+            theme: ThemeMode::Light,
+            damage_path,
+            dirty_rects,
+            context_overlay: None,
+        }
+    }
+
+    #[test]
+    fn present_buffer_patches_dirty_rects_and_skips_noop() -> TestResult {
+        use super::{DamageRect, PresentBuffer, RenderPath};
+        let chrome = solid_image(80, CHROME_HEIGHT_PX * 2, [200, 100, 50, 255])?;
+        let chrome_updated = solid_image(80, CHROME_HEIGHT_PX * 2, [20, 40, 60, 255])?;
+        let mut page = solid_image(80, 120, [220, 220, 220, 255])?;
+        let mut buf = PresentBuffer::default();
+        let first_path = RenderPath::FullFallback(ae_shell::cpu_trace::FallbackReason::FirstFrame);
+        assert!(buf.update(
+            test_present_input(1, 1, &chrome, &page, first_path, &[]),
+            false
+        )?);
+        assert_eq!(&buf.bgra[0..4], &[50, 100, 200, 255]);
+        // Repeat identical NoOp frame skips upload cleanly.
+        assert!(!buf.update(
+            test_present_input(1, 2, &chrome, &page, RenderPath::NoOp, &[]),
+            false,
+        )?);
+        // Dirty rect patch updates only the mutated page pixel in BGRA8, and
+        // bumping chrome_gen refreshes chrome pixels without pointer casts.
+        let px_off = (10 * 80 + 12) * 4;
+        page.pixels[px_off..px_off + 4].copy_from_slice(&[240, 180, 90, 255]);
+        let dirty = [DamageRect {
+            x: 12,
+            y: 10,
+            width: 1,
+            height: 1,
+        }];
+        assert!(buf.update(
+            test_present_input(
+                2,
+                3,
+                &chrome_updated,
+                &page,
+                RenderPath::Incremental,
+                &dirty
+            ),
+            false,
+        )?);
+        assert_eq!(&buf.bgra[0..4], &[60, 40, 20, 255]);
+        let dst_off = ((CHROME_HEIGHT_PX * 2 + 10) * 80 + 12) as usize * 4;
+        assert_eq!(&buf.bgra[dst_off..dst_off + 4], &[90, 180, 240, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn present_buffer_partial_scrollbar_overlap_never_double_blends() -> TestResult {
+        use super::{DamageRect, PresentBuffer, RenderPath};
+        let chrome = solid_image(80, CHROME_HEIGHT_PX * 2, [200, 100, 50, 255])?;
+        let page = solid_image(80, 120, [220, 220, 220, 255])?;
+        let mut buf = PresentBuffer::default();
+        let first_path = RenderPath::FullFallback(ae_shell::cpu_trace::FallbackReason::FirstFrame);
+        assert!(buf.update(
+            test_present_input(1, 1, &chrome, &page, first_path, &[]),
+            false
+        )?);
+        let initial_bgra = buf.bgra.clone();
+        let (sx, sy, sw, sh) = buf
+            .scrollbar_drawn_rect
+            .ok_or("expected overlay scrollbar on overflowing page")?;
+        let partial_dirty = [DamageRect {
+            x: sx,
+            y: sy.saturating_sub(CHROME_HEIGHT_PX * 2),
+            width: sw,
+            height: (sh / 2).max(1),
+        }];
+        for frame_gen in 2..=5 {
+            assert!(buf.update(
+                test_present_input(
+                    1,
+                    frame_gen,
+                    &chrome,
+                    &page,
+                    RenderPath::Incremental,
+                    &partial_dirty,
+                ),
+                false,
+            )?);
+            assert_eq!(
+                buf.bgra, initial_bgra,
+                "partial dirty-rect overlap over scrollbar must not darken pixels on gen {frame_gen}"
+            );
+        }
         Ok(())
     }
 

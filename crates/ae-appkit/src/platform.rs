@@ -34,6 +34,10 @@ mod platform_impl {
     /// `kCGBitmapByteOrder32Big | kCGImageAlphaLastNonPremult`: interprets
     /// tightly packed bytes as straight (non-premultiplied) R, G, B, A.
     const RGBA_BITMAP_INFO: u32 = 0x4003;
+    /// `kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst`: native macOS
+    /// opaque B, G, R, X backing format that skips `vImage` premultiplication
+    /// and channel-order conversion during Core Animation commits.
+    const BGRA_OPAQUE_BITMAP_INFO: u32 = 0x2006;
     /// `NSUTF8StringEncoding`.
     const NS_UTF8_STRING_ENCODING: usize = 4;
     /// `NSWindowStyleMaskTitled | Closable | Miniaturizable | Resizable | FullSizeContentView`.
@@ -509,6 +513,33 @@ mod platform_impl {
         width: u32,
         height: u32,
     ) -> Result<(), AppKitError> {
+        present_platform_with_bitmap_info(platform, pixels, width, height, RGBA_BITMAP_INFO, false)
+    }
+
+    pub(crate) fn present_platform_bgra_opaque(
+        platform: &mut PlatformWindow,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), AppKitError> {
+        present_platform_with_bitmap_info(
+            platform,
+            pixels,
+            width,
+            height,
+            BGRA_OPAQUE_BITMAP_INFO,
+            true,
+        )
+    }
+
+    fn present_platform_with_bitmap_info(
+        platform: &mut PlatformWindow,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        bitmap_info: u32,
+        use_window_color_space: bool,
+    ) -> Result<(), AppKitError> {
         let width_usize =
             usize::try_from(width).map_err(|_| AppKitError::InvalidDimensions { width, height })?;
         let height_usize = usize::try_from(height)
@@ -528,23 +559,43 @@ mod platform_impl {
             ffi::cf_release(data);
             return Err(AppKitError::NullReturn("CGDataProviderCreateWithCFData"));
         }
-        let color_space = ffi::cg_color_space_create_device_rgb();
-        if color_space.is_null() {
-            ffi::cf_release(provider);
-            ffi::cf_release(data);
-            return Err(AppKitError::NullReturn("CGColorSpaceCreateDeviceRGB"));
-        }
+        let borrowed_cs = if use_window_color_space {
+            let ns_cs = ffi::send_id0(
+                platform.window,
+                required_selector(c"colorSpace", "colorSpace")?,
+            );
+            if ns_cs.is_null() {
+                ptr::null_mut()
+            } else {
+                ffi::send_id0(ns_cs, required_selector(c"CGColorSpace", "CGColorSpace")?)
+            }
+        } else {
+            ptr::null_mut()
+        };
+        let (color_space, owns_color_space) = if borrowed_cs.is_null() {
+            let device = ffi::cg_color_space_create_device_rgb();
+            if device.is_null() {
+                ffi::cf_release(provider);
+                ffi::cf_release(data);
+                return Err(AppKitError::NullReturn("CGColorSpaceCreateDeviceRGB"));
+            }
+            (device, true)
+        } else {
+            (borrowed_cs, false)
+        };
         let image = ffi::cg_image_create(
             width_usize,
             height_usize,
             bytes_per_row,
             color_space,
-            RGBA_BITMAP_INFO,
+            bitmap_info,
             provider,
         );
-        // The CGImage retains the provider and color space; drop our refs.
+        // The CGImage retains the provider and color space; drop our owned refs.
         ffi::cf_release(provider);
-        ffi::cf_release(color_space);
+        if owns_color_space {
+            ffi::cf_release(color_space);
+        }
         ffi::cf_release(data);
         if image.is_null() {
             return Err(AppKitError::NullReturn("CGImageCreate"));
@@ -1244,6 +1295,15 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn present_platform_bgra_opaque(
+        _platform: &mut PlatformWindow,
+        _pixels: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
     pub(crate) fn backing_scale_factor(
         _platform: &RefCell<PlatformWindow>,
     ) -> Result<f64, AppKitError> {
@@ -1321,6 +1381,6 @@ mod platform_impl {
 pub(crate) use platform_impl::{
     PlatformWindow, backing_scale_factor, close_window, deminiaturize_window, ensure_main_thread,
     hide_app, miniaturize_window, open_about_panel, open_platform, present_platform,
-    run_platform_with, run_rich_platform_with_schedule, set_window_title, window_appearance,
-    window_number, window_visibility,
+    present_platform_bgra_opaque, run_platform_with, run_rich_platform_with_schedule,
+    set_window_title, window_appearance, window_number, window_visibility,
 };

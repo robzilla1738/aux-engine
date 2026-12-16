@@ -1500,14 +1500,17 @@ impl InteractiveBrowser {
         self.scripts_executed > 0 || self.had_script_interaction
     }
 
-    /// Whether any frame currently has active DOM-tracked transitions,
-    /// unfinished CSS animations, or pending animation events.
+    /// Whether any frame currently has active DOM-tracked transitions or
+    /// pending animation/transition events.
+    ///
+    /// Time-active CSS `@keyframes` animations are tracked separately via
+    /// `LiveFrame::has_active_animations` (which excludes finished, paused,
+    /// zero-duration, and scroll-driven animations per Web Animations 1 §§4.8–4.10).
     #[must_use]
     pub fn has_active_dom_animations(&self) -> bool {
         self.frames.values().any(|frame| {
             frame.view.embed().document().is_some_and(|document| {
                 document.has_active_transitions()
-                    || document.has_active_css_animations()
                     || document.has_pending_transition_or_animation_events()
             })
         })
@@ -1550,7 +1553,6 @@ impl InteractiveBrowser {
             let frame = self.frame_mut(frame_id)?;
             let dom_anim = frame.view.embed().document().is_some_and(|document| {
                 document.has_active_transitions()
-                    || document.has_active_css_animations()
                     || document.has_pending_transition_or_animation_events()
             });
             outcome.has_active_dom_animations |= dom_anim;

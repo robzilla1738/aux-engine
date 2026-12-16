@@ -2041,3 +2041,144 @@ fn poisoned_dom_allocator_does_not_skip_slot_reclamation() -> TestResult {
     audit(&heap)?;
     Ok(())
 }
+
+#[test]
+fn repeated_minor_scavenges_preserve_old_to_young_and_promoted_chains() -> TestResult {
+    let mut heap = test_heap()?;
+    let old_owner = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let owner = scope.alloc(Node::new(1))?;
+        scope.root(owner)
+    })?;
+    // Promote `old_owner` into Old Space across `tenure_age` minor scavenges.
+    for _ in 0..3 {
+        let _ = heap.collect_minor()?;
+    }
+
+    // Repeatedly link fresh nursery chains from the old owner, mix in dead nursery garbage,
+    // and scavenge across multiple semi-space flips to exercise O(1) nursery extents, semi-space
+    // high-water reset, From-Space dead scanning, and targeted minor pointer updates.
+    for round in 0..8_u64 {
+        let expected_leaf = 10_000 + round;
+        heap.mutate(|mut scope| -> Result<(), GcError> {
+            for garbage in 0..120_u64 {
+                let _ = scope.alloc(Node::new(garbage))?;
+            }
+            let leaf = scope.alloc(Node::new(expected_leaf))?;
+            let mid = scope.alloc_with(|edges| Node::with_child(round, Some(leaf), edges))?;
+            let owner = scope.handle_from_root(&old_owner)?;
+            scope.write_field(owner, |node| &node.child, Some(mid))?;
+            Ok(())
+        })?;
+
+        let stats = heap.collect_minor()?;
+        assert!(stats.dead_objects_swept >= 120);
+        assert!(stats.remembered_owners >= 1);
+
+        let (mid_val, leaf_val) = heap.mutate(|scope| -> Result<(u64, u64), GcError> {
+            let owner = scope.handle_from_root(&old_owner)?;
+            let mid = scope
+                .read_field(owner, |node| &node.child)?
+                .ok_or(GcError::InvalidConfiguration("missing mid node"))?;
+            let leaf = scope
+                .read_field(mid, |node| &node.child)?
+                .ok_or(GcError::InvalidConfiguration("missing leaf node"))?;
+            Ok((
+                scope.get(mid)?.value.load(Ordering::Acquire),
+                scope.get(leaf)?.value.load(Ordering::Acquire),
+            ))
+        })?;
+        assert_eq!(mid_val, round);
+        assert_eq!(leaf_val, expected_leaf);
+        audit(&heap)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lazy_concurrent_directory_survives_interleaved_major_and_minor_cycles() -> TestResult {
+    let mut heap = test_heap()?;
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let mut chain_head = None;
+        for idx in 0..64_u64 {
+            let node = scope.alloc_with(|edges| Node::with_child(idx, chain_head, edges))?;
+            chain_head = Some(node);
+        }
+        let chain_head = chain_head.ok_or(GcError::InvalidConfiguration("empty chain"))?;
+        scope.root(chain_head)
+    })?;
+
+    for cycle in 0..4_u64 {
+        // Allocate nursery traffic while SATB directory is inactive.
+        heap.mutate(|mut scope| -> Result<(), GcError> {
+            for idx in 0..100_u64 {
+                let _garbage = scope.alloc(Node::new(cycle * 1000 + idx))?;
+            }
+            Ok(())
+        })?;
+        let _minor = heap.collect_minor()?;
+
+        // Now run a concurrent SATB major cycle; lazy directory activation must expose all live
+        // cells to the background worker and deactivate again on sweep.
+        heap.begin_major_collection()?;
+        heap.wait_for_concurrent_marking();
+        let _ = heap.process_main_thread_marking()?;
+        let _remark = heap.finish_major_remark()?;
+        let _sweep = heap.sweep_major()?;
+
+        // Verify the full 64-node chain survived intact.
+        let count = heap.mutate(|scope| -> Result<u64, GcError> {
+            let mut cursor = Some(scope.handle_from_root(&root)?);
+            let mut seen = 0_u64;
+            while let Some(node) = cursor {
+                seen += 1;
+                cursor = scope.read_field(node, |cell| &cell.child)?;
+            }
+            Ok(seen)
+        })?;
+        assert_eq!(count, 64);
+        audit(&heap)?;
+    }
+    assert!(heap.stats().concurrent_marked > 0);
+    Ok(())
+}
+
+#[test]
+fn snapshot_restore_rejects_reverse_order_overlapping_nursery_cells() -> TestResult {
+    let mut heap = test_heap()?;
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<SnapshotPod>("aux.test.SnapshotPod");
+    let (root_a, root_b) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let a = scope.alloc(SnapshotPod {
+            alpha: 1,
+            beta: 2,
+            gamma: 3,
+        })?;
+        let b = scope.alloc(SnapshotPod {
+            alpha: 4,
+            beta: 5,
+            gamma: 6,
+        })?;
+        Ok((scope.root(a)?, scope.root(b)?))
+    })?;
+    heap.register_named_root("podA", &root_a)?;
+    heap.register_named_root("podB", &root_b)?;
+    let snapshot = heap.create_snapshot(&registry)?;
+
+    // Place the higher-offset nursery cell first so it takes the O(1) monotonic fast path,
+    // followed by a lower-offset cell whose extent overlaps it.
+    let mut malformed = snapshot.clone();
+    malformed.cells.sort_by_key(|cell| cell.ptr);
+    let Some(high_cell) = malformed.cells.last().cloned() else {
+        return Err(GcError::InvalidConfiguration("missing high snapshot cell").into());
+    };
+    let Some(high_offset) = high_cell.ptr.offset() else {
+        return Err(GcError::InvalidConfiguration("null high snapshot cell").into());
+    };
+    let low_overlapping_ptr = ae_gc::cage::CompressedPtr::from_offset(high_offset - 8)
+        .map_err(|_| GcError::InvalidConfiguration("cannot construct overlapping test pointer"))?;
+    let mut low_overlapping = high_cell.clone();
+    low_overlapping.ptr = low_overlapping_ptr;
+    malformed.cells = vec![high_cell, low_overlapping];
+    assert!(GcHeap::restore_snapshot(&malformed, &registry).is_err());
+    Ok(())
+}

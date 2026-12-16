@@ -288,12 +288,15 @@ impl SatbShared {
 /// Guarantees `pause_requested` is always cleared and the worker resumed on normal return,
 /// early `?` error returns, and unwinding panics (for example from a user `SnapshotCodec`).
 pub(crate) struct SatbPauseGuard {
-    shared: Arc<SatbShared>,
+    shared: Option<Arc<SatbShared>>,
 }
 
 impl Drop for SatbPauseGuard {
+    #[inline]
     fn drop(&mut self) {
-        self.shared.resume_worker_if_active();
+        if let Some(shared) = &self.shared {
+            shared.resume_worker_if_active();
+        }
     }
 }
 
@@ -572,10 +575,20 @@ impl SatbCoordinator {
     }
 
     /// Pauses the background marker thread and returns an RAII guard that resumes it on drop.
+    ///
+    /// Fast path: when no SATB marking cycle is active and the background worker is not in flight,
+    /// the worker is guaranteed idle in `wait_for_epoch` and cannot start until `&mut GcHeap`
+    /// begins a new major cycle, so no mutex acquisition or `Arc` refcount update is needed.
+    #[inline]
     pub(crate) fn pause_guard(&self) -> SatbPauseGuard {
+        if !self.shared.active.load(Ordering::Acquire)
+            && !self.shared.in_flight.load(Ordering::Acquire)
+        {
+            return SatbPauseGuard { shared: None };
+        }
         self.pause_worker();
         SatbPauseGuard {
-            shared: Arc::clone(&self.shared),
+            shared: Some(Arc::clone(&self.shared)),
         }
     }
 

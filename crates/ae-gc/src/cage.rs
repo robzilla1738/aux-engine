@@ -272,6 +272,7 @@ impl CageMapping {
     }
 
     /// Strict-provenance pointer derivation inside `[0, self.reserved_len]`.
+    #[inline]
     pub(crate) fn ptr_at(&self, offset: usize, len: usize) -> Result<NonNull<u8>, CageError> {
         let end = offset.checked_add(len).ok_or(CageError::OutOfBounds {
             offset,
@@ -295,6 +296,7 @@ impl CageMapping {
     /// Reads a shared `&T` from an already-committed, Trusted-Space-verified live cell.
     ///
     /// Used by both `HeapCage::cell_ref` and the concurrent SATB background marker for `T: Sync`.
+    #[inline]
     pub(crate) fn cell_ref_verified<T: 'static>(
         &self,
         cell: &VerifiedCell<T>,
@@ -354,6 +356,7 @@ struct ChunkBitmap {
 }
 
 impl ChunkBitmap {
+    #[inline]
     fn contains(&self, chunk: u32) -> bool {
         let word = chunk as usize / u64::BITS as usize;
         let bit = chunk % u64::BITS;
@@ -476,6 +479,7 @@ impl HeapCage {
     }
 
     /// Reports whether `chunk` is committed.
+    #[inline]
     fn chunk_is_committed(&self, chunk: u32) -> bool {
         self.committed_chunks.contains(chunk)
     }
@@ -491,6 +495,7 @@ impl HeapCage {
     }
 
     /// Returns `true` if every 32 KiB chunk overlapping `[offset, offset + len)` is committed.
+    #[inline]
     #[must_use]
     pub fn is_range_committed(&self, offset: usize, len: usize) -> bool {
         if offset < GUARD_PREFIX_SIZE {
@@ -502,12 +507,14 @@ impl HeapCage {
         if end > self.mapping.reserved_len() {
             return false;
         }
-        if len == 0 {
-            let chunk = offset / CAGE_CHUNK_SIZE;
-            return u32::try_from(chunk).is_ok_and(|id| self.chunk_is_committed(id));
-        }
         let first_chunk = offset / CAGE_CHUNK_SIZE;
+        if len == 0 {
+            return u32::try_from(first_chunk).is_ok_and(|id| self.chunk_is_committed(id));
+        }
         let last_chunk = (end - 1) / CAGE_CHUNK_SIZE;
+        if first_chunk == last_chunk {
+            return u32::try_from(first_chunk).is_ok_and(|id| self.chunk_is_committed(id));
+        }
         for chunk in first_chunk..=last_chunk {
             let Ok(chunk_id) = u32::try_from(chunk) else {
                 return false;
@@ -908,6 +915,7 @@ impl HeapCage {
     }
 
     /// Returns a shared reference to a Trusted-Space-verified live cell.
+    #[inline]
     pub(crate) fn cell_ref<T: 'static>(&self, cell: &VerifiedCell<T>) -> Result<&T, CageError> {
         let offset = cell.ptr().offset().ok_or(CageError::NullOffset)?;
         if !self.is_range_committed(offset, size_of::<T>()) {

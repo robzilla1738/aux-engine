@@ -2250,6 +2250,30 @@ impl GcHeap {
         (descriptor.trace_fn)(&self.cage, record.ptr, &mut tracer);
     }
 
+    fn trace_record_children_in_range(
+        &self,
+        record: &CellRecord,
+        range: (u32, u32),
+        out: &mut Vec<CompressedPtr>,
+    ) {
+        out.clear();
+        let Some(descriptor) = self.trusted.descriptor(record.descriptor_id) else {
+            return;
+        };
+        let mut tracer = Tracer::new_in_range(out, range.0, range.1);
+        (descriptor.trace_fn)(&self.cage, record.ptr, &mut tracer);
+    }
+
+    fn cell_has_from_space_edge(&self, ptr: CompressedPtr) -> bool {
+        let Some(record) = self.trusted.get_cell(ptr) else {
+            return false;
+        };
+        let range = self.nursery.active_from_space_raw_range();
+        let mut out = Vec::new();
+        self.trace_record_children_in_range(record, range, &mut out);
+        !out.is_empty()
+    }
+
     fn trace_children_into(&self, ptr: CompressedPtr, out: &mut Vec<CompressedPtr>) {
         out.clear();
         let Some(record) = self.trusted.get_cell(ptr) else {
@@ -2440,9 +2464,17 @@ impl GcHeap {
     /// barrier transaction replaces it, the previous slot is queued unless another live cell
     /// still records that exact index and generation.
     fn sync_dom_slot_ownership(&mut self, ptr: CompressedPtr) {
-        let Some(recorded) = self.trusted.get_cell(ptr).map(|record| record.dom_slot) else {
+        let Some(record) = self.trusted.get_cell(ptr) else {
             return;
         };
+        let recorded = record.dom_slot;
+        let may_have_dom_slot = self
+            .trusted
+            .descriptor(record.descriptor_id)
+            .is_some_and(|descriptor| descriptor.may_have_dom_slot);
+        if !may_have_dom_slot && recorded.is_none() {
+            return;
+        }
         let Ok(current) = self.read_embedded_dom_slot(ptr) else {
             return;
         };
@@ -2575,21 +2607,18 @@ impl GcHeap {
         }
         // Generational correctness must never depend on the mutator having perfectly intercepted
         // every interior write. Scan all old-space owners for nursery edges at the minor safepoint,
-        // reusing scratch buffers and recording every old owner that holds a From-Space edge so
-        // pointer forwarding touches only those owners plus evacuated young cells.
+        // filtering directly in `Tracer` to From-Space compressed pointers so old->old edges never
+        // touch the scratch vector.
+        let from_range = self.nursery.active_from_space_raw_range();
         for record in self.trusted.cells_iter() {
             if matches!(record.region, CellRegion::Nursery { .. }) {
                 continue;
             }
-            self.trace_record_children_into(record, &mut owner_children);
-            let mut has_young_edge = false;
-            for &child in &owner_children {
-                if self.nursery.in_from_space(child) {
-                    has_young_edge = true;
+            self.trace_record_children_in_range(record, from_range, &mut owner_children);
+            if !owner_children.is_empty() {
+                for &child in &owner_children {
                     discovery.scan_young(child, self, &mut young_stack, &mut young_children);
                 }
-            }
-            if has_young_edge {
                 discovery.old_owners_with_young_edges.push(record.ptr);
             }
         }
@@ -3033,11 +3062,17 @@ impl<'gc> GcScope<'gc> {
         // before unwinding leaves the GC barrier transaction. Slot ownership is updated first so
         // a panicking trace cannot skip returning a replaced `NodeSlot`.
         self.heap.sync_dom_slot_ownership(owner_ptr);
-        if satb_active || owner_is_old {
-            for new_edge in self.heap.trace_children(owner_ptr) {
-                self.heap
-                    .record_generational_post_write(owner_ptr, new_edge);
-            }
+        if satb_active {
+            self.heap.satb_mutated_owners.insert(owner_ptr);
+        }
+        if owner_is_old
+            && !self.heap.nursery.remembered().contains(owner_ptr)
+            && self.heap.cell_has_from_space_edge(owner_ptr)
+        {
+            self.heap
+                .nursery
+                .remembered_mut()
+                .record_old_to_young(owner_ptr);
         }
         drop(pause_guard);
         match outcome {

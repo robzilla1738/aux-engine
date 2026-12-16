@@ -343,6 +343,16 @@ impl<'gc> Interp<'gc> {
             }
             return self.dom_legacy_named_not_shadowed(cell, shape, name);
         }
+        if matches!(shape, LegacyShape::ComputedStyle) {
+            if !self.dom_legacy_named_not_shadowed(cell, shape, name)? {
+                return Ok(false);
+            }
+            if let Some(has) = self.style_computed_has_named_fast(cell, name)? {
+                return Ok(has);
+            }
+            let names = self.dom_legacy_supported_names(cell, shape)?;
+            return Ok(names.iter().any(|candidate| candidate == name));
+        }
         let names = self.dom_legacy_supported_names(cell, shape)?;
         self.dom_legacy_named_visible_among(cell, shape, &names, name)
     }

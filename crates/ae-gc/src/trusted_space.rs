@@ -176,6 +176,8 @@ pub struct TypeDescriptor {
     pub align: usize,
     /// `true` when `T: Sync`, allowing lock-free concurrent background thread tracing.
     pub concurrent_trace_safe: bool,
+    /// `true` when `T::MAY_HAVE_DOM_SLOT` is set (e.g. `DomNodeCell<T>`).
+    pub may_have_dom_slot: bool,
     pub(crate) trace_fn: TraceFn,
     pub(crate) trace_sync_fn: Option<SyncTraceFn>,
     pub(crate) update_fn: UpdateFn,
@@ -564,6 +566,7 @@ impl TrustedSpace {
             size: size_of::<T>(),
             align: align_of::<T>(),
             concurrent_trace_safe: trace_sync_fn.is_some(),
+            may_have_dom_slot: T::MAY_HAVE_DOM_SLOT,
             trace_fn: trace_trampoline::<T>,
             trace_sync_fn,
             update_fn: update_trampoline::<T>,

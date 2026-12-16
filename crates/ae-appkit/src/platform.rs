@@ -12,19 +12,19 @@ use std::time::Duration;
 
 use crate::{
     AppKitError, Appearance, CloseReason, EventCounts, EventDisposition, PumpWake, RichEvent,
-    Visibility, WindowEvent, classify_window_visibility, compute_wait_duration,
+    Visibility, WindowEvent,
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform_impl {
     use super::{
         AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, PumpWake,
-        RichEvent, Visibility, WindowEvent, classify_window_visibility, compute_wait_duration,
+        RichEvent, Visibility, WindowEvent,
     };
     use crate::ffi::{self, Id, NsRect, Sel};
     use crate::{
         ContentPoint, RawEvent, RichRawEvent, classify_raw_event, classify_rich_raw_event,
-        content_point_inside,
+        classify_window_visibility, compute_wait_duration, content_point_inside,
     };
     use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, c_void};

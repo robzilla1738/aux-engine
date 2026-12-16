@@ -3164,6 +3164,30 @@ impl InteractiveBrowser {
         ))
     }
 
+    /// Seeds the per-tab script cache with externally preloaded classic scripts
+    /// and ES modules fetched off the window thread by `ProgressiveNavigation`.
+    pub fn seed_preloaded_scripts(&self, preloaded: &HashMap<String, String>) {
+        for (url, body) in preloaded {
+            self.scripts.insert(url.clone(), Some(body.clone()));
+        }
+    }
+
+    /// Navigates the root frame to `url` with `html` using preloaded external
+    /// scripts/modules and **zero blocking network script fetches** on the
+    /// calling thread (WHATWG HTML §4.12.1.1 / Moonshot 02 Node F).
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if session history, site assignment, or paint fails.
+    pub fn navigate_root_preloaded(
+        &mut self,
+        url: &str,
+        html: &str,
+        preloaded_scripts: &HashMap<String, String>,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        self.seed_preloaded_scripts(preloaded_scripts);
+        self.navigate_root_inner(url, html, false)
+    }
+
     /// Navigates the root frame to `url` with `html`, freezing the current root
     /// document into [`SessionHistory`]'s `BFCache` (when eligible), rebinding the
     /// root process for cross-site destinations, detaching old child subframes,
@@ -3175,6 +3199,15 @@ impl InteractiveBrowser {
         &mut self,
         url: &str,
         html: &str,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        self.navigate_root_inner(url, html, true)
+    }
+
+    fn navigate_root_inner(
+        &mut self,
+        url: &str,
+        html: &str,
+        allow_network_scripts: bool,
     ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
         let root = self.root_frame();
         self.save_current_entry_view_state();
@@ -3209,8 +3242,13 @@ impl InteractiveBrowser {
                     )),
                 )?;
                 let _ = view.navigate_html(url, html)?;
-                let script_report =
-                    run_view_scripts(&mut view, url, self.base_dir.as_deref(), &self.scripts)?;
+                let script_report = run_view_scripts_with_mode(
+                    &mut view,
+                    url,
+                    self.base_dir.as_deref(),
+                    &self.scripts,
+                    allow_network_scripts,
+                )?;
                 self.scripts_executed =
                     self.scripts_executed.saturating_add(script_report.executed);
                 self.had_script_interaction = false;
@@ -3968,8 +4006,18 @@ fn run_view_scripts(
     base_dir: Option<&std::path::Path>,
     cache: &ScriptCache,
 ) -> Result<ae_embed::ScriptRunReport, InteractionError> {
+    run_view_scripts_with_mode(view, document_url, base_dir, cache, true)
+}
+
+fn run_view_scripts_with_mode(
+    view: &mut WebView,
+    document_url: &str,
+    base_dir: Option<&std::path::Path>,
+    cache: &ScriptCache,
+    allow_network_fetch: bool,
+) -> Result<ae_embed::ScriptRunReport, InteractionError> {
     let _ = view.embed_mut().set_url_base(document_url);
-    if let Some(document) = view.embed().document() {
+    if allow_network_fetch && let Some(document) = view.embed().document() {
         let urls = collect_external_script_urls(&document, document_url);
         prefetch_external_scripts(&urls, cache);
     }
@@ -3977,10 +4025,18 @@ fn run_view_scripts(
     let dir = base_dir.map(std::path::Path::to_path_buf);
     let mod_cache = cache.clone();
     view.embed_mut().set_module_loader(move |spec| {
-        load_script_source(spec, &doc_url, dir.as_deref(), &mod_cache)
-            .ok_or_else(|| format!("module load refused: {spec}"))
+        load_script_source_with_mode(
+            spec,
+            &doc_url,
+            dir.as_deref(),
+            &mod_cache,
+            allow_network_fetch,
+        )
+        .ok_or_else(|| format!("module load refused: {spec}"))
     });
-    let mut load = |src: &str| load_script_source(src, document_url, base_dir, cache);
+    let mut load = |src: &str| {
+        load_script_source_with_mode(src, document_url, base_dir, cache, allow_network_fetch)
+    };
     let report = view.run_page_scripts(&mut load)?;
     Ok(report)
 }
@@ -3988,14 +4044,17 @@ fn run_view_scripts(
 /// Reads one external classic script or ES module, consulting `cache` first for
 /// HTTP(S) URLs.
 ///
-/// `http`/`https` go through the network loader with the JavaScript MIME gate;
+/// `http`/`https` go through the network loader with the JavaScript MIME gate
+/// when `allow_network_fetch` is `true`, or strictly consult preloaded `cache`
+/// entries when `false` (non-blocking window-thread commit).
 /// `file` (and a relative reference against a non-URL base) is read from disk.
 /// A refused load returns `None`, which the script runner reports as an error.
-fn load_script_source(
+fn load_script_source_with_mode(
     src: &str,
     document_url: &str,
     base_dir: Option<&std::path::Path>,
     cache: &ScriptCache,
+    allow_network_fetch: bool,
 ) -> Option<String> {
     let Ok(base) = Url::parse(document_url) else {
         return base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok());
@@ -4011,6 +4070,9 @@ fn load_script_source(
                     CachedScript::Hit(body) => Some(body),
                     CachedScript::Refused => None,
                 };
+            }
+            if !allow_network_fetch {
+                return None;
             }
             let body = ae_shell_headless::net_loader::fetch_script(&href).ok();
             cache.insert(href, body.clone());

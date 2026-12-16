@@ -217,6 +217,28 @@ impl ViewportRenderer {
         self.pending_resource_refresh = true;
     }
 
+    /// Signals a targeted background progressive resource arrival from
+    /// [`ae_shell_headless::progressive::ProgressiveNavigation`], invalidating
+    /// ONLY the affected caches inside [`LiveRenderCache`] (and clearing cached
+    /// glyph masks when a webfont arrives) while keeping unaffected images,
+    /// fonts, stylesheets, and the previous viewport frame warm for blitting.
+    pub fn notify_progressive_resource_arrival(
+        &mut self,
+        invalidation: ae_shell_headless::progressive::ResourceInvalidation,
+        resolved_urls: &[String],
+    ) {
+        self.pending_resource_refresh = true;
+        if let Some(cache) = self.live_cache.as_mut() {
+            cache.invalidate_for_resource_arrival(invalidation, resolved_urls);
+        }
+        if matches!(
+            invalidation,
+            ae_shell_headless::progressive::ResourceInvalidation::FontsAndLayout
+        ) {
+            self.glyph_text = None;
+        }
+    }
+
     /// Drops all retained viewport pixels, subresource/image/font caches, and
     /// glyph atlas entries (e.g. on memory pressure or tab disposal).
     pub fn clear_caches(&mut self) {

@@ -1,0 +1,450 @@
+#![forbid(unsafe_code)]
+
+//! Moonshot 02 Node F headed-shell integration tests:
+//! - Slow `<img>`, delayed `@font-face`, and slow `<script async>` do NOT block
+//!   first usable viewport paint on the window thread.
+//! - Critical external scripts execute from `preloaded_scripts` via
+//!   `InteractiveBrowser::navigate_root_preloaded` with zero window-thread
+//!   network blocking.
+//! - Interactive input (omnibox typing, page `<input>` typing, scroll, resize)
+//!   stays immediately responsive while Phase 2 subresources load off-thread.
+//! - Delayed arrivals swap in via
+//!   `ViewportRenderer::notify_progressive_resource_arrival` and settle cleanly
+//!   on `AllComplete`.
+//! - Rapid navigation replacement, cancel, and Back/Forward guarantee zero
+//!   stale commits or cross-origin flashes.
+
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ae_embed::navigation::{
+    NavigationCoordinator, NavigationMethod, NavigationToken, StaleNavigation,
+};
+use ae_embed::sdk::HostSurface;
+use ae_shell::window_chrome::OmniboxEditState;
+use ae_shell::{InteractiveBrowser, ProcessLauncher, ViewportRenderer};
+use ae_shell_headless::net_loader::{NetworkPolicy, SharedSubresourceCache};
+use ae_shell_headless::progressive::{
+    CriticalDocumentReady, ProgressiveEvent, ProgressiveNavigation, ProgressiveRequest,
+    ResourceInvalidation,
+};
+use ae_shell_headless::render::RenderOptions;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// Valid 1x1 opaque blue RGBA PNG (`#0000ff`).
+const BLUE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0xf8, 0xff,
+    0x1f, 0x00, 0x03, 0x02, 0x01, 0xff, 0xe6, 0x77, 0x0b, 0xae, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+struct ScriptedServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ScriptedServer {
+    fn start<F>(responder: F) -> Result<Self, Box<dyn std::error::Error>>
+    where
+        F: Fn(&str) -> (Duration, Vec<u8>) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let responder = Arc::new(responder);
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let resp_fn = Arc::clone(&responder);
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0_u8; 4096];
+                            let mut req = Vec::new();
+                            while let Ok(n) = stream.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                req.extend_from_slice(&buf[..n]);
+                                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&req);
+                            let path = head
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let (delay, raw) = resp_fn(path);
+                            if !delay.is_zero() {
+                                thread::sleep(delay);
+                            }
+                            let _ = stream.write_all(&raw);
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.addr.port())
+    }
+}
+
+impl Drop for ScriptedServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn http_reply(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut raw = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(body);
+    raw
+}
+
+fn open_test_browser() -> Result<InteractiveBrowser, Box<dyn std::error::Error>> {
+    Ok(InteractiveBrowser::open(
+        HostSurface::Headless {
+            width: 640,
+            height: 480,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "about:newtab",
+        "<!doctype html><html><body>New Tab</body></html>",
+    )?)
+}
+
+fn wait_critical(
+    nav: &ProgressiveNavigation,
+    timeout: Duration,
+) -> Result<CriticalDocumentReady, Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        while let Some(ev) = nav.try_recv() {
+            if let ProgressiveEvent::CriticalReady(ready) = ev {
+                return Ok(ready);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err("timed out waiting for CriticalReady".into())
+}
+
+fn drain_phase2(
+    prog: &ProgressiveNavigation,
+    token: NavigationToken,
+    renderer: &mut ViewportRenderer,
+    timeout: Duration,
+) -> Result<(bool, bool), Box<dyn std::error::Error>> {
+    let mut saw_image = false;
+    let mut saw_font = false;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        while let Some(ev) = prog.try_recv() {
+            match ev {
+                ProgressiveEvent::ResourceReady(update) => {
+                    assert_eq!(update.token, token);
+                    match update.invalidation {
+                        ResourceInvalidation::ImagesOnly => saw_image = true,
+                        ResourceInvalidation::FontsAndLayout => saw_font = true,
+                        ResourceInvalidation::StylesAndLayout => {}
+                    }
+                    renderer.notify_progressive_resource_arrival(
+                        update.invalidation,
+                        &update.resolved_urls,
+                    );
+                }
+                ProgressiveEvent::AllComplete { token: done, .. } => {
+                    assert_eq!(done, token);
+                    return Ok((saw_image, saw_font));
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err("timed out waiting for AllComplete".into())
+}
+
+fn render_pixel(
+    browser: &InteractiveBrowser,
+    renderer: &mut ViewportRenderer,
+    url: &str,
+    cache: &SharedSubresourceCache,
+    size: (f64, f64),
+    xy: (u32, u32),
+) -> Result<[u8; 4], Box<dyn std::error::Error>> {
+    let mut opts = RenderOptions::new(size.0);
+    opts.viewport_height = size.1;
+    opts.canvas_covers_viewport = true;
+    opts.subresource_cache = Some(cache.clone());
+    opts.document_url = Some(url.to_owned());
+    opts.non_blocking_subresources = true;
+    Ok(
+        browser.with_root_document(|doc| -> Result<[u8; 4], String> {
+            let frame = renderer.render_document_view_borrowed(doc, &opts)?;
+            Ok(frame.image.pixel(xy.0, xy.1).unwrap_or([0, 0, 0, 0]))
+        })??,
+    )
+}
+
+fn commit_get(
+    browser: &mut InteractiveBrowser,
+    coord: &mut NavigationCoordinator,
+    cache: &SharedSubresourceCache,
+    url: &str,
+) -> Result<NavigationToken, Box<dyn std::error::Error>> {
+    let token = coord.begin(url, NavigationMethod::Get)?;
+    let prog = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get {
+            url: url.to_owned(),
+        },
+        cache.clone(),
+        NetworkPolicy::default(),
+        None,
+    );
+    let ready = wait_critical(&prog, Duration::from_secs(2))?;
+    assert_eq!(ready.token, token);
+    let _ =
+        browser.navigate_root_preloaded(&ready.final_url, &ready.html, &ready.preloaded_scripts)?;
+    let _ = coord.commit(token, &ready.final_url, ready.status, NavigationMethod::Get)?;
+    Ok(token)
+}
+
+fn start_delayed_media_server() -> Result<ScriptedServer, Box<dyn std::error::Error>> {
+    let html = br#"<!doctype html><html><head>
+  <link rel="stylesheet" href="/base.css">
+  <script src="/app.js"></script>
+  <script async src="/slow-tracker.js"></script>
+</head><body>
+  <div id="banner">Waiting</div>
+  <img id="hero" src="/hero.png" width="80" height="80" style="display:block;width:80px;height:80px;">
+  <input id="search" type="text" value="">
+  <div style="height:1400px;">Long content</div>
+</body></html>"#;
+    let css = br#"@font-face { font-family: "DelayedFace"; src: url("/delayed.ttf"); font-display: swap; }
+html, body { margin: 0; padding: 0; background: #ffffff; font-family: "DelayedFace", sans-serif; }
+#banner { height: 24px; }"#;
+    let app_js = br#"window.__appReady = "yes";"#;
+
+    ScriptedServer::start(move |path| match path {
+        "/app.html" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        "/base.css" => (Duration::ZERO, http_reply(200, "text/css", css)),
+        "/app.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", app_js),
+        ),
+        "/slow-tracker.js" => (
+            Duration::from_millis(2500),
+            http_reply(200, "application/javascript", b"window.__tracker = 1;"),
+        ),
+        "/hero.png" => (
+            Duration::from_millis(380),
+            http_reply(200, "image/png", BLUE_PNG),
+        ),
+        "/delayed.ttf" => (
+            Duration::from_millis(380),
+            http_reply(200, "font/ttf", b"not-a-real-ttf"),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })
+}
+
+#[test]
+fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_font() -> TestResult
+{
+    let server = start_delayed_media_server()?;
+    let mut browser = open_test_browser()?;
+    let mut renderer = ViewportRenderer::new();
+    let cache = SharedSubresourceCache::new();
+    let mut coord = NavigationCoordinator::new(1);
+
+    let url = server.url("/app.html");
+    let token = coord.begin(&url, NavigationMethod::Get)?;
+    let started = Instant::now();
+    let prog = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get { url: url.clone() },
+        cache.clone(),
+        NetworkPolicy::default(),
+        None,
+    );
+
+    // 1. CriticalReady arrives BEFORE the 380ms image/font and 2500ms async script.
+    let critical = wait_critical(&prog, Duration::from_secs(2))?;
+    assert!(
+        started.elapsed() < Duration::from_millis(350),
+        "CriticalReady took {:?}, blocked on delayed subresources",
+        started.elapsed()
+    );
+    assert!(critical.pending_subresource_count >= 2);
+
+    // 2. Preloaded commit + non-blocking first paint never block on slow async scripts or images.
+    let commit_start = Instant::now();
+    let _ = browser.navigate_root_preloaded(
+        &critical.final_url,
+        &critical.html,
+        &critical.preloaded_scripts,
+    )?;
+    let _ = coord.commit(
+        token,
+        &critical.final_url,
+        critical.status,
+        NavigationMethod::Get,
+    )?;
+    assert_eq!(
+        browser.evaluate_in_frame(browser.root_frame(), "window.__appReady")?,
+        "yes"
+    );
+    assert!(commit_start.elapsed() < Duration::from_millis(600));
+    let before_px = render_pixel(
+        &browser,
+        &mut renderer,
+        &critical.final_url,
+        &cache,
+        (640.0, 480.0),
+        (40, 60),
+    )?;
+    assert_eq!(before_px, [255, 255, 255, 255]);
+
+    // 3. Interactive omnibox typing, page typing, scroll, and resize work while Phase 2 runs.
+    let mut omnibox = OmniboxEditState::new(&url);
+    omnibox.insert_str("#ready");
+    assert!(omnibox.text.ends_with("#ready"));
+    let (_, focused_id) = browser.tab_next()?;
+    assert_eq!(focused_id.as_deref(), Some("search"));
+    assert_eq!(browser.type_into_focused("aux")?, "aux");
+    browser.scroll_at_with_renderer(&renderer, 100.0, 100.0, 0.0, 80.0)?;
+    assert!(browser.frame_scroll(browser.root_frame())?.1 > 0);
+    browser.scroll_to(0, 0)?;
+    browser.resize_root_frame(640, 500)?;
+
+    // 4. Delayed image & font arrive, invalidate targeted caches, and swap in the blue PNG.
+    let (saw_image, saw_font) = drain_phase2(&prog, token, &mut renderer, Duration::from_secs(3))?;
+    assert!(saw_image);
+    assert!(saw_font);
+    assert!(prog.is_complete());
+    let after_px = render_pixel(
+        &browser,
+        &mut renderer,
+        &critical.final_url,
+        &cache,
+        (640.0, 500.0),
+        (40, 60),
+    )?;
+    assert_eq!(after_px, [0, 0, 255, 255]);
+
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn progressive_shell_rapid_replace_cancel_and_back_forward_never_flash_stale_origin() -> TestResult
+{
+    let server = ScriptedServer::start(|path| match path {
+        "/slow-a" => (
+            Duration::from_secs(2),
+            http_reply(
+                200,
+                "text/html; charset=utf-8",
+                b"<html><body>Slow A</body></html>",
+            ),
+        ),
+        "/fast-b" => (
+            Duration::ZERO,
+            http_reply(
+                200,
+                "text/html; charset=utf-8",
+                b"<html><body><h1>Fast Page B</h1></body></html>",
+            ),
+        ),
+        "/fast-c" => (
+            Duration::ZERO,
+            http_reply(
+                200,
+                "text/html; charset=utf-8",
+                b"<html><body><h1>Fast Page C</h1></body></html>",
+            ),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let cache = SharedSubresourceCache::new();
+    let mut coord = NavigationCoordinator::new(1);
+
+    // Start slow navigation A, then immediately supersede and cancel it with fast B.
+    let url_a = server.url("/slow-a");
+    let tok_a = coord.begin(&url_a, NavigationMethod::Get)?;
+    let prog_a = ProgressiveNavigation::start_with_wake(
+        tok_a,
+        ProgressiveRequest::Get { url: url_a.clone() },
+        cache.clone(),
+        NetworkPolicy::default(),
+        None,
+    );
+    prog_a.cancel();
+    assert!(prog_a.is_cancelled());
+    drop(prog_a);
+
+    let url_b = server.url("/fast-b");
+    let _tok_b = commit_get(&mut browser, &mut coord, &cache, &url_b)?;
+    assert_eq!(browser.current_url(), url_b);
+    assert!(browser.visible_text()?.contains("Fast Page B"));
+
+    // Stale token A can never commit or mutate coordinator state.
+    assert!(matches!(
+        coord.commit(tok_a, &url_a, 200, NavigationMethod::Get),
+        Err(StaleNavigation::Superseded { .. })
+    ));
+
+    // Navigate to C, then Back -> restores Fast Page B cleanly.
+    let url_c = server.url("/fast-c");
+    let _tok_c = commit_get(&mut browser, &mut coord, &cache, &url_c)?;
+    assert_eq!(browser.current_url(), url_c);
+
+    let _ = browser.go_back()?;
+    let back_commit = coord
+        .traverse_history(-1)?
+        .ok_or("expected Back history entry")?;
+    assert_eq!(back_commit.final_url, url_b);
+    assert_eq!(browser.current_url(), url_b);
+    assert!(browser.visible_text()?.contains("Fast Page B"));
+
+    browser.shutdown()?;
+    Ok(())
+}

@@ -7,7 +7,6 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ae_appkit::{
@@ -44,8 +43,10 @@ use ae_shell::{
     CaretMove, ClickNavigation, InteractionError, InteractiveBrowser, ProcessLauncher,
     ViewportRenderer, locate_renderer_binary,
 };
-use ae_shell_headless::net_loader::{
-    FetchedDocument, NetworkPolicy, fetch_document_navigation, fetch_document_post_navigation,
+use ae_shell_headless::net_loader::NetworkPolicy;
+use ae_shell_headless::progressive::{
+    CriticalDocumentReady, ProgressiveEvent, ProgressiveNavigation, ProgressiveRequest,
+    ProgressiveResourceKind, ResourceReadyUpdate,
 };
 use ae_shell_headless::render::SharedSubresourceCache;
 
@@ -96,21 +97,92 @@ struct CachedPageMeta {
     has_active_animations: bool,
 }
 
-struct PendingNavigation {
-    token: NavigationToken,
-    url: String,
-    method: NavigationMethod,
-    rx: mpsc::Receiver<(NavigationToken, Result<FetchedDocument, NavigationFailure>)>,
-    started: Instant,
-    last_spinner_tick: Instant,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressivePhase {
+    CriticalPending,
+    SubresourcesPending,
+    Settled,
 }
 
-struct CompletedNavigation {
-    tab_idx: usize,
+struct TabProgressiveState {
+    nav: ProgressiveNavigation,
     token: NavigationToken,
     requested_url: String,
     method: NavigationMethod,
-    result: Result<FetchedDocument, NavigationFailure>,
+    phase: ProgressivePhase,
+    started: Instant,
+    last_spinner_tick: Instant,
+    late_pending_urls: Vec<String>,
+    late_poll_deadline: Option<Instant>,
+}
+
+impl TabProgressiveState {
+    fn new(
+        nav: ProgressiveNavigation,
+        token: NavigationToken,
+        requested_url: String,
+        method: NavigationMethod,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            nav,
+            token,
+            requested_url,
+            method,
+            phase: ProgressivePhase::CriticalPending,
+            started: now,
+            last_spinner_tick: now,
+            late_pending_urls: Vec::new(),
+            late_poll_deadline: None,
+        }
+    }
+
+    fn has_active_work(&self, cache: &SharedSubresourceCache) -> bool {
+        if self.nav.is_cancelled() {
+            return false;
+        }
+        match self.phase {
+            ProgressivePhase::CriticalPending | ProgressivePhase::SubresourcesPending => true,
+            ProgressivePhase::Settled => {
+                !self.late_pending_urls.is_empty()
+                    && self
+                        .late_poll_deadline
+                        .is_some_and(|deadline| Instant::now() < deadline)
+                    && self
+                        .late_pending_urls
+                        .iter()
+                        .any(|url| !cache.contains(url))
+            }
+        }
+    }
+
+    fn enqueue_late_misses(&mut self, misses: &[String], cache: &SharedSubresourceCache) {
+        let fresh: Vec<String> = misses
+            .iter()
+            .filter(|url| {
+                !cache.contains(url) && !self.late_pending_urls.iter().any(|seen| seen == *url)
+            })
+            .cloned()
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.nav
+            .enqueue_missing(ProgressiveResourceKind::Other, &fresh);
+        self.late_pending_urls.extend(fresh);
+        self.late_poll_deadline = Some(Instant::now() + Duration::from_secs(8));
+    }
+
+    fn note_urls_ready(&mut self, resolved_urls: &[String]) {
+        if self.late_pending_urls.is_empty() {
+            return;
+        }
+        self.late_pending_urls
+            .retain(|url| !resolved_urls.iter().any(|ready| ready == url));
+        if self.late_pending_urls.is_empty() {
+            self.late_poll_deadline = None;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -189,8 +261,9 @@ struct Tab {
     pending_reload_url: Option<String>,
     /// Active or most recent fetch request identifier for trace correlation.
     last_request_id: Option<u64>,
-    /// In-flight background HTTP(S) document fetch (cancellable via Stop / Escape).
-    pending_nav: Option<PendingNavigation>,
+    /// Off-thread progressive HTTP(S) navigation & background subresource handle
+    /// (auto-cancels on drop, Stop, Escape, Back/Forward, or tab close).
+    progressive: Option<TabProgressiveState>,
     /// Per-tab loading progress `[0.0, 1.0]`, independent across tabs.
     loading_progress: Option<f64>,
     base_dir: Option<PathBuf>,
@@ -237,7 +310,7 @@ impl Tab {
             url,
             pending_reload_url,
             last_request_id,
-            pending_nav: None,
+            progressive: None,
             loading_progress: None,
             base_dir,
             loading: false,
@@ -249,6 +322,59 @@ impl Tab {
             viewport_renderer: ViewportRenderer::new(),
             schedule: TabScheduleState::new(),
         }
+    }
+
+    fn new_progressive_http(id: u64, browser: InteractiveBrowser, url: String) -> Self {
+        let mut nav = NavigationCoordinator::new(id);
+        let subresource_cache = SharedSubresourceCache::new();
+        let (progressive, last_request_id, loading, loading_progress) =
+            if let Ok(token) = nav.begin(&url, NavigationMethod::Get) {
+                let handle = ProgressiveNavigation::start_with_wake(
+                    token,
+                    ProgressiveRequest::Get { url: url.clone() },
+                    subresource_cache.clone(),
+                    NetworkPolicy::default(),
+                    None,
+                );
+                (
+                    Some(TabProgressiveState::new(
+                        handle,
+                        token,
+                        url.clone(),
+                        NavigationMethod::Get,
+                    )),
+                    Some(token.request_id),
+                    true,
+                    Some(0.24),
+                )
+            } else {
+                (None, None, false, None)
+            };
+        Self {
+            id,
+            browser,
+            nav,
+            url,
+            pending_reload_url: None,
+            last_request_id,
+            progressive,
+            loading_progress,
+            base_dir: None,
+            loading,
+            crashed: false,
+            zoom_percent: 100,
+            cached_page: None,
+            nav_started: Instant::now(),
+            subresource_cache,
+            viewport_renderer: ViewportRenderer::new(),
+            schedule: TabScheduleState::new(),
+        }
+    }
+
+    fn has_active_progressive_work(&self) -> bool {
+        self.progressive
+            .as_ref()
+            .is_some_and(|prog| prog.has_active_work(&self.subresource_cache))
     }
 
     fn trace_ids(&self) -> TraceIds {
@@ -267,10 +393,10 @@ impl Tab {
     }
 
     fn cancel_pending_nav(&mut self, reason: &str) -> Option<(NavigationToken, String)> {
-        let cancelled = self
-            .pending_nav
-            .take()
-            .map(|pending| (pending.token, pending.url));
+        let cancelled = self.progressive.take().and_then(|prog| {
+            (prog.phase == ProgressivePhase::CriticalPending)
+                .then_some((prog.token, prog.requested_url))
+        });
         self.nav.cancel_active(reason);
         self.loading = false;
         self.loading_progress = None;
@@ -667,6 +793,13 @@ impl Session {
             )
             .map_err(|error| error.to_string())??;
         tab.cached_page = Some(meta);
+        let pending_misses = tab.subresource_cache.drain_pending_misses();
+        if !pending_misses.is_empty()
+            && let Some(prog) = tab.progressive.as_mut()
+            && prog.phase != ProgressivePhase::CriticalPending
+        {
+            prog.enqueue_late_misses(&pending_misses, &tab.subresource_cache);
+        }
         Ok((outcome, meta))
     }
 
@@ -1268,6 +1401,7 @@ impl Session {
         let summary = failure.to_string();
         let html = error_page_html(target_url, &summary, self.theme);
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.progressive = None;
             let _ = tab.browser.navigate_root("about:error", &html);
             target_url.clone_into(&mut tab.url);
             tab.pending_reload_url = Some(target_url.to_owned());
@@ -1312,6 +1446,7 @@ impl Session {
             self.page_height_pts(),
         ) && let Some(tab) = self.tabs.get_mut(tab_idx)
         {
+            tab.progressive = None;
             let old = std::mem::replace(&mut tab.browser, fresh);
             let _ = old.shutdown();
             url.clone_into(&mut tab.url);
@@ -1496,29 +1631,31 @@ impl Session {
             .nav
             .begin(url, method)
             .map_err(|error| error.to_string())?;
-        let (tx, rx) = mpsc::channel();
-        let target = url.to_owned();
-        let budget = NetworkPolicy::default().document_timeout;
-        std::thread::spawn(move || {
-            let res = match post_payload {
-                Some((body, content_type)) => {
-                    fetch_document_post_navigation(&target, &body, &content_type, budget)
-                }
-                None => fetch_document_navigation(&target, budget),
-            };
-            let _ = tx.send((token, res));
-        });
-        let now = Instant::now();
+        let request = match post_payload {
+            Some((body, content_type)) => ProgressiveRequest::Post {
+                url: url.to_owned(),
+                body,
+                content_type,
+            },
+            None => ProgressiveRequest::Get {
+                url: url.to_owned(),
+            },
+        };
         let tab = self.active_mut();
-        tab.last_request_id = Some(token.request_id);
-        tab.pending_nav = Some(PendingNavigation {
+        let handle = ProgressiveNavigation::start_with_wake(
             token,
-            url: url.to_owned(),
+            request,
+            tab.subresource_cache.clone(),
+            NetworkPolicy::default(),
+            None,
+        );
+        tab.last_request_id = Some(token.request_id);
+        tab.progressive = Some(TabProgressiveState::new(
+            handle,
+            token,
+            url.to_owned(),
             method,
-            rx,
-            started: now,
-            last_spinner_tick: now,
-        });
+        ));
         tab.loading = true;
         tab.loading_progress = Some(0.24);
         self.focus = InputFocus::Page;
@@ -1537,7 +1674,7 @@ impl Session {
     }
 
     fn stop_active_load(&mut self, window: &mut Window) -> Result<(), String> {
-        if !self.active().loading && self.active().pending_nav.is_none() {
+        if !self.active().loading && !self.active().has_active_progressive_work() {
             return Ok(());
         }
         let _ = self.cancel_active_pending_nav("user_stop");
@@ -1547,51 +1684,48 @@ impl Session {
     }
 
     fn poll_pending_navigation(&mut self, window: &mut Window) -> Result<(), String> {
-        let mut completed: Vec<CompletedNavigation> = Vec::new();
+        let mut drained: Vec<(usize, Vec<ProgressiveEvent>)> = Vec::new();
         let mut needs_repaint = false;
+        let mut spinner_ticked = false;
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            let Some(pending) = tab.pending_nav.as_mut() else {
+            let Some(prog) = tab.progressive.as_mut() else {
                 continue;
             };
-            match pending.rx.try_recv() {
-                Ok((completed_token, result)) => {
-                    completed.push(CompletedNavigation {
-                        tab_idx: idx,
-                        token: completed_token,
-                        requested_url: pending.url.clone(),
-                        method: pending.method,
-                        result,
-                    });
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    completed.push(CompletedNavigation {
-                        tab_idx: idx,
-                        token: pending.token,
-                        requested_url: pending.url.clone(),
-                        method: pending.method,
-                        result: Err(NavigationFailure::Network {
-                            kind: NetworkFailureKind::WorkerDisconnected,
-                            url: pending.url.clone(),
-                            detail: "network worker exited unexpectedly".to_owned(),
-                        }),
-                    });
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if pending.last_spinner_tick.elapsed() >= Duration::from_millis(120) {
-                        pending.last_spinner_tick = Instant::now();
-                        let elapsed = pending.started.elapsed().as_secs_f64();
-                        tab.loading_progress = Some((0.24 + elapsed * 0.08).min(0.86));
-                        needs_repaint = true;
-                    }
-                }
+            let mut events = prog.nav.drain_events();
+            if events.is_empty()
+                && prog.phase == ProgressivePhase::CriticalPending
+                && prog.nav.is_complete()
+                && !prog.nav.is_cancelled()
+            {
+                events.push(ProgressiveEvent::Failed {
+                    token: prog.token,
+                    failure: NavigationFailure::Network {
+                        kind: NetworkFailureKind::WorkerDisconnected,
+                        url: prog.requested_url.clone(),
+                        detail: "network worker exited unexpectedly".to_owned(),
+                    },
+                });
+            }
+            if !events.is_empty() {
+                drained.push((idx, events));
+            } else if prog.phase == ProgressivePhase::CriticalPending
+                && prog.last_spinner_tick.elapsed() >= Duration::from_millis(120)
+            {
+                prog.last_spinner_tick = Instant::now();
+                let elapsed = prog.started.elapsed().as_secs_f64();
+                tab.loading_progress = Some((0.24 + elapsed * 0.08).min(0.86));
+                spinner_ticked = true;
+                needs_repaint = true;
             }
         }
-        if needs_repaint && self.motion != MotionPreference::Reduced {
+        if spinner_ticked && self.motion != MotionPreference::Reduced {
             self.spinner_phase = (self.spinner_phase + 0.55) % std::f32::consts::TAU;
         }
-        for item in completed {
-            if self.complete_pending_navigation(item) {
-                needs_repaint = true;
+        for (idx, events) in drained {
+            for event in events {
+                if self.handle_progressive_event(idx, event) {
+                    needs_repaint = true;
+                }
             }
         }
         if needs_repaint {
@@ -1620,19 +1754,32 @@ impl Session {
         }
     }
 
-    fn complete_pending_navigation(&mut self, item: CompletedNavigation) -> bool {
-        let CompletedNavigation {
-            tab_idx: idx,
-            token,
-            requested_url,
-            method,
-            result,
-        } = item;
-        match result {
-            Ok(fetched) => {
-                self.commit_fetched_document(idx, token, &requested_url, method, &fetched)
+    fn handle_progressive_event(&mut self, idx: usize, event: ProgressiveEvent) -> bool {
+        match event {
+            ProgressiveEvent::Stage {
+                token,
+                stage,
+                url_redacted,
+            } => {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    let _ = tab.nav.accept_stage(token, stage, &url_redacted);
+                }
+                false
             }
-            Err(failure) => {
+            ProgressiveEvent::CriticalReady(ready) => self.commit_critical_document(idx, &ready),
+            ProgressiveEvent::ResourceReady(update) => {
+                self.apply_progressive_resource_ready(idx, &update)
+            }
+            ProgressiveEvent::AllComplete { token, .. } => {
+                if let Some(tab) = self.tabs.get_mut(idx)
+                    && let Some(prog) = tab.progressive.as_mut()
+                    && prog.token == token
+                {
+                    prog.phase = ProgressivePhase::Settled;
+                }
+                false
+            }
+            ProgressiveEvent::Failed { token, failure } => {
                 let Some(tab) = self.tabs.get_mut(idx) else {
                     return false;
                 };
@@ -1640,7 +1787,7 @@ impl Session {
                     self.record_stale_discard(token, failure.url());
                     return false;
                 }
-                tab.pending_nav = None;
+                tab.progressive = None;
                 tab.loading = false;
                 tab.loading_progress = None;
                 if idx == self.active {
@@ -1652,12 +1799,40 @@ impl Session {
         }
     }
 
-    fn accept_fetched_stages(
+    fn apply_progressive_resource_ready(
+        &mut self,
+        idx: usize,
+        update: &ResourceReadyUpdate,
+    ) -> bool {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return false;
+        };
+        let Some(prog) = tab.progressive.as_mut() else {
+            return false;
+        };
+        // Ignore stale or pre-commit background arrivals so another origin or
+        // superseded navigation can never flash onto the live viewport.
+        if prog.token != update.token || prog.phase == ProgressivePhase::CriticalPending {
+            return false;
+        }
+        prog.note_urls_ready(&update.resolved_urls);
+        tab.viewport_renderer
+            .notify_progressive_resource_arrival(update.invalidation, &update.resolved_urls);
+        tab.invalidate_cache();
+        if idx == self.active {
+            true
+        } else {
+            tab.schedule.dirty_while_hidden = true;
+            false
+        }
+    }
+
+    fn accept_critical_stages(
         &mut self,
         idx: usize,
         token: NavigationToken,
         requested_url: &str,
-        fetched: &FetchedDocument,
+        ready: &CriticalDocumentReady,
     ) -> bool {
         let mut redirect_traces = Vec::new();
         {
@@ -1665,7 +1840,7 @@ impl Session {
                 return false;
             };
             let mut prev_url = requested_url;
-            for (hop_idx, hop_url) in fetched.redirect_chain.iter().enumerate() {
+            for (hop_idx, hop_url) in ready.redirect_chain.iter().enumerate() {
                 let hop = u8::try_from(hop_idx.saturating_add(1)).unwrap_or(u8::MAX);
                 let stage = NavigationStage::Redirected {
                     from_redacted: redact_url_for_trace(prev_url),
@@ -1673,7 +1848,7 @@ impl Session {
                     hop,
                 };
                 if tab.nav.accept_stage(token, stage, hop_url).is_err() {
-                    self.record_stale_discard(token, &fetched.final_url);
+                    self.record_stale_discard(token, &ready.final_url);
                     return false;
                 }
                 if self.trace.is_some() {
@@ -1685,16 +1860,15 @@ impl Session {
                 prev_url = hop_url.as_str();
             }
             let response_stage = NavigationStage::ResponseReceived {
-                status: fetched.status,
-                content_type: (!fetched.content_type.is_empty())
-                    .then(|| fetched.content_type.clone()),
+                status: ready.status,
+                content_type: (!ready.content_type.is_empty()).then(|| ready.content_type.clone()),
             };
             if tab
                 .nav
-                .accept_stage(token, response_stage, &fetched.final_url)
+                .accept_stage(token, response_stage, &ready.final_url)
                 .is_err()
             {
-                self.record_stale_discard(token, &fetched.final_url);
+                self.record_stale_discard(token, &ready.final_url);
                 return false;
             }
         }
@@ -1719,37 +1893,51 @@ impl Session {
         true
     }
 
-    fn commit_fetched_document(
-        &mut self,
-        idx: usize,
-        token: NavigationToken,
-        requested_url: &str,
-        method: NavigationMethod,
-        fetched: &FetchedDocument,
-    ) -> bool {
-        if !self.accept_fetched_stages(idx, token, requested_url, fetched) {
+    fn commit_critical_document(&mut self, idx: usize, ready: &CriticalDocumentReady) -> bool {
+        let Some((requested_url, method)) = self
+            .tabs
+            .get(idx)
+            .and_then(|tab| tab.progressive.as_ref())
+            .filter(|prog| prog.token == ready.token)
+            .map(|prog| (prog.requested_url.clone(), prog.method))
+        else {
+            self.record_stale_discard(ready.token, &ready.final_url);
+            return false;
+        };
+        if !self.accept_critical_stages(idx, ready.token, &requested_url, ready) {
             return false;
         }
-
         let Some(tab) = self.tabs.get_mut(idx) else {
             return false;
         };
-        tab.pending_nav = None;
         tab.loading = false;
         tab.loading_progress = None;
         if idx == self.active {
             self.find_matches = FindMatches::default();
         }
-        let final_url = fetched.final_url.clone();
-        match tab.browser.navigate_root(&fetched.final_url, &fetched.html) {
+        let final_url = ready.final_url.clone();
+        match tab.browser.navigate_root_preloaded(
+            &ready.final_url,
+            &ready.html,
+            &ready.preloaded_scripts,
+        ) {
             Ok(_) => {
                 if tab
                     .nav
-                    .commit(token, &final_url, fetched.status, method)
+                    .commit(ready.token, &final_url, ready.status, method)
                     .is_err()
                 {
-                    self.record_stale_discard(token, &final_url);
+                    self.record_stale_discard(ready.token, &final_url);
                     return false;
+                }
+                if let Some(prog) = tab.progressive.as_mut()
+                    && prog.token == ready.token
+                {
+                    prog.phase = if ready.pending_subresource_count > 0 && !prog.nav.is_complete() {
+                        ProgressivePhase::SubresourcesPending
+                    } else {
+                        ProgressivePhase::Settled
+                    };
                 }
                 tab.url = tab.browser.current_url();
                 tab.pending_reload_url = None;
@@ -1776,8 +1964,9 @@ impl Session {
                 }
             }
             Err(err) => {
+                tab.progressive = None;
                 let failure = interaction_error_to_navigation_failure(&final_url, &err);
-                let _ = tab.nav.fail(token, failure.clone());
+                let _ = tab.nav.fail(ready.token, failure.clone());
                 self.handle_navigation_failure_in_tab(idx, &failure);
             }
         }
@@ -3310,6 +3499,7 @@ fn build_page_render_options(
     options.subresource_cache = Some(tab.subresource_cache.clone());
     if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
         options.document_url = Some(tab.url.clone());
+        options.non_blocking_subresources = true;
     } else {
         options.document_dir.clone_from(&tab.base_dir);
     }
@@ -4167,21 +4357,16 @@ fn open_initial_tabs(
                 tabs.push(Tab::new(tab_id, browser, url, base_dir, None));
             }
             LaunchTarget::Url(url) => {
-                let budget = NetworkPolicy::default().document_timeout;
-                let (final_url, html, initial_failure) =
-                    match fetch_document_navigation(url, budget) {
-                        Ok(fetched) => (fetched.final_url, fetched.html, None),
-                        Err(failure) => {
-                            let summary = failure.to_string();
-                            (
-                                url.clone(),
-                                error_page_html(url, &summary, theme),
-                                Some(failure),
-                            )
-                        }
-                    };
-                let browser = new_browser(launcher, &final_url, &html, None, width, page_height)?;
-                tabs.push(Tab::new(tab_id, browser, final_url, None, initial_failure));
+                let placeholder = "<!doctype html><html><body style=\"margin:0;background:#ffffff\"></body></html>";
+                let browser = new_browser(
+                    launcher,
+                    "about:blank",
+                    placeholder,
+                    None,
+                    width,
+                    page_height,
+                )?;
+                tabs.push(Tab::new_progressive_http(tab_id, browser, url.clone()));
             }
             LaunchTarget::NewTab => {
                 let html = new_tab_html(theme, BUILD_COMMIT);
@@ -5864,7 +6049,7 @@ fn idle_tick(
     {
         push_wake(&mut next_wake, delay, WakeReason::Journey);
     }
-    if session.tabs.iter().any(|tab| tab.pending_nav.is_some()) {
+    if session.tabs.iter().any(Tab::has_active_progressive_work) {
         push_wake(
             &mut next_wake,
             Duration::from_millis(25),

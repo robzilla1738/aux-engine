@@ -277,6 +277,21 @@ struct PreExpandedInput {
     static_value: Option<crate::computed::PropertyValue>,
 }
 
+/// Precomputed per-unique-`@scope`-stack metadata shared across all rules in
+/// one stylesheet that live inside the same `@scope` nesting chain.
+#[derive(Debug)]
+struct ScopeGroupInfo {
+    /// Representative rule index in `SheetIndex::sheet.style_rules` owning this
+    /// `scopes` slice.
+    representative_rule: usize,
+    /// Required ancestor Bloom masks for each selector branch of the innermost
+    /// `@scope` root prelude; `None` when any branch lacks an ancestor-indexable
+    /// `#id`, `.class`, or tag key (or when the root is omitted).
+    innermost_bloom_masks: Option<Vec<u128>>,
+    /// Whether the innermost `@scope` root prelude itself references `:scope`.
+    innermost_uses_scope: bool,
+}
+
 /// Per-sheet matching state. Namespace bindings are lexical to each stylesheet
 /// (CSS Namespaces 3 §2.1), never merged document-wide.
 #[derive(Debug)]
@@ -303,6 +318,86 @@ struct SheetIndex {
     rule_pseudo_mask: Vec<u8>,
     /// Precomputed cascade layer positions indexed by `style_rules` index.
     rule_layers: Vec<Vec<u32>>,
+    /// Unique non-empty `@scope` chains in this sheet.
+    scope_groups: Vec<ScopeGroupInfo>,
+    /// Index into `scope_groups` for each rule in `style_rules`, or `None` when unscoped.
+    rule_scope_group: Vec<Option<u32>>,
+    /// Whether `style_rules[i].selectors` contains `:scope`.
+    rule_uses_scope: Vec<bool>,
+}
+
+/// Whether `list` contains `:scope` or top-level `&` (`SimpleSelector::Nesting`),
+/// the two selector forms whose match result depends on `MatchingContext::scope`
+/// (CSS Nesting 1 §2.3, CSS Cascade 6 §3.5).
+fn selector_list_depends_on_scope(list: &SelectorList) -> bool {
+    list.selectors.iter().any(|selector| {
+        selector
+            .compounds
+            .iter()
+            .any(|compound| compound.simples.iter().any(simple_depends_on_scope))
+    })
+}
+
+fn simple_depends_on_scope(simple: &SimpleSelector) -> bool {
+    match simple {
+        SimpleSelector::Nesting | SimpleSelector::PseudoClass(PseudoClass::Scope) => true,
+        SimpleSelector::PseudoClass(pseudo) => match pseudo {
+            PseudoClass::Is(list)
+            | PseudoClass::Not(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::HostSelector(list)
+            | PseudoClass::HasSlotted(Some(list))
+            | PseudoClass::HostContext(list) => selector_list_depends_on_scope(list),
+            PseudoClass::Has(relatives) => relatives.iter().any(|rel| {
+                rel.selector
+                    .compounds
+                    .iter()
+                    .any(|compound| compound.simples.iter().any(simple_depends_on_scope))
+            }),
+            PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => {
+                nth.of.as_ref().is_some_and(selector_list_depends_on_scope)
+            }
+            _ => false,
+        },
+        SimpleSelector::PseudoElement(PseudoElement::Slotted(compound)) => {
+            compound.simples.iter().any(simple_depends_on_scope)
+        }
+        _ => false,
+    }
+}
+
+/// Extracts a required ancestor Bloom mask for each selector branch of a
+/// `@scope` root selector list. Returns `None` if any branch has no `#id`,
+/// `.class`, or type selector in its subject compound so pruning never
+/// produces false negatives.
+fn scope_root_bloom_masks(root: &SelectorList) -> Option<Vec<u128>> {
+    if root.selectors.is_empty() {
+        return None;
+    }
+    let mut masks = Vec::with_capacity(root.selectors.len());
+    for selector in &root.selectors {
+        let subject = selector.compounds.last()?;
+        let mut mask = 0_u128;
+        for simple in &subject.simples {
+            match simple {
+                SimpleSelector::Id(id) => {
+                    mask |= StyleBloom::mask_with(Some(b'#'), id.as_str(), false);
+                }
+                SimpleSelector::Class(class) => {
+                    mask |= StyleBloom::mask_with(Some(b'.'), class.as_str(), false);
+                }
+                SimpleSelector::Type { name, .. } => {
+                    mask |= StyleBloom::mask_with(None, name.as_str(), true);
+                }
+                _ => {}
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+        masks.push(mask);
+    }
+    Some(masks)
 }
 
 fn rule_pseudo_mask(selectors: &SelectorList) -> u8 {
@@ -388,6 +483,9 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
     let mut rule_inputs = Vec::with_capacity(sheet.style_rules.len());
     let mut rule_has_tree_counting = Vec::with_capacity(sheet.style_rules.len());
     let mut rule_pseudo_mask_vec = Vec::with_capacity(sheet.style_rules.len());
+    let mut scope_groups: Vec<ScopeGroupInfo> = Vec::new();
+    let mut rule_scope_group = Vec::with_capacity(sheet.style_rules.len());
+    let mut rule_uses_scope = Vec::with_capacity(sheet.style_rules.len());
     for (idx, rule) in sheet.style_rules.iter().enumerate() {
         index.insert(&rule.selectors, idx);
         let expanded = preexpand_declarations(&rule.declarations);
@@ -410,6 +508,40 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
             }
         }
         rule_pseudo_mask_vec.push(mask);
+        if rule.scopes.is_empty() {
+            rule_scope_group.push(None);
+            rule_uses_scope.push(false);
+        } else {
+            // Consecutive rules in the same `@scope` block share identical `scopes`;
+            // check the last group first before scanning earlier groups.
+            let group_id = scope_groups
+                .last()
+                .filter(|g| sheet.style_rules[g.representative_rule].scopes == rule.scopes)
+                .map(|_| scope_groups.len() - 1)
+                .or_else(|| {
+                    scope_groups.iter().position(|g| {
+                        sheet.style_rules[g.representative_rule].scopes == rule.scopes
+                    })
+                })
+                .unwrap_or_else(|| {
+                    let id = scope_groups.len();
+                    let innermost = rule.scopes.last();
+                    let innermost_bloom_masks = innermost
+                        .and_then(|spec| spec.root.as_ref())
+                        .and_then(scope_root_bloom_masks);
+                    let innermost_uses_scope = innermost
+                        .and_then(|spec| spec.root.as_ref())
+                        .is_some_and(selector_list_depends_on_scope);
+                    scope_groups.push(ScopeGroupInfo {
+                        representative_rule: idx,
+                        innermost_bloom_masks,
+                        innermost_uses_scope,
+                    });
+                    id
+                });
+            rule_scope_group.push(u32::try_from(group_id).ok());
+            rule_uses_scope.push(selector_list_depends_on_scope(&rule.selectors));
+        }
     }
     let rule_layers = vec![Vec::new(); sheet.style_rules.len()];
     SheetIndex {
@@ -426,6 +558,9 @@ fn build_sheet_index(sheet: Arc<Stylesheet>, origin: CascadeOrigin, sheet_ord: u
         rule_has_tree_counting,
         rule_pseudo_mask: rule_pseudo_mask_vec,
         rule_layers,
+        scope_groups,
+        rule_scope_group,
+        rule_uses_scope,
     }
 }
 
@@ -1574,6 +1709,7 @@ impl StyleResolver {
                 default_namespace: sheet_entry.default_namespace.as_deref(),
             };
             active_index.candidates_into(subject, &mut candidate_buf);
+            let mut scope_cache: Option<Vec<Option<ScopeCacheEntry<E>>>> = None;
             for &rule_idx in &candidate_buf {
                 if filter_own_pseudo
                     && (sheet_entry.rule_pseudo_mask[rule_idx] & wanted_pseudo_mask) == 0
@@ -1588,9 +1724,15 @@ impl StyleResolver {
                 }
                 // Try every eligible scope root. Specificity wins, then the closest root
                 // whose selector actually matches (CSS Cascade 6 §3.5).
-                let Some((specificity, proximity)) =
-                    rule_match(rule, subject, &base_ctx, &boundary)
-                else {
+                let Some((specificity, proximity)) = rule_match_cached(
+                    rule,
+                    sheet_entry,
+                    rule_idx,
+                    subject,
+                    &base_ctx,
+                    &boundary,
+                    &mut scope_cache,
+                ) else {
                     continue;
                 };
                 steps.push(RuleStep {
@@ -3596,22 +3738,98 @@ fn is_url_value(tokens: &[ComponentValue]) -> bool {
     }
 }
 
-/// Specificity of the best selector, and proximity when the rule is scoped.
+/// Per-element cached evaluation of one unique `@scope` chain in a stylesheet.
+enum ScopeCacheEntry<E> {
+    /// Closest valid scoping-root proximity (or `None` when out of scope).
+    Closest(Option<u32>),
+    /// All valid innermost `(root, proximity)` pairs in ascending proximity order.
+    AllRoots(Vec<(E, u32)>),
+}
+
+/// Specificity of the best selector, and proximity when the rule is scoped,
+/// reusing per-element `@scope` evaluations across rules in the same scope block.
 ///
 /// Spec: CSS Cascade Level 6 §3.5 — among matching `(selector, root)` pairs, higher
 /// specificity wins and then the closer scoping root. An unscoped rule has no proximity.
-fn rule_match<E: Element>(
+fn rule_match_cached<E: Element>(
     rule: &CompiledStyleRule,
+    sheet_entry: &SheetIndex,
+    rule_idx: usize,
     element: &E,
     ctx: &MatchingContext<'_, E>,
     boundary: &CascadeBoundary<'_, E>,
+    scope_cache: &mut Option<Vec<Option<ScopeCacheEntry<E>>>>,
 ) -> Option<(ae_css::selector::Specificity, Option<u32>)> {
-    if rule.scopes.is_empty() {
+    let Some(group_id) = sheet_entry
+        .rule_scope_group
+        .get(rule_idx)
+        .copied()
+        .flatten()
+    else {
         return matching_specificity(rule, element, ctx, boundary)
             .map(|specificity| (specificity, None));
+    };
+    let group_idx = group_id as usize;
+    let group_info = sheet_entry.scope_groups.get(group_idx)?;
+    let uses_scope = sheet_entry
+        .rule_uses_scope
+        .get(rule_idx)
+        .copied()
+        .unwrap_or(true);
+
+    if !uses_scope {
+        // When `rule.selectors` does not reference `:scope`, matching is independent
+        // of the chosen scoping root: test the selector first to avoid walking
+        // ancestors for non-matching rules, then take the closest covering root.
+        let specificity = matching_specificity(rule, element, ctx, boundary)?;
+        let entries = scope_cache
+            .get_or_insert_with(|| (0..sheet_entry.scope_groups.len()).map(|_| None).collect());
+        let proximity = match entries.get(group_idx).and_then(Option::as_ref) {
+            Some(ScopeCacheEntry::Closest(prox)) => *prox,
+            Some(ScopeCacheEntry::AllRoots(roots)) => roots.first().map(|(_, prox)| *prox),
+            None => {
+                let prox = closest_scope_proximity(&rule.scopes, group_info, element, ctx);
+                if let Some(slot) = entries.get_mut(group_idx) {
+                    *slot = Some(ScopeCacheEntry::Closest(prox));
+                }
+                prox
+            }
+        }?;
+        return Some((specificity, Some(proximity)));
     }
-    best_scope_match(rule, element, ctx, boundary)
-        .map(|(specificity, proximity)| (specificity, Some(proximity)))
+
+    let entries = scope_cache
+        .get_or_insert_with(|| (0..sheet_entry.scope_groups.len()).map(|_| None).collect());
+    let need_collect = match entries.get(group_idx).and_then(Option::as_ref) {
+        Some(ScopeCacheEntry::AllRoots(_)) => false,
+        Some(ScopeCacheEntry::Closest(None)) => return None,
+        Some(ScopeCacheEntry::Closest(Some(_))) | None => true,
+    };
+    if need_collect {
+        let roots = collect_scope_roots(&rule.scopes, group_info, element, ctx);
+        if let Some(slot) = entries.get_mut(group_idx) {
+            *slot = Some(ScopeCacheEntry::AllRoots(roots));
+        }
+    }
+    let Some(Some(ScopeCacheEntry::AllRoots(roots))) = entries.get(group_idx) else {
+        return None;
+    };
+    let mut best: Option<(ae_css::selector::Specificity, u32)> = None;
+    for (root, proximity) in roots {
+        let scoped = MatchingContext {
+            scope: Some(root),
+            ..ctx.clone()
+        };
+        if let Some(specificity) = matching_specificity(rule, element, &scoped, boundary) {
+            let wins = best.is_none_or(|(best_spec, best_prox)| {
+                specificity > best_spec || (specificity == best_spec && *proximity < best_prox)
+            });
+            if wins {
+                best = Some((specificity, *proximity));
+            }
+        }
+    }
+    best.map(|(specificity, proximity)| (specificity, Some(proximity)))
 }
 
 /// Whether the subject compound of `selector` uses both `:host` and `::part()`.
@@ -3688,38 +3906,138 @@ fn matching_specificity<E: Element>(
     best
 }
 
-/// Closest scoping root whose selectors match, after trying every eligible root chain.
-fn best_scope_match<E: Element>(
-    rule: &CompiledStyleRule,
-    element: &E,
+/// Whether `ctx.bloom` allows any strict ancestor of `subject` to match the
+/// innermost `@scope` root prelude.
+fn ancestors_may_match_innermost<E: Element>(
+    group_info: &ScopeGroupInfo,
+    subject: &E,
     ctx: &MatchingContext<'_, E>,
-    boundary: &CascadeBoundary<'_, E>,
-) -> Option<(ae_css::selector::Specificity, u32)> {
-    let mut best: Option<(ae_css::selector::Specificity, u32)> = None;
-    for roots in scope_root_chains(&rule.scopes, element, element, ctx) {
-        let Some(root) = roots.last() else {
-            continue;
-        };
-        let Some(proximity) = hop_count(root, element) else {
-            continue;
-        };
-        let scoped = MatchingContext {
-            scope: Some(root),
-            ..ctx.clone()
-        };
-        if let Some(specificity) = matching_specificity(rule, element, &scoped, boundary) {
-            let wins = best.is_none_or(|(best_spec, best_prox)| {
-                specificity > best_spec || (specificity == best_spec && proximity < best_prox)
-            });
-            if wins {
-                best = Some((specificity, proximity));
-            }
-        }
+) -> bool {
+    if subject.in_quirks_mode() {
+        return true;
     }
-    best
+    let (Some(bloom), Some(masks)) = (ctx.bloom, &group_info.innermost_bloom_masks) else {
+        return true;
+    };
+    masks.iter().any(|&mask| bloom.may_contain_mask(mask))
 }
 
-/// Outermost-first root chains that cover `subject`.
+/// Closest valid scoping-root proximity for `subject`, or `None` when out of scope.
+///
+/// Spec: CSS Cascade Level 6 §3.5.1.
+fn closest_scope_proximity<E: Element>(
+    scopes: &[ScopeSpec],
+    group_info: &ScopeGroupInfo,
+    subject: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> Option<u32> {
+    if let [spec] = scopes {
+        let root_ctx = MatchingContext {
+            scope: None,
+            ..ctx.clone()
+        };
+        let mut candidate = Some(subject.clone());
+        let mut hops = 0_u32;
+        while let Some(current) = candidate {
+            if scope_root_matches(spec, &current, &root_ctx)
+                && !scope_limit_blocks(spec, &current, subject, ctx)
+            {
+                return Some(hops);
+            }
+            if hops == 0 && !ancestors_may_match_innermost(group_info, subject, ctx) {
+                return None;
+            }
+            if ctx.host == Some(&current) {
+                break;
+            }
+            candidate = current.parent_element();
+            hops = hops.saturating_add(1);
+        }
+        return None;
+    }
+    collect_scope_roots(scopes, group_info, subject, ctx)
+        .first()
+        .map(|(_, prox)| *prox)
+}
+
+/// All valid innermost `(root, proximity)` pairs covering `subject`, ordered by
+/// ascending proximity (closest first) with duplicate roots collapsed.
+///
+/// Spec: CSS Cascade Level 6 §3.5.1.
+fn collect_scope_roots<E: Element>(
+    scopes: &[ScopeSpec],
+    group_info: &ScopeGroupInfo,
+    subject: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> Vec<(E, u32)> {
+    if let [spec] = scopes {
+        let root_ctx = MatchingContext {
+            scope: None,
+            ..ctx.clone()
+        };
+        let mut out = Vec::new();
+        let mut candidate = Some(subject.clone());
+        let mut hops = 0_u32;
+        while let Some(current) = candidate {
+            if scope_root_matches(spec, &current, &root_ctx)
+                && !scope_limit_blocks(spec, &current, subject, ctx)
+            {
+                out.push((current.clone(), hops));
+            }
+            if hops == 0 && !ancestors_may_match_innermost(group_info, subject, ctx) {
+                break;
+            }
+            if ctx.host == Some(&current) {
+                break;
+            }
+            candidate = current.parent_element();
+            hops = hops.saturating_add(1);
+        }
+        return out;
+    }
+    let Some((innermost, outer_scopes)) = scopes.split_last() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(E, u32)> = Vec::new();
+    let mut candidate = Some(subject.clone());
+    let mut hops = 0_u32;
+    let neutral_ctx = MatchingContext {
+        scope: None,
+        ..ctx.clone()
+    };
+    while let Some(current) = candidate {
+        let innermost_prefilter_ok = group_info.innermost_uses_scope
+            || scope_root_matches(innermost, &current, &neutral_ctx);
+        if innermost_prefilter_ok && !scope_limit_blocks(innermost, &current, subject, ctx) {
+            for outer_roots in scope_root_chains(outer_scopes, &current, subject, ctx) {
+                if group_info.innermost_uses_scope {
+                    let prelude_ctx = MatchingContext {
+                        scope: outer_roots.last(),
+                        ..ctx.clone()
+                    };
+                    if !scope_root_matches(innermost, &current, &prelude_ctx) {
+                        continue;
+                    }
+                }
+                if chain_limits_clear(outer_scopes, &outer_roots, subject, ctx) {
+                    out.push((current.clone(), hops));
+                    break;
+                }
+            }
+        }
+        if hops == 0 && !ancestors_may_match_innermost(group_info, subject, ctx) {
+            break;
+        }
+        if ctx.host == Some(&current) {
+            break;
+        }
+        candidate = current.parent_element();
+        hops = hops.saturating_add(1);
+    }
+    out
+}
+
+/// Outermost-first root chains that cover `subject` for nested `@scope` blocks.
 ///
 /// The inner prelude is tested with `:scope` bound to the immediate outer root. A closer
 /// outer root that fails the prelude or the element's limits is skipped for the next hit.
@@ -3735,18 +4053,20 @@ fn scope_root_chains<E: Element>(
     let mut found = Vec::new();
     let mut candidate = Some(anchor.clone());
     while let Some(current) = candidate {
-        for outer_roots in scope_root_chains(outer_scopes, &current, subject, ctx) {
-            let prelude_ctx = MatchingContext {
-                scope: outer_roots.last(),
-                ..ctx.clone()
-            };
-            if !scope_root_matches(innermost, &current, &prelude_ctx) {
-                continue;
-            }
-            let mut roots = outer_roots;
-            roots.push(current.clone());
-            if chain_covers(scopes, &roots, subject, ctx) {
-                found.push(roots);
+        if !scope_limit_blocks(innermost, &current, subject, ctx) {
+            for outer_roots in scope_root_chains(outer_scopes, &current, subject, ctx) {
+                let prelude_ctx = MatchingContext {
+                    scope: outer_roots.last(),
+                    ..ctx.clone()
+                };
+                if !scope_root_matches(innermost, &current, &prelude_ctx) {
+                    continue;
+                }
+                if chain_limits_clear(outer_scopes, &outer_roots, subject, ctx) {
+                    let mut roots = outer_roots;
+                    roots.push(current.clone());
+                    found.push(roots);
+                }
             }
         }
         if ctx.host == Some(&current) {
@@ -3769,64 +4089,53 @@ fn scope_root_matches<E: Element>(
     }
 }
 
-/// Every root reaches `subject`, and no scope limit matches strictly between them.
+/// Returns `true` when `spec.limit` matches `subject` or any strict descendant
+/// of `root` on the path from `subject` up to (excluding) `root`.
 ///
 /// Spec: CSS Cascade Level 6 §3.5.1 — the limit element is out of scope. `:scope` in the
 /// limit is the root of that scope. The scoping root itself stays in scope.
-fn chain_covers<E: Element>(
+fn scope_limit_blocks<E: Element>(
+    spec: &ScopeSpec,
+    root: &E,
+    subject: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> bool {
+    let Some(limit) = &spec.limit else {
+        return false;
+    };
+    let limit_ctx = MatchingContext {
+        scope: Some(root),
+        bloom: None,
+        ..ctx.clone()
+    };
+    let mut current = subject.clone();
+    loop {
+        if &current == root {
+            return false;
+        }
+        if matches_selector_list(limit, &current, &limit_ctx) {
+            return true;
+        }
+        let Some(parent) = current.parent_element() else {
+            return true;
+        };
+        current = parent;
+    }
+}
+
+/// Whether every `(spec, root)` pair in `scopes`/`roots` has no limit match
+/// strictly between `root` and `subject`.
+fn chain_limits_clear<E: Element>(
     scopes: &[ScopeSpec],
     roots: &[E],
     subject: &E,
     ctx: &MatchingContext<'_, E>,
 ) -> bool {
-    if roots.len() != scopes.len() {
-        return false;
-    }
-    for (spec, root) in scopes.iter().zip(roots) {
-        let Some(between) = elements_strictly_between(subject, root) else {
-            return false;
-        };
-        let Some(limit) = &spec.limit else {
-            continue;
-        };
-        let limit_ctx = MatchingContext {
-            scope: Some(root),
-            bloom: None,
-            ..ctx.clone()
-        };
-        if between
+    roots.len() == scopes.len()
+        && scopes
             .iter()
-            .any(|node| matches_selector_list(limit, node, &limit_ctx))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn elements_strictly_between<E: Element>(subject: &E, root: &E) -> Option<Vec<E>> {
-    let mut between = Vec::new();
-    let mut current = subject.clone();
-    loop {
-        if &current == root {
-            return Some(between);
-        }
-        let parent = current.parent_element()?;
-        between.push(current);
-        current = parent;
-    }
-}
-
-fn hop_count<E: Element>(root: &E, subject: &E) -> Option<u32> {
-    let mut hops = 0_u32;
-    let mut current = subject.clone();
-    loop {
-        if &current == root {
-            return Some(hops);
-        }
-        hops = hops.saturating_add(1);
-        current = current.parent_element()?;
-    }
+            .zip(roots)
+            .all(|(spec, root)| !scope_limit_blocks(spec, root, subject, ctx))
 }
 
 fn trim_keyword(values: &[ComponentValue]) -> Option<String> {
@@ -6040,6 +6349,54 @@ mod probe_regressions {
                 .as_deref(),
             Some("[default]")
         );
+    }
+
+    #[test]
+    fn cached_scope_matching_preserves_proximity_limits_and_scope_pseudo() {
+        // Spec: CSS Cascade Level 6 §3.5 — verifies per-element scope caching,
+        // selector-first short-circuiting, Bloom pruning, `:scope` roots, and
+        // `to (...)` limits across mixed scoped rules sharing one scope group.
+        let css = r"
+            @scope (.outer) {
+                .leaf { --a: outer; color: rgb(255, 0, 0); }
+                :scope > .leaf { --direct: outer; }
+            }
+            @scope (.inner) to (.hole) {
+                .leaf { --a: inner; color: rgb(0, 128, 0); }
+                :scope > .leaf { --direct: inner; }
+                .unmatched { --never: 1; }
+            }
+            @scope (.absent-ancestor) {
+                .leaf { --absent: bad; }
+                :scope .leaf { --absent-scoped: bad; }
+            }
+        ";
+        let tree = Rc::new(TestTree::new());
+        let root = tree.add("div", None);
+        tree.element(root).add_class("outer");
+        let inner = tree.add("div", Some(root));
+        tree.element(inner).add_class("inner");
+        let leaf_in_inner = tree.add("span", Some(inner));
+        tree.element(leaf_in_inner).add_class("leaf");
+        let hole = tree.add("div", Some(inner));
+        tree.element(hole).add_class("hole");
+        let leaf_in_hole = tree.add("span", Some(hole));
+        tree.element(leaf_in_hole).add_class("leaf");
+
+        let sheet = Stylesheet::parse(css);
+        let mut resolver = StyleResolver::new(&[sheet], MediaEnvironment::default());
+
+        let s_inner = resolver.resolve(&tree.element(leaf_in_inner));
+        assert_eq!(custom_ident(&s_inner, "--a").as_deref(), Some("inner"));
+        assert_eq!(custom_ident(&s_inner, "--direct").as_deref(), Some("inner"));
+        assert_eq!(custom_ident(&s_inner, "--absent"), None);
+        assert_eq!(custom_ident(&s_inner, "--absent-scoped"), None);
+
+        // Inside `.hole`, `.inner`'s scope limit blocks `.inner` so `.outer` wins.
+        let s_hole = resolver.resolve(&tree.element(leaf_in_hole));
+        assert_eq!(custom_ident(&s_hole, "--a").as_deref(), Some("outer"));
+        assert_eq!(custom_ident(&s_hole, "--direct"), None);
+        assert_eq!(custom_ident(&s_hole, "--absent"), None);
     }
 
     fn custom_ident(style: &ComputedStyle, name: &str) -> Option<String> {

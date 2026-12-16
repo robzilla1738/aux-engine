@@ -101,6 +101,20 @@ impl StyleBloom {
         }
     }
 
+    /// Precomputed 2-bit mask matching [`Self::push_with`].
+    #[must_use]
+    pub fn mask_with(prefix: Option<u8>, key: &str, lowercase: bool) -> u128 {
+        let (a, b) = Self::hashes_with(prefix, key, lowercase);
+        (1_u128 << a) | (1_u128 << b)
+    }
+
+    /// Returns `false` when at least one required bit in `mask` is absent from
+    /// every ancestor (safe to skip), or `true` when all bits are present.
+    #[must_use]
+    pub const fn may_contain_mask(&self, mask: u128) -> bool {
+        (self.bits & mask) == mask
+    }
+
     /// Returns `false` when the key is definitely not an ancestor (safe to skip),
     /// `true` when it may be an ancestor (must verify by walking the tree).
     #[must_use]

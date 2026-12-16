@@ -172,6 +172,9 @@ pub struct Realm {
     /// Optional hard wall-clock deadline checked periodically during bytecode
     /// execution (`None` in deterministic runs).
     eval_deadline: Option<std::time::Instant>,
+    /// Last `DomHost::layout_revision()` at which layout observers were
+    /// evaluated, so idle ticks skip redundant observer & layout walks.
+    last_observer_layout_rev: Option<u64>,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
@@ -212,6 +215,31 @@ impl Realm {
     /// `None` (the default) keeps execution strictly deterministic.
     pub fn set_eval_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.eval_deadline = deadline;
+    }
+
+    /// Current DOM/style mutation epoch reported by the attached [`DomHost`]
+    /// (`0` when no DOM host is installed).
+    #[must_use]
+    pub fn dom_mutation_epoch(&self) -> u64 {
+        self.dom_host
+            .as_deref()
+            .map_or(0, DomHost::dom_mutation_epoch)
+    }
+
+    /// Earliest host timestamp (in milliseconds) at which the realm next needs
+    /// a wakeup for queued `requestAnimationFrame` callbacks or pending timers,
+    /// or `None` when the realm is completely idle.
+    ///
+    /// Spec: WHATWG HTML §8.1.7.2 (event loop) & §8.6 (timers).
+    pub fn next_wake_deadline_ms(&mut self, now_ms: f64) -> Option<f64> {
+        if self.has_pending_animation_frames() {
+            return Some(now_ms);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        self.next_timer_deadline()
+            .ok()
+            .flatten()
+            .map(|deadline| deadline as f64)
     }
 
     /// Installs the loop-OSR body compiler used by later evaluations.
@@ -330,6 +358,7 @@ impl Realm {
             instruction_fuel: u64::MAX,
             task_deadline: None,
             eval_deadline: None,
+            last_observer_layout_rev: None,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
@@ -1034,6 +1063,7 @@ impl Realm {
         let instruction_fuel = self.instruction_fuel;
         let task_deadline = self.task_deadline;
         let eval_deadline = self.eval_deadline;
+        let last_observer_layout_rev = self.last_observer_layout_rev;
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut jit = Some(std::mem::take(&mut self.jit));
@@ -1060,6 +1090,7 @@ impl Realm {
             vm.fuel = instruction_fuel;
             vm.task_deadline = task_deadline;
             vm.eval_deadline = eval_deadline;
+            vm.last_observer_layout_rev = last_observer_layout_rev;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
@@ -1199,6 +1230,7 @@ impl Realm {
                 vm.module_byte_loader.take(),
                 vm.canvas2d,
                 vm.jit,
+                vm.last_observer_layout_rev,
                 saved_out,
             ))
         });
@@ -1220,6 +1252,7 @@ impl Realm {
                 byte_loader,
                 canvas2d_out,
                 jit,
+                last_observer_layout_rev_out,
                 saved_out,
             )) => {
                 self.program = program;
@@ -1237,6 +1270,7 @@ impl Realm {
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
                 self.canvas2d = canvas2d_out;
                 self.jit = jit;
+                self.last_observer_layout_rev = last_observer_layout_rev_out;
                 if let Some(saved) = saved_out {
                     self.page_modules = saved;
                 } else if let Some(saved) = page_modules {
@@ -2325,6 +2359,9 @@ pub(crate) struct Interp<'gc> {
     pub(crate) task_deadline: Option<std::time::Instant>,
     /// Optional hard wall-clock deadline checked periodically in `charge_step`.
     pub(crate) eval_deadline: Option<std::time::Instant>,
+    /// Last `DomHost::layout_revision()` at which layout observers were
+    /// evaluated.
+    pub(crate) last_observer_layout_rev: Option<u64>,
     /// Current timer nesting level (WHATWG HTML §8.6.1 step 10). Zero outside
     /// timer callbacks; incremented for timers scheduled inside a callback so
     /// nesting > 5 clamps delays < 4 ms to 4 ms (step 11).

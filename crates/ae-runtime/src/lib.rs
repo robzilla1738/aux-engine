@@ -744,6 +744,24 @@ impl WindowProxy {
         self.realm.next_timer_deadline()
     }
 
+    /// Monotonic DOM/CSSOM/scroll/canvas mutation epoch reported by the active
+    /// DOM host (`0` when no DOM is installed).
+    #[must_use]
+    pub fn dom_mutation_epoch(&self) -> u64 {
+        self.realm.dom_mutation_epoch()
+    }
+
+    /// Earliest host timestamp (in milliseconds) at which this window next
+    /// needs a wakeup for pending rendering work (queued `requestAnimationFrame`,
+    /// active CSS transitions/animations, or dirty styles) or due timers, or
+    /// `None` when the window is completely idle.
+    pub fn next_wake_deadline_ms(&mut self, now_ms: f64) -> Option<f64> {
+        if self.has_pending_rendering_work() {
+            return Some(now_ms);
+        }
+        self.realm.next_wake_deadline_ms(now_ms)
+    }
+
     /// Installs the real `localStorage`/`sessionStorage` objects for `context`.
     ///
     /// Spec: WHATWG HTML §12.2.1–3. The realm owns the JavaScript object

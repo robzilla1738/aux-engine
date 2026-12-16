@@ -772,6 +772,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn schedule_layout_observers(&mut self) -> Result<(), Fail<'gc>> {
+        self.last_observer_layout_rev = None;
         let cache = self.obs_cache()?;
         let delivering = self.get_str(cache, KEY_OBSERVER_DELIVERING)?;
         if self.as_bool(delivering) == Some(true) {
@@ -1360,6 +1361,44 @@ impl<'gc> Interp<'gc> {
         let cache = Val::from_cell(cache_cell);
         self.with_native_roots(|vm| {
             let cache_root = vm.root_native(cache);
+            let resize_list = vm.get_str(cache_root.get(vm), KEY_RESIZE_LIST)?;
+            let has_resize =
+                resize_list.cell.is_some() && vm.length_of_array_like(resize_list)? as usize > 0;
+            let has_intersect = if has_resize {
+                false
+            } else {
+                let intersect_list = vm.get_str(cache_root.get(vm), KEY_INTERSECT_LIST)?;
+                intersect_list.cell.is_some()
+                    && vm.length_of_array_like(intersect_list)? as usize > 0
+            };
+            if !has_resize && !has_intersect {
+                let scheduled = vm.get_str(cache_root.get(vm), KEY_OBSERVER_SCHEDULED)?;
+                if vm.as_bool(scheduled) == Some(true) {
+                    vm.set_str(
+                        cache_root.get(vm),
+                        KEY_OBSERVER_SCHEDULED,
+                        Val::bool(false),
+                        true,
+                    )?;
+                }
+                return Ok(());
+            }
+            let scheduled_val = vm.get_str(cache_root.get(vm), KEY_OBSERVER_SCHEDULED)?;
+            let scheduled = vm.as_bool(scheduled_val) == Some(true);
+            let current_rev = vm
+                .dom_host
+                .as_deref()
+                .and_then(crate::DomHost::layout_revision);
+            if !scheduled
+                && let Some(rev) = current_rev
+                && vm.last_observer_layout_rev == Some(rev)
+            {
+                return Ok(());
+            }
+            // Record the pre-delivery revision before Phase 2 callbacks run: if a
+            // callback mutates DOM/style/scroll, the host's revision advances past
+            // `current_rev` so the next rendering update still re-evaluates.
+            vm.last_observer_layout_rev = current_rev;
             vm.set_str(
                 cache_root.get(vm),
                 KEY_OBSERVER_SCHEDULED,
@@ -1375,6 +1414,9 @@ impl<'gc> Interp<'gc> {
             let res = vm
                 .deliver_resize_observers()
                 .and_then(|()| vm.deliver_intersection_observers());
+            if vm.observer_deadline_elapsed() {
+                vm.last_observer_layout_rev = None;
+            }
             vm.set_str(
                 cache_root.get(vm),
                 KEY_OBSERVER_DELIVERING,
@@ -1391,13 +1433,13 @@ impl<'gc> Interp<'gc> {
         if list.cell.is_none() {
             return Ok(());
         }
-        let count = self.length_of_array_like(list)? as usize;
-        if count == 0 {
-            return Ok(());
-        }
-        let entry_proto = self.obs_proto(KEY_RESIZE_ENTRY_PROTO)?;
         self.with_native_roots(|vm| {
             let list_root = vm.root_native(list);
+            let count = vm.length_of_array_like(list_root.get(vm))? as usize;
+            if count == 0 {
+                return Ok(());
+            }
+            let entry_proto = vm.obs_proto(KEY_RESIZE_ENTRY_PROTO)?;
             let entry_proto_root = vm.root_cell(entry_proto);
             let pending_obs = vm.new_array()?;
             let pending_obs_root = vm.root_native(pending_obs);
@@ -1929,12 +1971,12 @@ impl<'gc> Interp<'gc> {
         if list.cell.is_none() {
             return Ok(());
         }
-        let count = self.length_of_array_like(list)? as usize;
-        if count == 0 {
-            return Ok(());
-        }
         self.with_native_roots(|vm| {
             let list_root = vm.root_native(list);
+            let count = vm.length_of_array_like(list_root.get(vm))? as usize;
+            if count == 0 {
+                return Ok(());
+            }
             let pending_obs = vm.new_array()?;
             let pending_obs_root = vm.root_native(pending_obs);
             let mut pending_len = 0usize;

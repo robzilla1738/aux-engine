@@ -22,7 +22,7 @@ pub use interactive::{
     A11yBounds, A11yLandmarkSummary, ClickNavigation, ClickOutcome, CrashRecoveryReceipt, DomHit,
     FrameRenderReceipt, HitTargetSummary, InteractionDigest, InteractionError, InteractionStep,
     InteractionTelemetry, InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
-    PartitionIsolationReceipt, ProcessLauncher, SelectionOutcome, StitchedA11yNode,
+    PartitionIsolationReceipt, ProcessLauncher, SelectionOutcome, StitchedA11yNode, TickOutcome,
     locate_renderer_binary, printable_key_text, replay_canonical_journey,
 };
 pub use viewport_renderer::{FrameRenderStats, ViewportRenderer};

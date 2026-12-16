@@ -171,6 +171,111 @@ fn static_interactive_browser_tick_reports_no_work() -> TestResult {
 }
 
 #[test]
+fn static_tick_scheduled_skips_animation_clock_and_script_activity() -> TestResult {
+    let html = cards_markup(12, "", "");
+    let mut browser = InteractiveBrowser::open_for_window(
+        HostSurface::Headless {
+            width: 1120,
+            height: 682,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://example.invalid/static-idle",
+        &html,
+        None,
+        (1120, 682),
+    )
+    .map_err(|err| err.to_string())?;
+
+    if browser.has_script_activity() {
+        return Err("static document must report has_script_activity() == false".to_owned());
+    }
+    if browser.has_active_dom_animations() {
+        return Err("static document must report has_active_dom_animations() == false".to_owned());
+    }
+    browser
+        .with_root_document(|doc| doc.set_transition_time_ms(12.5))
+        .map_err(|err| err.to_string())?;
+    let outcome = browser
+        .tick_scheduled(500, false)
+        .map_err(|err| err.to_string())?;
+    if outcome.callbacks_ran || outcome.dom_mutated || outcome.has_active_dom_animations {
+        return Err(format!(
+            "static tick_scheduled must be a complete no-op, got {outcome:?}"
+        ));
+    }
+    let clock = browser
+        .with_root_document(Document::transition_time_ms)
+        .map_err(|err| err.to_string())?;
+    if (clock - 12.5).abs() > f64::EPSILON {
+        return Err(format!(
+            "static tick_scheduled(advance_animation_clock=false) must not bump transition_time_ms, got {clock}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn tick_scheduled_separates_noop_callbacks_from_dom_mutations() -> TestResult {
+    let noop_html = "<!doctype html><html><body><span id=\"b\">idle</span>\
+        <script>\
+          function f(){ requestAnimationFrame(f); }\
+          requestAnimationFrame(f);\
+          setInterval(function(){}, 25);\
+        </script></body></html>";
+    let mut noop_browser = InteractiveBrowser::open_for_window(
+        HostSurface::Headless {
+            width: 800,
+            height: 600,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://example.invalid/noop-raf",
+        noop_html,
+        None,
+        (800, 600),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let noop = noop_browser
+        .tick_scheduled(100, false)
+        .map_err(|err| err.to_string())?;
+    if !noop.callbacks_ran {
+        return Err("no-op rAF/interval fixture must run callbacks".to_owned());
+    }
+    if noop.dom_mutated {
+        return Err("no-op rAF/interval callbacks must NOT report dom_mutated == true".to_owned());
+    }
+
+    let mutating_html = "<!doctype html><html><body><span id=\"b\">0</span>\
+        <script>\
+          var n = 0;\
+          function f(){ n += 1; document.getElementById('b').textContent = String(n); requestAnimationFrame(f); }\
+          requestAnimationFrame(f);\
+        </script></body></html>";
+    let mut mutating_browser = InteractiveBrowser::open_for_window(
+        HostSurface::Headless {
+            width: 800,
+            height: 600,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://example.invalid/mutating-raf",
+        mutating_html,
+        None,
+        (800, 600),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let mutated = mutating_browser
+        .tick_scheduled(100, false)
+        .map_err(|err| err.to_string())?;
+    if !mutated.callbacks_ran || !mutated.dom_mutated {
+        return Err(format!(
+            "mutating rAF callback must report callbacks_ran=true & dom_mutated=true, got {mutated:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn cpu_trace_contract_serializes_frozen_schema_and_bounds_samples() -> TestResult {
     if std::env::var_os(ae_shell::cpu_trace::CPU_TRACE_ENV).is_none()
         && CpuTraceCollector::from_env((1120, 760), 2.0).is_some()

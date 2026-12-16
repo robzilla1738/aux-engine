@@ -44,6 +44,78 @@ use std::time::Duration;
 
 use platform::PlatformWindow;
 
+/// Effective native window visibility state queried from `NSWindow`.
+///
+/// Spec: `AppKit` `NSWindow` (`isVisible`, `isMiniaturized`, `occlusionState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    /// Window is visible on screen and eligible to paint.
+    Visible,
+    /// Window is open but completely occluded by other windows.
+    Occluded,
+    /// Window is miniaturized into the Dock.
+    Minimized,
+}
+
+impl Visibility {
+    /// Whether visual frames should be presented in this visibility state.
+    #[must_use]
+    pub const fn should_paint(self) -> bool {
+        matches!(self, Self::Visible)
+    }
+}
+
+/// `NSWindowOcclusionStateVisible` bit (`1 << 1`) from `AppKit/NSWindow.h`.
+pub const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
+
+/// Classifies `NSWindow` visibility bits into `None` (closed) or a live [`Visibility`].
+///
+/// On macOS, a miniaturized window reports `isVisible == false` while
+/// `isMiniaturized == true`, so checking both avoids treating minimization as close.
+#[must_use]
+pub const fn classify_window_visibility(
+    is_visible: bool,
+    is_miniaturized: bool,
+    occlusion_state: usize,
+) -> Option<Visibility> {
+    if is_miniaturized {
+        Some(Visibility::Minimized)
+    } else if !is_visible {
+        None
+    } else if (occlusion_state & NS_WINDOW_OCCLUSION_STATE_VISIBLE) == 0 {
+        Some(Visibility::Occluded)
+    } else {
+        Some(Visibility::Visible)
+    }
+}
+
+/// Computes the exact event-loop sleep duration from an optional next-work
+/// delay and an optional overall run-loop timeout remaining.
+///
+/// Returns `None` only when neither a scheduled wakeup nor a timeout exists,
+/// allowing the pump to block on `[NSDate distantFuture]` with zero wakeups.
+#[must_use]
+pub fn compute_wait_duration(
+    next_wake: Option<Duration>,
+    remaining_timeout: Option<Duration>,
+) -> Option<Duration> {
+    match (next_wake, remaining_timeout) {
+        (Some(wake), Some(rem)) => Some(wake.min(rem)),
+        (Some(wake), None) => Some(wake),
+        (None, Some(rem)) => Some(rem),
+        (None, None) => None,
+    }
+}
+
+/// Context passed into the demand-driven schedule callback after each wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PumpWake {
+    /// Current native window visibility (`Visible`, `Occluded`, or `Minimized`).
+    pub visibility: Visibility,
+    /// Number of `AppKit` events drained in the burst immediately preceding this callback.
+    pub events_drained: usize,
+}
+
 /// Why the run loop ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CloseReason {
@@ -401,6 +473,11 @@ pub enum RichEvent {
     AppearanceChanged {
         /// New effective appearance.
         appearance: Appearance,
+    },
+    /// Window visibility changed (`Visible`, `Occluded`, or `Minimized`).
+    VisibilityChanged {
+        /// New native window visibility.
+        visibility: Visibility,
     },
 }
 
@@ -806,12 +883,29 @@ impl Window {
         platform::open_about_panel(&self.platform)
     }
 
+    /// Queries the window's live visibility (`Visible`, `Occluded`, or `Minimized`),
+    /// returning `None` if the window is closed.
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn visibility(&self) -> Result<Option<Visibility>, AppKitError> {
+        platform::window_visibility(&self.platform)
+    }
+
     /// Minimizes the window (`performMiniaturize:`).
     ///
     /// # Errors
     /// [`AppKitError::WindowBusy`] or a typed framework failure.
     pub fn miniaturize(&self) -> Result<(), AppKitError> {
         platform::miniaturize_window(&self.platform)
+    }
+
+    /// Restores a miniaturized window (`deminiaturize:`).
+    ///
+    /// # Errors
+    /// [`AppKitError::WindowBusy`] or a typed framework failure.
+    pub fn deminiaturize(&self) -> Result<(), AppKitError> {
+        platform::deminiaturize_window(&self.platform)
     }
 
     /// Hides the application (`NSApp hide:`).
@@ -908,6 +1002,40 @@ impl Window {
         })
     }
 
+    /// Pumps rich events using a demand-driven schedule callback.
+    ///
+    /// After draining any burst of queued `AppKit` events, `schedule` is invoked
+    /// with [`PumpWake`] and returns the optional delay until the next needed
+    /// wakeup (`None` sleeps on `[NSDate distantFuture]` until the next OS
+    /// event or `timeout`, consuming zero wakeups while idle or minimized).
+    ///
+    /// # Errors
+    /// [`AppKitError::NotMainThread`], or a typed framework failure from the
+    /// event pump.
+    pub fn run_rich_with_schedule(
+        &mut self,
+        timeout: Option<Duration>,
+        handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
+        schedule: &mut dyn FnMut(PumpWake) -> Option<Duration>,
+    ) -> Result<Receipt, AppKitError> {
+        platform::ensure_main_thread()?;
+        let (close_reason, counts) = platform::run_rich_platform_with_schedule(
+            &self.platform,
+            timeout,
+            &self.frames_presented,
+            handler,
+            schedule,
+        )?;
+        Ok(Receipt {
+            frames_presented: self.frames_presented.get(),
+            close_reason,
+            events_handled: counts.events_handled,
+            clicks: counts.clicks,
+            keys: counts.keys,
+            resizes: counts.resizes,
+        })
+    }
+
     /// Pumps rich events (modifiers, special keys, hover, drag, appearance changes)
     /// until the window closes or `timeout` elapses, returning [`EventDisposition`]
     /// per event so the caller can leave traffic lights and window dragging native.
@@ -921,22 +1049,11 @@ impl Window {
         handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
         idle: &mut dyn FnMut(),
     ) -> Result<Receipt, AppKitError> {
-        platform::ensure_main_thread()?;
-        let (close_reason, counts) = platform::run_rich_platform_with(
-            &self.platform,
-            timeout,
-            &self.frames_presented,
-            handler,
-            idle,
-        )?;
-        Ok(Receipt {
-            frames_presented: self.frames_presented.get(),
-            close_reason,
-            events_handled: counts.events_handled,
-            clicks: counts.clicks,
-            keys: counts.keys,
-            resizes: counts.resizes,
-        })
+        let mut schedule = |_wake: PumpWake| {
+            idle();
+            Some(Duration::from_millis(16))
+        };
+        self.run_rich_with_schedule(timeout, handler, &mut schedule)
     }
 
     /// Frames presented so far, including resize re-presents.
@@ -1240,5 +1357,49 @@ mod tests {
                 ..
             }) if modifiers == expected_mods
         ));
+    }
+
+    #[test]
+    fn visibility_and_wait_duration_schedule_cleanly() {
+        use std::time::Duration;
+
+        assert_eq!(
+            super::classify_window_visibility(
+                true,
+                false,
+                super::NS_WINDOW_OCCLUSION_STATE_VISIBLE
+            ),
+            Some(super::Visibility::Visible)
+        );
+        assert!(super::Visibility::Visible.should_paint());
+        assert_eq!(
+            super::classify_window_visibility(true, false, 0),
+            Some(super::Visibility::Occluded)
+        );
+        assert!(!super::Visibility::Occluded.should_paint());
+        // macOS reports isVisible == false when miniaturized; must NOT look closed.
+        assert_eq!(
+            super::classify_window_visibility(false, true, 0),
+            Some(super::Visibility::Minimized)
+        );
+        assert!(!super::Visibility::Minimized.should_paint());
+        assert_eq!(super::classify_window_visibility(false, false, 0), None);
+
+        assert_eq!(super::compute_wait_duration(None, None), None);
+        assert_eq!(
+            super::compute_wait_duration(None, Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            super::compute_wait_duration(
+                Some(Duration::from_millis(250)),
+                Some(Duration::from_millis(100))
+            ),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            super::compute_wait_duration(Some(Duration::ZERO), Some(Duration::from_secs(10))),
+            Some(Duration::ZERO)
+        );
     }
 }

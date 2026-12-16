@@ -7,6 +7,7 @@ mod replay;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -46,6 +47,19 @@ pub use replay::{
 const TARGET_REFRESH_HZ: u32 = 120;
 const DEFAULT_VIEWPORT_W: u32 = 1024;
 const DEFAULT_VIEWPORT_H: u32 = 768;
+
+/// Outcome of one scheduled browser tick (`InteractiveBrowser::tick_scheduled`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickOutcome {
+    /// Whether any JavaScript timer or `requestAnimationFrame` callback executed.
+    pub callbacks_ran: bool,
+    /// Whether observable DOM, inline style, focus, selection, scroll, or
+    /// `<canvas>` state changed as a result of the tick.
+    pub dom_mutated: bool,
+    /// Whether any frame still has active DOM-tracked transitions or
+    /// unfinished CSS animations.
+    pub has_active_dom_animations: bool,
+}
 
 /// How the interactive session launches isolated renderer endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +347,8 @@ pub struct InteractiveBrowser {
     base_dir: Option<PathBuf>,
     /// Classic scripts evaluated so far (initial load and every navigation).
     scripts_executed: usize,
+    /// Set once a user interaction or host eval may have registered dynamic JS callbacks.
+    had_script_interaction: bool,
     /// Script failures so far, in load order.
     script_errors: Vec<String>,
     /// Cached external stylesheets for styled hit-testing and geometry queries.
@@ -515,6 +531,7 @@ impl InteractiveBrowser {
             crashes_seen,
             base_dir,
             scripts_executed: script_report.executed,
+            had_script_interaction: false,
             script_errors: script_report.errors,
             stylesheets: Arc::new(Mutex::new(HashMap::new())),
             scripts,
@@ -909,6 +926,7 @@ impl InteractiveBrowser {
         client_x: f64,
         client_y: f64,
     ) -> Result<bool, InteractionError> {
+        self.had_script_interaction = true;
         let frame = self.frame_mut(frame_id)?;
         let allowed = frame
             .view
@@ -1476,34 +1494,97 @@ impl InteractiveBrowser {
         }
     }
 
+    /// Whether any page script executed or a script-capable interaction ran,
+    /// indicating that JS timers or `requestAnimationFrame` callbacks may exist.
+    #[must_use]
+    pub const fn has_script_activity(&self) -> bool {
+        self.scripts_executed > 0 || self.had_script_interaction
+    }
+
+    /// Whether any frame currently has active DOM-tracked transitions,
+    /// unfinished CSS animations, or pending animation events.
+    #[must_use]
+    pub fn has_active_dom_animations(&self) -> bool {
+        self.frames.values().any(|frame| {
+            frame.view.embed().document().is_some_and(|document| {
+                document.has_active_transitions()
+                    || document.has_active_css_animations()
+                    || document.has_pending_transition_or_animation_events()
+            })
+        })
+    }
+
+    /// Advances every frame's timers and animation-frame callbacks to `now_ms`,
+    /// separating callback execution from observable DOM mutation and avoiding
+    /// accessibility snapshot rebuilds on idle ticks.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when a frame has no live document or the
+    /// interpreter fails.
+    pub fn tick_scheduled(
+        &mut self,
+        now_ms: i64,
+        advance_animation_clock: bool,
+    ) -> Result<TickOutcome, InteractionError> {
+        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
+        let script_active = self.has_script_activity();
+        let mut outcome = TickOutcome::default();
+        #[allow(clippy::cast_precision_loss)]
+        let now = now_ms as f64;
+        for frame_id in frame_ids {
+            let frame = self.frame_mut(frame_id)?;
+            if let Some(document) = frame.view.embed().document() {
+                let dom_anim = document.has_active_transitions()
+                    || document.has_active_css_animations()
+                    || document.has_pending_transition_or_animation_events();
+                outcome.has_active_dom_animations |= dom_anim;
+                if advance_animation_clock || dom_anim {
+                    document.set_transition_time_ms(now);
+                }
+            }
+            if !script_active {
+                continue;
+            }
+            let before = frame
+                .view
+                .embed()
+                .document()
+                .and_then(|document| document_mutation_fingerprint(&document).ok());
+            if frame.view.embed_mut().tick(now_ms)? {
+                outcome.callbacks_ran = true;
+                let after = frame
+                    .view
+                    .embed()
+                    .document()
+                    .and_then(|document| document_mutation_fingerprint(&document).ok());
+                let mutated = match (before, after) {
+                    (Some((bh, bc)), Some((ah, ac))) => bh != ah || bc || ac,
+                    _ => true,
+                };
+                if mutated {
+                    frame.cached_layout.borrow_mut().take();
+                    outcome.dom_mutated = true;
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
     /// Advances every frame's timers and animation-frame callbacks to
     /// `now_ms` and records the document animation clock, returning whether
     /// any callback ran.
     ///
-    /// The headed window calls this on its idle tick, so `setTimeout`,
-    /// `setInterval`, and `requestAnimationFrame` run without input; CSS
-    /// transitions and animations sample the same clock on the next paint.
+    /// The headed window calls [`Self::tick_scheduled`] for demand-driven wake
+    /// scheduling; `tick` remains for compatibility with replay/conformance
+    /// callers and uses a shared document borrow so it never rebuilds the
+    /// accessibility snapshot on idle ticks.
     ///
     /// # Errors
     /// Returns [`InteractionError`] when a frame has no live document or the
     /// interpreter fails.
     pub fn tick(&mut self, now_ms: i64) -> Result<bool, InteractionError> {
-        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
-        let mut worked = false;
-        for frame_id in frame_ids {
-            let frame = self.frame_mut(frame_id)?;
-            #[allow(clippy::cast_precision_loss)]
-            let now = now_ms as f64;
-            frame.view.embed_mut().with_document_mut(|document| {
-                document.set_transition_time_ms(now);
-                Ok(())
-            })?;
-            if frame.view.embed_mut().tick(now_ms)? {
-                frame.cached_layout.borrow_mut().take();
-                worked = true;
-            }
-        }
-        Ok(worked)
+        let outcome = self.tick_scheduled(now_ms, true)?;
+        Ok(outcome.callbacks_ran)
     }
 
     /// Resizes the root frame's viewport to `(width, height)` CSS pixels
@@ -1943,6 +2024,7 @@ impl InteractiveBrowser {
                     run_view_scripts(&mut view, url, self.base_dir.as_deref(), &self.scripts)?;
                 self.scripts_executed =
                     self.scripts_executed.saturating_add(script_report.executed);
+                self.had_script_interaction = false;
                 self.script_errors.extend(script_report.errors);
                 let focus_map = collect_focusables(&view)?;
                 let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
@@ -2913,6 +2995,58 @@ fn collect_element_text(document: &Document, root: NodeSlot) -> Result<String, D
         }
     }
     Ok(text)
+}
+
+fn document_mutation_fingerprint(document: &Document) -> Result<(u64, bool), DomError> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut has_canvas = false;
+    document.focused_element().hash(&mut hasher);
+    document.hovered_element().hash(&mut hasher);
+    document.scroll_offset().hash(&mut hasher);
+    if let Some(range) = document.selection().range() {
+        1u8.hash(&mut hasher);
+        range.start().node.hash(&mut hasher);
+        range.start().offset.hash(&mut hasher);
+        range.end().node.hash(&mut hasher);
+        range.end().offset.hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        slot.hash(&mut hasher);
+        let ntype = document.node_type(slot)?;
+        ntype.hash(&mut hasher);
+        match ntype {
+            1 => {
+                let tag = document.element_local_name(slot)?;
+                if tag.eq_ignore_ascii_case("canvas") {
+                    has_canvas = true;
+                }
+                tag.hash(&mut hasher);
+                for name in document.attribute_names(slot)? {
+                    name.hash(&mut hasher);
+                    document.attribute(slot, &name)?.hash(&mut hasher);
+                }
+                if let Some(display) = document.control_display(slot)? {
+                    format!("{display:?}").hash(&mut hasher);
+                }
+                if let Some(shadow) = document.shadow_root(slot)? {
+                    stack.push(shadow);
+                }
+            }
+            3 | 4 => {
+                document.character_data(slot)?.hash(&mut hasher);
+            }
+            _ => {}
+        }
+        let mut child = document.last_child(slot)?;
+        while let Some(prev) = child {
+            stack.push(prev);
+            child = document.previous_sibling(prev)?;
+        }
+    }
+    Ok((hasher.finish(), has_canvas))
 }
 
 fn elapsed_us(started: Instant) -> u64 {

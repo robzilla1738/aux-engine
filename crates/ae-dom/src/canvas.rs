@@ -260,6 +260,25 @@ impl Document {
         &self.canvas_bitmaps
     }
 
+    /// Monotonic revision bumped whenever any `<canvas>` bitmap in this
+    /// document is created, drawn into, resized, or cleared.
+    #[must_use]
+    pub const fn canvas_revision(&self) -> u64 {
+        self.canvas_revision
+    }
+
+    /// Monotonic revision for one `<canvas>` element's bitmap (`0` if untouched).
+    #[must_use]
+    pub fn canvas_slot_revision(&self, slot: NodeSlot) -> u64 {
+        self.canvas_slot_revisions.get(&slot).copied().unwrap_or(0)
+    }
+
+    fn bump_canvas_revision(&mut self, slot: NodeSlot) {
+        self.canvas_revision = self.canvas_revision.wrapping_add(1);
+        let entry = self.canvas_slot_revisions.entry(slot).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
     /// Drops `slot`'s bitmap.
     ///
     /// Spec: WHATWG HTML, the `canvas` element. Setting `width` or `height`
@@ -269,7 +288,9 @@ impl Document {
     /// Returns [`DomError::TypeMismatch`] when `slot` is not an HTML `canvas`.
     pub fn clear_canvas(&mut self, slot: NodeSlot) -> Result<(), DomError> {
         self.require_canvas(slot)?;
-        self.canvas_bitmaps.remove(&slot);
+        if self.canvas_bitmaps.remove(&slot).is_some() {
+            self.bump_canvas_revision(slot);
+        }
         Ok(())
     }
 
@@ -285,7 +306,9 @@ impl Document {
     ) -> Result<(), DomError> {
         self.require_canvas(slot)?;
         if paint.bitmap_width == 0 || paint.bitmap_height == 0 {
-            self.canvas_bitmaps.remove(&slot);
+            if self.canvas_bitmaps.remove(&slot).is_some() {
+                self.bump_canvas_revision(slot);
+            }
             return Ok(());
         }
         ensure_bitmap(
@@ -299,6 +322,7 @@ impl Document {
             return Ok(());
         };
         rasterize_fill_path(bitmap, paint);
+        self.bump_canvas_revision(slot);
         Ok(())
     }
 
@@ -315,7 +339,9 @@ impl Document {
     ) -> Result<(), DomError> {
         self.require_canvas(slot)?;
         if paint.bitmap_width == 0 || paint.bitmap_height == 0 {
-            self.canvas_bitmaps.remove(&slot);
+            if self.canvas_bitmaps.remove(&slot).is_some() {
+                self.bump_canvas_revision(slot);
+            }
             return Ok(());
         }
         ensure_bitmap(
@@ -329,6 +355,7 @@ impl Document {
             return Ok(());
         };
         rasterize_stroke_path(bitmap, paint, stroke);
+        self.bump_canvas_revision(slot);
         Ok(())
     }
 
@@ -346,7 +373,9 @@ impl Document {
         self.require_canvas(dst_slot)?;
         self.require_canvas(src_slot)?;
         if draw.dst_width == 0 || draw.dst_height == 0 {
-            self.canvas_bitmaps.remove(&dst_slot);
+            if self.canvas_bitmaps.remove(&dst_slot).is_some() {
+                self.bump_canvas_revision(dst_slot);
+            }
             return Ok(());
         }
         if draw.src_width == 0 || draw.src_height == 0 || draw.sw == 0.0 || draw.sh == 0.0 {
@@ -366,6 +395,7 @@ impl Document {
             if let Some(dst) = self.canvas_bitmaps.get_mut(&dst_slot) {
                 blit_canvas(dst, &cloned, draw);
             }
+            self.bump_canvas_revision(dst_slot);
             return Ok(());
         }
         let has_matching_src = self
@@ -380,6 +410,7 @@ impl Document {
                 blit_canvas(dst, &src, draw);
             }
             self.canvas_bitmaps.insert(src_slot, src);
+            self.bump_canvas_revision(dst_slot);
         } else if draw.blend == CanvasBlendMode::Copy
             && let Some(dst) = self.canvas_bitmaps.get_mut(&dst_slot)
         {
@@ -392,6 +423,7 @@ impl Document {
                 rgba: Vec::new(),
             };
             blit_canvas(dst, &empty, draw);
+            self.bump_canvas_revision(dst_slot);
         }
         Ok(())
     }
@@ -408,7 +440,9 @@ impl Document {
     pub fn fill_canvas_rect(&mut self, slot: NodeSlot, fill: CanvasFill) -> Result<(), DomError> {
         self.require_canvas(slot)?;
         if fill.bitmap_width == 0 || fill.bitmap_height == 0 {
-            self.canvas_bitmaps.remove(&slot);
+            if self.canvas_bitmaps.remove(&slot).is_some() {
+                self.bump_canvas_revision(slot);
+            }
             return Ok(());
         }
         ensure_bitmap(
@@ -421,6 +455,7 @@ impl Document {
         if let Some(bitmap) = self.canvas_bitmaps.get_mut(&slot) {
             paint_rect(bitmap, fill.x, fill.y, fill.width, fill.height, fill.color);
         }
+        self.bump_canvas_revision(slot);
         Ok(())
     }
 
@@ -519,7 +554,9 @@ impl Document {
     ) -> Result<(), DomError> {
         self.require_canvas(slot)?;
         if put.bitmap_width == 0 || put.bitmap_height == 0 {
-            self.canvas_bitmaps.remove(&slot);
+            if self.canvas_bitmaps.remove(&slot).is_some() {
+                self.bump_canvas_revision(slot);
+            }
             return Ok(());
         }
         ensure_bitmap(
@@ -576,6 +613,7 @@ impl Document {
                 }
             }
         }
+        self.bump_canvas_revision(slot);
         Ok(())
     }
 
@@ -644,9 +682,25 @@ fn paint_rect(bitmap: &mut CanvasBitmap, x: f64, y: f64, w: f64, h: f64, color: 
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    if x0 == 0 && y0 == 0 && x1 == bitmap.width && y1 == bitmap.height && color == [0, 0, 0, 0] {
+        bitmap.rgba.fill(0);
+        return;
+    }
+    let width = bitmap.width as usize;
+    let x0_usize = x0 as usize;
+    let x1_usize = x1 as usize;
     for py in y0..y1 {
-        for px in x0..x1 {
-            write_pixel(bitmap, px, py, color);
+        let row_start = ((py as usize) * width + x0_usize) * 4;
+        let row_end = ((py as usize) * width + x1_usize) * 4;
+        let Some(row) = bitmap.rgba.get_mut(row_start..row_end) else {
+            continue;
+        };
+        if color == [0, 0, 0, 0] {
+            row.fill(0);
+        } else {
+            for px in row.as_chunks_mut::<4>().0 {
+                *px = color;
+            }
         }
     }
 }
@@ -744,7 +798,27 @@ fn composite_pixel(
     alpha_scale: f64,
     blend: CanvasBlendMode,
 ) -> [u8; 4] {
-    let sa = (f64::from(src[3]) / 255.0) * alpha_scale.clamp(0.0, 1.0);
+    let clamped_alpha = alpha_scale.clamp(0.0, 1.0);
+    if dst[3] == 0 {
+        return match blend {
+            CanvasBlendMode::Copy
+            | CanvasBlendMode::SourceOver
+            | CanvasBlendMode::Lighter
+            | CanvasBlendMode::DestinationOver => {
+                let sa = (f64::from(src[3]) / 255.0) * clamped_alpha;
+                if sa <= 1e-6 {
+                    [0, 0, 0, 0]
+                } else {
+                    [src[0], src[1], src[2], to_u8_unit(sa)]
+                }
+            }
+            CanvasBlendMode::SourceAtop | CanvasBlendMode::DestinationOut => [0, 0, 0, 0],
+        };
+    }
+    if blend == CanvasBlendMode::SourceOver && clamped_alpha >= 1.0 - 1e-6 && src[3] == 255 {
+        return src;
+    }
+    let sa = (f64::from(src[3]) / 255.0) * clamped_alpha;
     let sr = (f64::from(src[0]) / 255.0) * sa;
     let sg = (f64::from(src[1]) / 255.0) * sa;
     let sb = (f64::from(src[2]) / 255.0) * sa;
@@ -1177,18 +1251,230 @@ fn rasterize_stroke_path(
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn blit_canvas(dst: &mut CanvasBitmap, src: &CanvasBitmap, draw: CanvasDrawImage) {
-    let [m0, m1, m2, m3, offset_x, offset_y] = draw.transform;
-    let det = m0 * m3 - m1 * m2;
-    if det.abs() <= 1e-12 {
-        return;
+fn compute_unit_x_span(
+    draw: CanvasDrawImage,
+    x0: u32,
+    x1: u32,
+    recip_dst_w: f64,
+    scale_x: f64,
+    src_width: i64,
+) -> Option<(usize, usize, usize)> {
+    let offset_x = draw.transform[4];
+    let mut start_dst_x = None;
+    let mut end_dst_x = 0u32;
+    let mut start_src_x = 0usize;
+    for px in x0..x1 {
+        let ux = f64::from(px) + 0.5 - offset_x;
+        let rx = (ux - draw.dx) * recip_dst_w;
+        if !(0.0..1.0).contains(&rx) {
+            continue;
+        }
+        let ix = (draw.sx + (ux - draw.dx) * scale_x).floor() as i64;
+        if ix < 0 || ix >= src_width {
+            continue;
+        }
+        if start_dst_x.is_none() {
+            start_dst_x = Some(px);
+            start_src_x = ix as usize;
+        }
+        end_dst_x = px + 1;
     }
-    let inv = 1.0 / det;
-    let inv_a = m3 * inv;
-    let inv_b = -m1 * inv;
-    let inv_c = -m2 * inv;
-    let inv_d = m0 * inv;
+    start_dst_x.map(|start| (start as usize, end_dst_x as usize, start_src_x))
+}
 
+fn blit_unit_stride_row(
+    dst_slice: &mut [u8],
+    src_slice: &[u8],
+    alpha: f64,
+    blend: CanvasBlendMode,
+    opaque_source_over: bool,
+    empty_dst_scales_alpha: bool,
+) {
+    let clamped_alpha = alpha.clamp(0.0, 1.0);
+    for (dst_px, &spx) in dst_slice
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src_slice.as_chunks::<4>().0.iter())
+    {
+        if spx[3] == 0 {
+            continue;
+        }
+        if opaque_source_over && spx[3] == 255 {
+            *dst_px = spx;
+            continue;
+        }
+        if dst_px[3] == 0 && empty_dst_scales_alpha {
+            let sa = (f64::from(spx[3]) / 255.0) * clamped_alpha;
+            if sa > 1e-6 {
+                *dst_px = [spx[0], spx[1], spx[2], to_u8_unit(sa)];
+            }
+            continue;
+        }
+        *dst_px = composite_pixel(*dst_px, spx, alpha, blend);
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
+fn blit_scaled_axis_aligned_row(
+    dst_row: &mut [u8],
+    src_row: &[u8],
+    draw: CanvasDrawImage,
+    x0: u32,
+    x1: u32,
+    inv_a: f64,
+    recip_dst_w: f64,
+    scale_x: f64,
+    src_width: i64,
+    copy_op: bool,
+    opaque_source_over: bool,
+) {
+    let offset_x = draw.transform[4];
+    for px in x0..x1 {
+        let ux = inv_a * (f64::from(px) + 0.5 - offset_x);
+        if !(0.0..1.0).contains(&((ux - draw.dx) * recip_dst_w)) {
+            continue;
+        }
+        let ix = (draw.sx + (ux - draw.dx) * scale_x).floor() as i64;
+        let spx = if ix < 0 || ix >= src_width {
+            [0, 0, 0, 0]
+        } else {
+            src_row
+                .get((ix as usize) * 4..(ix as usize) * 4 + 4)
+                .map_or([0, 0, 0, 0], |s| [s[0], s[1], s[2], s[3]])
+        };
+        if spx[3] == 0 && !copy_op {
+            continue;
+        }
+        let didx = (px as usize) * 4;
+        let Some(dst_px) = dst_row.get_mut(didx..didx + 4) else {
+            continue;
+        };
+        if opaque_source_over && spx[3] == 255 {
+            dst_px.copy_from_slice(&spx);
+            continue;
+        }
+        let out = composite_pixel(
+            [dst_px[0], dst_px[1], dst_px[2], dst_px[3]],
+            spx,
+            draw.alpha,
+            draw.blend,
+        );
+        dst_px.copy_from_slice(&out);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn blit_canvas_axis_aligned(
+    dst: &mut CanvasBitmap,
+    src: &CanvasBitmap,
+    draw: CanvasDrawImage,
+    bounds: [u32; 4],
+) {
+    let [x0, y0, x1, y1] = bounds;
+    let [m0, _, _, m3, offset_x, offset_y] = draw.transform;
+    let inv_a = 1.0 / m0;
+    let inv_d = 1.0 / m3;
+    let recip_dst_w = 1.0 / draw.dw;
+    let recip_dst_h = 1.0 / draw.dh;
+    let scale_x = draw.sw * recip_dst_w;
+    let scale_y = draw.sh * recip_dst_h;
+    let src_w_usize = src.width as usize;
+    let dst_w_usize = dst.width as usize;
+    let src_width = i64::from(src.width);
+    let src_height = i64::from(src.height);
+    let copy_op = draw.blend == CanvasBlendMode::Copy;
+    let opaque_source_over = draw.blend == CanvasBlendMode::SourceOver && draw.alpha >= 1.0 - 1e-6;
+    let empty_dst_scales_alpha = matches!(
+        draw.blend,
+        CanvasBlendMode::Copy
+            | CanvasBlendMode::SourceOver
+            | CanvasBlendMode::Lighter
+            | CanvasBlendMode::DestinationOver
+    );
+    let unit_x_span = if (inv_a * scale_x - 1.0).abs() <= 1e-12
+        && (m0 - 1.0).abs() <= 1e-12
+        && !copy_op
+        && draw.sw > 0.0
+    {
+        compute_unit_x_span(draw, x0, x1, recip_dst_w, scale_x, src_width)
+    } else {
+        None
+    };
+
+    for py in y0..y1 {
+        let uy = inv_d * (f64::from(py) + 0.5 - offset_y);
+        let ry = (uy - draw.dy) * recip_dst_h;
+        if !(0.0..1.0).contains(&ry) {
+            continue;
+        }
+        let iy = (draw.sy + (uy - draw.dy) * scale_y).floor() as i64;
+        let dst_row_start = (py as usize) * dst_w_usize * 4;
+        if iy < 0 || iy >= src_height {
+            if !copy_op {
+                continue;
+            }
+            for px in x0..x1 {
+                let ux = inv_a * (f64::from(px) + 0.5 - offset_x);
+                if (0.0..1.0).contains(&((ux - draw.dx) * recip_dst_w))
+                    && let Some(dst_px) = dst.rgba.get_mut(
+                        dst_row_start + (px as usize) * 4..dst_row_start + (px as usize) * 4 + 4,
+                    )
+                {
+                    dst_px.copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+            continue;
+        }
+        let src_row_start = (iy as usize) * src_w_usize * 4;
+        let Some(src_row) = src.rgba.get(src_row_start..src_row_start + src_w_usize * 4) else {
+            continue;
+        };
+        if let Some((px_start, px_end, ix_start)) = unit_x_span {
+            let count = px_end.saturating_sub(px_start);
+            if let (Some(dst_slice), Some(src_slice)) = (
+                dst.rgba
+                    .get_mut(dst_row_start + px_start * 4..dst_row_start + (px_start + count) * 4),
+                src_row.get(ix_start * 4..(ix_start + count) * 4),
+            ) {
+                blit_unit_stride_row(
+                    dst_slice,
+                    src_slice,
+                    draw.alpha,
+                    draw.blend,
+                    opaque_source_over,
+                    empty_dst_scales_alpha,
+                );
+            }
+            continue;
+        }
+        if let Some(dst_row) = dst
+            .rgba
+            .get_mut(dst_row_start..dst_row_start + dst_w_usize * 4)
+        {
+            blit_scaled_axis_aligned_row(
+                dst_row,
+                src_row,
+                draw,
+                x0,
+                x1,
+                inv_a,
+                recip_dst_w,
+                scale_x,
+                src_width,
+                copy_op,
+                opaque_source_over,
+            );
+        }
+    }
+}
+
+fn blit_dst_bounds(dst: &CanvasBitmap, draw: CanvasDrawImage) -> Option<[u32; 4]> {
+    let [m0, m1, m2, m3, offset_x, offset_y] = draw.transform;
     let corners = [
         [draw.dx, draw.dy],
         [draw.dx + draw.dw, draw.dy],
@@ -1211,17 +1497,57 @@ fn blit_canvas(dst: &mut CanvasBitmap, src: &CanvasBitmap, draw: CanvasDrawImage
     let y0 = floor_to_u32(min_y, dst.height);
     let x1 = ceil_to_u32(max_x, dst.width);
     let y1 = ceil_to_u32(max_y, dst.height);
-    if x0 >= x1 || y0 >= y1 {
+    (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn blit_canvas(dst: &mut CanvasBitmap, src: &CanvasBitmap, draw: CanvasDrawImage) {
+    let [m0, m1, m2, m3, _, _] = draw.transform;
+    let det = m0 * m3 - m1 * m2;
+    if det.abs() <= 1e-12 {
         return;
     }
+    let Some(bounds) = blit_dst_bounds(dst, draw) else {
+        return;
+    };
+    if !src.rgba.is_empty()
+        && m1 == 0.0
+        && m2 == 0.0
+        && m0 > 0.0
+        && m3 > 0.0
+        && draw.dw > 0.0
+        && draw.dh > 0.0
+    {
+        blit_canvas_axis_aligned(dst, src, draw, bounds);
+        return;
+    }
+    blit_canvas_general(dst, src, draw, bounds, det);
+}
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn blit_canvas_general(
+    dst: &mut CanvasBitmap,
+    src: &CanvasBitmap,
+    draw: CanvasDrawImage,
+    bounds: [u32; 4],
+    det: f64,
+) {
+    let [m0, m1, m2, m3, offset_x, offset_y] = draw.transform;
+    let [x0, y0, x1, y1] = bounds;
     let empty_src = src.rgba.is_empty();
+    let inv = 1.0 / det;
+    let inv_a = m3 * inv;
+    let inv_b = -m1 * inv;
+    let inv_c = -m2 * inv;
+    let inv_d = m0 * inv;
     let src_w_usize = src.width as usize;
     let dst_w_usize = dst.width as usize;
     let src_width = i64::from(src.width);
     let src_height = i64::from(src.height);
-    let scale_x = draw.sw / draw.dw;
-    let scale_y = draw.sh / draw.dh;
+    let recip_dst_w = 1.0 / draw.dw;
+    let recip_dst_h = 1.0 / draw.dh;
+    let scale_x = draw.sw * recip_dst_w;
+    let scale_y = draw.sh * recip_dst_h;
     let copy_op = draw.blend == CanvasBlendMode::Copy;
     let opaque_source_over = draw.blend == CanvasBlendMode::SourceOver && draw.alpha >= 1.0 - 1e-6;
 
@@ -1232,8 +1558,8 @@ fn blit_canvas(dst: &mut CanvasBitmap, src: &CanvasBitmap, draw: CanvasDrawImage
             let rel_x = f64::from(px) + 0.5 - offset_x;
             let ux = inv_a * rel_x + inv_c * rel_y;
             let uy = inv_b * rel_x + inv_d * rel_y;
-            let rx = (ux - draw.dx) / draw.dw;
-            let ry = (uy - draw.dy) / draw.dh;
+            let rx = (ux - draw.dx) * recip_dst_w;
+            let ry = (uy - draw.dy) * recip_dst_h;
             if !(0.0..1.0).contains(&rx) || !(0.0..1.0).contains(&ry) {
                 continue;
             }
@@ -1433,5 +1759,138 @@ mod tests {
         let (_, shifted_px) = document.read_canvas_pixels(dst, 8, 8, 5, 5, 1, 1)?;
         assert_eq!(shifted_px, [200, 10, 20, 255]);
         Ok(())
+    }
+
+    #[test]
+    fn canvas_revision_tracks_per_slot_mutations() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let a = document.create_element("canvas")?;
+        let b = document.create_element("canvas")?;
+        assert_eq!(document.canvas_revision(), 0);
+        assert_eq!(document.canvas_slot_revision(a), 0);
+        assert_eq!(document.canvas_slot_revision(b), 0);
+
+        document.fill_canvas_rect(
+            a,
+            CanvasFill {
+                bitmap_width: 4,
+                bitmap_height: 4,
+                color_space: CanvasColorSpace::Srgb,
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+                color: [10, 20, 30, 255],
+            },
+        )?;
+        assert_eq!(document.canvas_revision(), 1);
+        assert_eq!(document.canvas_slot_revision(a), 1);
+        assert_eq!(document.canvas_slot_revision(b), 0);
+
+        document.draw_canvas_from_canvas(
+            b,
+            a,
+            CanvasDrawImage {
+                dst_width: 4,
+                dst_height: 4,
+                color_space: CanvasColorSpace::Srgb,
+                src_width: 4,
+                src_height: 4,
+                sx: 0.0,
+                sy: 0.0,
+                sw: 4.0,
+                sh: 4.0,
+                dx: 0.0,
+                dy: 0.0,
+                dw: 4.0,
+                dh: 4.0,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                alpha: 0.5,
+                blend: CanvasBlendMode::Lighter,
+            },
+        )?;
+        assert_eq!(document.canvas_revision(), 2);
+        assert_eq!(document.canvas_slot_revision(a), 1);
+        assert_eq!(document.canvas_slot_revision(b), 1);
+
+        document.clear_canvas(a)?;
+        assert_eq!(document.canvas_revision(), 3);
+        assert_eq!(document.canvas_slot_revision(a), 2);
+        // Clearing an already-absent canvas is a no-op.
+        document.clear_canvas(a)?;
+        assert_eq!(document.canvas_revision(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn axis_aligned_blit_matches_exact_compositing_across_blends() {
+        let mut src = CanvasBitmap {
+            width: 6,
+            height: 6,
+            color_space: CanvasColorSpace::Srgb,
+            rgba: vec![0; 6 * 6 * 4],
+        };
+        for y in 0..6u8 {
+            for x in 0..6u8 {
+                let c = if (x + y).is_multiple_of(3) {
+                    [0, 0, 0, 0]
+                } else {
+                    [
+                        x * 40,
+                        y * 35,
+                        (x + y) * 20,
+                        if (x + y).is_multiple_of(2) { 255 } else { 140 },
+                    ]
+                };
+                write_pixel(&mut src, u32::from(x), u32::from(y), c);
+            }
+        }
+        for (blend, alpha, scale, seed_dst) in [
+            (CanvasBlendMode::SourceOver, 1.0, 1.0, false),
+            (CanvasBlendMode::SourceOver, 0.65, 1.0, false),
+            (CanvasBlendMode::Lighter, 0.75, 1.0, false),
+            (CanvasBlendMode::Lighter, 0.75, 1.0, true),
+            (CanvasBlendMode::Copy, 0.5, 1.0, true),
+            (CanvasBlendMode::SourceOver, 0.8, 1.5, true),
+            (CanvasBlendMode::SourceOver, 0.8, 1.375, true),
+        ] {
+            let mut fast = CanvasBitmap {
+                width: 10,
+                height: 10,
+                color_space: CanvasColorSpace::Srgb,
+                rgba: vec![0; 10 * 10 * 4],
+            };
+            if seed_dst {
+                paint_rect(&mut fast, 0.0, 0.0, 10.0, 10.0, [40, 80, 120, 180]);
+            }
+            let mut reference = fast.clone();
+            let draw = CanvasDrawImage {
+                dst_width: 10,
+                dst_height: 10,
+                color_space: CanvasColorSpace::Srgb,
+                src_width: 6,
+                src_height: 6,
+                sx: 1.0,
+                sy: 1.0,
+                sw: 4.0,
+                sh: 4.0,
+                dx: 2.0,
+                dy: 2.0,
+                dw: 4.0 * scale,
+                dh: 4.0 * scale,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                alpha,
+                blend,
+            };
+            blit_canvas(&mut fast, &src, draw);
+            let Some(bounds) = blit_dst_bounds(&reference, draw) else {
+                unreachable!("non-empty test draw bounds");
+            };
+            blit_canvas_general(&mut reference, &src, draw, bounds, 1.0);
+            assert_eq!(
+                fast.rgba, reference.rgba,
+                "mismatch for blend={blend:?} alpha={alpha} scale={scale} seed_dst={seed_dst}"
+            );
+        }
     }
 }

@@ -305,6 +305,10 @@ pub struct Document {
     transition_epoch: std::time::Instant,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
+    /// Monotonic revision bumped on every `<canvas>` bitmap mutation.
+    pub(crate) canvas_revision: u64,
+    /// Per-slot monotonic revision bumped when that `<canvas>` bitmap changes.
+    pub(crate) canvas_slot_revisions: std::collections::HashMap<NodeSlot, u64>,
     /// Explicit `HTMLSlotElement.assign(...nodes)` lists keyed by slot element.
     pub(crate) manual_slot_assignments: std::collections::HashMap<NodeSlot, Vec<NodeSlot>>,
     /// Deepest element under the pointer for CSS `:hover` matching.
@@ -662,6 +666,8 @@ impl Document {
             transition_clock_ms: std::cell::Cell::new(None),
             transition_epoch: std::time::Instant::now(),
             canvas_bitmaps: std::collections::HashMap::new(),
+            canvas_revision: 0,
+            canvas_slot_revisions: std::collections::HashMap::new(),
             manual_slot_assignments: std::collections::HashMap::new(),
             hovered_element: None,
             cookies: Vec::new(),

@@ -28,12 +28,30 @@ use crate::external_table::ExternalHandle;
 #[derive(Debug)]
 pub struct Tracer<'a> {
     out: &'a mut Vec<CompressedPtr>,
+    raw_range: Option<(u32, u32)>,
 }
 
 impl<'a> Tracer<'a> {
     /// Creates a tracer appending discovered compressed pointers into `out`.
     pub(crate) fn new(out: &'a mut Vec<CompressedPtr>) -> Self {
-        Self { out }
+        Self {
+            out,
+            raw_range: None,
+        }
+    }
+
+    /// Creates a tracer that records only compressed pointers whose raw encoding
+    /// lies in `[min_raw, max_raw)` (used by minor-GC old-space scans and
+    /// generational write barriers to skip old->old edges in O(1)).
+    pub(crate) fn new_in_range(
+        out: &'a mut Vec<CompressedPtr>,
+        min_raw: u32,
+        max_raw: u32,
+    ) -> Self {
+        Self {
+            out,
+            raw_range: Some((min_raw, max_raw)),
+        }
     }
 
     /// Legacy compatibility hook for compressed integers. Raw compressed integers are **not**
@@ -48,11 +66,19 @@ impl<'a> Tracer<'a> {
     pub fn mark_compressed(&mut self, _ptr: CompressedPtr) {}
 
     /// Marks the target of an inline [`GcField<T>`] atomically.
+    #[inline]
     pub fn mark_field<T: ?Sized>(&mut self, field: &GcField<T>) {
         let ptr = field.raw();
-        if !ptr.is_null() {
-            self.out.push(ptr);
+        let raw = ptr.raw();
+        if raw == 0 {
+            return;
         }
+        if let Some((min_raw, max_raw)) = self.raw_range
+            && (raw < min_raw || raw >= max_raw)
+        {
+            return;
+        }
+        self.out.push(ptr);
     }
 
     /// Recursively traces a nested [`Trace`] value.
@@ -127,6 +153,12 @@ pub unsafe trait Trace: 'static {
 
     /// Updates every outgoing GC reference held by `self` after moving collection.
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>);
+
+    /// Whether this type can ever return `Some` from [`Trace::dom_node_slot`].
+    ///
+    /// Defaults to `false` so barrier transactions and sweeping can skip
+    /// DOM-slot ownership sync in O(1) for non-DOM cells.
+    const MAY_HAVE_DOM_SLOT: bool = false;
 
     /// Optional inline DOM [`NodeSlot`] owned by this GC cell for Dual-Region `SoA` reclamation.
     ///
@@ -582,6 +614,8 @@ unsafe impl<T: Trace> Trace for DomNodeCell<T> {
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
         self.payload.update_pointers(updater);
     }
+
+    const MAY_HAVE_DOM_SLOT: bool = true;
 
     fn dom_node_slot(&self) -> Option<NodeSlot> {
         Some(self.slot)

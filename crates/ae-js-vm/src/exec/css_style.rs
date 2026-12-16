@@ -913,6 +913,50 @@ impl<'gc> Interp<'gc> {
         self.dom_host_call_raw(|host| Ok(host.css_property_is_supported(property)))
     }
 
+    /// Fast O(1) CSSOM §6.7.2 named-property visibility check for computed
+    /// `CSSStyleDeclaration` objects, avoiding a full document cascade and
+    /// property-list allocation on prototype methods, non-CSS keys, and
+    /// standard CSS properties on connected elements.
+    ///
+    /// Returns `Ok(None)` when the full `computed_names_for` walk is required
+    /// (custom properties `--*`, pseudo-elements, or hosts without CSS property
+    /// metadata).
+    pub(crate) fn style_computed_has_named_fast(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        name: &str,
+    ) -> Result<Option<bool>, Fail<'gc>> {
+        let Some(property) = js_name_to_css(name) else {
+            return Ok(Some(false));
+        };
+        if property.starts_with("--") {
+            return Ok(None);
+        }
+        if name.contains('-') && name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Ok(Some(false));
+        }
+        if self.dom_host.is_none() {
+            return Ok(Some(false));
+        }
+        if self.style_pseudo(cell)?.is_some() {
+            return Ok(None);
+        }
+        let supported =
+            self.dom_host_call_raw(|host| Ok(host.css_property_is_supported(&property)))?;
+        if !supported {
+            // Distinguish real runtime hosts (which report `display` as
+            // supported) from minimal mock hosts that fall back to inline
+            // styles in `computed_names_for`.
+            let host_has_css_table =
+                self.dom_host_call_raw(|host| Ok(host.css_property_is_supported("display")))?;
+            return Ok(host_has_css_table.then_some(false));
+        }
+        // Spec: CSSOM §6.7.2 — every supported CSS property is a named IDL
+        // attribute on `CSSStyleDeclaration` even for disconnected elements
+        // (returning `""` or active Web Animations values).
+        Ok(Some(true))
+    }
+
     /// Whether `name` is a supported CSSOM §6.7.2 named property on an inline
     /// or rule `CSSStyleDeclaration` (either declared in the block or a
     /// supported CSS property in canonical camelCase/kebab-case spelling).

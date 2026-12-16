@@ -2094,7 +2094,17 @@ fn drive_document_loop(
     fire_frame_loads(&mut event_loop, post_load_frames, &mut scripts.errors);
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     run_dynamic_scripts(&mut event_loop, &view.opened, &mut scripts)?;
-    if let Err(error) = event_loop.window().eval(ae_runtime::WINDOW_LOAD_SCRIPT) {
+    // Spec: WHATWG HTML §8.1.7.2 & §13.2.7 — forward `<body onload="...">` to
+    // `window.onload` when unset, then run the standard document readiness
+    // sequence (`readystatechange("interactive")` -> `DOMContentLoaded` ->
+    // `readystatechange("complete")` -> trusted `window.load`).
+    let _ = event_loop.window().eval(
+        "(function(){var b=document.body;var c=b&&b.getAttribute&&b.getAttribute('onload');if(typeof window.onload!=='function'&&c){window.addEventListener('load',new Function('event',c));}})()",
+    );
+    if let Err(error) = event_loop
+        .window()
+        .fire_trusted_dom_content_loaded_and_load()
+    {
         scripts.errors.push(error.to_string());
     }
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
@@ -2126,10 +2136,14 @@ fn pump_animation_frames(
 ) -> usize {
     let started = std::time::Instant::now();
     // Bound cooperative macrotask/rAF chains inside a single `pump(1)` to the
-    // embedder's wall-clock budget so a long timer chain yields on time.
+    // embedder's wall-clock budget, plus a hard eval deadline (at least 6s) so
+    // a single long post-load callback cannot stall far past the pump budget.
+    let hard_eval_deadline =
+        budget.map(|b| started + b.saturating_mul(3).max(std::time::Duration::from_secs(6)));
     event_loop
         .window()
         .set_task_deadline(budget.map(|b| started + b));
+    event_loop.window().set_eval_deadline(hard_eval_deadline);
     let mut pumped = 0;
     for _ in 0..RENDER_ANIMATION_STEPS {
         if budget.is_some_and(|budget| started.elapsed() >= budget) {
@@ -2138,7 +2152,12 @@ fn pump_animation_frames(
         match event_loop.pump(1) {
             Ok(_) => pumped += 1,
             Err(error) => {
-                errors.push(error.to_string());
+                let message = error.to_string();
+                if !(budget.is_some()
+                    && message.contains("evaluation wall-clock deadline exceeded"))
+                {
+                    errors.push(message);
+                }
                 break;
             }
         }
@@ -2146,7 +2165,8 @@ fn pump_animation_frames(
     // For budgeted live renders, also settle short post-load fallback timers
     // (<= 1.5s, matching the compositor transition timeline below — e.g.
     // experiment/hydration overlay fallback `setTimeout(..., 900)`) under a
-    // tight 2s wall-clock cap so repeating timers cannot extend page load.
+    // tight cap clamped to `started + budget` so repeating timers cannot extend
+    // page load.
     if let Some(budget) = budget {
         const LIVE_TIMER_SETTLE_HORIZON_MS: i64 = 1_500;
         const LIVE_TIMER_SETTLE_MAX_STEPS: usize = 16;
@@ -2169,7 +2189,10 @@ fn pump_animation_frames(
                             let _ = event_loop.pump(1);
                         }
                         Err(error) => {
-                            errors.push(error.to_string());
+                            let message = error.to_string();
+                            if !message.contains("evaluation wall-clock deadline exceeded") {
+                                errors.push(message);
+                            }
                             break;
                         }
                     }
@@ -2179,6 +2202,7 @@ fn pump_animation_frames(
         }
     }
     event_loop.window().set_task_deadline(None);
+    event_loop.window().set_eval_deadline(None);
     // Spec: CSS Animations 1 §4.9. Live budgeted renders advance the document's
     // compositor animation timeline past typical post-load entry fade durations
     // (1.5s) even when a script stops early on fuel or wall-clock budget.
@@ -7101,6 +7125,54 @@ document.getElementById('t').style.backgroundColor = 'green';
             "refs={refs:?}"
         );
         assert!(refs.iter().any(|u| u == "/icon-after.svg"), "refs={refs:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn render_html_fires_ready_state_dom_content_loaded_and_body_onload() -> TestResult {
+        let html = r#"<!doctype html>
+            <html>
+              <body onload="console.log('body-onload:' + document.readyState)">
+                <div id="out">initial</div>
+                <script>
+                  window.__log = [document.readyState];
+                  document.addEventListener('readystatechange', function () {
+                    window.__log.push('rs:' + document.readyState);
+                  });
+                  document.addEventListener('DOMContentLoaded', function (e) {
+                    window.__log.push('dcl:' + document.readyState + ':' + e.isTrusted);
+                  });
+                  window.addEventListener('load', function (e) {
+                    window.__log.push('load:' + document.readyState + ':' + e.isTrusted);
+                    document.getElementById('out').textContent = window.__log.join(',');
+                    console.log(window.__log.join(','));
+                  });
+                </script>
+              </body>
+            </html>"#;
+        let rendered = render_html(html, &options(400.0))?;
+        assert_eq!(rendered.diagnostics.scripts_executed, 1);
+        assert_eq!(
+            rendered.diagnostics.script_errors, 0,
+            "{:?}",
+            rendered.script_error_messages
+        );
+        assert!(rendered.diagnostics.glyph_runs > 0);
+        assert!(
+            rendered.console_messages.iter().any(|m| m.contains(
+                "loading,rs:interactive,dcl:interactive:true,rs:complete,load:complete:true"
+            )),
+            "console={:?}",
+            rendered.console_messages
+        );
+        assert!(
+            rendered
+                .console_messages
+                .iter()
+                .any(|m| m.contains("body-onload:complete")),
+            "console={:?}",
+            rendered.console_messages
+        );
         Ok(())
     }
 }

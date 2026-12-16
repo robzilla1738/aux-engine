@@ -2330,4 +2330,49 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn computed_style_named_access_handles_standard_custom_and_prototype_members()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut loop_driver = EventLoop::for_document()?;
+        loop_driver.window().install_dom()?;
+        loop_driver.window().set_document_html(
+            r#"<!doctype html>
+            <html>
+              <head>
+                <style>
+                  #box { display: flex; --accent: rgb(1, 2, 3); }
+                </style>
+              </head>
+              <body><div id="box">hi</div></body>
+            </html>"#,
+        )?;
+        let out = loop_driver
+            .window()
+            .eval(
+                "(function () {
+                    var el = document.getElementById('box');
+                    var cs = getComputedStyle(el);
+                    var detached = document.createElement('div');
+                    var dcs = getComputedStyle(detached);
+                    return [
+                        cs.display,
+                        cs.getPropertyValue('display'),
+                        cs.getPropertyValue('--accent').trim(),
+                        ('display' in cs),
+                        ('notARealCssProp' in cs),
+                        typeof cs.getPropertyValue,
+                        cs.notARealCssProp === undefined,
+                        ('display' in dcs),
+                        dcs.display === ''
+                    ].join('|');
+                })()",
+            )?
+            .value;
+        assert_eq!(
+            out,
+            "flex|flex|rgb(1, 2, 3)|true|false|function|true|true|true"
+        );
+        Ok(())
+    }
 }

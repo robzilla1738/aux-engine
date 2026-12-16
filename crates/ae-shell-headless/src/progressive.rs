@@ -966,7 +966,7 @@ fn collect_script_element(
             // `<script async>` app chunks (e.g. Next.js/Vite hydration bundles) so
             // progressive pages hydrate cleanly without stalling on third-party tags.
             if doc.attribute(node, "async").ok().flatten().is_some()
-                && !is_same_origin(base_url, &resolved)
+                && !is_same_site(base_url, &resolved)
             {
                 return;
             }
@@ -1221,11 +1221,26 @@ fn fetch_critical_scripts(
     preloaded
 }
 
-/// Returns `true` when `resolved` shares the same HTTP(S) origin (scheme, host,
-/// and effective port) as `base`.
+fn registrable_site(host: &str) -> Option<(&str, &str)> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let mut parts = host.rsplit('.');
+    let tld = parts.next()?;
+    let sld = parts.next()?;
+    if tld.is_empty() || sld.is_empty() {
+        return None;
+    }
+    Some((sld, tld))
+}
+
+/// Returns `true` when `resolved` shares the same HTTP(S) scheme, effective
+/// port, and site (exact host or shared first-party domain suffix such as
+/// `linear.app` / `static.linear.app`) as `base`.
 ///
-/// Spec: WHATWG HTML §7.5 (tuple origin equality).
-fn is_same_origin(base: &Url, resolved: &str) -> bool {
+/// Distinct localhost ports remain cross-site so local slow-tracker tests stay
+/// non-blocking. Spec: WHATWG HTML §7.5 (schemefully same-site).
+fn is_same_site(base: &Url, resolved: &str) -> bool {
     let Ok(other) = Url::parse(resolved) else {
         return false;
     };
@@ -1239,9 +1254,15 @@ fn is_same_origin(base: &Url, resolved: &str) -> bool {
             _ => None,
         }
     };
-    base.protocol() == other.protocol()
-        && base.hostname().eq_ignore_ascii_case(&other.hostname())
-        && default_port(base) == default_port(&other)
+    if base.protocol() != other.protocol() || default_port(base) != default_port(&other) {
+        return false;
+    }
+    let a = base.hostname().to_ascii_lowercase();
+    let b = other.hostname().to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    registrable_site(&a).is_some() && registrable_site(&a) == registrable_site(&b)
 }
 
 /// Lightweight static ES module `import`/`export ... from "..."` specifier scan
@@ -1454,11 +1475,12 @@ mod tests {
     }
 
     #[test]
-    fn discover_preloads_same_origin_async_scripts_but_skips_cross_origin_async()
+    fn discover_preloads_same_site_async_scripts_but_skips_cross_site_async()
     -> Result<(), Box<dyn std::error::Error>> {
         let base = Url::parse("https://app.example/page")?;
         let html = r#"<!doctype html><head>
             <script src="/_next/static/chunks/app.js" async></script>
+            <script src="https://static.app.example/chunks/vendor.js" async></script>
             <script src="https://tracker.other/tag.js" async></script>
             <script src="https://cdn.other/lib.js" defer></script>
         </head><body></body>"#;
@@ -1467,6 +1489,7 @@ mod tests {
             discovered.scripts,
             vec![
                 "https://app.example/_next/static/chunks/app.js".to_owned(),
+                "https://static.app.example/chunks/vendor.js".to_owned(),
                 "https://cdn.other/lib.js".to_owned(),
             ]
         );

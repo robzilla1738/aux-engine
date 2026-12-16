@@ -125,6 +125,11 @@ impl RememberedSet {
         }
     }
 
+    /// Returns `true` when `owner` is already recorded in the remembered set.
+    pub(crate) fn contains(&self, owner: CompressedPtr) -> bool {
+        self.old_owners.contains(&owner)
+    }
+
     /// Returns all currently remembered old-space owners.
     pub(crate) fn owners(&self) -> impl Iterator<Item = CompressedPtr> + '_ {
         self.old_owners.iter().copied()
@@ -223,6 +228,14 @@ impl NurserySpace {
         ptr.offset().is_some_and(|off| {
             off >= self.from_space.base_offset() && off < self.from_space.end_offset()
         })
+    }
+
+    /// Raw `[min, max)` compressed-pointer encoding bounds for From-Space.
+    pub(crate) fn active_from_space_raw_range(&self) -> (u32, u32) {
+        let min_raw = u32::try_from(self.from_space.base_offset() / CAGE_ALIGNMENT).unwrap_or(0);
+        let max_raw =
+            u32::try_from(self.from_space.end_offset() / CAGE_ALIGNMENT).unwrap_or(u32::MAX);
+        (min_raw, max_raw)
     }
 
     /// Returns all cell addresses allocated or restored in the currently active From-Space.

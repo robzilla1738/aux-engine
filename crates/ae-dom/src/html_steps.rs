@@ -56,6 +56,7 @@ pub(crate) struct HtmlHooks {
     next_frame: u32,
     scroll: (i32, i32),
     scroll_pending: bool,
+    element_scrolls: HashMap<NodeSlot, (f32, f32)>,
     suppress_nonce: bool,
 }
 
@@ -156,6 +157,41 @@ impl Document {
         self.html_hooks.scroll
     }
 
+    /// Sets the CSS-pixel scroll offset `(scrollLeft, scrollTop)` for a nested
+    /// scroll container element (`overflow: auto | scroll | hidden`).
+    ///
+    /// Non-finite values are ignored; negative values clamp to `0.0`. Setting
+    /// `(0.0, 0.0)` clears the stored entry.
+    ///
+    /// Spec: CSSOM View §7 (`Element.scrollLeft`, `Element.scrollTop`);
+    /// CSS Overflow 3 §3.
+    pub fn set_element_scroll_offset(&mut self, element: NodeSlot, x: f32, y: f32) {
+        let sx = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        let sy = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        if sx == 0.0 && sy == 0.0 {
+            self.html_hooks.element_scrolls.remove(&element);
+        } else {
+            self.html_hooks.element_scrolls.insert(element, (sx, sy));
+        }
+    }
+
+    /// Returns the stored CSS-pixel scroll offset `(scrollLeft, scrollTop)` for
+    /// `element`, defaulting to `(0.0, 0.0)`.
+    #[must_use]
+    pub fn element_scroll_offset(&self, element: NodeSlot) -> (f32, f32) {
+        self.html_hooks
+            .element_scrolls
+            .get(&element)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Returns all non-zero nested element scroll offsets in CSS pixels.
+    #[must_use]
+    pub fn element_scroll_offsets(&self) -> &HashMap<NodeSlot, (f32, f32)> {
+        &self.html_hooks.element_scrolls
+    }
+
     /// Runs update the rendering for this document.
     ///
     /// A render-blocking `style`, `script`, or stylesheet `link` that is still
@@ -234,6 +270,7 @@ impl Document {
                 .retain(|slot| *slot != current);
             self.html_hooks.nonces.remove(&current);
             self.html_hooks.access_keys.remove(&current);
+            self.html_hooks.element_scrolls.remove(&current);
         }
         if self
             .html_hooks
@@ -380,5 +417,42 @@ impl Document {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn element_scroll_offset_clamps_clears_zero_and_cleans_up_on_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = Document::new()?;
+        let root = doc.root();
+        let html = doc.create_element("html")?;
+        let body = doc.create_element("body")?;
+        let scroller = doc.create_element("div")?;
+        doc.append_child(root, html)?;
+        doc.append_child(html, body)?;
+        doc.append_child(body, scroller)?;
+
+        assert_eq!(doc.element_scroll_offset(scroller), (0.0, 0.0));
+        assert!(doc.element_scroll_offsets().is_empty());
+
+        // Negative and non-finite inputs clamp to 0.0.
+        doc.set_element_scroll_offset(scroller, 12.5, 48.0);
+        assert_eq!(doc.element_scroll_offset(scroller), (12.5, 48.0));
+
+        doc.set_element_scroll_offset(scroller, -10.0, f32::NAN);
+        assert_eq!(doc.element_scroll_offset(scroller), (0.0, 0.0));
+        assert!(doc.element_scroll_offsets().is_empty());
+
+        // Removing a scrolled element drops its stored scroll offset.
+        doc.set_element_scroll_offset(scroller, 0.0, 90.0);
+        assert_eq!(doc.element_scroll_offsets().len(), 1);
+        doc.remove_child(body, scroller)?;
+        assert_eq!(doc.element_scroll_offset(scroller), (0.0, 0.0));
+        assert!(doc.element_scroll_offsets().is_empty());
+        Ok(())
     }
 }

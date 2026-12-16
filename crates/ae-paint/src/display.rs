@@ -240,10 +240,311 @@ impl PaintPropertyTrees {
         &self,
         item: &DisplayItem,
     ) -> Result<ae_raster::AffineTransform, PaintError> {
-        let transform = self.transforms.to_root(item.transform)?;
-        let scroll = self.scrolls.content_transform(item.scroll)?;
+        self.region_transform(item.transform, item.scroll)
+    }
+
+    /// Composes transform and negative scroll translation for a property pair.
+    ///
+    /// # Errors
+    /// Returns property-tree validation errors when node ids are out of range.
+    pub fn region_transform(
+        &self,
+        transform_id: TransformNodeId,
+        scroll_id: ScrollNodeId,
+    ) -> Result<ae_raster::AffineTransform, PaintError> {
+        let transform = self.transforms.to_root(transform_id)?;
+        let scroll = self.scrolls.content_transform(scroll_id)?;
         Ok(transform.multiply(scroll))
     }
+}
+
+/// One CSS-space interactive hit-test box recorded in exact CSS 2.2 Appendix E
+/// paint order alongside [`DisplayList`], sharing the same
+/// [`PaintPropertyTrees`] (transforms, overflow/rounded/clip-path clips, and
+/// nested scroll offsets).
+///
+/// Spec: CSS 2.2 Appendix E; CSS Transforms 1 §5; CSS Overflow 3 §3–§4;
+/// CSS UI 4 §5.1 (`pointer-events`); CSS 2.2 §11.2 (`visibility`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitTestRegion {
+    /// Originating DOM element slot (`Fragment::node`, excluding pseudo-elements).
+    pub dom_node: NodeSlot,
+    /// Local document-space border box (or text-run ink box) in CSS pixels.
+    pub rect: Rect,
+    /// Transform property node (from local paint space to document root space).
+    pub transform: TransformNodeId,
+    /// Active clip chain (overflow, rounded border-radius, `clip-path`, `clip_from`).
+    pub clip: Option<ClipNodeId>,
+    /// Scroll container node.
+    pub scroll: ScrollNodeId,
+    /// Nearest enclosing scrollable overflow ancestor (`overflow: auto | scroll`)
+    /// with positive scrollable overflow, if any.
+    pub scroll_container: Option<NodeSlot>,
+    /// True when this region came from a [`ae_layout::FragmentKind::Text`] run.
+    pub is_text: bool,
+    /// True when computed `pointer-events: none` applies to this node.
+    pub pointer_events_none: bool,
+    /// True when computed `visibility: hidden` or `visibility: collapse`.
+    pub visibility_hidden: bool,
+}
+
+/// Geometry of one nested scrollable container (`overflow: auto | scroll`)
+/// recorded in document-space CSS pixels alongside [`HitTestScene`].
+///
+/// Spec: CSS Overflow 3 §3; CSSOM View §7.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollContainerInfo {
+    /// DOM element slot owning this scroll container.
+    pub dom_node: NodeSlot,
+    /// Container padding box in its local coordinate space.
+    pub padding_box: Rect,
+    /// Maximum horizontal scroll offset in CSS pixels (`>= 0.0`).
+    pub max_scroll_x: f32,
+    /// Maximum vertical scroll offset in CSS pixels (`>= 0.0`).
+    pub max_scroll_y: f32,
+    /// Transform node of the container box itself.
+    pub transform: TransformNodeId,
+    /// Clip chain enclosing the container box itself.
+    pub clip: Option<ClipNodeId>,
+    /// Scroll node enclosing the container box itself.
+    pub scroll: ScrollNodeId,
+}
+
+/// Unified paint-order hit-test scene sharing the exact [`PaintPropertyTrees`]
+/// produced by [`crate::DisplayListBuilder`].
+#[derive(Debug, Clone)]
+pub struct HitTestScene {
+    /// Hit-test regions ordered back-to-front in exact CSS 2.2 Appendix E paint order.
+    pub regions: Vec<HitTestRegion>,
+    /// Nested scrollable containers (`overflow: auto | scroll`) with max scroll extents.
+    pub scroll_containers: Vec<ScrollContainerInfo>,
+    /// Shared property trees (`transforms`, `clips`, `effects`, `scrolls`).
+    pub properties: PaintPropertyTrees,
+}
+
+impl HitTestScene {
+    /// Performs pointer hit-testing in reverse CSS 2.2 Appendix E paint order
+    /// using `self.properties`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on non-finite coordinates or invalid property ids.
+    pub fn hit_test_point(&self, point: Point) -> Result<Option<HitTestRegion>, PaintError> {
+        self.hit_test_point_with(point, &self.properties)
+    }
+
+    /// Performs pointer hit-testing against an externally updated
+    /// [`PaintPropertyTrees`] (for example live compositor animation transforms).
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on non-finite coordinates or invalid property ids.
+    pub fn hit_test_point_with(
+        &self,
+        point: Point,
+        properties: &PaintPropertyTrees,
+    ) -> Result<Option<HitTestRegion>, PaintError> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(PaintError::Validation(
+                "hit-test point coordinates must be finite".into(),
+            ));
+        }
+        for region in self.regions.iter().rev() {
+            if region.pointer_events_none || region.visibility_hidden {
+                continue;
+            }
+            if !clips_contain_point_id(point, region.clip, properties)? {
+                continue;
+            }
+            let transform = properties.region_transform(region.transform, region.scroll)?;
+            let Some(inverse) = transform.inverse() else {
+                continue;
+            };
+            let local = inverse.transform_point(point);
+            if region.rect.contains(local) {
+                return Ok(Some(*region));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the transformed, clip-intersected document-space visual
+    /// rectangles for `dom_node` using `self.properties`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on invalid property ids.
+    pub fn visual_rects_of(&self, dom_node: NodeSlot) -> Result<Vec<Rect>, PaintError> {
+        self.visual_rects_of_with(dom_node, &self.properties)
+    }
+
+    /// Returns the transformed, clip-intersected document-space visual
+    /// rectangles for `dom_node` using `properties`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on invalid property ids.
+    pub fn visual_rects_of_with(
+        &self,
+        dom_node: NodeSlot,
+        properties: &PaintPropertyTrees,
+    ) -> Result<Vec<Rect>, PaintError> {
+        let mut out = Vec::new();
+        for region in &self.regions {
+            if region.dom_node != dom_node || region.visibility_hidden {
+                continue;
+            }
+            if let Some(rect) = region_visual_rect(region, properties)? {
+                out.push(rect);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the union of all visible transformed & clipped rectangles for
+    /// `dom_node` using `self.properties`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on invalid property ids.
+    pub fn bounds_of(&self, dom_node: NodeSlot) -> Result<Option<Rect>, PaintError> {
+        self.bounds_of_with(dom_node, &self.properties)
+    }
+
+    /// Returns the union of all visible transformed & clipped rectangles for
+    /// `dom_node` using `properties`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on invalid property ids.
+    pub fn bounds_of_with(
+        &self,
+        dom_node: NodeSlot,
+        properties: &PaintPropertyTrees,
+    ) -> Result<Option<Rect>, PaintError> {
+        let mut combined: Option<Rect> = None;
+        for rect in self.visual_rects_of_with(dom_node, properties)? {
+            combined = Some(match combined {
+                Some(existing) => Rect {
+                    x0: existing.x0.min(rect.x0),
+                    y0: existing.y0.min(rect.y0),
+                    x1: existing.x1.max(rect.x1),
+                    y1: existing.y1.max(rect.y1),
+                },
+                None => rect,
+            });
+        }
+        Ok(combined)
+    }
+
+    /// Returns the innermost scrollable nested container (`overflow: auto |
+    /// scroll` with non-zero scrollable overflow) containing `point`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on non-finite coordinates or invalid property ids.
+    pub fn scroll_container_at(
+        &self,
+        point: Point,
+    ) -> Result<Option<ScrollContainerInfo>, PaintError> {
+        self.scroll_container_at_with(point, &self.properties)
+    }
+
+    /// Returns the innermost scrollable nested container containing `point`
+    /// evaluated against `properties`.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] on non-finite coordinates or invalid property ids.
+    pub fn scroll_container_at_with(
+        &self,
+        point: Point,
+        properties: &PaintPropertyTrees,
+    ) -> Result<Option<ScrollContainerInfo>, PaintError> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(PaintError::Validation(
+                "scroll-container point coordinates must be finite".into(),
+            ));
+        }
+        if let Some(hit) = self.hit_test_point_with(point, properties)? {
+            let Some(target) = hit.scroll_container else {
+                return Ok(None);
+            };
+            if let Some(info) =
+                self.scroll_containers.iter().rev().find(|c| {
+                    c.dom_node == target && (c.max_scroll_x > 0.0 || c.max_scroll_y > 0.0)
+                })
+            {
+                return Ok(Some(*info));
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+}
+
+/// Computes the transformed and ancestor-clipped document-space AABB for one
+/// [`HitTestRegion`].
+///
+/// # Errors
+/// Returns [`PaintError`] on invalid property ids.
+pub fn region_visual_rect(
+    region: &HitTestRegion,
+    properties: &PaintPropertyTrees,
+) -> Result<Option<Rect>, PaintError> {
+    let transform = properties.region_transform(region.transform, region.scroll)?;
+    let Some(mut rect) = transform_rect_aabb(region.rect, transform) else {
+        return Ok(None);
+    };
+    if let Some(clip_id) = region.clip {
+        for clip_node in properties.clips.chain(clip_id)? {
+            let clip_local = match clip_node.shape {
+                ClipShape::Rect(r)
+                | ClipShape::RoundedRect { rect: r, .. }
+                | ClipShape::EllipticalRoundedRect { rect: r, .. } => r,
+            };
+            let clip_tx = properties.transforms.to_root(clip_node.transform)?;
+            let Some(clip_aabb) = transform_rect_aabb(clip_local, clip_tx) else {
+                return Ok(None);
+            };
+            let Some(clipped) = rect.intersection(clip_aabb) else {
+                return Ok(None);
+            };
+            rect = clipped;
+        }
+    }
+    Ok((!rect.is_empty()).then_some(rect))
+}
+
+fn transform_rect_aabb(rect: Rect, tx: ae_raster::AffineTransform) -> Option<Rect> {
+    if rect.is_empty() {
+        return None;
+    }
+    let corners = [
+        tx.transform_point(Point {
+            x: rect.x0,
+            y: rect.y0,
+        }),
+        tx.transform_point(Point {
+            x: rect.x1,
+            y: rect.y0,
+        }),
+        tx.transform_point(Point {
+            x: rect.x1,
+            y: rect.y1,
+        }),
+        tx.transform_point(Point {
+            x: rect.x0,
+            y: rect.y1,
+        }),
+    ];
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for p in corners {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    let out = Rect { x0, y0, x1, y1 };
+    (!out.is_empty()).then_some(out)
 }
 
 /// Successful hit-test result.
@@ -326,7 +627,15 @@ fn clips_contain_point(
     item: &DisplayItem,
     trees: &PaintPropertyTrees,
 ) -> Result<bool, PaintError> {
-    let Some(clip_id) = item.clip else {
+    clips_contain_point_id(point, item.clip, trees)
+}
+
+fn clips_contain_point_id(
+    point: Point,
+    clip: Option<ClipNodeId>,
+    trees: &PaintPropertyTrees,
+) -> Result<bool, PaintError> {
+    let Some(clip_id) = clip else {
         return Ok(true);
     };
     for clip_node in trees.clips.chain(clip_id)? {

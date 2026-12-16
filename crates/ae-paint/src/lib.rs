@@ -28,8 +28,9 @@ pub use builder::{
 };
 pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{
-    DisplayItem, DisplayItemKind, DisplayList, HitTestResult, ImagePaintStore, ImageTile,
-    PaintPropertyTrees, UrlResolver, hit_test,
+    DisplayItem, DisplayItemKind, DisplayList, HitTestRegion, HitTestResult, HitTestScene,
+    ImagePaintStore, ImageTile, PaintPropertyTrees, ScrollContainerInfo, UrlResolver, hit_test,
+    region_visual_rect,
 };
 pub use lower::{
     DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,

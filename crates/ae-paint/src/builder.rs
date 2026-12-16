@@ -74,11 +74,14 @@ use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
-use ae_raster::Rect;
+use ae_raster::{AffineTransform, Point, Rect};
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
-use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
+use crate::display::{
+    DisplayItem, DisplayItemKind, DisplayList, HitTestRegion, HitTestScene, PaintPropertyTrees,
+    ScrollContainerInfo,
+};
 use crate::properties::{ClipNodeId, EffectNodeId, TransformNodeId};
 
 mod box_decoration;
@@ -182,6 +185,13 @@ pub struct DisplayListBuilder<'a> {
     force_property_nodes: HashSet<NodeSlot>,
     /// Recorded transform/effect property handles for forced animated nodes.
     animated_handles: HashMap<NodeSlot, Vec<effects::AnimatedPropertyHandles>>,
+    /// Per-element scroll offsets (`(scrollLeft, scrollTop)` in CSS pixels) for
+    /// nested `overflow: hidden | scroll | auto` containers.
+    element_scroll_offsets: HashMap<NodeSlot, Point>,
+    /// Flattened CSS 2.2 Appendix E hit-test regions from the most recent `build`.
+    hit_regions: Vec<HitTestRegion>,
+    /// Nested scrollable containers recorded during the most recent `build`.
+    scroll_containers: Vec<ScrollContainerInfo>,
 }
 
 impl<'a> DisplayListBuilder<'a> {
@@ -201,6 +211,9 @@ impl<'a> DisplayListBuilder<'a> {
             tree_order: HashMap::new(),
             force_property_nodes: HashSet::new(),
             animated_handles: HashMap::new(),
+            element_scroll_offsets: HashMap::new(),
+            hit_regions: Vec::new(),
+            scroll_containers: Vec::new(),
         }
     }
 
@@ -228,6 +241,9 @@ impl<'a> DisplayListBuilder<'a> {
             tree_order: HashMap::new(),
             force_property_nodes: HashSet::new(),
             animated_handles: HashMap::new(),
+            element_scroll_offsets: HashMap::new(),
+            hit_regions: Vec::new(),
+            scroll_containers: Vec::new(),
         }
     }
 
@@ -271,12 +287,48 @@ impl<'a> DisplayListBuilder<'a> {
         self.force_property_nodes.extend(nodes);
     }
 
+    /// Sets per-element CSS-pixel scroll offsets `(scrollLeft, scrollTop)` for
+    /// nested `overflow: hidden | scroll | auto` containers so both painted
+    /// display items and hit-test regions translate descendants identically
+    /// inside their clipped padding box.
+    ///
+    /// Spec: CSS Overflow 3 §3; CSSOM View §7.
+    pub fn set_element_scroll_offsets(&mut self, offsets: HashMap<NodeSlot, Point>) {
+        self.element_scroll_offsets = offsets;
+    }
+
     /// Returns the dedicated transform/effect handles captured during the most
     /// recent [`Self::build`] for nodes requested via
     /// [`Self::set_force_property_nodes`].
     #[must_use]
     pub fn animated_handles(&self) -> &HashMap<NodeSlot, Vec<effects::AnimatedPropertyHandles>> {
         &self.animated_handles
+    }
+
+    /// Returns the unified paint-order [`HitTestScene`] captured during the
+    /// most recent [`Self::build`], sharing the exact [`PaintPropertyTrees`]
+    /// produced for painting.
+    #[must_use]
+    pub fn hit_test_scene(&self) -> HitTestScene {
+        HitTestScene {
+            regions: self.hit_regions.clone(),
+            scroll_containers: self.scroll_containers.clone(),
+            properties: self.properties.clone(),
+        }
+    }
+
+    /// Returns the flattened CSS 2.2 Appendix E hit-test regions from the most
+    /// recent [`Self::build`].
+    #[must_use]
+    pub fn hit_regions(&self) -> &[HitTestRegion] {
+        &self.hit_regions
+    }
+
+    /// Returns the nested scrollable containers discovered during the most
+    /// recent [`Self::build`].
+    #[must_use]
+    pub fn scroll_containers(&self) -> &[ScrollContainerInfo] {
+        &self.scroll_containers
     }
 
     ///
@@ -293,6 +345,8 @@ impl<'a> DisplayListBuilder<'a> {
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
             items: Vec::new(),
+            hit_regions: Vec::new(),
+            scroll_containers: Vec::new(),
             contexts: vec![StackingContext::default()],
             positioned_layers: Vec::new(),
             inline_effects: HashMap::new(),
@@ -304,6 +358,7 @@ impl<'a> DisplayListBuilder<'a> {
             selection: self.selection.clone(),
             tree_order: &self.tree_order,
             force_property_nodes: &self.force_property_nodes,
+            element_scroll_offsets: &self.element_scroll_offsets,
             animated_handles: HashMap::new(),
             text_clip_layers: None,
         };
@@ -314,13 +369,16 @@ impl<'a> DisplayListBuilder<'a> {
             false,
             false,
             None,
+            None,
         );
-        let ordered_items = recorder.flatten_stacking_contexts();
+        let (ordered_items, ordered_hits) = recorder.flatten_stacking_contexts();
         self.properties = recorder.properties;
         self.diagnostics = recorder.diagnostics;
         self.property_diagnostics = recorder.property_diagnostics;
         self.text = recorder.text;
         self.animated_handles = recorder.animated_handles;
+        self.hit_regions = ordered_hits;
+        self.scroll_containers = recorder.scroll_containers;
         DisplayList {
             items: ordered_items,
         }
@@ -381,10 +439,18 @@ struct StackingContext {
     canvas_items: Vec<Range<usize>>,
     /// Step 2: background and borders of the element forming this stacking context.
     own_items: Vec<Range<usize>>,
+    /// Step 2 hit-test regions for the stacking context root's own box.
+    own_hits: Vec<Range<usize>>,
     /// Step 3: child stacking contexts with negative `z-index`.
     neg_z: Vec<ChildStackingEntry>,
     /// Steps 4–7: in-flow non-positioned descendants (blocks, floats, inlines).
     normal_items: Vec<Range<usize>>,
+    /// Step 4 hit-test regions: in-flow non-positioned block boxes.
+    normal_block_hits: Vec<Range<usize>>,
+    /// Step 5 hit-test regions: in-flow non-positioned floats.
+    normal_float_hits: Vec<Range<usize>>,
+    /// Steps 6–7 hit-test regions: in-flow inline-blocks and text runs.
+    normal_inline_hits: Vec<Range<usize>>,
     /// Step 10 (normal flow): outlines of non-positioned boxes.
     normal_outline_items: Vec<Range<usize>>,
     /// Step 8: positioned descendants with `z-index: auto`/`0` and non-positioned
@@ -423,6 +489,14 @@ enum Step8Kind {
 #[derive(Default)]
 struct PositionedLayer {
     items: Vec<Range<usize>>,
+    hits: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Copy)]
+enum NormalHitBucket {
+    Block,
+    Float,
+    Inline,
 }
 
 /// Where newly emitted display items in the current fragment are recorded.
@@ -453,6 +527,8 @@ struct Recorder<'a> {
     property_diagnostics: effects::PropertyDiagnostics,
     text: text::TextDiagnostics,
     items: Vec<DisplayItem>,
+    hit_regions: Vec<HitTestRegion>,
+    scroll_containers: Vec<ScrollContainerInfo>,
     /// Arena of CSS 2.2 Appendix E stacking contexts; index 0 is the root context.
     contexts: Vec<StackingContext>,
     /// Arena of non-SC positioned layers (`z-index: auto`).
@@ -476,6 +552,7 @@ struct Recorder<'a> {
     selection: HashSet<NodeSlot>,
     tree_order: &'a HashMap<NodeSlot, u32>,
     force_property_nodes: &'a HashSet<NodeSlot>,
+    element_scroll_offsets: &'a HashMap<NodeSlot, Point>,
     animated_handles: HashMap<NodeSlot, Vec<effects::AnimatedPropertyHandles>>,
     /// Active `background-clip: text` layers inherited from an enclosing box fragment.
     text_clip_layers: Option<std::sync::Arc<Vec<DisplayItemKind>>>,
@@ -487,7 +564,7 @@ impl Recorder<'_> {
     /// `suppressed` carries an unsupported ancestor property down the subtree: the walk still
     /// counts fragments and unsupported values, but paints nothing. `in_math` marks `MathML`
     /// descendants, whose glyphs layout scaled without recording the used size.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn walk(
         &mut self,
         fragment: &Fragment,
@@ -496,6 +573,7 @@ impl Recorder<'_> {
         in_math: bool,
         is_flex_or_grid_item: bool,
         grid: Option<&box_decoration::SharedGridLines>,
+        active_scroll_container: Option<NodeSlot>,
     ) {
         // The box was parented under an opacity or filter ancestor. Its
         // containing block's clip replaces the clips of the elements in between.
@@ -521,6 +599,7 @@ impl Recorder<'_> {
         let saved_text_clip = self.text_clip_layers.clone();
         let mut children_context = context;
         let mut children_suppressed = suppressed;
+        let mut child_scroll_container = active_scroll_container;
 
         // An effect fragment wraps an inline element's opacity or filter group
         // around its split text, atomic, and float fragments. Reuse the same
@@ -602,33 +681,52 @@ impl Recorder<'_> {
             // Spec: CSS Backgrounds 3 §3.2 & CSS Pseudo-Elements 4 §2.2 — a
             // non-replaced inline ancestor's `background-color` paints beneath
             // nested inline elements and `::before`/`::after` text fragments.
+            let inline_bounds = fragment
+                .inline_content_box
+                .and_then(|(cy, ch)| {
+                    paint_rect(ae_layout::PhysicalRect {
+                        x: fragment.rect.x,
+                        y: cy,
+                        width: fragment.rect.width,
+                        height: ch,
+                    })
+                })
+                .or_else(|| paint_rect(fragment.rect));
+            if !children_suppressed
+                && fragment.box_pseudo.is_none()
+                && let Some(dom_node) = fragment.node
+                && let Some(rect) = inline_bounds
+                && !rect.is_empty()
+            {
+                let idx = self.hit_regions.len();
+                self.hit_regions.push(HitTestRegion {
+                    dom_node,
+                    rect,
+                    transform: children_context.transform,
+                    clip: children_context.clip,
+                    scroll: children_context.scroll,
+                    scroll_container: active_scroll_container,
+                    is_text: false,
+                    pointer_events_none: is_pointer_events_none(style),
+                    visibility_hidden: !paints_visible(style),
+                });
+                self.push_hit_range(idx..idx + 1, NormalHitBucket::Inline);
+            }
             if !children_suppressed
                 && effect_wraps_nested_text(fragment)
                 && let Some(color) = text::inline_background(style)
+                && let Some(rect) = inline_bounds
             {
-                let bg_bounds = fragment
-                    .inline_content_box
-                    .and_then(|(cy, ch)| {
-                        paint_rect(ae_layout::PhysicalRect {
-                            x: fragment.rect.x,
-                            y: cy,
-                            width: fragment.rect.width,
-                            height: ch,
-                        })
-                    })
-                    .or_else(|| paint_rect(fragment.rect));
-                if let Some(rect) = bg_bounds {
-                    let start = self.items.len();
-                    self.items.push(DisplayItem {
-                        node: slot,
-                        kind: DisplayItemKind::SolidRect { rect, color },
-                        transform: children_context.transform,
-                        clip: children_context.clip,
-                        effect: children_context.effect,
-                        scroll: children_context.scroll,
-                    });
-                    self.push_range(start..self.items.len(), false);
-                }
+                let start = self.items.len();
+                self.items.push(DisplayItem {
+                    node: slot,
+                    kind: DisplayItemKind::SolidRect { rect, color },
+                    transform: children_context.transform,
+                    clip: children_context.clip,
+                    effect: children_context.effect,
+                    scroll: children_context.scroll,
+                });
+                self.push_range(start..self.items.len(), false);
             }
         }
         // Anonymous boxes are generated by layout and are not associated with an
@@ -686,15 +784,64 @@ impl Recorder<'_> {
                 creates_effect_sc,
                 is_flex_or_grid_item,
             );
+            let own_suppressed = suppressed || installed.suppress_own;
             self.record_box(
                 fragment,
                 slot,
                 style,
                 grid,
                 installed.own,
-                suppressed || installed.suppress_own,
+                own_suppressed,
                 is_sc_root,
             );
+            let mut own_scroll_container = active_scroll_container;
+            if !own_suppressed
+                && slot != fragment_slot(0)
+                && let Some(dom_node) = fragment.node
+                && fragment.box_pseudo.is_none()
+                && let Some(scroll_kind) = overflow_scroll_kind(style)
+            {
+                let (pad_rect, max_scroll_x, max_scroll_y) =
+                    compute_scroll_container_bounds(fragment, scroll_kind);
+                if let Some(padding_box) = pad_rect {
+                    if scroll_kind.user_scrollable() {
+                        self.scroll_containers.push(ScrollContainerInfo {
+                            dom_node,
+                            padding_box,
+                            max_scroll_x,
+                            max_scroll_y,
+                            transform: installed.own.transform,
+                            clip: installed.own.clip,
+                            scroll: installed.own.scroll,
+                        });
+                        if max_scroll_x > 0.0 || max_scroll_y > 0.0 {
+                            child_scroll_container = Some(dom_node);
+                            own_scroll_container = Some(dom_node);
+                        }
+                    }
+                    if let Some(&raw_offset) = self.element_scroll_offsets.get(&dom_node) {
+                        let clamped_x = raw_offset.x.clamp(0.0, max_scroll_x);
+                        let clamped_y = raw_offset.y.clamp(0.0, max_scroll_y);
+                        if (clamped_x != 0.0 || clamped_y != 0.0)
+                            && let Ok(tx_id) = self.properties.transforms.insert(
+                                children_context.transform,
+                                AffineTransform::translation(-clamped_x, -clamped_y),
+                            )
+                        {
+                            children_context.transform = tx_id;
+                        }
+                    }
+                }
+            }
+            if !own_suppressed {
+                self.record_box_hit_region(
+                    fragment,
+                    style,
+                    installed.own,
+                    is_sc_root,
+                    own_scroll_container,
+                );
+            }
             if !(suppressed || installed.suppress_own)
                 && box_decoration::has_background_clip_text(style)
             {
@@ -710,6 +857,7 @@ impl Recorder<'_> {
         }
 
         self.paint_text_fragment(fragment, slot, style, context, suppressed, in_math);
+        self.record_text_hit_region(fragment, style, context, active_scroll_container);
         self.paint_column_rule(fragment, slot, style, context, suppressed);
 
         if let Some(node) = fragment.node {
@@ -736,6 +884,7 @@ impl Recorder<'_> {
                 child_in_math,
                 child_is_flex_or_grid_item,
                 child_grid,
+                child_scroll_container,
             );
         }
         self.active_sc = saved_sc;
@@ -1022,6 +1171,104 @@ impl Recorder<'_> {
         }
     }
 
+    fn record_box_hit_region(
+        &mut self,
+        fragment: &Fragment,
+        style: &ComputedStyle,
+        own: effects::PropertyContext,
+        is_sc_root: bool,
+        scroll_container: Option<NodeSlot>,
+    ) {
+        if fragment.box_pseudo.is_some() {
+            return;
+        }
+        let Some(dom_node) = fragment.node else {
+            return;
+        };
+        let Some(rect) = paint_rect(fragment.rect) else {
+            return;
+        };
+        if rect.is_empty() {
+            return;
+        }
+        let idx = self.hit_regions.len();
+        self.hit_regions.push(HitTestRegion {
+            dom_node,
+            rect,
+            transform: own.transform,
+            clip: own.clip,
+            scroll: own.scroll,
+            scroll_container,
+            is_text: false,
+            pointer_events_none: is_pointer_events_none(style),
+            visibility_hidden: !paints_visible(style),
+        });
+        let range = idx..idx + 1;
+        if is_sc_root {
+            self.contexts[self.active_sc].own_hits.push(range);
+        } else {
+            let bucket = match fragment.kind {
+                FragmentKind::Float { .. } => NormalHitBucket::Float,
+                FragmentKind::InlineBlock => NormalHitBucket::Inline,
+                _ => NormalHitBucket::Block,
+            };
+            self.push_hit_range(range, bucket);
+        }
+    }
+
+    fn record_text_hit_region(
+        &mut self,
+        fragment: &Fragment,
+        style: Option<&Arc<ComputedStyle>>,
+        context: effects::PropertyContext,
+        scroll_container: Option<NodeSlot>,
+    ) {
+        if !matches!(fragment.kind, FragmentKind::Text) || fragment.box_pseudo.is_some() {
+            return;
+        }
+        let Some(dom_node) = fragment.node else {
+            return;
+        };
+        let Some(rect) = paint_rect(fragment.rect) else {
+            return;
+        };
+        if rect.is_empty() {
+            return;
+        }
+        let idx = self.hit_regions.len();
+        self.hit_regions.push(HitTestRegion {
+            dom_node,
+            rect,
+            transform: context.transform,
+            clip: context.clip,
+            scroll: context.scroll,
+            scroll_container,
+            is_text: true,
+            pointer_events_none: style.is_some_and(|s| is_pointer_events_none(s)),
+            visibility_hidden: style.is_some_and(|s| !paints_visible(s)),
+        });
+        self.push_hit_range(idx..idx + 1, NormalHitBucket::Inline);
+    }
+
+    fn push_hit_range(&mut self, range: Range<usize>, bucket: NormalHitBucket) {
+        match self.active_target {
+            PaintTarget::Normal => match bucket {
+                NormalHitBucket::Block => {
+                    self.contexts[self.active_sc].normal_block_hits.push(range);
+                }
+                NormalHitBucket::Float => {
+                    self.contexts[self.active_sc].normal_float_hits.push(range);
+                }
+                NormalHitBucket::Inline => {
+                    self.contexts[self.active_sc].normal_inline_hits.push(range);
+                }
+            },
+            PaintTarget::PositionedLayer(layer_id) => {
+                self.positioned_layers[layer_id].hits.push(range);
+            }
+        }
+    }
+
     /// Records a range of newly emitted display items in the active paint target.
     fn push_range(&mut self, range: Range<usize>, is_outline: bool) {
         match self.active_target {
@@ -1041,12 +1288,15 @@ impl Recorder<'_> {
     }
 
     /// Flattens the hierarchical CSS 2.2 Appendix E stacking-context tree into
-    /// final display-list paint order.
-    fn flatten_stacking_contexts(&mut self) -> Vec<DisplayItem> {
+    /// final display-list and hit-test paint order.
+    fn flatten_stacking_contexts(&mut self) -> (Vec<DisplayItem>, Vec<HitTestRegion>) {
         let mut pool: Vec<Option<DisplayItem>> = self.items.drain(..).map(Some).collect();
+        let mut hit_pool: Vec<Option<HitTestRegion>> =
+            self.hit_regions.drain(..).map(Some).collect();
         let mut out = Vec::with_capacity(pool.len());
-        self.emit_stacking_context(0, &mut pool, &mut out);
-        out
+        let mut hit_out = Vec::with_capacity(hit_pool.len());
+        self.emit_stacking_context(0, &mut pool, &mut out, &mut hit_pool, &mut hit_out);
+        (out, hit_out)
     }
 
     fn emit_stacking_context(
@@ -1054,6 +1304,8 @@ impl Recorder<'_> {
         sc_id: usize,
         pool: &mut [Option<DisplayItem>],
         out: &mut Vec<DisplayItem>,
+        hit_pool: &mut [Option<HitTestRegion>],
+        hit_out: &mut Vec<HitTestRegion>,
     ) {
         let mut sc = std::mem::take(&mut self.contexts[sc_id]);
         for range in sc.canvas_items {
@@ -1062,13 +1314,25 @@ impl Recorder<'_> {
         for range in sc.own_items {
             drain_range(range, pool, out);
         }
+        for range in sc.own_hits {
+            drain_range(range, hit_pool, hit_out);
+        }
         sc.neg_z
             .sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
         for entry in sc.neg_z {
-            self.emit_stacking_context(entry.sc_id, pool, out);
+            self.emit_stacking_context(entry.sc_id, pool, out, hit_pool, hit_out);
         }
         for range in sc.normal_items {
             drain_range(range, pool, out);
+        }
+        for range in sc.normal_block_hits {
+            drain_range(range, hit_pool, hit_out);
+        }
+        for range in sc.normal_float_hits {
+            drain_range(range, hit_pool, hit_out);
+        }
+        for range in sc.normal_inline_hits {
+            drain_range(range, hit_pool, hit_out);
         }
         for range in sc.normal_outline_items {
             drain_range(range, pool, out);
@@ -1078,12 +1342,15 @@ impl Recorder<'_> {
         for entry in sc.zero_or_auto {
             match entry.kind {
                 Step8Kind::StackingContext(child_sc) => {
-                    self.emit_stacking_context(child_sc, pool, out);
+                    self.emit_stacking_context(child_sc, pool, out, hit_pool, hit_out);
                 }
                 Step8Kind::PositionedLayer(layer_id) => {
                     let layer = std::mem::take(&mut self.positioned_layers[layer_id]);
                     for range in layer.items {
                         drain_range(range, pool, out);
+                    }
+                    for range in layer.hits {
+                        drain_range(range, hit_pool, hit_out);
                     }
                 }
             }
@@ -1091,7 +1358,7 @@ impl Recorder<'_> {
         sc.pos_z
             .sort_by_key(|entry| (entry.z_index, entry.tree_order, entry.seq));
         for entry in sc.pos_z {
-            self.emit_stacking_context(entry.sc_id, pool, out);
+            self.emit_stacking_context(entry.sc_id, pool, out, hit_pool, hit_out);
         }
     }
 
@@ -1135,12 +1402,106 @@ impl Recorder<'_> {
     }
 }
 
-fn drain_range(range: Range<usize>, pool: &mut [Option<DisplayItem>], out: &mut Vec<DisplayItem>) {
+fn drain_range<T>(range: Range<usize>, pool: &mut [Option<T>], out: &mut Vec<T>) {
     for index in range {
         if let Some(item) = pool.get_mut(index).and_then(Option::take) {
             out.push(item);
         }
     }
+}
+
+fn is_pointer_events_none(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("pointer-events"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("none")
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AxisScrollMode {
+    None,
+    Programmatic,
+    User,
+}
+
+impl AxisScrollMode {
+    const fn allows_scroll(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OverflowScrollAxes {
+    x: AxisScrollMode,
+    y: AxisScrollMode,
+}
+
+impl OverflowScrollAxes {
+    const fn user_scrollable(self) -> bool {
+        matches!(self.x, AxisScrollMode::User) || matches!(self.y, AxisScrollMode::User)
+    }
+}
+
+fn overflow_axis_mode(style: &ComputedStyle, axis: &str) -> AxisScrollMode {
+    let val = style.get(axis).or_else(|| style.get("overflow"));
+    match val {
+        Some(PropertyValue::Keyword(kw))
+            if kw.eq_ignore_ascii_case("auto") || kw.eq_ignore_ascii_case("scroll") =>
+        {
+            AxisScrollMode::User
+        }
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("hidden") => {
+            AxisScrollMode::Programmatic
+        }
+        _ => AxisScrollMode::None,
+    }
+}
+
+fn overflow_scroll_kind(style: &ComputedStyle) -> Option<OverflowScrollAxes> {
+    let x = overflow_axis_mode(style, "overflow-x");
+    let y = overflow_axis_mode(style, "overflow-y");
+    (x.allows_scroll() || y.allows_scroll()).then_some(OverflowScrollAxes { x, y })
+}
+
+fn collect_descendant_max_edges(fragment: &Fragment, max_x: &mut f64, max_y: &mut f64) {
+    for child in &fragment.children {
+        if child.rect.width > 0.0 && child.rect.height > 0.0 {
+            *max_x = max_x.max(child.rect.x + child.rect.width);
+            *max_y = max_y.max(child.rect.y + child.rect.height);
+        }
+        collect_descendant_max_edges(child, max_x, max_y);
+    }
+}
+
+fn compute_scroll_container_bounds(
+    fragment: &Fragment,
+    axes: OverflowScrollAxes,
+) -> (Option<Rect>, f32, f32) {
+    let pad = PhysicalRect {
+        x: fragment.rect.x + fragment.border.left,
+        y: fragment.rect.y + fragment.border.top,
+        width: (fragment.rect.width - fragment.border.left - fragment.border.right).max(0.0),
+        height: (fragment.rect.height - fragment.border.top - fragment.border.bottom).max(0.0),
+    };
+    let Some(pad_rect) = paint_rect(pad) else {
+        return (None, 0.0, 0.0);
+    };
+    let mut max_x = pad.x + pad.width;
+    let mut max_y = pad.y + pad.height;
+    collect_descendant_max_edges(fragment, &mut max_x, &mut max_y);
+    #[allow(clippy::cast_possible_truncation)]
+    let max_scroll_x = if axes.x.allows_scroll() {
+        ((max_x - (pad.x + pad.width)).max(0.0)) as f32
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let max_scroll_y = if axes.y.allows_scroll() {
+        ((max_y - (pad.y + pad.height)).max(0.0)) as f32
+    } else {
+        0.0
+    };
+    (Some(pad_rect), max_scroll_x, max_scroll_y)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

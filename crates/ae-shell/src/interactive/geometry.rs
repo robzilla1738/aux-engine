@@ -13,9 +13,10 @@ use ae_layout::{ConstraintSpace, Fragment, FragmentKind, FragmentTree, PhysicalR
 use ae_net::client::{FetchRequest, HttpClient, Timeouts};
 use ae_net::partition::NetworkPartitionKey;
 use ae_net::ua::{Platform, UserAgent};
-use ae_paint::{DisplayListBuilder, fragment_slot};
+use ae_paint::{DisplayListBuilder, HitTestScene, PaintPropertyTrees, fragment_slot};
+use ae_raster::{Point, Rect};
 use ae_render_tree::{RenderTree, ScopedBuildOptions, StyleMap};
-use ae_runtime::dom::layout_tree::LayoutArena;
+use ae_runtime::dom::layout_tree::{LayoutArena, viewport_overflow_source};
 use ae_runtime::dom::stylesheets::{
     FileLoader, LinkRequest, NoLoader, StylesheetLoader, collect_stylesheets,
 };
@@ -188,6 +189,7 @@ pub(super) struct LayoutContext<'a> {
 pub(super) struct LaidDocument {
     pub styles: StyleMap,
     pub tree: FragmentTree,
+    pub hit_test: HitTestScene,
 }
 
 fn build_font_set(system_fonts: bool) -> Result<Arc<FontSet>, InteractionError> {
@@ -317,7 +319,10 @@ pub(super) fn layout_live_document(
     let fonts = build_font_set(context.system_fonts)?;
     let arena = LayoutArena::build(document, &styles, Arc::clone(&fonts))
         .map_err(|err| InteractionError::Render(err.to_string()))?;
-    let constraint = ConstraintSpace::horizontal(viewport_width);
+    let scroll = document.scroll_offset();
+    let mut constraint = ConstraintSpace::horizontal(viewport_width);
+    constraint.scroll_inline = f64::from(scroll.0);
+    constraint.scroll_block = f64::from(scroll.1);
     let mut laid = arena
         .layout(&constraint)
         .map_err(|err| InteractionError::Render(err.to_string()))?;
@@ -353,10 +358,101 @@ pub(super) fn layout_live_document(
                 .map_err(|err| InteractionError::Render(err.to_string()))?;
         }
     }
+    let mut tree = laid.fragment_tree;
+    // Spec: CSS Position 3 §3.5 — anchor `position: fixed` subtrees at the
+    // scrolled viewport origin in document space so hit-testing matches the
+    // painted viewport frame after scrolling.
+    if scroll != (0, 0) {
+        restore_fixed_fragments(
+            &mut tree.root,
+            &styles,
+            f64::from(scroll.0),
+            f64::from(scroll.1),
+        );
+    }
+    let hit_test = build_hit_test_scene(document, &tree, &styles)?;
     Ok(LaidDocument {
         styles,
-        tree: laid.fragment_tree,
+        tree,
+        hit_test,
     })
+}
+
+fn restore_fixed_fragments(fragment: &mut Fragment, styles: &StyleMap, dx: f64, dy: f64) {
+    let fixed = fragment
+        .node
+        .and_then(|node| styles.style(node))
+        .is_some_and(|style| {
+            matches!(
+                style.get("position"),
+                Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("fixed")
+            )
+        });
+    if fixed {
+        shift_fragment(fragment, dx, dy);
+        return;
+    }
+    for child in &mut fragment.children {
+        restore_fixed_fragments(child, styles, dx, dy);
+    }
+}
+
+fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
+    fragment.rect.x += dx;
+    fragment.rect.y += dy;
+    for glyph in &mut fragment.glyphs {
+        glyph.x += dx;
+        glyph.y += dy;
+    }
+    for child in &mut fragment.children {
+        shift_fragment(child, dx, dy);
+    }
+}
+
+fn build_hit_test_scene(
+    document: &Document,
+    tree: &FragmentTree,
+    styles: &StyleMap,
+) -> Result<HitTestScene, InteractionError> {
+    let paint_styles = build_paint_styles_for_document(tree, styles, document);
+    let mut builder = DisplayListBuilder::new(tree, &paint_styles);
+    builder.set_tree_order(document_tree_order(document, styles)?);
+    if !document.element_scroll_offsets().is_empty() {
+        let offsets = document
+            .element_scroll_offsets()
+            .iter()
+            .map(|(&slot, &(x, y))| (slot, Point { x, y }))
+            .collect();
+        builder.set_element_scroll_offsets(offsets);
+    }
+    let _ = builder.build();
+    Ok(builder.hit_test_scene())
+}
+
+fn document_tree_order(
+    document: &Document,
+    styles: &StyleMap,
+) -> Result<HashMap<NodeSlot, u32>, DomError> {
+    let mut order = HashMap::new();
+    let mut next = 0_u32;
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 {
+            order.insert(slot, next);
+            next = next.saturating_add(1);
+            if let Some(shadow) = document.shadow_root_for_rendering(slot)? {
+                stack.push(shadow);
+            }
+        }
+        let mut child = document.last_child(slot)?;
+        while let Some(c) = child {
+            if styles.style(c).is_some() || document.node_type(c)? == 1 {
+                stack.push(c);
+            }
+            child = document.previous_sibling(c)?;
+        }
+    }
+    Ok(order)
 }
 
 fn resolve_container_slot(root: &ae_layout::ElementNode<'_>, path: &[usize]) -> Option<NodeSlot> {
@@ -376,10 +472,92 @@ pub(super) fn hit_test_element(
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, InteractionError> {
-    let hit = hit_test_stacking_context(&laid.tree.root, document, x, y, &laid.styles, true);
+    #[allow(clippy::cast_possible_truncation)]
+    hit_test_element_with_scene(
+        &laid.hit_test,
+        &laid.hit_test.properties,
+        document,
+        x as f32,
+        y as f32,
+    )
+}
+
+/// Hit-tests document-space CSS coordinate `(doc_x, doc_y)` against a shared
+/// paint-order [`HitTestScene`] and [`PaintPropertyTrees`], retargeting shadow
+/// DOM hits to the document root.
+pub(super) fn hit_test_element_with_scene(
+    scene: &HitTestScene,
+    properties: &PaintPropertyTrees,
+    document: &Document,
+    doc_x: f32,
+    doc_y: f32,
+) -> Result<Option<NodeSlot>, InteractionError> {
+    let hit = scene
+        .hit_test_point_with(Point { x: doc_x, y: doc_y }, properties)
+        .map_err(|err| InteractionError::Render(err.to_string()))?
+        .map(|region| region.dom_node);
     hit.map(|slot| document.retarget(slot, document.root()))
         .transpose()
         .map_err(InteractionError::Dom)
+}
+
+/// Computes transformed, clip-intersected document-space bounds for `slot`
+/// directly from a shared [`HitTestScene`] (falling back to descendant visual
+/// rects for inline containers such as `<a>` wrapping spans or images).
+pub(super) fn node_bounds_with_scene(
+    scene: &HitTestScene,
+    properties: &PaintPropertyTrees,
+    document: &Document,
+    slot: NodeSlot,
+) -> Result<Option<A11yBounds>, InteractionError> {
+    if !document.is_connected(slot)? {
+        return Ok(None);
+    }
+    let query_slot = if document.node_type(slot)? == TEXT_NODE {
+        let Some(parent) = document.parent(slot)? else {
+            return Ok(None);
+        };
+        parent
+    } else {
+        slot
+    };
+    let mut rects = scene
+        .visual_rects_of_with(query_slot, properties)
+        .map_err(|err| InteractionError::Render(err.to_string()))?;
+    if rects.is_empty() {
+        for region in &scene.regions {
+            if region.visibility_hidden {
+                continue;
+            }
+            if is_ancestor_or_self(document, query_slot, region.dom_node)?
+                && let Some(r) = ae_paint::region_visual_rect(region, properties)
+                    .map_err(|err| InteractionError::Render(err.to_string()))?
+            {
+                rects.push(r);
+            }
+        }
+    }
+    Ok(union_paint_rects(&rects))
+}
+
+fn union_paint_rects(rects: &[Rect]) -> Option<A11yBounds> {
+    let first = rects.first()?;
+    let mut x0 = first.x0;
+    let mut y0 = first.y0;
+    let mut x1 = first.x1;
+    let mut y1 = first.y1;
+    for rect in rects.iter().skip(1) {
+        x0 = x0.min(rect.x0);
+        y0 = y0.min(rect.y0);
+        x1 = x1.max(rect.x1);
+        y1 = y1.max(rect.y1);
+    }
+    Some(A11yBounds {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    })
 }
 
 pub(super) fn node_bounds_in_frame(
@@ -459,7 +637,8 @@ pub(super) fn flatten_frame_a11y(
         let slot = slots.get(&node.id).copied();
         let local_bounds = match slot {
             Some(target) => {
-                node_bounds_in_frame(&laid.tree.root, document, target)?.unwrap_or(A11yBounds::ZERO)
+                node_bounds_with_scene(&laid.hit_test, &laid.hit_test.properties, document, target)?
+                    .unwrap_or(A11yBounds::ZERO)
             }
             None => A11yBounds::ZERO,
         };
@@ -544,7 +723,26 @@ fn count_non_white_pixels(rgba: &[u8]) -> usize {
 fn build_paint_styles(tree: &FragmentTree, cascade: &StyleMap) -> ae_paint::StyleMap {
     let mut out = ae_paint::StyleMap::new();
     let mut index = 0_u32;
-    key_paint_fragment(&tree.root, None, cascade, &mut index, &mut out);
+    key_paint_fragment(&tree.root, None, cascade, None, &mut index, &mut out);
+    out
+}
+
+fn build_paint_styles_for_document(
+    tree: &FragmentTree,
+    cascade: &StyleMap,
+    document: &Document,
+) -> ae_paint::StyleMap {
+    let mut out = ae_paint::StyleMap::new();
+    let mut index = 0_u32;
+    let propagated_overflow = viewport_overflow_source(document, cascade);
+    key_paint_fragment(
+        &tree.root,
+        None,
+        cascade,
+        propagated_overflow,
+        &mut index,
+        &mut out,
+    );
     out
 }
 
@@ -552,6 +750,7 @@ fn key_paint_fragment(
     fragment: &Fragment,
     inherited: Option<NodeSlot>,
     cascade: &StyleMap,
+    propagated_overflow: Option<NodeSlot>,
     index: &mut u32,
     out: &mut ae_paint::StyleMap,
 ) {
@@ -561,10 +760,18 @@ fn key_paint_fragment(
     if let Some(node) = governing
         && let Some(style) = cascade.style(node)
     {
-        out.insert(slot, Arc::clone(style));
+        if propagated_overflow == Some(node) {
+            let mut stripped = (**style).clone();
+            let _ = stripped.properties.remove("overflow");
+            let _ = stripped.properties.remove("overflow-x");
+            let _ = stripped.properties.remove("overflow-y");
+            out.insert(slot, Arc::new(stripped));
+        } else {
+            out.insert(slot, Arc::clone(style));
+        }
     }
     for child in &fragment.children {
-        key_paint_fragment(child, governing, cascade, index, out);
+        key_paint_fragment(child, governing, cascade, propagated_overflow, index, out);
     }
 }
 
@@ -615,209 +822,8 @@ fn text_owner_overlaps_selection(document: &Document, owner: NodeSlot) -> Result
     Ok(start_parent == Some(owner) || end_parent == Some(owner))
 }
 
-/// Walks fragments in CSS 2.2 Appendix E stacking-order approximation:
-/// skips `pointer-events: none` and `visibility: hidden`/`collapse` nodes, and
-/// tracks effective `z-index` so higher-layer fixed/sticky headers win over
-/// later normal-flow content (CSS 2.2 §9.9.1, §11.2, CSSOM View §10).
-/// Resolves pointer hit-testing within one CSS stacking context rooted at
-/// `root`, honoring CSS 2.2 §9.9.1 (local `z-index` stacking contexts),
-/// CSS 2.2 §E.2 (painting order: negative-z < background < blocks < floats <
-/// inline < positioned/auto < positive-z), CSS Overflow 3 §3.1 (`overflow:
-/// hidden | clip`), and CSS UI 4 §5.1 / CSS 2.2 §11.2 (`pointer-events`,
-/// `visibility`).
-fn hit_test_stacking_context(
-    root: &Fragment,
-    document: &Document,
-    x: f64,
-    y: f64,
-    styles: &StyleMap,
-    is_document_root: bool,
-) -> Option<NodeSlot> {
-    if !is_document_root
-        && let Some(node) = root.node
-        && !is_viewport_overflow_element(document, node)
-        && clipped_by_overflow(styles, node, root.rect, x, y)
-    {
-        return None;
-    }
-    let mut best: Option<((i32, u8), NodeSlot)> = None;
-    // The stacking context root's own border box paints at layer (0, 0) —
-    // above its negative-z descendants (`z < 0` in CSS 2.2 §E.2 step 2? Wait:
-    // step 1 is background of root, step 2 is negative-z children, step 3 is
-    // normal blocks — using (-1, 0) for root border box lets negative-z stay
-    // behind normal flow while still allowing a non-negative child to beat the
-    // root's own box cleanly).
-    if let Some(node) = hit_target_node(root)
-        && rect_contains(root.rect, x, y)
-        && !is_pointer_events_none(styles, node)
-        && !is_visibility_hidden(styles, node)
-    {
-        best = Some(((i32::MIN, 0), node));
-    }
-    for child in &root.children {
-        visit_in_stacking_context(child, document, x, y, styles, 0, &mut best);
-    }
-    best.map(|(_, slot)| slot)
-}
-
-fn visit_in_stacking_context(
-    fragment: &Fragment,
-    document: &Document,
-    x: f64,
-    y: f64,
-    styles: &StyleMap,
-    inherited_rank: u8,
-    best: &mut Option<((i32, u8), NodeSlot)>,
-) {
-    if let Some(node) = fragment.node
-        && !is_viewport_overflow_element(document, node)
-        && clipped_by_overflow(styles, node, fragment.rect, x, y)
-    {
-        return;
-    }
-    if let Some(node) = fragment.node
-        && let Some(sc_order) = child_stacking_context_order(styles, node)
-    {
-        if let Some(hit) = hit_test_stacking_context(fragment, document, x, y, styles, false)
-            && best.is_none_or(|(cur, _)| sc_order >= cur)
-        {
-            *best = Some((sc_order, hit));
-        }
-        return;
-    }
-    let own_rank = if fragment
-        .node
-        .is_some_and(|node| is_positioned(styles, node))
-    {
-        3
-    } else {
-        match fragment.kind {
-            FragmentKind::Float { .. } => 1,
-            FragmentKind::InlineBlock | FragmentKind::Text => 2,
-            _ => 0,
-        }
-    };
-    let effective_rank = inherited_rank.max(own_rank);
-    if let Some(node) = hit_target_node(fragment)
-        && rect_contains(fragment.rect, x, y)
-        && !is_pointer_events_none(styles, node)
-        && !is_visibility_hidden(styles, node)
-    {
-        let order = (0, effective_rank);
-        if best.is_none_or(|(cur, _)| order >= cur) {
-            *best = Some((order, node));
-        }
-    }
-    for child in &fragment.children {
-        visit_in_stacking_context(child, document, x, y, styles, effective_rank, best);
-    }
-}
-
-/// Returns `Some((z_index, layer_rank))` when `node` establishes a CSS
-/// stacking context (CSS 2.2 §9.9.1, CSS Compositing 1 §3.1).
-fn child_stacking_context_order(styles: &StyleMap, node: NodeSlot) -> Option<(i32, u8)> {
-    let positioned = is_positioned(styles, node);
-    if positioned && let Some(z) = explicit_z_index(styles, node) {
-        return Some((z, 3));
-    }
-    let style = styles.style(node)?;
-    if let Some(PropertyValue::Keyword(kw)) = style.get("isolation")
-        && kw.eq_ignore_ascii_case("isolate")
-    {
-        return Some((0, if positioned { 3 } else { 0 }));
-    }
-    None
-}
-
-fn is_viewport_overflow_element(document: &Document, node: NodeSlot) -> bool {
-    document
-        .element_local_name(node)
-        .is_ok_and(|name| name.eq_ignore_ascii_case("html") || name.eq_ignore_ascii_case("body"))
-}
-
-fn is_positioned(styles: &StyleMap, node: NodeSlot) -> bool {
-    styles
-        .style(node)
-        .and_then(|style| style.get("position"))
-        .is_some_and(|val| {
-            matches!(
-                val,
-                PropertyValue::Keyword(kw)
-                    if kw.eq_ignore_ascii_case("relative")
-                        || kw.eq_ignore_ascii_case("absolute")
-                        || kw.eq_ignore_ascii_case("fixed")
-                        || kw.eq_ignore_ascii_case("sticky")
-            )
-        })
-}
-
-fn is_clip_keyword(val: &PropertyValue) -> bool {
-    matches!(
-        val,
-        PropertyValue::Keyword(kw)
-            if kw.eq_ignore_ascii_case("hidden") || kw.eq_ignore_ascii_case("clip")
-    )
-}
-
-fn clipped_by_overflow(
-    styles: &StyleMap,
-    node: NodeSlot,
-    rect: PhysicalRect,
-    x: f64,
-    y: f64,
-) -> bool {
-    let Some(style) = styles.style(node) else {
-        return false;
-    };
-    let clip_all = style.get("overflow").is_some_and(is_clip_keyword);
-    let clip_x = clip_all || style.get("overflow-x").is_some_and(is_clip_keyword);
-    let clip_y = clip_all || style.get("overflow-y").is_some_and(is_clip_keyword);
-    (clip_x && (x < rect.x || x >= rect.x + rect.width))
-        || (clip_y && (y < rect.y || y >= rect.y + rect.height))
-}
-
-fn explicit_z_index(styles: &StyleMap, node: NodeSlot) -> Option<i32> {
-    let style = styles.style(node)?;
-    match style.get("z-index")? {
-        #[allow(clippy::cast_possible_truncation)]
-        PropertyValue::Number(n) if n.is_finite() => {
-            Some(n.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
-        }
-        PropertyValue::Tokens(tokens) => {
-            let trimmed = ae_css::parser::trim_whitespace_slice(tokens);
-            match trimmed {
-                [
-                    ae_css::ComponentValue::PreservedToken(ae_css::Token::Number {
-                        int_value: Some(value),
-                        ..
-                    }),
-                ] => i32::try_from(*value).ok(),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn is_visibility_hidden(styles: &StyleMap, node: NodeSlot) -> bool {
-    styles
-        .style(node)
-        .and_then(|style| style.get("visibility"))
-        .is_some_and(|val| {
-            matches!(
-                val,
-                PropertyValue::Keyword(kw)
-                    if kw.eq_ignore_ascii_case("hidden") || kw.eq_ignore_ascii_case("collapse")
-            )
-        })
-}
-
-/// Returns the DOM element that owns `fragment` for pointer hit-testing.
-///
-/// Inline elements (`<a>`, `<span>`, etc.) emit no separate inline border box
-/// in `ae-layout`; instead their shaped [`FragmentKind::Text`] runs carry the
-/// originating inline element in [`Fragment::node`], so matching text runs here
-/// makes inline links and controls hit-testable (CSSOM View §10).
+/// Returns the DOM element that owns `fragment` for legacy fragment-tree bounds
+/// lookup (`node_bounds_in_frame`).
 fn hit_target_node(fragment: &Fragment) -> Option<NodeSlot> {
     if fragment.box_pseudo.is_some() {
         return None;
@@ -865,19 +871,6 @@ fn element_border_box(fragment: &Fragment) -> Option<NodeSlot> {
     } else {
         None
     }
-}
-
-fn rect_contains(rect: PhysicalRect, x: f64, y: f64) -> bool {
-    x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
-}
-
-fn is_pointer_events_none(styles: &StyleMap, node: NodeSlot) -> bool {
-    styles
-        .style(node)
-        .and_then(|style| style.get("pointer-events"))
-        .is_some_and(
-            |val| matches!(val, PropertyValue::Keyword(kw) if kw.eq_ignore_ascii_case("none")),
-        )
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -1049,19 +1042,53 @@ pub(super) fn find_visible_same_origin_link_point(
     scroll: (i32, i32),
     allowed_origins: &[String],
 ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+    find_visible_same_origin_link_point_with_scene(
+        &laid.hit_test,
+        &laid.hit_test.properties,
+        Some(&laid.styles),
+        document,
+        frame_url,
+        viewport,
+        scroll,
+        false,
+        allowed_origins,
+    )
+}
+
+/// Shared-scene counterpart to [`find_visible_same_origin_link_point`] allowing
+/// callers to reuse [`crate::ViewportRenderer::cached_hit_test_scene`] with
+/// zero duplicate layout.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_visible_same_origin_link_point_with_scene(
+    scene: &HitTestScene,
+    properties: &PaintPropertyTrees,
+    styles: Option<&StyleMap>,
+    document: &Document,
+    frame_url: &str,
+    viewport: (u32, u32),
+    scroll: (i32, i32),
+    scroll_baked: bool,
+    allowed_origins: &[String],
+) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
     let default_origin = url_origin(frame_url);
     let current_no_hash = frame_url.split('#').next().unwrap_or(frame_url);
     let current_path = normalized_pathname(frame_url);
     let vw = f64::from(viewport.0);
     let vh = f64::from(viewport.1);
-    let sx = f64::from(scroll.0);
-    let sy = f64::from(scroll.1);
+    let (sx, sy) = if scroll_baked {
+        (0.0, 0.0)
+    } else {
+        (f64::from(scroll.0), f64::from(scroll.1))
+    };
     let mut fallback_distinct_path: Option<(f32, f32, String, String)> = None;
     let mut fallback_same_path: Option<(f32, f32, String, String)> = None;
 
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if is_non_rendered_in_layout(document, &laid.styles, slot) {
+        if styles.map_or_else(
+            || is_non_rendered_tag(document, slot),
+            |map| is_non_rendered_in_layout(document, map, slot),
+        ) {
             continue;
         }
         if document.node_type(slot)? == 1
@@ -1096,9 +1123,14 @@ pub(super) fn find_visible_same_origin_link_point(
                 let text_trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let target_path = normalized_pathname(&resolved);
                 let distinct_path = current_path.is_some() && target_path != current_path;
-                if let Some((vx, vy)) =
-                    clickable_slot_point(laid, document, slot, (vw, vh), (sx, sy))?
-                {
+                if let Some((vx, vy)) = clickable_slot_point_with_scene(
+                    scene,
+                    properties,
+                    document,
+                    slot,
+                    (vw, vh),
+                    (sx, sy),
+                )? {
                     if distinct_path && !text_trimmed.is_empty() {
                         return Ok(Some((vx, vy, resolved, text_trimmed)));
                     }
@@ -1123,14 +1155,42 @@ pub(super) fn find_visible_text_input_point(
     viewport: (u32, u32),
     scroll: (i32, i32),
 ) -> Result<Option<(f32, f32, String)>, InteractionError> {
+    find_visible_text_input_point_with_scene(
+        &laid.hit_test,
+        &laid.hit_test.properties,
+        Some(&laid.styles),
+        document,
+        viewport,
+        scroll,
+        false,
+    )
+}
+
+/// Shared-scene counterpart to [`find_visible_text_input_point`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_visible_text_input_point_with_scene(
+    scene: &HitTestScene,
+    properties: &PaintPropertyTrees,
+    styles: Option<&StyleMap>,
+    document: &Document,
+    viewport: (u32, u32),
+    scroll: (i32, i32),
+    scroll_baked: bool,
+) -> Result<Option<(f32, f32, String)>, InteractionError> {
     let vw = f64::from(viewport.0);
     let vh = f64::from(viewport.1);
-    let sx = f64::from(scroll.0);
-    let sy = f64::from(scroll.1);
+    let (sx, sy) = if scroll_baked {
+        (0.0, 0.0)
+    } else {
+        (f64::from(scroll.0), f64::from(scroll.1))
+    };
 
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if is_non_rendered_in_layout(document, &laid.styles, slot) {
+        if styles.map_or_else(
+            || is_non_rendered_tag(document, slot),
+            |map| is_non_rendered_in_layout(document, map, slot),
+        ) {
             continue;
         }
         if document.node_type(slot)? == 1 && document.attribute(slot, "disabled")?.is_none() {
@@ -1146,8 +1206,14 @@ pub(super) fn find_visible_text_input_point(
                         "" | "text" | "search" | "url" | "email" | "tel"
                     ));
             if is_text_input
-                && let Some((vx, vy)) =
-                    clickable_slot_point(laid, document, slot, (vw, vh), (sx, sy))?
+                && let Some((vx, vy)) = clickable_slot_point_with_scene(
+                    scene,
+                    properties,
+                    document,
+                    slot,
+                    (vw, vh),
+                    (sx, sy),
+                )?
             {
                 let label = document
                     .attribute(slot, "id")?
@@ -1162,8 +1228,9 @@ pub(super) fn find_visible_text_input_point(
     Ok(None)
 }
 
-fn clickable_slot_point(
-    laid: &LaidDocument,
+fn clickable_slot_point_with_scene(
+    scene: &HitTestScene,
+    properties: &PaintPropertyTrees,
     document: &Document,
     slot: NodeSlot,
     viewport: (f64, f64),
@@ -1171,16 +1238,32 @@ fn clickable_slot_point(
 ) -> Result<Option<(f32, f32)>, InteractionError> {
     let (vw, vh) = viewport;
     let (sx, sy) = scroll;
-    let mut rects = Vec::new();
-    collect_border_boxes(&laid.tree.root, slot, &mut rects);
-    if !rects.iter().any(|r| r.width >= 2.0 && r.height >= 2.0) {
-        collect_descendant_boxes(&laid.tree.root, document, slot, &mut rects)?;
+    let mut rects = scene
+        .visual_rects_of_with(slot, properties)
+        .map_err(|err| InteractionError::Render(err.to_string()))?;
+    if !rects
+        .iter()
+        .any(|r| (r.x1 - r.x0) >= 2.0 && (r.y1 - r.y0) >= 2.0)
+    {
+        for region in &scene.regions {
+            if region.visibility_hidden || region.pointer_events_none {
+                continue;
+            }
+            if is_ancestor_or_self(document, slot, region.dom_node)?
+                && let Some(r) = ae_paint::region_visual_rect(region, properties)
+                    .map_err(|err| InteractionError::Render(err.to_string()))?
+                && (r.x1 - r.x0) >= 2.0
+                && (r.y1 - r.y0) >= 2.0
+            {
+                rects.push(r);
+            }
+        }
     }
     for rect in rects {
-        let left = rect.x.max(sx + 2.0);
-        let top = rect.y.max(sy + 2.0);
-        let right = (rect.x + rect.width).min(sx + vw - 2.0);
-        let bottom = (rect.y + rect.height).min(sy + vh - 2.0);
+        let left = f64::from(rect.x0).max(sx + 2.0);
+        let top = f64::from(rect.y0).max(sy + 2.0);
+        let right = f64::from(rect.x1).min(sx + vw - 2.0);
+        let bottom = f64::from(rect.y1).min(sy + vh - 2.0);
         let vis_w = right - left;
         let vis_h = bottom - top;
         if vis_w < 2.0 || vis_h < 2.0 {
@@ -1189,13 +1272,16 @@ fn clickable_slot_point(
         let probes = [
             (left + vis_w * 0.5, top + vis_h * 0.5),
             (left + vis_w * 0.25, top + vis_h * 0.5),
+            (left + vis_w * 0.75, top + vis_h * 0.5),
             (
                 left + 4.0_f64.min(vis_w * 0.5),
                 top + 4.0_f64.min(vis_h * 0.5),
             ),
         ];
         for (cx, cy) in probes {
-            if let Some(hit_slot) = hit_test_element(laid, document, cx, cy)?
+            #[allow(clippy::cast_possible_truncation)]
+            if let Some(hit_slot) =
+                hit_test_element_with_scene(scene, properties, document, cx as f32, cy as f32)?
                 && is_ancestor_or_self(document, slot, hit_slot)?
             {
                 #[allow(clippy::cast_possible_truncation)]
@@ -1204,25 +1290,6 @@ fn clickable_slot_point(
         }
     }
     Ok(None)
-}
-
-fn collect_descendant_boxes(
-    fragment: &Fragment,
-    document: &Document,
-    ancestor: NodeSlot,
-    out: &mut Vec<PhysicalRect>,
-) -> Result<(), DomError> {
-    if let Some(slot) = hit_target_node(fragment)
-        && is_ancestor_or_self(document, ancestor, slot)?
-        && fragment.rect.width >= 2.0
-        && fragment.rect.height >= 2.0
-    {
-        out.push(fragment.rect);
-    }
-    for child in &fragment.children {
-        collect_descendant_boxes(child, document, ancestor, out)?;
-    }
-    Ok(())
 }
 
 fn push_children_reversed(
@@ -1245,8 +1312,8 @@ fn push_children_reversed(
 /// Locates a clickable viewport coordinate `(vx, vy)` for the first visible
 /// `<a href>` matching `query` (by link text or resolved href, case-insensitive).
 ///
-/// Only returns links whose fragment rects lie inside the current viewport and
-/// whose hit-test point actually lands inside that link element.
+/// Only returns links whose transformed, clipped fragment rects lie inside the
+/// current viewport and whose hit-test point actually lands inside that link.
 pub(super) fn find_visible_link_point(
     laid: &LaidDocument,
     document: &Document,
@@ -1255,15 +1322,47 @@ pub(super) fn find_visible_link_point(
     scroll: (i32, i32),
     query: &str,
 ) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
+    find_visible_link_point_with_scene(
+        &laid.hit_test,
+        &laid.hit_test.properties,
+        Some(&laid.styles),
+        document,
+        frame_url,
+        viewport,
+        scroll,
+        false,
+        query,
+    )
+}
+
+/// Shared-scene counterpart to [`find_visible_link_point`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_visible_link_point_with_scene(
+    scene: &HitTestScene,
+    properties: &PaintPropertyTrees,
+    styles: Option<&StyleMap>,
+    document: &Document,
+    frame_url: &str,
+    viewport: (u32, u32),
+    scroll: (i32, i32),
+    scroll_baked: bool,
+    query: &str,
+) -> Result<Option<(f32, f32, String, String)>, InteractionError> {
     let needle = query.trim().to_ascii_lowercase();
     let vw = f64::from(viewport.0);
     let vh = f64::from(viewport.1);
-    let sx = f64::from(scroll.0);
-    let sy = f64::from(scroll.1);
+    let (sx, sy) = if scroll_baked {
+        (0.0, 0.0)
+    } else {
+        (f64::from(scroll.0), f64::from(scroll.1))
+    };
 
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        if is_non_rendered_in_layout(document, &laid.styles, slot) {
+        if styles.map_or_else(
+            || is_non_rendered_tag(document, slot),
+            |map| is_non_rendered_in_layout(document, map, slot),
+        ) {
             continue;
         }
         if document.node_type(slot)? == 1
@@ -1283,8 +1382,14 @@ pub(super) fn find_visible_link_point(
                 || text_trimmed.to_ascii_lowercase().contains(&needle)
                 || resolved.to_ascii_lowercase().contains(&needle);
             if matches
-                && let Some((vx, vy)) =
-                    clickable_slot_point(laid, document, slot, (vw, vh), (sx, sy))?
+                && let Some((vx, vy)) = clickable_slot_point_with_scene(
+                    scene,
+                    properties,
+                    document,
+                    slot,
+                    (vw, vh),
+                    (sx, sy),
+                )?
             {
                 return Ok(Some((vx, vy, resolved, text_trimmed)));
             }
@@ -1292,4 +1397,73 @@ pub(super) fn find_visible_link_point(
         push_children_reversed(document, slot, &mut stack)?;
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_visible_link_tracks_transform_and_skips_overflow_clipped_link()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            #clipbox { width: 120px; height: 30px; overflow: hidden; }
+            .spacer { height: 60px; }
+            #hidden-link { display: block; width: 100px; height: 24px; }
+            #shifted-link {
+                display: block;
+                position: absolute;
+                left: 10px;
+                top: 40px;
+                width: 80px;
+                height: 24px;
+                transform: translate(110px, 30px);
+            }
+        </style></head><body>
+            <div id="clipbox">
+                <div class="spacer"></div>
+                <a id="hidden-link" href="/clipped">Clipped</a>
+            </div>
+            <a id="shifted-link" href="/moved">Moved</a>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let ctx = LayoutContext {
+            document_url: Some("https://example.test/"),
+            base_dir: None,
+            stylesheets: None,
+            system_fonts: false,
+        };
+        let laid = layout_live_document(&doc, 320.0, 200.0, &ctx)?;
+
+        // Clipped link lies outside `#clipbox` height=30px and must NOT be clickable.
+        let clipped = find_visible_link_point(
+            &laid,
+            &doc,
+            "https://example.test/",
+            (320, 200),
+            (0, 0),
+            "clipped",
+        )?;
+        assert!(clipped.is_none(), "clipped link should not be reported");
+
+        // Transformed link moves from (10,40)..(90,64) to (120,70)..(200,94).
+        let (vx, vy, href, _) = find_visible_link_point(
+            &laid,
+            &doc,
+            "https://example.test/",
+            (320, 200),
+            (0, 0),
+            "moved",
+        )?
+        .ok_or("transformed link not found")?;
+        assert_eq!(href, "https://example.test/moved");
+        assert!(
+            (120.0..=200.0).contains(&vx) && (70.0..=94.0).contains(&vy),
+            "expected transformed click point in [120,200]x[70,94], got ({vx}, {vy})"
+        );
+        Ok(())
+    }
 }

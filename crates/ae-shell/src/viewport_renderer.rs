@@ -32,9 +32,10 @@ use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_paint::{
     AnimatedPropertyHandles, ClipNodeId, DecorationGeometry, DecorationMetrics, DisplayItemKind,
-    DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId, ImagePaintStore,
-    PaintError, PaintPropertyTrees, TextProvider, fragment_slot,
-    lower_display_list_with_text_scaled, resolve_animated_property_values,
+    DisplayList, DisplayListBuilder, EffectNodeId, FilterEffect, FontFaceId, HitTestRegion,
+    HitTestScene, ImagePaintStore, PaintError, PaintPropertyTrees, ScrollContainerInfo,
+    TextProvider, fragment_slot, lower_display_list_with_text_scaled,
+    resolve_animated_property_values,
 };
 use ae_raster::{
     AffineTransform, CpuRasterizer, DisplayCommand, DisplayScene, FaceId, FillRule, GlyphAtlas,
@@ -281,6 +282,110 @@ impl ViewportRenderer {
         &self.last_damage_report
     }
 
+    /// Hit-tests a CSS-pixel viewport coordinate `(viewport_x, viewport_y)`
+    /// against the most recently rendered frame's exact paint-order
+    /// [`HitTestScene`], respecting live compositor animation transforms,
+    /// `position: fixed`/`sticky`, nested overflow scrolling, `overflow`/`clip-path`
+    /// clips, and CSS 2.2 Appendix E stacking order.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if coordinates are non-finite or property
+    /// tree lookup fails.
+    pub fn hit_test_viewport_region(
+        &self,
+        viewport_x: f32,
+        viewport_y: f32,
+    ) -> Result<Option<HitTestRegion>, String> {
+        let Some(last) = self.last.as_ref() else {
+            return Ok(None);
+        };
+        let doc_pt = last.viewport_to_doc_point(viewport_x, viewport_y);
+        let props = last.live_hit_test_properties();
+        last.hit_test_scene
+            .hit_test_point_with(doc_pt, props)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Returns the topmost interactive DOM element slot at CSS-pixel viewport
+    /// coordinate `(viewport_x, viewport_y)` from the last rendered frame.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if coordinates are non-finite or property
+    /// tree lookup fails.
+    pub fn hit_test_viewport_point(
+        &self,
+        viewport_x: f32,
+        viewport_y: f32,
+    ) -> Result<Option<NodeSlot>, String> {
+        Ok(self
+            .hit_test_viewport_region(viewport_x, viewport_y)?
+            .map(|region| region.dom_node))
+    }
+
+    /// Returns the transformed, ancestor-clipped viewport-space CSS-pixel
+    /// bounding rectangle of `slot` from the most recently rendered frame.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if property tree lookup fails.
+    pub fn element_viewport_bounds(&self, slot: NodeSlot) -> Result<Option<Rect>, String> {
+        let Some(last) = self.last.as_ref() else {
+            return Ok(None);
+        };
+        let props = last.live_hit_test_properties();
+        let Some(doc_rect) = last
+            .hit_test_scene
+            .bounds_of_with(slot, props)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(last.doc_to_viewport_rect(doc_rect)))
+    }
+
+    /// Returns the innermost nested scrollable container (`overflow: auto |
+    /// scroll` with scrollable overflow) containing `(viewport_x, viewport_y)`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if coordinates are non-finite or property
+    /// tree lookup fails.
+    pub fn scroll_container_at_viewport_point(
+        &self,
+        viewport_x: f32,
+        viewport_y: f32,
+    ) -> Result<Option<ScrollContainerInfo>, String> {
+        let Some(last) = self.last.as_ref() else {
+            return Ok(None);
+        };
+        let doc_pt = last.viewport_to_doc_point(viewport_x, viewport_y);
+        let props = last.live_hit_test_properties();
+        last.hit_test_scene
+            .scroll_container_at_with(doc_pt, props)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Returns the cached paint-order [`HitTestScene`], clamped scroll offset,
+    /// and whether scroll was baked into document coordinates (`scroll_baked`)
+    /// so callers such as `window_ui` and `InteractiveBrowser` can reuse the
+    /// painted frame's exact geometry with zero duplicate layout.
+    #[must_use]
+    pub fn cached_hit_test_scene(&self) -> Option<(&HitTestScene, (i32, i32), bool)> {
+        let last = self.last.as_ref()?;
+        Some((
+            &last.hit_test_scene,
+            last.scroll,
+            last.scroll_mode == ScrollMode::Baked,
+        ))
+    }
+
+    /// Returns the live [`PaintPropertyTrees`] for [`Self::cached_hit_test_scene`]
+    /// (reflecting in-place compositor animation transform updates).
+    #[must_use]
+    pub fn live_hit_test_properties(&self) -> Option<&PaintPropertyTrees> {
+        self.last
+            .as_ref()
+            .map(CachedViewport::live_hit_test_properties)
+    }
+
     /// Renders a self-contained HTML string (such as browser chrome or internal
     /// pages) directly to an RGBA8 [`Image`] using rounded-rect decomposition
     /// and the persistent glyph atlas.
@@ -518,6 +623,7 @@ impl ViewportRenderer {
             anim_time_bits: anim_bits,
             has_stale_offscreen_animations: false,
             retained_paint: built.retained_paint,
+            hit_test_scene: built.hit_test_scene,
             doc_units: Some(built.doc_units),
             image: result.image,
         });
@@ -605,7 +711,7 @@ impl ViewportRenderer {
             ScrollMode::DocumentSpace
         };
 
-        let (doc_units, retained_paint) = lower_fragment_tree_to_units(
+        let (doc_units, retained_paint, hit_test_scene) = lower_fragment_tree_to_units(
             document,
             &prepared.styles,
             &prepared.fragment_tree,
@@ -633,6 +739,7 @@ impl ViewportRenderer {
             scroll_mode,
             resource_revision: prepared.resource_revision,
             retained_paint,
+            hit_test_scene,
             doc_units,
         })
     }
@@ -1147,12 +1254,44 @@ struct CachedViewport {
     canvas_fingerprint: u64,
     anim_time_bits: u64,
     retained_paint: Option<RetainedPaintScene>,
+    hit_test_scene: HitTestScene,
     /// `None` while `retained_paint.chunks` has newer in-place updates; re-flattened lazily.
     doc_units: Option<Vec<SceneUnit>>,
     image: Image,
 }
 
 impl CachedViewport {
+    fn live_hit_test_properties(&self) -> &PaintPropertyTrees {
+        self.retained_paint
+            .as_ref()
+            .map_or(&self.hit_test_scene.properties, |r| &r.properties)
+    }
+
+    fn viewport_to_doc_point(&self, vx: f32, vy: f32) -> Point {
+        match self.scroll_mode {
+            ScrollMode::Baked => Point { x: vx, y: vy },
+            ScrollMode::DocumentSpace => Point {
+                x: vx + f32_from_i32(self.scroll.0),
+                y: vy + f32_from_i32(self.scroll.1),
+            },
+        }
+    }
+
+    fn doc_to_viewport_rect(&self, rect: Rect) -> Rect {
+        match self.scroll_mode {
+            ScrollMode::Baked => rect,
+            ScrollMode::DocumentSpace => {
+                let sx = f32_from_i32(self.scroll.0);
+                let sy = f32_from_i32(self.scroll.1);
+                Rect {
+                    x0: rect.x0 - sx,
+                    y0: rect.y0 - sy,
+                    x1: rect.x1 - sx,
+                    y1: rect.y1 - sy,
+                }
+            }
+        }
+    }
     fn ensure_doc_units(&mut self) {
         if self.doc_units.is_none() {
             let units = self
@@ -1191,6 +1330,7 @@ struct BuiltDocumentScene {
     scroll_mode: ScrollMode,
     resource_revision: u64,
     retained_paint: Option<RetainedPaintScene>,
+    hit_test_scene: HitTestScene,
     doc_units: Vec<SceneUnit>,
 }
 
@@ -1305,6 +1445,15 @@ fn document_fingerprints(document: &Document) -> Result<(u64, u64), DomError> {
     } else {
         0u8.hash(&mut dom_hasher);
     }
+    let elem_scrolls = document.element_scroll_offsets();
+    if !elem_scrolls.is_empty() {
+        let mut entries: Vec<(u32, u32, u32)> = elem_scrolls
+            .iter()
+            .map(|(slot, &(x, y))| (slot.raw_index(), x.to_bits(), y.to_bits()))
+            .collect();
+        entries.sort_unstable();
+        entries.hash(&mut dom_hasher);
+    }
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
         slot.hash(&mut dom_hasher);
@@ -1358,7 +1507,7 @@ fn lower_fragment_tree_to_units(
     root_height: f64,
     scrollable_height: f64,
     glyph_text: &mut ShellGlyphText,
-) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
+) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>, HitTestScene), String> {
     let (animated_candidates, all_animations_non_layout) =
         collect_animated_candidates(styles, fragment_tree);
     let force_nodes: HashSet<NodeSlot> =
@@ -1379,6 +1528,14 @@ fn lower_fragment_tree_to_units(
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
     if !force_nodes.is_empty() {
         builder.set_force_property_nodes(force_nodes);
+    }
+    if !document.element_scroll_offsets().is_empty() {
+        let offsets = document
+            .element_scroll_offsets()
+            .iter()
+            .map(|(&slot, &(x, y))| (slot, Point { x, y }))
+            .collect();
+        builder.set_element_scroll_offsets(offsets);
     }
     if let Some(root) = fragment_tree.root.node
         && let Some(style) = styles.style(root)
@@ -1405,6 +1562,7 @@ fn lower_fragment_tree_to_units(
     );
     builder.set_tree_order(document_tree_order(document, styles).map_err(|err| err.to_string())?);
     let display_list = builder.build();
+    let hit_test_scene = builder.hit_test_scene();
 
     if !retain_chunks {
         let lowered = lower_display_list_with_text_scaled(
@@ -1422,10 +1580,10 @@ fn lower_fragment_tree_to_units(
         for cmd in lowered.commands {
             optimize_command(cmd, &mut optimized_cmds);
         }
-        return Ok((group_scene_units(&optimized_cmds), None));
+        return Ok((group_scene_units(&optimized_cmds), None, hit_test_scene));
     }
 
-    build_retained_paint_scene(
+    let (units, retained) = build_retained_paint_scene(
         document,
         fragment_tree,
         display_list,
@@ -1438,7 +1596,8 @@ fn lower_fragment_tree_to_units(
         dpr,
         options.background,
         glyph_text,
-    )
+    )?;
+    Ok((units, retained, hit_test_scene))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6075,6 +6234,152 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hit_test_matches_painted_pixels_across_transform_fixed_sticky_and_nested_scroll()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; height: 900px; background: #ffffff; }
+            #hdr { position: fixed; left: 0; top: 0; width: 200px; height: 40px;
+                   background: #102030; z-index: 5; }
+            .spacer { height: 80px; }
+            #sticky { position: sticky; top: 40px; width: 120px; height: 30px;
+                      background: #204060; z-index: 4; }
+            #shifted { position: absolute; left: 10px; top: 180px; width: 50px; height: 30px;
+                       transform: translate(90px, 10px); background: #cc2222; }
+            #scroller { position: absolute; left: 10px; top: 240px; width: 140px; height: 60px;
+                        overflow-y: auto; background: #eeeeee; }
+            #item-a { width: 120px; height: 50px; background: #22aa22; }
+            #item-b { width: 120px; height: 50px; background: #2222cc; }
+        </style></head><body>
+            <div id="hdr"></div>
+            <div class="spacer"></div>
+            <div id="sticky"></div>
+            <div id="shifted"></div>
+            <div id="scroller">
+                <div id="item-a"></div>
+                <div id="item-b"></div>
+            </div>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let hdr = doc.get_element_by_id("hdr")?.ok_or("missing #hdr")?;
+        let sticky = doc.get_element_by_id("sticky")?.ok_or("missing #sticky")?;
+        let shifted = doc
+            .get_element_by_id("shifted")?
+            .ok_or("missing #shifted")?;
+        let scroller = doc
+            .get_element_by_id("scroller")?
+            .ok_or("missing #scroller")?;
+        let item_a = doc.get_element_by_id("item-a")?.ok_or("missing #item-a")?;
+        let item_b = doc.get_element_by_id("item-b")?.ok_or("missing #item-b")?;
+
+        let mut opts = RenderOptions::new(240.0);
+        opts.viewport_height = 360.0;
+        opts.device_scale = 2.0;
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+
+        let mut renderer = ViewportRenderer::new();
+        let _ = renderer.render_document_view(&doc, &opts)?;
+
+        // Transformed `#shifted` lives visually at x=[100,150], y=[190,220].
+        assert_ne!(
+            renderer.hit_test_viewport_point(25.0, 195.0)?,
+            Some(shifted)
+        );
+        assert_eq!(
+            renderer.hit_test_viewport_point(120.0, 200.0)?,
+            Some(shifted)
+        );
+        let shifted_bounds = renderer
+            .element_viewport_bounds(shifted)?
+            .ok_or("missing shifted bounds")?;
+        assert!((shifted_bounds.x0 - 100.0).abs() <= 0.5);
+        assert!((shifted_bounds.y0 - 190.0).abs() <= 0.5);
+
+        // Nested scroller starts showing `#item-a` at y=[240,290].
+        assert_eq!(renderer.hit_test_viewport_point(50.0, 265.0)?, Some(item_a));
+        let scroller_info = renderer
+            .scroll_container_at_viewport_point(50.0, 265.0)?
+            .ok_or("missing nested scroll container")?;
+        assert_eq!(scroller_info.dom_node, scroller);
+        assert!((scroller_info.max_scroll_y - 40.0).abs() <= 0.5);
+
+        // Scroll nested `#scroller` down 40px: both painted pixels and hit-test move to `#item-b`.
+        doc.set_element_scroll_offset(scroller, 0.0, 40.0);
+        let frame_nested = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(renderer.hit_test_viewport_point(50.0, 275.0)?, Some(item_b));
+        // Sample pixel at CSS (50, 275) => device (100, 550) at 2x DPR: must be blue `#2222cc`!
+        let px_idx = ((550 * frame_nested.image.width as usize) + 100) * 4;
+        assert!(
+            frame_nested.image.pixels[px_idx + 2] > 180 && frame_nested.image.pixels[px_idx] < 60,
+            "nested scroll pixel at (50,275) should be blue #item-b, got {:?}",
+            &frame_nested.image.pixels[px_idx..px_idx + 4]
+        );
+
+        // Scroll page down by 100px: fixed `#hdr` stays at y=[0,40], sticky `#sticky` pins at y=[40,70],
+        // and `#shifted` moves up by 100px to viewport y=[90,120].
+        doc.set_scroll_offset(0, 100);
+        let _ = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(renderer.hit_test_viewport_point(50.0, 20.0)?, Some(hdr));
+        assert_eq!(renderer.hit_test_viewport_point(50.0, 55.0)?, Some(sticky));
+        assert_eq!(
+            renderer.hit_test_viewport_point(120.0, 100.0)?,
+            Some(shifted)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hit_test_tracks_live_compositor_animation_and_dpr_zoom()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; background: #ffffff; }
+            @keyframes slide {
+                0% { transform: translateX(0px); }
+                100% { transform: translateX(100px); }
+            }
+            #pill { position: absolute; left: 10px; top: 20px; width: 40px; height: 30px;
+                    background: #e11d48; animation: slide 1000ms linear 1 forwards; }
+        </style></head><body><div id="pill"></div></body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let pill = doc.get_element_by_id("pill")?.ok_or("missing #pill")?;
+
+        // Simulate 1.25x zoom on a 2.0x Retina display (effective device_scale = 2.5,
+        // CSS viewport = window_pt / 1.25).
+        let mut opts = RenderOptions::new(240.0 / 1.25);
+        opts.viewport_height = 120.0 / 1.25;
+        opts.device_scale = 2.5;
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+
+        let mut renderer = ViewportRenderer::new();
+        doc.set_transition_time_ms(0.0);
+        let _ = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(renderer.hit_test_viewport_point(30.0, 35.0)?, Some(pill));
+        assert_ne!(renderer.hit_test_viewport_point(120.0, 35.0)?, Some(pill));
+
+        // Advance to t=1000ms on the compositor fast path (no full layout rebuild!):
+        // live `PaintPropertyTrees` moves `#pill` to x=[110,150].
+        doc.set_transition_time_ms(1000.0);
+        let _ = renderer.render_document_view(&doc, &opts)?;
+        assert!(
+            renderer.last_stats().reused_scene,
+            "compositor keyframe advance should reuse scene"
+        );
+        assert_ne!(renderer.hit_test_viewport_point(30.0, 35.0)?, Some(pill));
+        assert_eq!(renderer.hit_test_viewport_point(125.0, 35.0)?, Some(pill));
+        let bounds = renderer
+            .element_viewport_bounds(pill)?
+            .ok_or("missing animated pill bounds")?;
+        assert!((bounds.x0 - 110.0).abs() <= 0.5);
+        assert!((bounds.x1 - 150.0).abs() <= 0.5);
         Ok(())
     }
 }

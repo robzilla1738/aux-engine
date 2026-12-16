@@ -3236,3 +3236,137 @@ fn xml_serializer_serializes_elements_documents_fragments_and_namespaces() -> Te
     );
     Ok(())
 }
+
+/// Verifies that an inert external `<link rel="stylesheet">` during `OfflineView`
+/// geometry queries suppresses writes to `Document.transition_states`, so
+/// active external-CSS animations are not canceled by a stylesheet-less layout.
+#[test]
+fn offline_view_with_inert_external_stylesheet_preserves_active_animations() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    loop_host.window().set_document_html(
+        r#"<!doctype html>
+        <head><link rel="stylesheet" href="https://example.test/app.css"></head>
+        <body><div id="anim" style="width:40px;height:40px"></div></body>"#,
+    )?;
+    // Seed an active external-CSS animation on `#anim`, as the renderer does
+    // after loading `app.css`.
+    {
+        let doc = loop_host
+            .window()
+            .document()
+            .ok_or_else(|| "missing document".to_owned())?;
+        let el = doc
+            .get_element_by_id("anim")?
+            .ok_or_else(|| "missing #anim".to_owned())?;
+        doc.with_transitions_mut(el, |state| {
+            state.active_animations.insert(
+                "spin".to_owned(),
+                ae_dom::ActiveCssAnimation {
+                    start_ms: 0.0,
+                    paused_at_ms: None,
+                    duration_ms: 1000.0,
+                    delay_ms: 0.0,
+                    iterations: f64::INFINITY,
+                    started: true,
+                    last_iteration: 0,
+                    finished: false,
+                },
+            );
+        })?;
+    }
+
+    // Trigger `OfflineView` style+layout via `getBoundingClientRect()`.
+    let width = loop_host
+        .window()
+        .eval("document.getElementById('anim').getBoundingClientRect().width")?
+        .value;
+    assert_eq!(width, "40");
+
+    // The seeded external-CSS animation must survive untouched with zero
+    // spurious `animationcancel` events.
+    let (still_tracked, pending) = {
+        let doc = loop_host
+            .window()
+            .document()
+            .ok_or_else(|| "missing document".to_owned())?;
+        (
+            doc.has_any_tracked_animations(),
+            doc.has_pending_transition_or_animation_events(),
+        )
+    };
+    assert!(
+        still_tracked,
+        "OfflineView must not clear external-CSS active animations"
+    );
+    assert!(
+        !pending,
+        "OfflineView must not queue spurious cancel/transition events"
+    );
+    Ok(())
+}
+
+/// Spec: WHATWG DOM §2.9 — verifies that the zero-listener ancestor skip in
+/// `dom_dispatch_path_inner` preserves capture, `AT_TARGET` dynamic bubble
+/// listener registration, HTML `on*` content attribute handlers, and
+/// `stopPropagation`.
+#[test]
+fn dom_dispatch_fast_path_preserves_capture_at_target_dynamic_bubble_and_content_attr() -> TestResult
+{
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    loop_host.window().set_document_html(
+        r#"<!doctype html>
+        <body>
+          <div id="outer" onclick="window.__log.push('attr-outer')">
+            <div id="mid1"><div id="mid2"><div id="mid3">
+              <button id="btn">go</button>
+            </div></div></div>
+          </div>
+        </body>"#,
+    )?;
+    let out = loop_host
+        .window()
+        .eval(
+            "(function () {
+               window.__log = [];
+               var outer = document.getElementById('outer');
+               var btn = document.getElementById('btn');
+               document.addEventListener('click', function () {
+                 window.__log.push('doc-cap');
+               }, true);
+               btn.addEventListener('click', function () {
+                 window.__log.push('btn-cap');
+                 btn.addEventListener('click', function () {
+                   window.__log.push('btn-dyn-bub');
+                 });
+               }, true);
+               outer.addEventListener('click', function () {
+                 window.__log.push('outer-bub');
+               });
+               btn.dispatchEvent(new Event('click', { bubbles: true }));
+               var firstRun = window.__log.join(',');
+
+               // Verify stopPropagation halts remaining phases.
+               var log2 = [];
+               var stopBtn = document.createElement('button');
+               outer.appendChild(stopBtn);
+               stopBtn.addEventListener('click', function (e) {
+                 log2.push('stop-cap');
+                 e.stopPropagation();
+               }, true);
+               stopBtn.addEventListener('click', function () {
+                 log2.push('stop-bub-should-not-run');
+               });
+               stopBtn.dispatchEvent(new Event('click', { bubbles: true }));
+
+               return firstRun + '|' + log2.join(',');
+             })()",
+        )?
+        .value;
+    assert_eq!(
+        out,
+        "doc-cap,btn-cap,btn-dyn-bub,attr-outer,outer-bub|stop-cap"
+    );
+    Ok(())
+}

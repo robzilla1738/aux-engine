@@ -45,8 +45,9 @@ pub use canvas::{
 pub use dialog::dialog_command_valid;
 pub use document::{
     ActiveCssAnimation, ActiveDisplayTransition, ActiveOpacityTransition, ActivePropertyTransition,
-    AnimationEventKind, AttributeValue, Document, ElementTransitions, PendingAnimationEvent,
-    PendingTransitionEnd, PendingTransitionLifecycle, TransitionLifecycleKind,
+    AnimationBounds, AnimationEventKind, AttributeValue, Document, ElementTransitions,
+    PendingAnimationEvent, PendingTransitionEnd, PendingTransitionLifecycle,
+    TransitionLifecycleKind, TransitionMutationGuard,
 };
 pub use editing::{
     BoundaryPoint, CollapseTo, CompareHow, ContentEditableState, DragOperation, EffectAllowed,

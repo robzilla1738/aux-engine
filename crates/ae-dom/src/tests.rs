@@ -2361,3 +2361,138 @@ fn arbitrary_namespace_elements_serialize_and_clone_with_their_prefix() -> Resul
     assert_eq!(doc.inner_html(element)?, "<b>y</b>");
     Ok(())
 }
+
+/// Spec: Web Animations 1 §4.8 — strictly offscreen infinite CSS `@keyframes`
+/// animations are throttled from waking the event loop until scrolled into
+/// view, whereas finite animations and fixed/sticky (`None`) boxes are never
+/// throttled.
+#[test]
+fn offscreen_infinite_animations_throttle_until_scrolled_into_view_while_finite_never_throttles()
+-> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.create_element("div")?;
+    let inf_el = doc.create_element("div")?;
+    let fin_el = doc.create_element("div")?;
+    let fixed_el = doc.create_element("div")?;
+    doc.append_child(doc.root(), root)?;
+    doc.append_child(root, inf_el)?;
+    doc.append_child(root, fin_el)?;
+    doc.append_child(root, fixed_el)?;
+    doc.set_transition_time_ms(0.0);
+
+    let make_anim = |iterations: f64| crate::ActiveCssAnimation {
+        start_ms: 0.0,
+        paused_at_ms: None,
+        duration_ms: 1000.0,
+        delay_ms: 0.0,
+        iterations,
+        started: true,
+        last_iteration: 0,
+        finished: false,
+    };
+    doc.with_transitions_mut(inf_el, |s| {
+        s.active_animations
+            .insert("spin".to_owned(), make_anim(f64::INFINITY));
+    })?;
+
+    // Before layout bounds are recorded, nothing is throttled.
+    assert_eq!(doc.next_animation_event_deadline_ms(), Some(1000));
+
+    // Place `inf_el` strictly below a 1000x700 viewport at scroll (0, 0).
+    let mut bounds = std::collections::HashMap::new();
+    bounds.insert(inf_el, Some((0.0, 2000.0, 100.0, 2100.0)));
+    doc.sync_animation_layout_bounds(1000.0, 700.0, &bounds);
+    assert_eq!(
+        doc.next_animation_event_deadline_ms(),
+        None,
+        "offscreen infinite animation must not schedule a wake"
+    );
+    doc.set_transition_time_ms(1500.0);
+    assert!(
+        doc.drain_pending_animation_events().is_empty(),
+        "offscreen infinite animation must not emit iteration events"
+    );
+
+    // Scrolling into view immediately unthrottles the infinite animation.
+    doc.set_scroll_offset(0, 1500);
+    assert_eq!(doc.next_animation_event_deadline_ms(), Some(1000));
+    let events = doc.drain_pending_animation_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, inf_el);
+
+    // Scroll back away -> throttled again.
+    doc.set_scroll_offset(0, 0);
+    assert_eq!(doc.next_animation_event_deadline_ms(), None);
+
+    // Add a finite offscreen animation -> MUST NOT be throttled so animationend fires.
+    doc.with_transitions_mut(fin_el, |s| {
+        s.active_animations
+            .insert("fade".to_owned(), make_anim(2.0));
+    })?;
+    bounds.insert(fin_el, Some((0.0, 3000.0, 100.0, 3100.0)));
+    doc.sync_animation_layout_bounds(1000.0, 700.0, &bounds);
+    assert_eq!(
+        doc.next_animation_event_deadline_ms(),
+        Some(1000),
+        "finite offscreen animation must never be throttled"
+    );
+
+    // Fixed/sticky infinite animation mapped to `None` -> MUST NOT be throttled.
+    doc.with_transitions_mut(fin_el, |s| s.active_animations.clear())?;
+    doc.with_transitions_mut(fixed_el, |s| {
+        s.active_animations
+            .insert("pulse".to_owned(), make_anim(f64::INFINITY));
+    })?;
+    bounds.insert(fixed_el, None);
+    doc.sync_animation_layout_bounds(1000.0, 700.0, &bounds);
+    assert_eq!(
+        doc.next_animation_event_deadline_ms(),
+        Some(1000),
+        "fixed/sticky infinite animation must never be throttled"
+    );
+    Ok(())
+}
+
+/// Verifies `suppress_transition_state_updates()` preserves existing transition
+/// and animation state across scratch mutations and restores writes on drop.
+#[test]
+fn suppress_transition_state_updates_preserves_existing_transitions_and_animations()
+-> Result<(), DomError> {
+    let mut doc = document()?;
+    let el = doc.create_element("div")?;
+    doc.append_child(doc.root(), el)?;
+    doc.with_transitions_mut(el, |s| {
+        s.active_animations.insert(
+            "spin".to_owned(),
+            crate::ActiveCssAnimation {
+                start_ms: 0.0,
+                paused_at_ms: None,
+                duration_ms: 500.0,
+                delay_ms: 0.0,
+                iterations: f64::INFINITY,
+                started: true,
+                last_iteration: 0,
+                finished: false,
+            },
+        );
+    })?;
+
+    {
+        let _guard = doc.suppress_transition_state_updates();
+        doc.with_transitions_mut(el, |s| {
+            s.active_animations.clear();
+        })?;
+    }
+
+    assert!(
+        doc.has_any_tracked_animations(),
+        "suppressed pass must not clear real active animations"
+    );
+
+    // After the guard drops, real mutations persist again.
+    doc.with_transitions_mut(el, |s| {
+        s.active_animations.clear();
+    })?;
+    assert!(!doc.has_any_tracked_animations());
+    Ok(())
+}

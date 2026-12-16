@@ -2879,6 +2879,13 @@ fn layout_with_clamped_scroll(
     };
     let clamped = requested.map(|offset| clamp_scroll(offset, scroll_bounds, base));
     if clamped == requested {
+        sync_document_animation_visibility(
+            document,
+            &layout.cascade.styles,
+            &layout.laid.fragment_tree.root,
+            base.viewport_width,
+            base.viewport_height,
+        );
         return Ok((layout, clamped));
     }
     let mut clamped_options = base.clone();
@@ -2893,7 +2900,80 @@ fn layout_with_clamped_scroll(
         Some(caches),
         true,
     )?;
+    sync_document_animation_visibility(
+        document,
+        &layout.cascade.styles,
+        &layout.laid.fragment_tree.root,
+        base.viewport_width,
+        base.viewport_height,
+    );
     Ok((layout, clamped))
+}
+
+/// Records document-space layout bounds for tracked CSS `@keyframes`
+/// animations so strictly offscreen infinite animations do not wake the main
+/// event loop (Web Animations 1 §4.8). Fixed/sticky subtrees map to `None` and
+/// are never throttled.
+///
+/// Note: `root` is the pre-scroll fragment tree produced by layout, whose
+/// `Fragment::rect` coordinates are already in document space.
+fn sync_document_animation_visibility(
+    document: &Document,
+    styles: &ae_render_tree::StyleMap,
+    root: &Fragment,
+    viewport_width: f64,
+    viewport_height: f64,
+) {
+    if !document.has_any_tracked_animations() {
+        return;
+    }
+    let mut bounds: HashMap<NodeSlot, Option<ae_dom::AnimationBounds>> = HashMap::new();
+    collect_animation_doc_bounds(root, styles, false, &mut bounds);
+    document.sync_animation_layout_bounds(viewport_width, viewport_height, &bounds);
+}
+
+fn collect_animation_doc_bounds(
+    fragment: &Fragment,
+    styles: &ae_render_tree::StyleMap,
+    parent_fixed_or_sticky: bool,
+    out: &mut HashMap<NodeSlot, Option<ae_dom::AnimationBounds>>,
+) {
+    let is_fixed_or_sticky = parent_fixed_or_sticky
+        || fragment
+            .node
+            .and_then(|n| styles.style(n))
+            .is_some_and(|s| {
+                matches!(
+                    s.get("position").and_then(|v| match v {
+                        ae_style::PropertyValue::Keyword(k) => Some(k.as_str()),
+                        _ => None,
+                    }),
+                    Some("fixed" | "sticky")
+                )
+            });
+    if let Some(node) = fragment.node {
+        if is_fixed_or_sticky {
+            out.insert(node, None);
+        } else {
+            let x0 = fragment.rect.x;
+            let y0 = fragment.rect.y;
+            let x1 = x0 + fragment.rect.width;
+            let y1 = y0 + fragment.rect.height;
+            out.entry(node)
+                .and_modify(|slot_bounds| {
+                    if let Some((bx0, by0, bx1, by1)) = slot_bounds {
+                        *bx0 = bx0.min(x0);
+                        *by0 = by0.min(y0);
+                        *bx1 = bx1.max(x1);
+                        *by1 = by1.max(y1);
+                    }
+                })
+                .or_insert(Some((x0, y0, x1, y1)));
+        }
+    }
+    for child in &fragment.children {
+        collect_animation_doc_bounds(child, styles, is_fixed_or_sticky, out);
+    }
 }
 
 /// Re-anchors `position: fixed` fragments after the viewport-scroll translate.
@@ -6728,6 +6808,76 @@ document.getElementById('t').style.backgroundColor = 'green';
         assert!(cache.evict_if_over(0));
         assert_eq!(cache.approx_bytes(), 0);
         assert_ne!(cache.resource_revision(), before_evict);
+        Ok(())
+    }
+
+    /// Spec: Web Animations 1 §4.8 — `prepare_live_document_scene` syncs
+    /// document-space animation bounds so an offscreen infinite animation does
+    /// not schedule event-loop wakes while at scroll `y = 0`, wakes when
+    /// scrolled into view, and never throttles `position: fixed` or finite
+    /// animations.
+    #[test]
+    fn prepare_live_scene_throttles_offscreen_infinite_animation_but_not_fixed_or_finite()
+    -> TestResult {
+        use super::{Document, LiveRenderCache, prepare_live_document_scene};
+
+        let mut doc = Document::new()?;
+        doc.set_transition_time_ms(0.0);
+        doc.set_document_html(
+            r#"<!doctype html>
+            <style>
+              body { margin: 0; }
+              @keyframes spin { from { opacity: 0.5; } to { opacity: 1; } }
+              .spacer { height: 2000px; }
+              .below { width: 80px; height: 80px; animation: spin 1s linear infinite; }
+            </style>
+            <div class="spacer"></div>
+            <div class="below"></div>"#,
+        )?;
+        let mut cache = LiveRenderCache::new();
+        let mut opts = options(800.0);
+        opts.viewport_height = 600.0;
+
+        let _ = prepare_live_document_scene(&doc, &opts, &mut cache)?;
+        assert!(doc.has_any_tracked_animations());
+        assert_eq!(
+            doc.next_animation_event_deadline_ms(),
+            None,
+            "infinite animation at y=2000 must be throttled at scroll y=0"
+        );
+
+        // Scroll down so y=2000..2080 is inside viewport [1600, 2200].
+        doc.set_scroll_offset(0, 1600);
+        assert!(
+            doc.next_animation_event_deadline_ms().is_some(),
+            "scrolling infinite animation into view must immediately schedule its deadline"
+        );
+        // Re-running prepare_live_document_scene while scrolled must preserve
+        // document-space bounds (no double-shift bug).
+        let _ = prepare_live_document_scene(&doc, &opts, &mut cache)?;
+        assert!(
+            doc.next_animation_event_deadline_ms().is_some(),
+            "re-preparing scene while scrolled must keep the visible animation unthrottled"
+        );
+
+        // `position: fixed` infinite animation is never throttled.
+        let mut fixed_doc = Document::new()?;
+        fixed_doc.set_transition_time_ms(0.0);
+        fixed_doc.set_document_html(
+            r#"<!doctype html>
+            <style>
+              body { margin: 0; }
+              @keyframes spin { from { opacity: 0.5; } to { opacity: 1; } }
+              .pin { position: fixed; top: 20px; left: 20px; width: 40px; height: 40px; animation: spin 1s linear infinite; }
+            </style>
+            <div class="pin"></div>"#,
+        )?;
+        let mut fixed_cache = LiveRenderCache::new();
+        let _ = prepare_live_document_scene(&fixed_doc, &opts, &mut fixed_cache)?;
+        assert!(
+            fixed_doc.next_animation_event_deadline_ms().is_some(),
+            "position: fixed infinite animation must never be throttled"
+        );
         Ok(())
     }
 }

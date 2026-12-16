@@ -731,46 +731,55 @@ fn box_pass_horizontal(
         return;
     }
     let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
+    let inv_window = 1.0 / window;
+    let repeat = exact_u32_to_f32(u32::try_from(radius).unwrap_or(0));
     let last = width.saturating_sub(1);
     for y in 0..height {
         let row = y.saturating_mul(width);
+        let src_row = &source[row..row + width];
+        let dst_row = &mut destination[row..row + width];
         let mut sum = transparent();
         if edge_clamp {
-            let left = source[row];
-            for _ in 0..radius {
-                accumulate(&mut sum, left);
-            }
+            let left = src_row[0];
+            sum = PremulLinearColor {
+                r: left.r * repeat,
+                g: left.g * repeat,
+                b: left.b * repeat,
+                a: left.a * repeat,
+            };
             for sample in 0..=radius {
-                accumulate(&mut sum, source[row + sample.min(last)]);
+                accumulate(&mut sum, src_row[sample.min(last)]);
             }
         } else {
-            for sample in 0..=radius.min(last) {
-                accumulate(&mut sum, source[row.saturating_add(sample)]);
+            for &px in &src_row[..=radius.min(last)] {
+                accumulate(&mut sum, px);
             }
         }
-        for x in 0..width {
-            destination[row.saturating_add(x)] = PremulLinearColor {
-                r: sum.r / window,
-                g: sum.g / window,
-                b: sum.b / window,
-                a: sum.a / window,
+        let left = src_row[0];
+        let right = src_row[last];
+        for (x, dst) in dst_row.iter_mut().enumerate() {
+            *dst = PremulLinearColor {
+                r: sum.r * inv_window,
+                g: sum.g * inv_window,
+                b: sum.b * inv_window,
+                a: sum.a * inv_window,
             };
             let add_idx = x.saturating_add(radius).saturating_add(1);
             if add_idx < width {
-                accumulate(&mut sum, source[row.saturating_add(add_idx)]);
+                accumulate(&mut sum, src_row[add_idx]);
             } else if edge_clamp {
-                accumulate(&mut sum, source[row + last]);
+                accumulate(&mut sum, right);
             }
             if let Some(removed) = x.checked_sub(radius) {
-                subtract(&mut sum, source[row.saturating_add(removed)]);
+                subtract(&mut sum, src_row[removed]);
             } else if edge_clamp {
-                subtract(&mut sum, source[row]);
+                subtract(&mut sum, left);
             }
         }
     }
 }
 
-/// One vertical box pass using a sliding window.
+/// One vertical box pass using a row-major sliding window over column sums.
 fn box_pass_vertical(
     source: &[PremulLinearColor],
     destination: &mut [PremulLinearColor],
@@ -783,48 +792,66 @@ fn box_pass_vertical(
         return;
     }
     let window = f32::from(u16::try_from(radius.saturating_mul(2).saturating_add(1)).unwrap_or(1));
+    let inv_window = 1.0 / window;
+    let repeat = exact_u32_to_f32(u32::try_from(radius).unwrap_or(0));
     let last = height.saturating_sub(1);
-    for x in 0..width {
-        let mut sum = transparent();
-        if edge_clamp {
-            let top = source[x];
-            for _ in 0..radius {
-                accumulate(&mut sum, top);
-            }
-            for sample in 0..=radius {
-                accumulate(&mut sum, source[sample.min(last) * width + x]);
-            }
-        } else {
-            for sample in 0..=radius.min(last) {
-                accumulate(
-                    &mut sum,
-                    source[sample.saturating_mul(width).saturating_add(x)],
-                );
+    let top_row = &source[0..width];
+    let bot_row = &source[last * width..(last + 1) * width];
+    let mut col_sums = vec![transparent(); width];
+    if edge_clamp {
+        for (sum, &top) in col_sums.iter_mut().zip(top_row) {
+            *sum = PremulLinearColor {
+                r: top.r * repeat,
+                g: top.g * repeat,
+                b: top.b * repeat,
+                a: top.a * repeat,
+            };
+        }
+        for sample in 0..=radius {
+            let row = sample.min(last) * width;
+            let src_row = &source[row..row + width];
+            for (sum, &px) in col_sums.iter_mut().zip(src_row) {
+                accumulate(sum, px);
             }
         }
-        for y in 0..height {
-            destination[y.saturating_mul(width).saturating_add(x)] = PremulLinearColor {
-                r: sum.r / window,
-                g: sum.g / window,
-                b: sum.b / window,
-                a: sum.a / window,
-            };
-            let add_idx = y.saturating_add(radius).saturating_add(1);
-            if add_idx < height {
-                accumulate(
-                    &mut sum,
-                    source[add_idx.saturating_mul(width).saturating_add(x)],
-                );
-            } else if edge_clamp {
-                accumulate(&mut sum, source[last * width + x]);
+    } else {
+        for sample in 0..=radius.min(last) {
+            let row = sample * width;
+            let src_row = &source[row..row + width];
+            for (sum, &px) in col_sums.iter_mut().zip(src_row) {
+                accumulate(sum, px);
             }
-            if let Some(removed) = y.checked_sub(radius) {
-                subtract(
-                    &mut sum,
-                    source[removed.saturating_mul(width).saturating_add(x)],
-                );
-            } else if edge_clamp {
-                subtract(&mut sum, source[x]);
+        }
+    }
+    for y in 0..height {
+        let dst_row = &mut destination[y * width..(y + 1) * width];
+        for (dst, &sum) in dst_row.iter_mut().zip(&col_sums) {
+            *dst = PremulLinearColor {
+                r: sum.r * inv_window,
+                g: sum.g * inv_window,
+                b: sum.b * inv_window,
+                a: sum.a * inv_window,
+            };
+        }
+        let add_idx = y.saturating_add(radius).saturating_add(1);
+        if add_idx < height {
+            let add_row = &source[add_idx * width..(add_idx + 1) * width];
+            for (sum, &px) in col_sums.iter_mut().zip(add_row) {
+                accumulate(sum, px);
+            }
+        } else if edge_clamp {
+            for (sum, &px) in col_sums.iter_mut().zip(bot_row) {
+                accumulate(sum, px);
+            }
+        }
+        if let Some(removed) = y.checked_sub(radius) {
+            let rem_row = &source[removed * width..(removed + 1) * width];
+            for (sum, &px) in col_sums.iter_mut().zip(rem_row) {
+                subtract(sum, px);
+            }
+        } else if edge_clamp {
+            for (sum, &px) in col_sums.iter_mut().zip(top_row) {
+                subtract(sum, px);
             }
         }
     }

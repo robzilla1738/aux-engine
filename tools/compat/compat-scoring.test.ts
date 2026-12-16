@@ -2,10 +2,11 @@
 // and the pinned 100-site journey manifest.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { deflateSync } from "node:zlib";
 
 import { detectChallengeUrl } from "./cdp-oracle.ts";
 import {
@@ -19,17 +20,27 @@ import { loadJourneyManifest, summarizeJourneyValidation } from "./journey-lab.t
 import { asArray, asObject, asString, parseJsonValue } from "./json-schema.ts";
 import {
   classifyNativeJourneyOutcome,
+  classifyNativeJourneyStrict,
+  comparePngCaptures,
+  inspectPngCapture,
   mergeResumedJourneys,
   parseBatchSpec,
   parseNativeReceipt,
+  resolveAeShellBinary,
   selectJourneysForRun,
   translatePinnedJourneyToNativeScript,
+  writeJourneyArtifacts,
 } from "./native-journey-lab.ts";
 import {
+  auditHistoricalNativeReport,
   computeNativeHeadlessOverlap,
   loadNativeJourneyReport,
   NATIVE_JOURNEY_REPORT_SCHEMA,
+  NATIVE_JOURNEY_REPORT_SCHEMA_V3,
+  NATIVE_SCORING_LEGACY,
+  NATIVE_SCORING_STRICT,
   parseNativeJourneyReport,
+  summarizeNativeJourneyDual,
   summarizeNativeJourneyReport,
 } from "./native-report.ts";
 import { summarizeCorpus } from "./scoring.ts";
@@ -717,4 +728,711 @@ test("Wave 10 release dashboard renders multi-wave progression, regressions, bef
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
+});
+
+// Minimal RGBA PNG writer for deterministic negative/positive capture tests.
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (const byte of buf) {
+    c ^= byte;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const tag = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([tag, data])), 0);
+  return Buffer.concat([len, tag, data, crc]);
+}
+
+function writeTestPng(
+  filePath: string,
+  width: number,
+  height: number,
+  pattern: "blank" | "variant-a" | "variant-b" | "chrome-only-diff",
+): void {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // 8-bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const stride = width * 4;
+  const raw = Buffer.alloc(height * (1 + stride));
+  const chromeRows = Math.floor(height * 0.25);
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (1 + stride);
+    raw[rowOff] = 0; // Filter: None
+    for (let x = 0; x < width; x++) {
+      const p = rowOff + 1 + x * 4;
+      if (pattern === "blank") {
+        raw[p] = 255;
+        raw[p + 1] = 255;
+        raw[p + 2] = 255;
+        raw[p + 3] = 255;
+      } else if (pattern === "variant-a") {
+        raw[p] = (x * 3) & 0xff;
+        raw[p + 1] = (y * 2) & 0xff;
+        raw[p + 2] = ((x + y) >> 1) & 0xff;
+        raw[p + 3] = 255;
+      } else if (pattern === "chrome-only-diff") {
+        if (y < chromeRows) {
+          // Mutate ONLY top chrome strip while keeping web viewport identical to variant-a.
+          raw[p] = ((width - x) * 5 + 90) & 0xff;
+          raw[p + 1] = ((height - y) * 3 + 120) & 0xff;
+          raw[p + 2] = (x ^ 0xa5) & 0xff;
+          raw[p + 3] = 255;
+        } else {
+          raw[p] = (x * 3) & 0xff;
+          raw[p + 1] = (y * 2) & 0xff;
+          raw[p + 2] = ((x + y) >> 1) & 0xff;
+          raw[p + 3] = 255;
+        }
+      } else {
+        raw[p] = ((width - x) * 2 + 40) & 0xff;
+        raw[p + 1] = ((height - y) * 3 + 20) & 0xff;
+        raw[p + 2] = (x ^ y) & 0xff;
+        raw[p + 3] = 255;
+      }
+    }
+  }
+
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const png = Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+  writeFileSync(filePath, png);
+}
+
+function makePassingNavJourneyLog(beforePath: string, afterPath: string): string[] {
+  return [
+    "click_omnibox",
+    "type:https://withaux.com",
+    "key:Return",
+    "wait_idle:ok",
+    "assert_no_error_page:ok",
+    "assert_origin_allowed:https://withaux.com",
+    "assert_visible_words:1200>=10",
+    "save_url:https://withaux.com/",
+    `screenshot:${beforePath}`,
+    "click_same_origin_link:Features->https://withaux.com/features",
+    "wait_idle:ok",
+    "assert_no_error_page:ok",
+    "assert_url_changed:https://withaux.com/features",
+    "assert_origin_allowed:https://withaux.com",
+    "assert_visible_words:840>=10",
+    `screenshot:${afterPath}`,
+    "click_back",
+    "wait_ms:300",
+    "assert_no_error_page:ok",
+    "assert_origin_allowed:https://withaux.com",
+    "close",
+  ];
+}
+
+function makePassingTextInputLog(beforePath: string, afterPath: string): string[] {
+  return [
+    "click_omnibox",
+    "type:https://wikipedia.org",
+    "key:Return",
+    "wait_idle:ok",
+    "assert_no_error_page:ok",
+    "assert_origin_allowed:https://www.wikipedia.org",
+    "assert_visible_words:900>=10",
+    "save_url:https://www.wikipedia.org/",
+    `screenshot:${beforePath}`,
+    "focus_text_input:searchInput",
+    "type:aux engine",
+    "wait_ms:250",
+    "assert_no_error_page:ok",
+    "assert_focused_value:aux engine",
+    "assert_origin_allowed:https://www.wikipedia.org",
+    `screenshot:${afterPath}`,
+    "close",
+  ];
+}
+
+test("v3-strict PNG decoder validates real distinct captures and rejects blank, undersized, corrupt, and stale PNGs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aux-strict-png-"));
+  try {
+    const beforePath = join(dir, "before.png");
+    const afterPath = join(dir, "after.png");
+    const blankPath = join(dir, "blank.png");
+    const smallPath = join(dir, "small.png");
+    const fakePath = join(dir, "fake.png");
+    const stalePath = join(dir, "stale.png");
+
+    const runStarted = Date.now() - 10;
+    writeTestPng(beforePath, 360, 260, "variant-a");
+    writeTestPng(afterPath, 360, 260, "variant-b");
+    writeTestPng(blankPath, 360, 260, "blank");
+    writeTestPng(smallPath, 64, 64, "variant-a");
+    writeFileSync(fakePath, Buffer.alloc(4096, 0x41));
+    writeTestPng(stalePath, 360, 260, "variant-a");
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(stalePath, oldTime, oldTime);
+
+    const before = inspectPngCapture(beforePath, 320, 240, runStarted);
+    const after = inspectPngCapture(afterPath, 320, 240, runStarted);
+    assert.equal(before.valid, true);
+    assert.equal(after.valid, true);
+    assert.equal(before.stale, false);
+    assert.equal(after.stale, false);
+
+    const diff = comparePngCaptures(before, after, 200);
+    assert.equal(diff.distinct, true);
+    assert.ok(diff.pixelDiffRatio > 0.5);
+
+    const blank = inspectPngCapture(blankPath, 320, 240, runStarted);
+    assert.equal(blank.valid, false);
+    assert.ok(blank.reason.startsWith("blank-or-monochrome-capture"));
+
+    const small = inspectPngCapture(smallPath, 320, 240, runStarted);
+    assert.equal(small.valid, false);
+    assert.ok(small.reason.startsWith("dimensions-too-small"));
+
+    const fake = inspectPngCapture(fakePath, 320, 240, runStarted);
+    assert.equal(fake.valid, false);
+    assert.equal(fake.reason, "invalid-png-signature");
+
+    const stale = inspectPngCapture(stalePath, 320, 240, runStarted);
+    assert.equal(stale.valid, false);
+    assert.equal(stale.stale, true);
+    assert.equal(stale.reason, "stale-capture-mtime");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v3-strict negative suite catches all 6 loopholes: skipped clicks, stale images, frozen page, early exit, wrong destination, and lost focus", () => {
+  const manifest = loadJourneyManifest(join(evidenceDir, "journeys-100.json"));
+  const withaux = manifest.journeys.find((j) => j.id === "withaux-com");
+  const wiki = manifest.journeys.find((j) => j.id === "wikipedia-org");
+  assert.ok(withaux);
+  assert.ok(wiki);
+
+  const dir = mkdtempSync(join(tmpdir(), "aux-strict-neg-"));
+  try {
+    const beforePath = join(dir, "before.png");
+    const afterPath = join(dir, "after.png");
+    const staleAfterPath = join(dir, "stale-after.png");
+
+    const runStarted = Date.now() - 10;
+    writeTestPng(beforePath, 360, 260, "variant-a");
+    writeTestPng(afterPath, 360, 260, "variant-b");
+    writeTestPng(staleAfterPath, 360, 260, "variant-b");
+    const staleDate = new Date(Date.now() - 120_000);
+    utimesSync(staleAfterPath, staleDate, staleDate);
+
+    const beforeCap = inspectPngCapture(beforePath, 320, 240, runStarted);
+    const afterCap = inspectPngCapture(afterPath, 320, 240, runStarted);
+    const staleAfterCap = inspectPngCapture(staleAfterPath, 320, 240, runStarted);
+
+    const navTranslated = translatePinnedJourneyToNativeScript(withaux, beforePath, afterPath);
+    const validNavSteps = makePassingNavJourneyLog(beforePath, afterPath);
+    const baseNavReceipt = parseNativeReceipt(
+      [
+        "events_handled=12",
+        "clicks=0",
+        "keys=0",
+        "navigations=2",
+        "navigations_stopped=0",
+        "navigation_failure=",
+        "scripts_executed=25",
+        "script_errors=0",
+        "backing_scale=2",
+        "frames_presented=14",
+        "close_reason=user-closed",
+        "typed_refused=0",
+        `journey_steps=${validNavSteps.length}`,
+        `journey_log=${validNavSteps.join(" | ")}`,
+        "final_url=https://withaux.com/",
+        "visible_words=1200",
+        "scroll_y=0",
+        "crashed=false",
+        "error_page=false",
+      ].join("\n"),
+    );
+
+    // Control: genuinely complete navigation journey passes both legacy and v3-strict.
+    const control = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: baseNavReceipt,
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: afterCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(control.strict.status, "passed");
+    assert.equal(control.legacy.status, "passed");
+    assert.equal(control.verification.failureReasons.length, 0);
+
+    // 1. Negative: skipped clicks (click_same_origin_link omitted -> legacy passes, strict fails).
+    const skippedSteps = validNavSteps.filter((s) => !s.startsWith("click_same_origin_link:"));
+    const skippedRes = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: {
+        ...baseNavReceipt,
+        journeySteps: skippedSteps.length,
+        journeyLog: skippedSteps.join(" | "),
+      },
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: afterCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(skippedRes.legacy.status, "passed");
+    assert.equal(skippedRes.strict.status, "failed");
+    assert.equal(skippedRes.strict.inputOk, false);
+    assert.ok(skippedRes.verification.failureReasons.some((r) => r.startsWith("skipped-click")));
+
+    // 2. Negative: stale images (after.png pre-dates run start -> strict fails).
+    const staleRes = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: baseNavReceipt,
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: staleAfterCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(staleRes.legacy.status, "passed");
+    assert.equal(staleRes.strict.status, "failed");
+    assert.equal(staleRes.verification.afterCaptureValid, false);
+    assert.ok(staleRes.verification.failureReasons.includes("stale-after-capture"));
+
+    // 3. Negative: frozen page (URL changed, but after capture pixels identical to before capture).
+    const frozenRes = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: baseNavReceipt,
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: beforeCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(frozenRes.legacy.status, "passed");
+    assert.equal(frozenRes.strict.status, "failed");
+    assert.equal(frozenRes.strict.navigationOk, false);
+    assert.equal(frozenRes.strict.inputOk, false);
+    assert.equal(frozenRes.verification.capturesDistinct, false);
+    assert.ok(frozenRes.verification.failureReasons.some((r) => r.startsWith("frozen-page:")));
+
+    // 4. Negative: early exit (clean exitCode=0, close_reason=timeout, 18/21 steps — Wave 8 loophole).
+    const earlySteps = validNavSteps.slice(0, 18);
+    const earlyRes = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: {
+        ...baseNavReceipt,
+        closeReason: "timeout",
+        journeySteps: earlySteps.length,
+        journeyLog: earlySteps.join(" | "),
+      },
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: afterCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(earlyRes.legacy.status, "passed");
+    assert.equal(earlyRes.strict.status, "failed");
+    assert.equal(earlyRes.verification.terminalCloseOk, false);
+    assert.equal(earlyRes.verification.orderedStepsOk, false);
+    assert.ok(earlyRes.verification.failureReasons.includes("early-exit-timeout"));
+    assert.ok(earlyRes.verification.failureReasons.includes("incomplete-journey-steps:18/21"));
+
+    // 5. Negative: wrong destination (disallowed origin + /404 destination).
+    const wrongDestSteps = validNavSteps.map((s) =>
+      s.startsWith("assert_url_changed:")
+        ? "assert_url_changed:https://untrusted.example/phish"
+        : s,
+    );
+    const wrongDestRes = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: {
+        ...baseNavReceipt,
+        journeyLog: wrongDestSteps.join(" | "),
+      },
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: afterCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(wrongDestRes.strict.status, "failed");
+    assert.equal(wrongDestRes.verification.destinationStateOk, false);
+    assert.ok(
+      wrongDestRes.verification.failureReasons.some((r) =>
+        r.startsWith("wrong-destination:origin-outside-allowed"),
+      ),
+    );
+
+    const notFoundSteps = validNavSteps.map((s) =>
+      s.startsWith("assert_url_changed:") ? "assert_url_changed:https://withaux.com/404" : s,
+    );
+    const notFoundRes = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: {
+        ...baseNavReceipt,
+        journeyLog: notFoundSteps.join(" | "),
+      },
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: afterCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(notFoundRes.strict.status, "failed");
+    assert.ok(
+      notFoundRes.verification.failureReasons.some((r) =>
+        r.startsWith("wrong-destination:error-or-not-found"),
+      ),
+    );
+
+    // 6. Negative: lost focus on text-input journey (focused control lost typed value).
+    const wikiTranslated = translatePinnedJourneyToNativeScript(wiki, beforePath, afterPath);
+    const validTextSteps = makePassingTextInputLog(beforePath, afterPath);
+    const lostFocusSteps = validTextSteps.map((s) =>
+      s.startsWith("assert_focused_value:") ? "assert_focused_value:" : s,
+    );
+    const wikiReceipt = parseNativeReceipt(
+      [
+        "events_handled=10",
+        "navigations=1",
+        "scripts_executed=4",
+        "script_errors=0",
+        "backing_scale=2",
+        "frames_presented=10",
+        "close_reason=user-closed",
+        `journey_steps=${lostFocusSteps.length}`,
+        `journey_log=${lostFocusSteps.join(" | ")}`,
+        "final_url=https://www.wikipedia.org/",
+        "visible_words=900",
+        "scroll_y=0",
+        "crashed=false",
+        "error_page=false",
+      ].join("\n"),
+    );
+    const lostFocusRes = classifyNativeJourneyStrict({
+      spec: wiki,
+      expectedSteps: wikiTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: wikiReceipt,
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: afterCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(lostFocusRes.legacy.status, "passed");
+    assert.equal(lostFocusRes.strict.status, "failed");
+    assert.equal(lostFocusRes.strict.inputOk, false);
+    assert.ok(
+      lostFocusRes.verification.failureReasons.includes("lost-focus:focused-value-mismatch"),
+    );
+
+    // 7. Negative: chrome-only repaint cannot mask a frozen web viewport below the 78pt chrome bar.
+    const chromeOnlyPath = join(dir, "chrome-only.png");
+    writeTestPng(chromeOnlyPath, 360, 260, "chrome-only-diff");
+    const chromeOnlyCap = inspectPngCapture(chromeOnlyPath, 320, 240, runStarted);
+    assert.equal(chromeOnlyCap.valid, true);
+    const chromeOnlyRes = classifyNativeJourneyStrict({
+      spec: withaux,
+      expectedSteps: navTranslated.expectedSteps,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      receipt: baseNavReceipt,
+      stderr: "",
+      beforeCapture: beforeCap,
+      afterCapture: chromeOnlyCap,
+      legacyScreenshotsValid: true,
+    });
+    assert.equal(chromeOnlyRes.strict.status, "failed");
+    assert.equal(chromeOnlyRes.verification.capturesDistinct, false);
+    assert.ok(
+      chromeOnlyRes.verification.failureReasons.some((r) =>
+        r.startsWith("frozen-page:insufficient-viewport-change"),
+      ),
+    );
+
+    // 8. Negative: genuine engine failure on cloudflare.com classifies as failed, NOT blocked-external.
+    const cloudflareSpec = manifest.journeys.find((j) => j.id === "cloudflare-com");
+    assert.ok(cloudflareSpec);
+    const cfTranslated = translatePinnedJourneyToNativeScript(cloudflareSpec, beforePath, afterPath);
+    const cfEarlyReceipt = parseNativeReceipt(
+      [
+        "events_handled=0",
+        "navigations=1",
+        "scripts_executed=2",
+        "script_errors=0",
+        "backing_scale=2",
+        "frames_presented=5",
+        "close_reason=timeout",
+        "journey_steps=8",
+        "journey_log=click_omnibox | type:https://cloudflare.com | key:Enter | wait_idle:ok | assert_no_error_page:ok | assert_origin_allowed:https://www.cloudflare.com | assert_visible_words:500>=10 | save_url:https://www.cloudflare.com/",
+        "final_url=https://www.cloudflare.com/",
+        "visible_words=500",
+        "crashed=false",
+        "error_page=false",
+      ].join("\n"),
+    );
+    const cfRes = classifyNativeJourneyStrict({
+      spec: cloudflareSpec,
+      expectedSteps: cfTranslated.expectedSteps,
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      receipt: cfEarlyReceipt,
+      stderr: "click_same_origin_link found no visible safe same-origin link on https://www.cloudflare.com/",
+      beforeCapture: beforeCap,
+      afterCapture: beforeCap,
+      legacyScreenshotsValid: false,
+    });
+    assert.equal(cfRes.strict.status, "failed");
+    assert.notEqual(cfRes.strict.status, "blocked-external");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v3-strict schema @2 dual-scoring report, failure artifact preservation, and .app resolution work cleanly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aux-strict-artifacts-"));
+  try {
+    // 1. Failure/timeout artifacts persist script, stdout, stderr, and receipt.json.
+    const artDir = join(dir, "artifacts", "001-withaux-com");
+    const saved = writeJourneyArtifacts(artDir, "click_omnibox\nclose\n", "close_reason=timeout\n", "timed out", {
+      id: "withaux-com",
+      url: "https://withaux.com",
+      inputKind: "navigate-same-origin-link",
+      exitCode: null,
+      signal: "SIGKILL",
+      timedOut: true,
+      elapsedMs: 115_000,
+      receipt: parseNativeReceipt("close_reason=timeout\n"),
+      beforeCapture: {
+        valid: false,
+        stale: false,
+        reason: "missing-file",
+        width: 0,
+        height: 0,
+        fileBytes: 0,
+        uniqueColors: 0,
+        nonDominantRatio: 0,
+        contentHash: "",
+      },
+      afterCapture: {
+        valid: false,
+        stale: false,
+        reason: "missing-file",
+        width: 0,
+        height: 0,
+        fileBytes: 0,
+        uniqueColors: 0,
+        nonDominantRatio: 0,
+        contentHash: "",
+      },
+      legacy: { status: "failed", renderOk: false, navigationOk: false, inputOk: false, detail: "process-timeout" },
+      strict: { status: "failed", renderOk: false, navigationOk: false, inputOk: false, detail: "process-timeout" },
+      verification: {
+        legacyStatus: "failed",
+        strictStatus: "failed",
+        closeReason: "timeout",
+        framesPresented: 0,
+        expectedStepCount: 21,
+        observedStepCount: 0,
+        orderedStepsOk: false,
+        terminalCloseOk: false,
+        taskAssertionsOk: false,
+        destinationStateOk: false,
+        beforeCaptureValid: false,
+        afterCaptureValid: false,
+        capturesDistinct: false,
+        pixelDiffRatio: 0,
+        failureReasons: ["process-timeout"],
+        artifactDir: artDir,
+      },
+    });
+    assert.equal(readFileSync(saved.stdoutPath, "utf8"), "close_reason=timeout\n");
+    assert.equal(readFileSync(saved.stderrPath, "utf8"), "timed out");
+    assert.ok(readFileSync(saved.receiptPath, "utf8").includes("\"process-timeout\""));
+
+    // 2. `.app` bundle resolution locates Contents/MacOS/Aux Engine Preview.
+    const fakeApp = join(dir, "Aux Engine Preview.app");
+    const fakeBin = join(fakeApp, "Contents", "MacOS", "Aux Engine Preview");
+    mkdirSync(join(fakeApp, "Contents", "MacOS"), { recursive: true });
+    writeFileSync(fakeBin, "#!/bin/sh\n");
+    assert.equal(resolveAeShellBinary(dir, fakeApp), fakeBin);
+
+    // 3. Versioned `@2` report validates and reports dual legacy vs strict summaries.
+    const v3Report = parseNativeJourneyReport({
+      schema: NATIVE_JOURNEY_REPORT_SCHEMA_V3,
+      scoringVersion: NATIVE_SCORING_STRICT,
+      legacyScoringVersion: NATIVE_SCORING_LEGACY,
+      runLabel: "moonshot02-b-strict-check",
+      generatedAt: "2026-12-16T08:00:00.000Z",
+      engineSha: "eecc44525fa97e87ac8515e5b01b7dd6465a149c",
+      shellTarget: "Aux Engine Preview.app",
+      chromeVersion: "160.0.8195.7",
+      binaryIdentity: {
+        targetLabel: "Aux Engine Preview.app",
+        binarySha256: "3da45d6cb65847a7ce987e25ea6f0c9b04de81aa25dd9710390a13598ff76a77",
+        machoUuid: "126DF7D7-54FE-35B8-B681-B67201557E12",
+      },
+      viewport: { width: 1120, height: 760, dpr: 2 },
+      journeys: [
+        {
+          id: "withaux-com",
+          url: "https://withaux.com",
+          priority: true,
+          status: "passed",
+          renderOk: true,
+          scriptsExecuted: 25,
+          scriptErrors: 0,
+          navigationOk: true,
+          inputOk: true,
+          crashed: false,
+          timedOut: false,
+          elapsedMs: 12000,
+          detail: "strict-ok",
+          strictVerification: {
+            legacyStatus: "passed",
+            strictStatus: "passed",
+            closeReason: "user-closed",
+            framesPresented: 12,
+            expectedStepCount: 21,
+            observedStepCount: 21,
+            orderedStepsOk: true,
+            terminalCloseOk: true,
+            taskAssertionsOk: true,
+            destinationStateOk: true,
+            beforeCaptureValid: true,
+            afterCaptureValid: true,
+            capturesDistinct: true,
+            pixelDiffRatio: 0.42,
+            failureReasons: [],
+            artifactDir: "",
+          },
+        },
+        {
+          id: "supabase-com",
+          url: "https://supabase.com",
+          priority: false,
+          status: "failed",
+          renderOk: true,
+          scriptsExecuted: 10,
+          scriptErrors: 0,
+          navigationOk: true,
+          inputOk: false,
+          crashed: false,
+          timedOut: true,
+          elapsedMs: 92500,
+          detail: "early-exit-timeout",
+          strictVerification: {
+            legacyStatus: "passed",
+            strictStatus: "failed",
+            closeReason: "timeout",
+            framesPresented: 8,
+            expectedStepCount: 21,
+            observedStepCount: 18,
+            orderedStepsOk: false,
+            terminalCloseOk: false,
+            taskAssertionsOk: true,
+            destinationStateOk: true,
+            beforeCaptureValid: true,
+            afterCaptureValid: true,
+            capturesDistinct: true,
+            pixelDiffRatio: 0.25,
+            failureReasons: ["early-exit-timeout", "incomplete-journey-steps:18/21"],
+            artifactDir: "",
+          },
+        },
+      ],
+    });
+    const dual = summarizeNativeJourneyDual(v3Report.journeys);
+    assert.equal(v3Report.schema, NATIVE_JOURNEY_REPORT_SCHEMA_V3);
+    assert.equal(dual.legacy.allPassed, 2);
+    assert.equal(dual.strict.allPassed, 1);
+    assert.equal(dual.harnessCorrections.legacyPassedStrictFailed, 1);
+    assert.deepEqual(dual.harnessCorrections.legacyPassedStrictFailedIds, ["supabase-com"]);
+    assert.equal(dual.harnessCorrections.deltaPassed, -1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("historical Wave 6, Wave 7, and Wave 8 native reports stay immutable and audit exact early-exit loophole counts", () => {
+  const manifest = loadJourneyManifest(join(evidenceDir, "journeys-100.json"));
+
+  const w6Audit = auditHistoricalNativeReport(
+    loadNativeJourneyReport(join(evidenceDir, "native-journeys-pinned12-wave6-2026-12-15.json")),
+    manifest.journeys,
+  );
+  assert.equal(w6Audit.legacySummary.allPassed, 7);
+  assert.equal(w6Audit.strictSummary.allPassed, 6);
+  assert.deepEqual(w6Audit.harnessCorrections.legacyPassedStrictFailedIds, [
+    "github-rust-lang-rust",
+  ]);
+
+  const w7Audit = auditHistoricalNativeReport(
+    loadNativeJourneyReport(join(evidenceDir, "native-journeys-wave7-2026-12-15.json")),
+    manifest.journeys,
+  );
+  assert.equal(w7Audit.legacySummary.allPassed, 23);
+  assert.equal(w7Audit.strictSummary.allPassed, 18);
+  assert.deepEqual(w7Audit.harnessCorrections.legacyPassedStrictFailedIds, [
+    "withaux-com",
+    "supabase-com",
+    "nuxt-com",
+    "css-tricks-com",
+    "ui-shadcn-com",
+  ]);
+
+  const w8Audit = auditHistoricalNativeReport(
+    loadNativeJourneyReport(join(evidenceDir, "native-journeys-100-wave8-2026-12-15.json")),
+    manifest.journeys,
+  );
+  assert.equal(w8Audit.legacySummary.allPassed, 42);
+  assert.equal(w8Audit.strictSummary.allPassed, 39);
+  assert.deepEqual(w8Audit.harnessCorrections.legacyPassedStrictFailedIds, [
+    "supabase-com",
+    "nuxt-com",
+    "substack-com",
+  ]);
 });

@@ -22,7 +22,7 @@ mod vector;
 use text::Presentation;
 pub use text::text_char_positions;
 use vector::VectorContext;
-pub use vector::rasterizable_svg_draws;
+pub use vector::{SvgIntrinsicSize, rasterizable_svg_draws, svg_intrinsic_size};
 
 use super::SVG_NAMESPACE_URI;
 use super::layout_tree::LayoutTreeError;

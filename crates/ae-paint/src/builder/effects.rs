@@ -434,7 +434,14 @@ pub(crate) fn install(
             current = id;
             diagnostics.effect_nodes += 1;
         } else {
-            for (idx, filter) in filters.iter().enumerate() {
+            // Spec: CSS Filter Effects 1 §6 — filter functions execute in
+            // declaration order (first function sees the element's pixels
+            // first; last function runs last, followed by element `opacity`).
+            // Effect tree chains execute inner-to-outer (both in
+            // `direct_transfers` and nested `BeginLayer`/`EndLayer` scopes),
+            // so insert the last filter outermost (carrying `*opacity`) and
+            // the first filter innermost (`installed.own.effect`).
+            for (idx, filter) in filters.iter().rev().enumerate() {
                 let node_opacity = if idx == 0 { *opacity } else { 1.0 };
                 let Ok(id) = trees.effects.insert(current, node_opacity, *filter) else {
                     diagnostics.property_node_failures += 1;
@@ -2930,6 +2937,101 @@ mod tests {
             .map_err(|err| err.to_string())?;
         let px = image.pixel(5, 5).ok_or("missing pixel")?;
         assert!(px[0] > px[2], "sepia warms blue-gray toward red/yellow");
+        Ok(())
+    }
+
+    #[test]
+    fn filter_list_executes_left_to_right_for_direct_and_layered_groups() -> TestResult {
+        // Spec: CSS Filter Effects 1 §6 — filter functions apply in list order.
+        // On black `#000`:
+        // - `invert(100%) brightness(50%)` -> white -> 50% gray (~128).
+        // - `brightness(50%) invert(100%)` -> black -> white (255).
+        let render_single = |filter: &str| -> Result<[u8; 4], String> {
+            let root_style = styles(&[("height", "20px"), ("filter", filter)]);
+            let tree = layout_document(&root_style, Vec::new())?;
+            let all = fragments(&tree);
+            let map = style_map(&all, |_, _| {
+                Some(styles(&[
+                    ("background-color", "rgb(0, 0, 0)"),
+                    ("filter", filter),
+                ]))
+            })?;
+            let mut builder = DisplayListBuilder::new(&tree, &map);
+            let list = builder.build();
+            let scene = paint(lower_display_list(
+                20,
+                20,
+                LinearColor::WHITE,
+                &list,
+                builder.properties(),
+            ))?;
+            let image = ae_raster::CpuRasterizer::new()
+                .rasterize(&scene)
+                .map_err(|err| err.to_string())?;
+            image.pixel(5, 5).ok_or_else(|| "missing pixel".to_owned())
+        };
+
+        let inv_then_dim = render_single("invert(100%) brightness(50%)")?;
+        assert!(
+            (115..=140).contains(&inv_then_dim[0]),
+            "invert then brightness(50%) on black should yield ~50% gray, got {inv_then_dim:?}"
+        );
+        let dim_then_inv = render_single("brightness(50%) invert(100%)")?;
+        assert_eq!(
+            dim_then_inv,
+            [255, 255, 255, 255],
+            "brightness(50%) then invert on black should yield white"
+        );
+
+        // Chained colorization filter on `#000` (invert -> sepia -> saturate -> hue-rotate)
+        // must produce a vivid chromatic blue/cyan tint, never greyscale.
+        let chain = "invert(53%) sepia(62%) saturate(3361%) hue-rotate(164deg) brightness(100%) contrast(101%)";
+        let direct_px = render_single(chain)?;
+        let direct_chroma = direct_px[..3].iter().copied().max().unwrap_or(0)
+            - direct_px[..3].iter().copied().min().unwrap_or(0);
+        assert!(
+            direct_chroma > 100 && direct_px[2] > direct_px[0],
+            "direct chained colorization must be vivid blue/cyan, got {direct_px:?}"
+        );
+
+        // Multi-item isolated layer group must execute in the exact same order.
+        let root_style = styles(&[("height", "20px"), ("width", "20px"), ("filter", chain)]);
+        let child_style = styles(&[("display", "block"), ("height", "20px"), ("width", "20px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |idx, _| {
+            if idx == 0 {
+                Some(styles(&[
+                    ("background-color", "rgb(0, 0, 0)"),
+                    ("filter", chain),
+                ]))
+            } else {
+                Some(styles(&[("background-color", "rgb(0, 0, 0)")]))
+            }
+        })?;
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        assert_eq!(list.items.len(), 2);
+        let scene = paint(lower_display_list(
+            20,
+            20,
+            LinearColor::WHITE,
+            &list,
+            builder.properties(),
+        ))?;
+        let image = ae_raster::CpuRasterizer::new()
+            .rasterize(&scene)
+            .map_err(|err| err.to_string())?;
+        let layer_px = image.pixel(5, 5).ok_or("missing layer pixel")?;
+        let layer_chroma = layer_px[..3].iter().copied().max().unwrap_or(0)
+            - layer_px[..3].iter().copied().min().unwrap_or(0);
+        assert!(
+            layer_chroma > 100 && layer_px[2] > layer_px[0],
+            "isolated layer chained colorization must be vivid blue/cyan, got {layer_px:?}"
+        );
         Ok(())
     }
 

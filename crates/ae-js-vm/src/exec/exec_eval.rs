@@ -854,10 +854,27 @@ impl<'gc> Interp<'gc> {
         if let (Some(a), Some(b)) = (self.as_number(left), self.as_number(right)) {
             return Ok(value::number_strict_eq(a, b));
         }
-        if self.primitive_string(left)?.is_some() && self.primitive_string(right)?.is_some() {
-            // Lone surrogates compare by code unit. The lossy `text` of two
-            // different unpaired units is the same replacement character.
-            return Ok(self.string_units(left)? == self.string_units(right)?);
+        if let (Some(a), Some(b)) = (left.cell, right.cell) {
+            let a_obj = self.scope.get(a).map_err(fail_gc)?;
+            let b_obj = self.scope.get(b).map_err(fail_gc)?;
+            if a_obj.kind == KIND_STRING && b_obj.kind == KIND_STRING {
+                if a.compressed().raw() == b.compressed().raw() {
+                    return Ok(true);
+                }
+                // Spec: ECMA-262 §6.1.4 & §7.2.15 — compare UTF-16 code units
+                // without allocating temporary `String`/`Vec<u16>` buffers.
+                let a_units = a_obj.code_units_slice();
+                let b_units = b_obj.code_units_slice();
+                return Ok(match (a_units.is_empty(), b_units.is_empty()) {
+                    (true, true) => a_obj.text == b_obj.text,
+                    (false, false) => a_units == b_units,
+                    (false, true) => a_units.iter().copied().eq(b_obj.text.encode_utf16()),
+                    (true, false) => b_units.iter().copied().eq(a_obj.text.encode_utf16()),
+                });
+            }
+            if self.is_object(left)? && self.is_object(right)? {
+                return Ok(a.compressed().raw() == b.compressed().raw());
+            }
         }
         if let (Some(a), Some(b)) = (self.symbol_id(left), self.symbol_id(right)) {
             return Ok(a == b);
@@ -873,11 +890,6 @@ impl<'gc> Interp<'gc> {
             || self.is_null(left) && self.is_null(right)
         {
             return Ok(true);
-        }
-        if let (Some(a), Some(b)) = (left.cell, right.cell) {
-            if self.is_object(left)? && self.is_object(right)? {
-                return Ok(a.compressed().raw() == b.compressed().raw());
-            }
         }
         Ok(false)
     }
@@ -1820,7 +1832,7 @@ impl<'gc> Interp<'gc> {
                     .encode_utf16()
                     .collect();
                 self.scope
-                    .mutate_cell(cell, |object, _| object.extra_mut().code_units = encoded)
+                    .mutate_cell_payload(cell, |object| object.extra_mut().code_units = encoded)
                     .map_err(fail_gc)?;
             }
             let object = self.scope.get(cell).map_err(fail_gc)?;

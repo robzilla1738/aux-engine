@@ -626,6 +626,7 @@ impl<'gc> Interp<'gc> {
             module_parent: None,
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
+            gc_epoch: 1,
             task_deadline: None,
             eval_deadline: None,
             last_observer_layout_rev: None,

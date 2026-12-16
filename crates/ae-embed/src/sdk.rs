@@ -360,6 +360,30 @@ impl WebView {
         self.embed.set_module_loader(loader);
     }
 
+    /// Installs the `fetch()` / `XMLHttpRequest` transport on this view's realm
+    /// (WHATWG Fetch §5.6).
+    pub fn set_fetch_handler<F>(&mut self, handler: F)
+    where
+        F: FnMut(&crate::HostFetchRequest) -> Result<crate::HostFetchResponse, String> + 'static,
+    {
+        self.embed.set_fetch_handler(handler);
+    }
+
+    /// Installs a persistent external script loader for dynamic `<script src>`
+    /// elements inserted after initial load (e.g. SPA route chunks).
+    pub fn set_script_loader(&mut self, loader: impl FnMut(&str) -> Option<String> + 'static) {
+        self.embed.set_script_loader(loader);
+    }
+
+    /// Executes any newly connected `<script>` elements using the installed
+    /// script loader (WHATWG HTML §4.12.1).
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the document cannot be inspected.
+    pub fn drain_dynamic_scripts(&mut self) -> Result<ScriptRunReport, EmbedError> {
+        self.embed.drain_dynamic_scripts()
+    }
+
     /// Runs the live document's classic scripts and fires `load`.
     ///
     /// `resolve_external` maps a script `src` to source text; returning `None`

@@ -1128,6 +1128,13 @@ impl Realm {
         let eval_deadline = self.eval_deadline;
         let last_observer_layout_rev = self.last_observer_layout_rev;
         let has_animation_event_listeners = self.has_animation_event_listeners;
+        let gc_epoch = {
+            let stats = self.heap.stats();
+            stats
+                .minor_collections
+                .saturating_add(stats.major_collections)
+                .saturating_add(1)
+        };
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut jit = Some(std::mem::take(&mut self.jit));
@@ -1156,6 +1163,7 @@ impl Realm {
             vm.eval_deadline = eval_deadline;
             vm.last_observer_layout_rev = last_observer_layout_rev;
             vm.has_animation_event_listeners = has_animation_event_listeners;
+            vm.gc_epoch = gc_epoch;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
@@ -2422,6 +2430,10 @@ pub(crate) struct Interp<'gc> {
     /// budget so a pathological or non-terminating program unwinds with a
     /// host error instead of consuming a worker forever.
     pub(crate) fuel: u64,
+    /// Monotonic GC collection generation (`minor_collections + major_collections + 1`)
+    /// used to invalidate object-pointer caches (such as `Map`/`Set` object-key
+    /// hash buckets) lazily after any moving collection.
+    pub(crate) gc_epoch: u64,
     /// Optional cooperative wall-clock deadline checked between independent
     /// macrotasks and animation-frame callbacks.
     pub(crate) task_deadline: Option<std::time::Instant>,

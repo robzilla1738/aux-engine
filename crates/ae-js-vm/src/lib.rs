@@ -2409,6 +2409,21 @@ pub trait DomHost {
     ) -> Result<LinkedStylesheetOutcome, DomHostError> {
         Ok(LinkedStylesheetOutcome::Skip)
     }
+
+    /// Fast O(1) lookup for the first HTML `<base href>` attribute in `document`
+    /// (WHATWG HTML §2.5.1.2). Returning `Ok(None)` signals that the host does
+    /// not provide a cached lookup and the VM should fall back to scanning
+    /// `getElementsByTagName("base")`; `Ok(Some(href))` returns the exact raw
+    /// `href` value (or `None` when no `<base href>` exists).
+    ///
+    /// # Errors
+    /// Returns a host error if `document` cannot be inspected.
+    fn document_base_href(
+        &mut self,
+        _document: u64,
+    ) -> Result<Option<Option<String>>, DomHostError> {
+        Ok(None)
+    }
 }
 
 /// Small cage for tests. Two nursery chunks hold the expanded intrinsic surface;
@@ -15570,6 +15585,104 @@ mod gc_native_root_tests {
             value,
             "s-a:s-b:s-c|r-a:false:r-b:r-c|ok:y-a:y-c|m0,m1,m2|n0,n1,n2"
         );
+        Ok(())
+    }
+
+    /// `Map` and `Set` lazy hash indexing preserves ECMA-262 §24.1–§24.2
+    /// `SameValueZero` lookup semantics across strings (including lone
+    /// surrogates), `-0`/`+0`/`NaN`, `BigInt`, `Symbol`, heap object keys
+    /// relocated by minor/major GC, deletions, re-insertions, and `clear()`.
+    #[test]
+    fn map_and_set_hash_index_handles_large_collections_deletes_clear_and_gc_relocation()
+    -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "const m = new Map();
+                 const s = new Set();
+                 const objs = [];
+                 for (let k = 0; k < 200; k += 1) {{
+                   const key = 'url-' + k;
+                   m.set(key, k);
+                   s.add(key);
+                 }}
+                 for (let k = 0; k < 40; k += 1) {{
+                   const obj = {{ id: k }};
+                   objs.push(obj);
+                   m.set(obj, 'obj-' + k);
+                   s.add(obj);
+                 }}
+                 const sym = Symbol('k');
+                 m.set(-0, 'zero');
+                 m.set(NaN, 'nan');
+                 m.set(42n, 'big');
+                 m.set(sym, 'sym');
+                 m.set('\\uD800', 'hi-surr');
+                 m.set('\\uD801', 'hi-surr-2');
+                 // Trigger moving nursery collections so object pointers relocate.
+                 {ALLOCATE}
+                 const beforeDel = [
+                   m.get('url-199'),
+                   s.has('url-0'),
+                   m.get(objs[0]),
+                   m.get(objs[39]),
+                   s.has(objs[17]),
+                   m.get(0),
+                   m.get(NaN),
+                   m.get(42n),
+                   m.get(sym),
+                   m.get('\\uD800'),
+                   m.get('\\uD801'),
+                   m.size
+                 ].join(',');
+                 m.delete('url-50');
+                 m.delete(objs[10]);
+                 s.delete('url-50');
+                 s.delete(objs[10]);
+                 const afterDel = [
+                   m.has('url-50'),
+                   m.has(objs[10]),
+                   s.has('url-50'),
+                   s.has(objs[10]),
+                   m.size
+                 ].join(',');
+                 m.set('url-50', 999);
+                 const readded = m.get('url-50');
+                 m.clear();
+                 s.clear();
+                 m.set('fresh', 1);
+                 [beforeDel, afterDel, readded, m.size, s.size, m.get('fresh')].join('|')"
+            ),
+        )?;
+        assert_eq!(
+            value,
+            "199,true,obj-0,obj-39,true,zero,nan,big,sym,hi-surr,hi-surr-2,246|false,false,false,false,244|999|1|0|1"
+        );
+        Ok(())
+    }
+
+    /// Zero-allocation string `===` matches ECMA-262 §6.1.4 & §7.2.15 across
+    /// ASCII, multi-byte UTF-8, lazily-cached `code_units`, and unpaired surrogates.
+    #[test]
+    fn strict_eq_handles_ascii_unicode_cached_units_and_lone_surrogates() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            r#"
+            const a1 = "hello-" + "world";
+            const a2 = "hello-world";
+            const u1 = "caf\u00e9-\u{1F680}";
+            const u2 = "caf\u00e9-" + "\u{1F680}";
+            // Force code_units caching on u1 only to exercise mixed fast/units comparison.
+            void u1.charCodeAt(0);
+            const s1 = "\uD800";
+            const s2 = "\uD800";
+            const s3 = "\uD801";
+            [a1 === a2, u1 === u2, u1 === a1, s1 === s2, s1 === s3].join(",")
+            "#,
+        )?;
+        assert_eq!(value, "true,true,false,true,false");
         Ok(())
     }
 

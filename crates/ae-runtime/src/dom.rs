@@ -167,6 +167,8 @@ pub(crate) struct SharedDocuments {
     layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,
     cached_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
     cached_cssom_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
+    /// Cached first HTML `<base href>` attribute in primary document (`(doc_epoch, raw_href)`).
+    cached_base_href: Option<(u64, Option<String>)>,
 }
 
 pub(crate) type SharedDocumentsRef = Rc<RefCell<SharedDocuments>>;
@@ -354,6 +356,7 @@ impl RuntimeDomHost {
             layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
+            cached_base_href: None,
         }));
         Ok((
             Self {
@@ -446,6 +449,7 @@ impl RuntimeDomHost {
             layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
+            cached_base_href: None,
         }));
         Ok((
             Self {
@@ -563,6 +567,7 @@ impl SharedDocuments {
         self.cached_layout = None;
         self.cached_styles = None;
         self.cached_cssom_styles = None;
+        self.cached_base_href = None;
     }
 
     pub(crate) fn clear_primary_nested(&mut self) {
@@ -4211,6 +4216,68 @@ impl DomHost for RuntimeDomHost {
             }
         })
     }
+
+    fn document_base_href(
+        &mut self,
+        document: u64,
+    ) -> Result<Option<Option<String>>, DomHostError> {
+        let (index, slot) = unpack(document);
+        if index == 0 {
+            let epoch = {
+                let shared = self
+                    .shared
+                    .try_borrow()
+                    .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+                if let Some((cached_epoch, ref raw)) = shared.cached_base_href
+                    && cached_epoch == shared.doc_epoch
+                {
+                    return Ok(Some(raw.clone()));
+                }
+                shared.doc_epoch
+            };
+            let found = self.read_host_at(0, |doc| {
+                first_html_base_href(doc, slot).map_err(dom_host_error)
+            })?;
+            if let Ok(mut shared) = self.shared.try_borrow_mut()
+                && shared.doc_epoch == epoch
+            {
+                shared.cached_base_href = Some((epoch, found.clone()));
+            }
+            return Ok(Some(found));
+        }
+        let found = self.read_host_at(index, |doc| {
+            first_html_base_href(doc, slot).map_err(dom_host_error)
+        })?;
+        Ok(Some(found))
+    }
+}
+
+/// First HTML `<base href>` attribute in tree order under `scope` (WHATWG HTML §2.5.1.2).
+fn first_html_base_href(document: &Document, scope: NodeSlot) -> Result<Option<String>, DomError> {
+    let mut stack = Vec::new();
+    let mut child = document.first_child(scope)?;
+    while let Some(node) = child {
+        stack.push(node);
+        child = document.next_sibling(node)?;
+    }
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if document.node_type(node)? == 1
+            && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE_URI)
+            && document.element_local_name(node)? == "base"
+            && let Some(raw) = document.attribute(node, "href")?
+        {
+            return Ok(Some(raw.to_owned()));
+        }
+        let start = stack.len();
+        let mut grandchild = document.first_child(node)?;
+        while let Some(next) = grandchild {
+            stack.push(next);
+            grandchild = document.next_sibling(next)?;
+        }
+        stack[start..].reverse();
+    }
+    Ok(None)
 }
 
 /// The VM-facing `ShadowRootMode` string.

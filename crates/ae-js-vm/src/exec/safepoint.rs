@@ -141,6 +141,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .collect_minor_with_stack_roots(&mut ptrs)
             .map_err(fail_gc)?;
+        self.gc_epoch = self.gc_epoch.saturating_add(1);
         self.apply_stack_ptrs(&ptrs)
     }
 

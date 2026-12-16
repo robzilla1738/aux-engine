@@ -26,7 +26,9 @@ use ae_a11y::{
 };
 use ae_base::NodeSlot;
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
-pub use ae_devtools::{GcConfig, GcHeapStats, TickReport};
+pub use ae_devtools::{
+    FetchHost, GcConfig, GcHeapStats, HostFetchRequest, HostFetchResponse, TickReport,
+};
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
@@ -35,6 +37,25 @@ use json::Json;
 
 /// C ABI version implemented by this crate and `libaux_engine`.
 pub const ABI_VERSION: u32 = 1;
+
+type ScriptLoaderFn = Box<dyn FnMut(&str) -> Option<String>>;
+
+struct ScriptLoaderSlot(Option<ScriptLoaderFn>);
+
+impl fmt::Debug for ScriptLoaderSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<script_loader>)"
+        } else {
+            "None"
+        })
+    }
+}
+
+/// Bytecode instruction fuel granted per script or dynamic-script task in
+/// [`Embed`], aligned with `ae-runtime` so production React/Next hydration
+/// completes cleanly while runaway loops unwind.
+const EMBED_SCRIPT_FUEL: u64 = 40_000_000;
 
 /// One embedder session. JavaScript state and the document survive across
 /// [`Embed::eval_js`].
@@ -45,6 +66,9 @@ pub struct Embed {
     session: Session,
     document: Option<DocumentRef>,
     url_base: Option<String>,
+    prepared_scripts: std::collections::HashSet<NodeSlot>,
+    module_index: usize,
+    script_loader: ScriptLoaderSlot,
 }
 
 /// A snapshot, session, protocol, or evaluation failure.
@@ -119,6 +143,9 @@ impl Embed {
             session,
             document: Some(document),
             url_base: None,
+            prepared_scripts: std::collections::HashSet::new(),
+            module_index: 0,
+            script_loader: ScriptLoaderSlot(None),
         })
     }
 
@@ -221,6 +248,20 @@ impl Embed {
             .set_url_base(base)
             .map_err(EmbedError::Session)?;
         self.url_base = Some(base.to_owned());
+        // Install origin-scoped ephemeral Web Storage for HTTP(S) or `about:blank`
+        // documents so SPA hydration using `localStorage`/`sessionStorage` works
+        // identically to headless renders (WHATWG HTML §12.2).
+        let storage_runtime =
+            ae_runtime::WebStorageRuntime::new(ae_base::StoragePartitionId::new(0));
+        let storage_url = ae_url::Url::parse(base)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map_or("about:blank", |_| base);
+        if let Ok(context) = storage_runtime.create_top_level_context(storage_url) {
+            let _ = self
+                .session
+                .install_web_storage(ae_runtime::web_storage_host(&context));
+        }
         Ok(())
     }
 
@@ -228,6 +269,78 @@ impl Embed {
     /// dynamic `import()` (WHATWG HTML §8.1.6.7).
     pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
         self.session.set_module_loader(loader);
+    }
+
+    /// Installs the embedder transport backing `fetch()` and `XMLHttpRequest`
+    /// (WHATWG Fetch §5.6 & WHATWG XHR §4).
+    pub fn install_fetch_host(&mut self, host: Box<dyn FetchHost>) {
+        self.session.install_fetch_host(host);
+    }
+
+    /// Installs a closure-backed `FetchHost` on this embed's realm.
+    pub fn set_fetch_handler<F>(&mut self, handler: F)
+    where
+        F: FnMut(&HostFetchRequest) -> Result<HostFetchResponse, String> + 'static,
+    {
+        self.session.set_fetch_handler(handler);
+    }
+
+    /// Installs a persistent external script loader used to automatically
+    /// execute dynamically inserted `<script src="...">` elements (e.g. Next.js
+    /// and Webpack route chunks appended inside click handlers or `fetch()`
+    /// callbacks, WHATWG HTML §4.12.1).
+    pub fn set_script_loader(&mut self, loader: impl FnMut(&str) -> Option<String> + 'static) {
+        self.script_loader = ScriptLoaderSlot(Some(Box::new(loader)));
+    }
+
+    /// Executes any connected `<script>` elements inserted since the last
+    /// script drain, using the loader installed via [`Self::set_script_loader`].
+    ///
+    /// Spec: WHATWG HTML §4.12.1 ("when a script element becomes connected").
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the session has no document or it is busy.
+    pub fn drain_dynamic_scripts(&mut self) -> Result<ScriptRunReport, EmbedError> {
+        const MAX_DYNAMIC_ROUNDS: usize = 64;
+        let mut report = ScriptRunReport::default();
+        let mut loader = self.script_loader.0.take();
+        let base_str = self
+            .url_base
+            .clone()
+            .unwrap_or_else(|| "about:blank".to_owned());
+        let mut prepared = std::mem::take(&mut self.prepared_scripts);
+        let mut module_index = self.module_index;
+        let mut fallback = |_: &str| None;
+        let mut result = Ok(());
+        for _ in 0..MAX_DYNAMIC_ROUNDS {
+            let pending = match self.collect_unprepared_scripts(&mut prepared) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            if pending.is_empty() {
+                break;
+            }
+            let resolve: &mut dyn FnMut(&str) -> Option<String> = match loader.as_mut() {
+                Some(f) => f.as_mut(),
+                None => &mut fallback,
+            };
+            self.execute_pending_scripts(
+                pending,
+                EMBED_SCRIPT_FUEL,
+                &base_str,
+                &mut module_index,
+                resolve,
+                &mut report,
+            );
+        }
+        self.prepared_scripts = prepared;
+        self.module_index = module_index;
+        self.script_loader.0 = loader;
+        self.session.set_instruction_fuel(u64::MAX);
+        result.map(|()| report)
     }
 
     /// Replaces the live document by parsing `html` (WHATWG HTML §13.2).
@@ -241,6 +354,8 @@ impl Embed {
     /// The session has no document, the document is borrowed elsewhere, or
     /// the HTML tree could not be installed.
     pub fn load_html(&mut self, html: &str) -> Result<(), EmbedError> {
+        self.prepared_scripts.clear();
+        self.module_index = 0;
         self.with_document_mut(|document| document.set_document_html(html))
     }
 
@@ -264,11 +379,10 @@ impl Embed {
         &mut self,
         resolve_external: &mut dyn FnMut(&str) -> Option<String>,
     ) -> Result<ScriptRunReport, EmbedError> {
-        const EMBED_SCRIPT_FUEL: u64 = 10_000_000;
         const MAX_DYNAMIC_ROUNDS: usize = 128;
         let mut report = ScriptRunReport::default();
-        let mut prepared = std::collections::HashSet::new();
-        let mut module_index = 0usize;
+        let mut prepared = std::mem::take(&mut self.prepared_scripts);
+        let mut module_index = self.module_index;
         let base_str = self
             .url_base
             .clone()
@@ -327,6 +441,8 @@ impl Embed {
                 &mut report,
             );
         }
+        self.prepared_scripts = prepared;
+        self.module_index = module_index;
         self.session.set_instruction_fuel(u64::MAX);
         Ok(report)
     }
@@ -480,6 +596,15 @@ impl Embed {
                 report.dom_or_style_mutated = true;
             }
         }
+        if self.script_loader.0.is_some()
+            && let Ok(dynamic) = self.drain_dynamic_scripts()
+            && dynamic.executed > 0
+        {
+            report.ran_callbacks = true;
+            if self.session.dom_mutation_epoch() != before_epoch {
+                report.dom_or_style_mutated = true;
+            }
+        }
         Ok(report)
     }
 
@@ -612,9 +737,14 @@ impl Embed {
         client_y: f64,
         button: u16,
     ) -> Result<bool, EmbedError> {
-        self.session
+        let allowed = self
+            .session
             .fire_mouse_event(node_handle(slot), kind, client_x, client_y, button)
-            .map_err(EmbedError::Session)
+            .map_err(EmbedError::Session)?;
+        if self.script_loader.0.is_some() {
+            let _ = self.drain_dynamic_scripts();
+        }
+        Ok(allowed)
     }
 
     /// Rebuilds the accessibility snapshot from the live document.
@@ -1751,6 +1881,103 @@ mod tests {
 
         assert_eq!(embed.next_wake_deadline_ms(0), None);
         assert_eq!(embed.next_wake_deadline_ms(5000), None);
+        Ok(())
+    }
+
+    /// Spec: WHATWG Fetch §5.6, WHATWG HTML §4.12.1 & §7.2.2.2.
+    /// Simulates a Next.js `<Link>` click inside [`Embed`]: the click handler
+    /// calls `event.preventDefault()`, invokes `fetch()` for the route JSON,
+    /// dynamically appends a route chunk `<script src>`, awaits both, calls
+    /// `history.pushState`, and updates the DOM.
+    #[test]
+    fn embed_spa_link_click_runs_fetch_and_dynamic_chunk_script_to_push_state() -> Result<(), String>
+    {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .set_url_base("https://spa.example/")
+            .map_err(|e| e.to_string())?;
+        embed
+            .load_html(
+                "<!doctype html><html><head></head><body>\
+                 <a id=\"versions\" href=\"/versions\">v19</a>\
+                 <h1 id=\"heading\">Home</h1>\
+                 <script>\
+                 window.__chunks = {};\
+                 document.getElementById('versions').addEventListener('click', function (e) {\
+                   e.preventDefault();\
+                   var s = document.createElement('script');\
+                   s.src = '/_next/static/pages/versions.js';\
+                   var chunkReady = new Promise(function (res) { s.addEventListener('load', res); });\
+                   document.head.appendChild(s);\
+                   Promise.all([\
+                     fetch('/_next/data/versions.json').then(function (r) { return r.json(); }),\
+                     chunkReady\
+                   ]).then(function (pair) {\
+                     history.pushState({ route: '/versions' }, '', '/versions');\
+                     document.getElementById('heading').textContent =\
+                       window.__chunks.versions + ':' + pair[0].latest;\
+                   });\
+                 });\
+                 </script></body></html>",
+            )
+            .map_err(|e| e.to_string())?;
+
+        embed.set_fetch_handler(|req| {
+            if req.url == "https://spa.example/_next/data/versions.json" {
+                Ok(super::HostFetchResponse {
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    url: req.url.clone(),
+                    redirected: false,
+                    headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                    body: br#"{"latest":"19.3"}"#.to_vec(),
+                })
+            } else {
+                Err(format!("unexpected fetch {}", req.url))
+            }
+        });
+        embed.set_script_loader(|src| {
+            (src == "/_next/static/pages/versions.js")
+                .then(|| "window.__chunks.versions = 'React Versions';".to_owned())
+        });
+
+        let mut no_initial = |_: &str| None;
+        let report = embed
+            .run_document_scripts(&mut no_initial)
+            .map_err(|e| e.to_string())?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let link_slot = {
+            let doc = embed.document().ok_or("missing document")?;
+            doc.get_element_by_id("versions")
+                .map_err(|e| e.to_string())?
+                .ok_or("missing #versions")?
+        };
+        let allowed = embed
+            .fire_mouse_event(link_slot, super::HostMouseEvent::Click, 10.0, 10.0, 0)
+            .map_err(|e| e.to_string())?;
+        assert!(!allowed, "SPA <Link> handler must preventDefault()");
+
+        let _ = embed.tick_detailed(16).map_err(|e| e.to_string())?;
+        assert_eq!(
+            embed
+                .eval_js("location.pathname")
+                .map_err(|e| e.to_string())?,
+            "/versions"
+        );
+        assert_eq!(
+            embed
+                .eval_js("document.getElementById('heading').textContent")
+                .map_err(|e| e.to_string())?,
+            "React Versions:19.3"
+        );
+        // Origin-scoped localStorage is also installed on set_url_base.
+        assert_eq!(
+            embed
+                .eval_js("localStorage.setItem('k','v'); localStorage.getItem('k')")
+                .map_err(|e| e.to_string())?,
+            "v"
+        );
         Ok(())
     }
 }

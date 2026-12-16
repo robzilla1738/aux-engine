@@ -2909,6 +2909,14 @@ impl<'gc> Interp<'gc> {
         if ignore_base_elements {
             return Ok(fallback);
         }
+        if let Some(cached) = self.dom_host_call_raw(|host| host.document_base_href(document))? {
+            if let Some(raw) = cached
+                && let Ok(resolved) = ae_url::Url::parse_with_base(&raw, Some(&fallback))
+            {
+                return Ok(resolved);
+            }
+            return Ok(fallback);
+        }
         for base_el in self.dom_host_call(|host| host.get_elements_by_tag_name(document, "base"))? {
             if self
                 .dom_host_call(|host| host.namespace_uri(base_el))?
@@ -2942,14 +2950,16 @@ impl<'gc> Interp<'gc> {
         }
         let is_base = local == "base";
         let raw = self.dom_host_call(|host| host.get_attribute_ns(element, None, "href"))?;
-        let document = self.dom_document_of(element)?;
-        let base_url = self.dom_document_base_url(document, is_base)?;
         let Some(raw) = raw else {
             if is_base {
+                let document = self.dom_document_of(element)?;
+                let base_url = self.dom_document_base_url(document, true)?;
                 return self.new_string(&base_url.href());
             }
             return self.new_string("");
         };
+        let document = self.dom_document_of(element)?;
+        let base_url = self.dom_document_base_url(document, is_base)?;
         match ae_url::Url::parse_with_base(&raw, Some(&base_url)) {
             Ok(url) => self.new_string(&url.href()),
             Err(_) => self.new_string(&raw),

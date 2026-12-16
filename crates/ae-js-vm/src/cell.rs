@@ -393,6 +393,25 @@ impl Default for Element {
     }
 }
 
+/// Lazy hash index attached to `Map`/`Set` [`CellExtra`] once `entries` grows
+/// past the linear-scan threshold. Owns no GC edges (`entries` owns all edges
+/// and preserves exact ECMA-262 insertion order).
+#[derive(Debug, Default)]
+pub(crate) struct MapHashIndex {
+    /// Number of `entries` slots already inserted into this index.
+    pub indexed_len: usize,
+    /// Value-identity hash (primitive keys: `String`, `Number`, `Bool`, `Null`,
+    /// `Undefined`, `Symbol`, `BigInt`) -> indices into `CellExtra::entries`.
+    pub value_buckets: std::collections::HashMap<u64, Vec<usize>>,
+    /// Entry indices whose keys are heap objects (`Object`/`Function`/`Array`/`DOM`).
+    pub object_indices: Vec<usize>,
+    /// `CompressedPtr::raw()` -> entry index for live object keys, valid while
+    /// [`Self::object_epoch`] matches `Interp::gc_epoch`.
+    pub object_buckets: std::collections::HashMap<u32, usize>,
+    /// Monotonic GC epoch at which [`Self::object_buckets`] was built.
+    pub object_epoch: u64,
+}
+
 /// One `[[MapData]]` record (ECMA-262 §24.1.1.1). An empty record keeps its index.
 #[derive(Debug)]
 pub(crate) struct MapEntry {
@@ -488,6 +507,8 @@ pub(crate) struct CellExtra {
     pub captured_ctor: GcField<JsCell>,
     /// `[[MapData]]` in insertion order. Empty on every other kind.
     pub entries: Vec<MapEntry>,
+    /// Lazy O(1) hash index over [`Self::entries`] for `Map`/`Set` lookups.
+    pub entry_index: Option<Box<MapHashIndex>>,
     /// RegExp `lastIndex`. A data property holds whatever value was assigned
     /// — coercion to a length happens only when a matcher reads it — so the
     /// slot keeps the raw value (ECMA-262 §22.2.7.2 step 4).
@@ -523,6 +544,7 @@ impl CellExtra {
             captured_target: GcField::null(),
             captured_ctor: GcField::null(),
             entries: Vec::new(),
+            entry_index: None,
             regexp_last: Slot::imm(value::float_bits(0.0)),
             promise_result: Slot::undef(),
             promise_fulfill_reactions: Vec::new(),

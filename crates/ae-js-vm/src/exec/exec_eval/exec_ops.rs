@@ -7641,28 +7641,21 @@ impl<'gc> Interp<'gc> {
         let cell = self.require_map(this)?;
         if let Some(index) = self.map_find(cell, key)? {
             self.scope
-                .mutate_cell(cell, |object, token| {
-                    if let Some(extra) = &mut object.extra
-                        && let Some(entry) = extra.entries.get_mut(index)
-                    {
-                        write_slot(token, &mut entry.value, value);
-                    }
-                })
+                .mutate_cell_field(
+                    cell,
+                    |object| map_entry_edge(object, index, false),
+                    |object, token| {
+                        if let Some(extra) = &mut object.extra
+                            && let Some(entry) = extra.entries.get_mut(index)
+                        {
+                            write_slot(token, &mut entry.value, value);
+                        }
+                    },
+                )
                 .map_err(fail_gc)?;
             return Ok(this);
         }
-        self.scope
-            .mutate_cell(cell, |object, token| {
-                let mut entry = MapEntry {
-                    key: Slot::undef(),
-                    value: Slot::undef(),
-                    empty: false,
-                };
-                write_slot(token, &mut entry.key, key);
-                write_slot(token, &mut entry.value, value);
-                object.extra_mut().entries.push(entry);
-            })
-            .map_err(fail_gc)?;
+        self.map_push_entry(cell, key, value)?;
         Ok(this)
     }
 
@@ -7704,28 +7697,21 @@ impl<'gc> Interp<'gc> {
         // value always wins, per the spec's post-call write.
         if let Some(index) = self.map_find(cell, key)? {
             self.scope
-                .mutate_cell(cell, |object, token| {
-                    if let Some(extra) = &mut object.extra
-                        && let Some(entry) = extra.entries.get_mut(index)
-                    {
-                        write_slot(token, &mut entry.value, value);
-                    }
-                })
+                .mutate_cell_field(
+                    cell,
+                    |object| map_entry_edge(object, index, false),
+                    |object, token| {
+                        if let Some(extra) = &mut object.extra
+                            && let Some(entry) = extra.entries.get_mut(index)
+                        {
+                            write_slot(token, &mut entry.value, value);
+                        }
+                    },
+                )
                 .map_err(fail_gc)?;
             return Ok(value);
         }
-        self.scope
-            .mutate_cell(cell, |object, token| {
-                let mut entry = MapEntry {
-                    key: Slot::undef(),
-                    value: Slot::undef(),
-                    empty: false,
-                };
-                write_slot(token, &mut entry.key, key);
-                write_slot(token, &mut entry.value, value);
-                object.extra_mut().entries.push(entry);
-            })
-            .map_err(fail_gc)?;
+        self.map_push_entry(cell, key, value)?;
         Ok(value)
     }
 
@@ -7745,17 +7731,8 @@ impl<'gc> Interp<'gc> {
         let Some(index) = self.map_find(cell, key)? else {
             return Ok(Val::bool(false));
         };
-        self.scope
-            .mutate_cell(cell, |object, token| {
-                if let Some(extra) = &mut object.extra
-                    && let Some(entry) = extra.entries.get_mut(index)
-                {
-                    write_slot(token, &mut entry.key, Val::undef());
-                    write_slot(token, &mut entry.value, Val::undef());
-                    entry.empty = true;
-                }
-            })
-            .map_err(fail_gc)?;
+        let key_hash = self.map_key_hash(self.canonicalize_keyed_key(key))?;
+        self.map_clear_entry(cell, index, key_hash)?;
         Ok(Val::bool(true))
     }
 
@@ -7766,6 +7743,7 @@ impl<'gc> Interp<'gc> {
             .mutate_cell(cell, |object, _| {
                 if let Some(extra) = &mut object.extra {
                     extra.entries.clear();
+                    extra.entry_index = None;
                 }
             })
             .map_err(fail_gc)?;
@@ -8029,18 +8007,7 @@ impl<'gc> Interp<'gc> {
         if self.map_find(cell, value)?.is_some() {
             return Ok(this);
         }
-        self.scope
-            .mutate_cell(cell, |object, token| {
-                let mut entry = MapEntry {
-                    key: Slot::undef(),
-                    value: Slot::undef(),
-                    empty: false,
-                };
-                write_slot(token, &mut entry.key, value);
-                write_slot(token, &mut entry.value, value);
-                object.extra_mut().entries.push(entry);
-            })
-            .map_err(fail_gc)?;
+        self.map_push_entry(cell, value, value)?;
         Ok(this)
     }
 
@@ -8064,17 +8031,8 @@ impl<'gc> Interp<'gc> {
         let Some(index) = self.map_find(cell, value)? else {
             return Ok(Val::bool(false));
         };
-        self.scope
-            .mutate_cell(cell, |object, token| {
-                if let Some(extra) = &mut object.extra
-                    && let Some(entry) = extra.entries.get_mut(index)
-                {
-                    write_slot(token, &mut entry.key, Val::undef());
-                    write_slot(token, &mut entry.value, Val::undef());
-                    entry.empty = true;
-                }
-            })
-            .map_err(fail_gc)?;
+        let key_hash = self.map_key_hash(self.canonicalize_keyed_key(value))?;
+        self.map_clear_entry(cell, index, key_hash)?;
         Ok(Val::bool(true))
     }
 
@@ -8085,6 +8043,7 @@ impl<'gc> Interp<'gc> {
             .mutate_cell(cell, |object, _| {
                 if let Some(extra) = &mut object.extra {
                     extra.entries.clear();
+                    extra.entry_index = None;
                 }
             })
             .map_err(fail_gc)?;
@@ -8851,30 +8810,347 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// Computes a GC-stable value hash for primitive `Map`/`Set` keys, or the
+    /// current compressed cell pointer for object keys.
+    ///
+    /// Spec: ECMA-262 §24.1.1.1 (`SameValueZero` / `CanonicalizeKeyedCollectionKey`).
+    fn map_key_hash(&self, key: Val<'gc>) -> Result<MapKeyHash, Fail<'gc>> {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mix_u64 = |tag: u8, val: u64| -> u64 {
+            let mut h = (FNV_OFFSET ^ u64::from(tag)).wrapping_mul(FNV_PRIME);
+            for byte in val.to_le_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+            }
+            h
+        };
+        if let Some(number) = self.as_number(key) {
+            let bits = if number.is_nan() {
+                0x7ff8_0000_0000_0000
+            } else if number == 0.0 {
+                0
+            } else {
+                number.to_bits()
+            };
+            return Ok(MapKeyHash::Value(mix_u64(4, bits)));
+        }
+        if let Some(b) = self.as_bool(key) {
+            return Ok(MapKeyHash::Value(mix_u64(3, u64::from(b))));
+        }
+        if self.is_undefined(key) {
+            return Ok(MapKeyHash::Value(1));
+        }
+        if self.is_null(key) {
+            return Ok(MapKeyHash::Value(2));
+        }
+        if let Some(id) = self.symbol_id(key) {
+            return Ok(MapKeyHash::Value(mix_u64(5, u64::from(id))));
+        }
+        if let Some(bi) = self.as_bigint(key) {
+            return Ok(MapKeyHash::Value(mix_u64(6, bi.fnv_hash())));
+        }
+        if let Some(cell) = key.cell {
+            let obj = self.scope.get(cell).map_err(fail_gc)?;
+            if obj.kind == KIND_STRING {
+                let mut h = (FNV_OFFSET ^ 7).wrapping_mul(FNV_PRIME);
+                let units = obj.code_units_slice();
+                if !units.is_empty() {
+                    for &u in units {
+                        h = (h ^ u64::from(u & 0xff)).wrapping_mul(FNV_PRIME);
+                        h = (h ^ u64::from(u >> 8)).wrapping_mul(FNV_PRIME);
+                    }
+                } else if obj.text.is_ascii() {
+                    for &b in obj.text.as_bytes() {
+                        h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+                        h = h.wrapping_mul(FNV_PRIME);
+                    }
+                } else {
+                    for u in obj.text.encode_utf16() {
+                        h = (h ^ u64::from(u & 0xff)).wrapping_mul(FNV_PRIME);
+                        h = (h ^ u64::from(u >> 8)).wrapping_mul(FNV_PRIME);
+                    }
+                }
+                return Ok(MapKeyHash::Value(h));
+            }
+            return Ok(MapKeyHash::Object(cell.compressed().raw()));
+        }
+        Ok(MapKeyHash::Value(0))
+    }
+
     fn map_find(
         &mut self,
         cell: Gc<'gc, JsCell>,
         key: Val<'gc>,
     ) -> Result<Option<usize>, Fail<'gc>> {
+        const HASH_THRESHOLD: usize = 16;
         let key = self.canonicalize_keyed_key(key);
         let len = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
-        for index in 0..len {
-            let empty = self
-                .scope
-                .get(cell)
-                .map_err(fail_gc)?
-                .entries_slice()
-                .get(index)
-                .is_some_and(|entry| entry.empty);
-            if empty {
-                continue;
+        if len < HASH_THRESHOLD {
+            for index in 0..len {
+                let empty = self
+                    .scope
+                    .get(cell)
+                    .map_err(fail_gc)?
+                    .entries_slice()
+                    .get(index)
+                    .is_some_and(|entry| entry.empty);
+                if empty {
+                    continue;
+                }
+                let found = self.map_slot(cell, index, true)?;
+                if self.same_value_zero(found, key)? {
+                    return Ok(Some(index));
+                }
             }
-            let found = self.map_slot(cell, index, true)?;
-            if self.same_value_zero(found, key)? {
-                return Ok(Some(index));
+            return Ok(None);
+        }
+        let (indexed_len, needs_reset) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            match object
+                .extra
+                .as_deref()
+                .and_then(|e| e.entry_index.as_deref())
+            {
+                Some(idx) if idx.indexed_len <= len => (idx.indexed_len, false),
+                Some(_) => (0, true),
+                None => (0, false),
+            }
+        };
+        let gc_epoch = self.gc_epoch;
+        if indexed_len < len || needs_reset {
+            let start = if needs_reset { 0 } else { indexed_len };
+            let mut new_hashes = Vec::with_capacity(len.saturating_sub(start));
+            for index in start..len {
+                let empty = self
+                    .scope
+                    .get(cell)
+                    .map_err(fail_gc)?
+                    .entries_slice()
+                    .get(index)
+                    .is_some_and(|entry| entry.empty);
+                if empty {
+                    continue;
+                }
+                let slot_key = self.map_slot(cell, index, true)?;
+                let hash = self.map_key_hash(slot_key)?;
+                new_hashes.push((index, hash));
+            }
+            self.scope
+                .mutate_cell_payload(cell, |object| {
+                    let extra = object.extra_mut();
+                    let idx = extra
+                        .entry_index
+                        .get_or_insert_with(|| Box::new(crate::cell::MapHashIndex::default()));
+                    if needs_reset {
+                        idx.value_buckets.clear();
+                        idx.object_indices.clear();
+                        idx.object_buckets.clear();
+                        idx.object_epoch = gc_epoch;
+                    } else if idx.object_indices.is_empty() {
+                        idx.object_epoch = gc_epoch;
+                    }
+                    for (index, hash) in new_hashes {
+                        match hash {
+                            MapKeyHash::Value(h) => {
+                                idx.value_buckets.entry(h).or_default().push(index);
+                            }
+                            MapKeyHash::Object(raw) => {
+                                idx.object_indices.push(index);
+                                if idx.object_epoch == gc_epoch {
+                                    idx.object_buckets.insert(raw, index);
+                                }
+                            }
+                        }
+                    }
+                    idx.indexed_len = len;
+                })
+                .map_err(fail_gc)?;
+        }
+        let key_hash = self.map_key_hash(key)?;
+        match key_hash {
+            MapKeyHash::Value(h) => {
+                let candidates: Vec<usize> = {
+                    let object = self.scope.get(cell).map_err(fail_gc)?;
+                    object
+                        .extra
+                        .as_deref()
+                        .and_then(|e| e.entry_index.as_deref())
+                        .and_then(|idx| idx.value_buckets.get(&h))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                for index in candidates {
+                    let empty = self
+                        .scope
+                        .get(cell)
+                        .map_err(fail_gc)?
+                        .entries_slice()
+                        .get(index)
+                        .is_none_or(|entry| entry.empty);
+                    if empty {
+                        continue;
+                    }
+                    let found = self.map_slot(cell, index, true)?;
+                    if self.same_value_zero(found, key)? {
+                        return Ok(Some(index));
+                    }
+                }
+                Ok(None)
+            }
+            MapKeyHash::Object(raw) => {
+                let needs_obj_rebuild = {
+                    let object = self.scope.get(cell).map_err(fail_gc)?;
+                    object
+                        .extra
+                        .as_deref()
+                        .and_then(|e| e.entry_index.as_deref())
+                        .is_some_and(|idx| {
+                            !idx.object_indices.is_empty() && idx.object_epoch != gc_epoch
+                        })
+                };
+                if needs_obj_rebuild {
+                    self.scope
+                        .mutate_cell_payload(cell, |object| {
+                            if let Some(extra) = &mut object.extra
+                                && let Some(idx) = extra.entry_index.as_mut()
+                            {
+                                idx.object_buckets.clear();
+                                idx.object_indices.retain(|&entry_idx| {
+                                    let Some(entry) = extra.entries.get(entry_idx) else {
+                                        return false;
+                                    };
+                                    if entry.empty {
+                                        return false;
+                                    }
+                                    let ptr_raw = entry.key.edge.raw().raw();
+                                    if ptr_raw != 0 {
+                                        idx.object_buckets.insert(ptr_raw, entry_idx);
+                                    }
+                                    true
+                                });
+                                idx.object_epoch = gc_epoch;
+                            }
+                        })
+                        .map_err(fail_gc)?;
+                }
+                let candidate = {
+                    let object = self.scope.get(cell).map_err(fail_gc)?;
+                    object
+                        .extra
+                        .as_deref()
+                        .and_then(|e| e.entry_index.as_deref())
+                        .and_then(|idx| idx.object_buckets.get(&raw).copied())
+                };
+                if let Some(index) = candidate {
+                    let empty = self
+                        .scope
+                        .get(cell)
+                        .map_err(fail_gc)?
+                        .entries_slice()
+                        .get(index)
+                        .is_none_or(|entry| entry.empty);
+                    if !empty {
+                        let found = self.map_slot(cell, index, true)?;
+                        if self.same_value_zero(found, key)? {
+                            return Ok(Some(index));
+                        }
+                    }
+                }
+                Ok(None)
             }
         }
-        Ok(None)
+    }
+
+    /// Appends one `(key, value)` record to a `Map` or `Set` cell using O(1)
+    /// per-field write barriers (`mutate_cell_field`) rather than O(size)
+    /// whole-cell tracing (`mutate_cell`).
+    fn map_push_entry(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let index = self
+            .scope
+            .mutate_cell_payload(cell, |object| {
+                let entries = &mut object.extra_mut().entries;
+                let idx = entries.len();
+                entries.push(MapEntry {
+                    key: Slot::undef(),
+                    value: Slot::undef(),
+                    empty: false,
+                });
+                idx
+            })
+            .map_err(fail_gc)?;
+        self.scope
+            .mutate_cell_field(
+                cell,
+                |object| map_entry_edge(object, index, true),
+                |object, token| {
+                    if let Some(extra) = &mut object.extra
+                        && let Some(entry) = extra.entries.get_mut(index)
+                    {
+                        write_slot(token, &mut entry.key, key);
+                    }
+                },
+            )
+            .map_err(fail_gc)?;
+        self.scope
+            .mutate_cell_field(
+                cell,
+                |object| map_entry_edge(object, index, false),
+                |object, token| {
+                    if let Some(extra) = &mut object.extra
+                        && let Some(entry) = extra.entries.get_mut(index)
+                    {
+                        write_slot(token, &mut entry.value, value);
+                    }
+                },
+            )
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    /// Tombstones one `Map` or `Set` record at `index` using O(1) per-field
+    /// write barriers and updates the lazy hash index if present.
+    fn map_clear_entry(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: usize,
+        key_hash: MapKeyHash,
+    ) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell_field(
+                cell,
+                |object| map_entry_edge(object, index, true),
+                |object, token| {
+                    if let Some(extra) = &mut object.extra
+                        && let Some(entry) = extra.entries.get_mut(index)
+                    {
+                        write_slot(token, &mut entry.key, Val::undef());
+                    }
+                },
+            )
+            .map_err(fail_gc)?;
+        self.scope
+            .mutate_cell_field(
+                cell,
+                |object| map_entry_edge(object, index, false),
+                |object, token| {
+                    if let Some(extra) = &mut object.extra {
+                        if let Some(entry) = extra.entries.get_mut(index) {
+                            write_slot(token, &mut entry.value, Val::undef());
+                            entry.empty = true;
+                        }
+                        if let Some(idx) = extra.entry_index.as_mut() {
+                            remove_from_map_index(idx, index, key_hash);
+                        }
+                    }
+                },
+            )
+            .map_err(fail_gc)?;
+        Ok(())
     }
 
     pub(crate) fn map_slot(
@@ -14523,6 +14799,46 @@ fn canonical_scan_key(text: &str) -> Option<u64> {
         return None;
     }
     Some(value)
+}
+
+fn map_entry_edge(object: &JsCell, index: usize, is_key: bool) -> &ae_gc::GcField<JsCell> {
+    static ABSENT_ENTRY: ae_gc::GcField<JsCell> = ae_gc::GcField::null();
+    match object.entries_slice().get(index) {
+        Some(entry) if is_key => &entry.key.edge,
+        Some(entry) => &entry.value.edge,
+        None => &ABSENT_ENTRY,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MapKeyHash {
+    Value(u64),
+    Object(u32),
+}
+
+fn remove_from_map_index(
+    idx: &mut crate::cell::MapHashIndex,
+    entry_index: usize,
+    hash: MapKeyHash,
+) {
+    match hash {
+        MapKeyHash::Value(h) => {
+            if let Some(bucket) = idx.value_buckets.get_mut(&h) {
+                bucket.retain(|&i| i != entry_index);
+                if bucket.is_empty() {
+                    idx.value_buckets.remove(&h);
+                }
+            }
+        }
+        MapKeyHash::Object(raw) => {
+            if idx.object_buckets.get(&raw).copied() == Some(entry_index) {
+                idx.object_buckets.remove(&raw);
+            }
+            if let Some(pos) = idx.object_indices.iter().position(|&i| i == entry_index) {
+                idx.object_indices.swap_remove(pos);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

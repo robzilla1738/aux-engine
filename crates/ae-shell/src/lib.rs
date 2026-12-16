@@ -13,6 +13,7 @@
 
 pub mod chrome_icons;
 pub mod clipboard;
+pub mod cpu_trace;
 pub mod interactive;
 pub mod viewport_renderer;
 pub mod window_chrome;

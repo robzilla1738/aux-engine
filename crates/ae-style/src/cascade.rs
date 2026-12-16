@@ -4,7 +4,7 @@
 //! §6.4.1 (origins), CSS Cascade Level 6 §3.5.5 (scope proximity), and §4 (shorthands).
 
 use ae_css::color::parse_color_from_values;
-use ae_css::parser::{ComponentValue, RawDeclaration, parse_component_values_str};
+use ae_css::parser::{BlockKind, ComponentValue, RawDeclaration, parse_component_values_str};
 use ae_css::selector::Specificity;
 use ae_css::tokenizer::Token;
 
@@ -121,6 +121,15 @@ pub enum DeferredShorthand {
     ///
     /// Spec: CSS Conditional Rules Level 5 §5.1.2.
     Container,
+    /// `grid-template`, expanded into `grid-template-rows`, `grid-template-columns`,
+    /// and `grid-template-areas`.
+    ///
+    /// Spec: CSS Grid Layout Level 2 §7.4.
+    GridTemplate,
+    /// `grid`, expanded into the six explicit-template and auto-placement longhands.
+    ///
+    /// Spec: CSS Grid Layout Level 2 §7.5.
+    Grid,
 }
 
 /// Longhands written by a supported `background` expansion, in reset order.
@@ -233,6 +242,8 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "flex" => Some(DeferredShorthand::Flex),
         "flex-flow" => Some(DeferredShorthand::FlexFlow),
         "container" => Some(DeferredShorthand::Container),
+        "grid-template" => Some(DeferredShorthand::GridTemplate),
+        "grid" => Some(DeferredShorthand::Grid),
         _ => None,
     }
 }
@@ -253,6 +264,8 @@ impl DeferredShorthand {
             Self::Flex => FLEX_LONGHANDS.to_vec(),
             Self::FlexFlow => FLEX_FLOW_LONGHANDS.to_vec(),
             Self::Container => CONTAINER_LONGHANDS.to_vec(),
+            Self::GridTemplate => GRID_TEMPLATE_LONGHANDS.to_vec(),
+            Self::Grid => GRID_LONGHANDS.to_vec(),
         }
     }
 }
@@ -563,6 +576,421 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Flex => expand_flex(declaration, out),
         DeferredShorthand::FlexFlow => expand_flex_flow(declaration, out),
         DeferredShorthand::Container => expand_container(declaration, out),
+        DeferredShorthand::GridTemplate => expand_grid_template(declaration, out),
+        DeferredShorthand::Grid => expand_grid(declaration, out),
+    }
+}
+
+/// Longhands written by `grid-template`, in reset order (CSS Grid Layout 2 §7.4).
+const GRID_TEMPLATE_LONGHANDS: [&str; 3] = [
+    "grid-template-rows",
+    "grid-template-columns",
+    "grid-template-areas",
+];
+
+/// Longhands written by `grid`, in reset order (CSS Grid Layout 2 §7.5).
+const GRID_LONGHANDS: [&str; 6] = [
+    "grid-template-rows",
+    "grid-template-columns",
+    "grid-template-areas",
+    "grid-auto-rows",
+    "grid-auto-columns",
+    "grid-auto-flow",
+];
+
+fn ident_tokens(ident: &str) -> Vec<ComponentValue> {
+    vec![ComponentValue::PreservedToken(Token::Ident(
+        ident.to_owned(),
+    ))]
+}
+
+fn split_single_top_level_slash(
+    tokens: &[ComponentValue],
+) -> Result<(&[ComponentValue], Option<&[ComponentValue]>), ()> {
+    let mut slash_pos = None;
+    for (idx, item) in tokens.iter().enumerate() {
+        if matches!(item, ComponentValue::PreservedToken(Token::Delim('/'))) {
+            if slash_pos.is_some() {
+                return Err(());
+            }
+            slash_pos = Some(idx);
+        }
+    }
+    match slash_pos {
+        Some(pos) => Ok((
+            ae_css::parser::trim_whitespace_slice(&tokens[..pos]),
+            Some(ae_css::parser::trim_whitespace_slice(&tokens[pos + 1..])),
+        )),
+        None => Ok((tokens, None)),
+    }
+}
+
+fn push_separated(target: &mut Vec<ComponentValue>, item: ComponentValue) {
+    if !target.is_empty() {
+        target.push(ComponentValue::PreservedToken(Token::Whitespace));
+    }
+    target.push(item);
+}
+
+fn contains_repeat_function(tokens: &[ComponentValue]) -> bool {
+    tokens.iter().any(|item| {
+        matches!(
+            item,
+            ComponentValue::Function { name, .. } if name.eq_ignore_ascii_case("repeat")
+        )
+    })
+}
+
+fn is_single_ident(tokens: &[ComponentValue], expected: &str) -> bool {
+    matches!(
+        tokens,
+        [ComponentValue::PreservedToken(Token::Ident(kw))] if kw.eq_ignore_ascii_case(expected)
+    )
+}
+
+/// Parses a `grid-template` value into `(rows, columns, areas)` longhand token lists.
+///
+/// Spec: CSS Grid Layout Level 2 §7.4 (`none | <'grid-template-rows'> / <'grid-template-columns'>
+/// | [ <line-names>? <string> <track-size>? <line-names>? ]+ [ / <explicit-track-list> ]?`).
+fn parse_grid_template_values(
+    trimmed: &[ComponentValue],
+) -> Option<(
+    Vec<ComponentValue>,
+    Vec<ComponentValue>,
+    Vec<ComponentValue>,
+)> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_single_ident(trimmed, "none") {
+        return Some((
+            ident_tokens("none"),
+            ident_tokens("none"),
+            ident_tokens("none"),
+        ));
+    }
+    let (left, right_opt) = split_single_top_level_slash(trimmed).ok()?;
+    if left.is_empty() {
+        return None;
+    }
+    let has_string = left
+        .iter()
+        .any(|cv| matches!(cv, ComponentValue::PreservedToken(Token::String(_))));
+    if !has_string {
+        let right = right_opt?;
+        if right.is_empty()
+            || !crate::properties::validate_declaration_value("grid-template-rows", left)
+            || !crate::properties::validate_declaration_value("grid-template-columns", right)
+        {
+            return None;
+        }
+        return Some((left.to_vec(), right.to_vec(), ident_tokens("none")));
+    }
+    parse_grid_template_areas_form(left, right_opt)
+}
+
+fn merge_line_names(pending: &mut Option<Vec<ComponentValue>>, extra: &[ComponentValue]) {
+    match pending {
+        Some(existing) => {
+            if !existing.is_empty() && !extra.is_empty() {
+                existing.push(ComponentValue::PreservedToken(Token::Whitespace));
+            }
+            existing.extend(extra.iter().cloned());
+        }
+        None => *pending = Some(extra.to_vec()),
+    }
+}
+
+fn push_line_names(rows_tokens: &mut Vec<ComponentValue>, names: Vec<ComponentValue>) {
+    push_separated(
+        rows_tokens,
+        ComponentValue::SimpleBlock {
+            kind: BlockKind::Square,
+            value: names,
+        },
+    );
+}
+
+/// Parses the ASCII-art `<string>` form of `grid-template` (CSS Grid 2 §7.4).
+fn parse_grid_template_areas_form(
+    left: &[ComponentValue],
+    right_opt: Option<&[ComponentValue]>,
+) -> Option<(
+    Vec<ComponentValue>,
+    Vec<ComponentValue>,
+    Vec<ComponentValue>,
+)> {
+    let items: Vec<&ComponentValue> = left
+        .iter()
+        .filter(|cv| !matches!(cv, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    let mut rows_tokens = Vec::new();
+    let mut areas_tokens = Vec::new();
+    let mut pending_names: Option<Vec<ComponentValue>> = None;
+    let mut i = 0usize;
+    while i < items.len() {
+        if let ComponentValue::SimpleBlock {
+            kind: BlockKind::Square,
+            value,
+        } = items[i]
+        {
+            merge_line_names(&mut pending_names, value);
+            i += 1;
+        }
+        let Some(row_string @ ComponentValue::PreservedToken(Token::String(_))) = items.get(i)
+        else {
+            return None;
+        };
+        if let Some(names) = pending_names.take() {
+            push_line_names(&mut rows_tokens, names);
+        }
+        push_separated(&mut areas_tokens, (*row_string).clone());
+        i += 1;
+
+        if let Some(&next) = items.get(i)
+            && !matches!(
+                next,
+                ComponentValue::PreservedToken(Token::String(_))
+                    | ComponentValue::SimpleBlock {
+                        kind: BlockKind::Square,
+                        ..
+                    }
+            )
+        {
+            if contains_repeat_function(std::slice::from_ref(next))
+                || !crate::properties::validate_declaration_value(
+                    "grid-auto-rows",
+                    std::slice::from_ref(next),
+                )
+            {
+                return None;
+            }
+            push_separated(&mut rows_tokens, next.clone());
+            i += 1;
+        } else {
+            push_separated(
+                &mut rows_tokens,
+                ComponentValue::PreservedToken(Token::Ident("auto".to_owned())),
+            );
+        }
+
+        if let Some(ComponentValue::SimpleBlock {
+            kind: BlockKind::Square,
+            value,
+        }) = items.get(i)
+        {
+            pending_names = Some(value.clone());
+            i += 1;
+        }
+    }
+    if let Some(names) = pending_names {
+        push_line_names(&mut rows_tokens, names);
+    }
+    if areas_tokens.is_empty()
+        || !crate::properties::validate_declaration_value("grid-template-areas", &areas_tokens)
+    {
+        return None;
+    }
+
+    let columns_tokens = match right_opt {
+        None => ident_tokens("none"),
+        Some(right) => {
+            if right.is_empty()
+                || is_single_ident(right, "none")
+                || is_single_ident(right, "subgrid")
+                || is_single_ident(right, "masonry")
+                || contains_repeat_function(right)
+                || !crate::properties::validate_declaration_value("grid-template-columns", right)
+            {
+                return None;
+            }
+            right.to_vec()
+        }
+    };
+    Some((rows_tokens, columns_tokens, areas_tokens))
+}
+
+fn starts_with_auto_flow_or_dense(tokens: &[ComponentValue]) -> bool {
+    matches!(
+        tokens.first(),
+        Some(ComponentValue::PreservedToken(Token::Ident(kw)))
+            if kw.eq_ignore_ascii_case("auto-flow") || kw.eq_ignore_ascii_case("dense")
+    )
+}
+
+/// Parses `[ auto-flow && dense? ] <'grid-auto-*'>?`, returning `(dense, auto_tracks)`.
+fn parse_auto_flow_side(tokens: &[ComponentValue]) -> Option<(bool, Vec<ComponentValue>)> {
+    let non_ws: Vec<(usize, &ComponentValue)> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, cv)| !matches!(cv, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    if non_ws.is_empty() {
+        return None;
+    }
+    let is_ident = |cv: &ComponentValue, expected: &str| {
+        matches!(
+            cv,
+            ComponentValue::PreservedToken(Token::Ident(kw)) if kw.eq_ignore_ascii_case(expected)
+        )
+    };
+    let (dense, consumed) = if is_ident(non_ws[0].1, "auto-flow") {
+        if non_ws.len() >= 2 && is_ident(non_ws[1].1, "dense") {
+            (true, 2usize)
+        } else {
+            (false, 1usize)
+        }
+    } else if is_ident(non_ws[0].1, "dense") {
+        if non_ws.len() >= 2 && is_ident(non_ws[1].1, "auto-flow") {
+            (true, 2usize)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let auto_tracks = if consumed == non_ws.len() {
+        ident_tokens("auto")
+    } else {
+        let rest_start = non_ws[consumed - 1].0 + 1;
+        let rest = ae_css::parser::trim_whitespace_slice(&tokens[rest_start..]);
+        if rest.is_empty() || !crate::properties::validate_declaration_value("grid-auto-rows", rest)
+        {
+            return None;
+        }
+        rest.to_vec()
+    };
+    Some((dense, auto_tracks))
+}
+
+fn auto_flow_tokens(axis: &str, dense: bool) -> Vec<ComponentValue> {
+    if dense {
+        vec![
+            ComponentValue::PreservedToken(Token::Ident(axis.to_owned())),
+            ComponentValue::PreservedToken(Token::Whitespace),
+            ComponentValue::PreservedToken(Token::Ident("dense".to_owned())),
+        ]
+    } else {
+        ident_tokens(axis)
+    }
+}
+
+/// Expands `grid-template` into `grid-template-rows`, `grid-template-columns`,
+/// and `grid-template-areas`.
+///
+/// Spec: CSS Grid Layout Level 2 §7.4.
+fn expand_grid_template(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in GRID_TEMPLATE_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let Some((rows, columns, areas)) = parse_grid_template_values(trimmed) else {
+        return;
+    };
+    for (name, value) in [
+        ("grid-template-rows", rows),
+        ("grid-template-columns", columns),
+        ("grid-template-areas", areas),
+    ] {
+        out.push(RawDeclaration {
+            name: name.to_owned(),
+            value,
+            important: declaration.important,
+        });
+    }
+}
+
+/// Expands `grid` into `grid-template-rows`, `grid-template-columns`,
+/// `grid-template-areas`, `grid-auto-rows`, `grid-auto-columns`, and
+/// `grid-auto-flow`.
+///
+/// Spec: CSS Grid Layout Level 2 §7.5.
+fn expand_grid(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if trimmed.is_empty() {
+        return;
+    }
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        for name in GRID_LONGHANDS {
+            out.push(RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: declaration.important,
+            });
+        }
+        return;
+    }
+    let Ok((left, right_opt)) = split_single_top_level_slash(trimmed) else {
+        return;
+    };
+    let expanded = if let Some(right) = right_opt
+        && starts_with_auto_flow_or_dense(left)
+    {
+        let Some((dense, auto_rows)) = parse_auto_flow_side(left) else {
+            return;
+        };
+        if right.is_empty()
+            || !crate::properties::validate_declaration_value("grid-template-columns", right)
+        {
+            return;
+        }
+        [
+            ("grid-template-rows", ident_tokens("none")),
+            ("grid-template-columns", right.to_vec()),
+            ("grid-template-areas", ident_tokens("none")),
+            ("grid-auto-rows", auto_rows),
+            ("grid-auto-columns", ident_tokens("auto")),
+            ("grid-auto-flow", auto_flow_tokens("row", dense)),
+        ]
+    } else if let Some(right) = right_opt
+        && starts_with_auto_flow_or_dense(right)
+    {
+        let Some((dense, auto_columns)) = parse_auto_flow_side(right) else {
+            return;
+        };
+        if left.is_empty()
+            || !crate::properties::validate_declaration_value("grid-template-rows", left)
+        {
+            return;
+        }
+        [
+            ("grid-template-rows", left.to_vec()),
+            ("grid-template-columns", ident_tokens("none")),
+            ("grid-template-areas", ident_tokens("none")),
+            ("grid-auto-rows", ident_tokens("auto")),
+            ("grid-auto-columns", auto_columns),
+            ("grid-auto-flow", auto_flow_tokens("column", dense)),
+        ]
+    } else {
+        let Some((rows, columns, areas)) = parse_grid_template_values(trimmed) else {
+            return;
+        };
+        [
+            ("grid-template-rows", rows),
+            ("grid-template-columns", columns),
+            ("grid-template-areas", areas),
+            ("grid-auto-rows", ident_tokens("auto")),
+            ("grid-auto-columns", ident_tokens("auto")),
+            ("grid-auto-flow", ident_tokens("row")),
+        ]
+    };
+    for (name, value) in expanded {
+        out.push(RawDeclaration {
+            name: name.to_owned(),
+            value,
+            important: declaration.important,
+        });
     }
 }
 
@@ -2713,5 +3141,170 @@ mod tests {
         )]);
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].name, "background");
+    }
+
+    #[test]
+    fn grid_template_shorthand_expands_all_forms() {
+        // Spec: CSS Grid Layout Level 2 §7.4 (`grid-template`).
+        let by = |decls: &[RawDeclaration], name: &str| {
+            decls
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| ae_css::parser::serialize_component_values(&d.value))
+        };
+
+        let none = expand_shorthands(&[decl("grid-template", "none", false)]);
+        assert_eq!(none.len(), GRID_TEMPLATE_LONGHANDS.len());
+        assert_eq!(by(&none, "grid-template-rows").as_deref(), Some("none"));
+        assert_eq!(by(&none, "grid-template-columns").as_deref(), Some("none"));
+        assert_eq!(by(&none, "grid-template-areas").as_deref(), Some("none"));
+
+        let tracks =
+            expand_shorthands(&[decl("grid-template", "100px 1fr / repeat(3, 1fr)", true)]);
+        assert_eq!(tracks.len(), 3);
+        assert!(tracks.iter().all(|d| d.important));
+        assert_eq!(
+            by(&tracks, "grid-template-rows").as_deref(),
+            Some("100px 1fr")
+        );
+        assert_eq!(
+            by(&tracks, "grid-template-columns").as_deref(),
+            Some("repeat(3, 1fr)")
+        );
+        assert_eq!(by(&tracks, "grid-template-areas").as_deref(), Some("none"));
+
+        let areas = expand_shorthands(&[decl(
+            "grid-template",
+            r#"[header-top] "a a" 50px [header-bottom] [main-top] "b c" / 1fr 2fr"#,
+            false,
+        )]);
+        assert_eq!(areas.len(), 3);
+        assert_eq!(
+            by(&areas, "grid-template-rows").as_deref(),
+            Some("[header-top] 50px [header-bottom main-top] auto")
+        );
+        assert_eq!(
+            by(&areas, "grid-template-columns").as_deref(),
+            Some("1fr 2fr")
+        );
+        assert_eq!(
+            by(&areas, "grid-template-areas").as_deref(),
+            Some(r#""a a" "b c""#)
+        );
+
+        let inherit = expand_shorthands(&[decl("grid-template", "inherit", false)]);
+        assert_eq!(inherit.len(), 3);
+        assert!(
+            inherit
+                .iter()
+                .all(|d| { ae_css::parser::serialize_component_values(&d.value) == "inherit" })
+        );
+
+        // Invalid forms: `repeat()` in areas columns, ragged rows, extra slash, unknown ident.
+        assert_eq!(
+            expand_shorthands(&[decl("grid-template", r#""a b" / repeat(2, 1fr)"#, false)]),
+            []
+        );
+        assert_eq!(
+            expand_shorthands(&[decl("grid-template", r#""a b" "c""#, false)]),
+            []
+        );
+        assert_eq!(
+            expand_shorthands(&[decl("grid-template", "1fr / 1fr / 1fr", false)]),
+            []
+        );
+        assert_eq!(
+            expand_shorthands(&[decl("grid-template", "auto-flow / 1fr", false)]),
+            []
+        );
+    }
+
+    #[test]
+    fn grid_shorthand_expands_auto_flow_and_template_forms() {
+        // Spec: CSS Grid Layout Level 2 §7.5 (`grid`).
+        let by = |decls: &[RawDeclaration], name: &str| {
+            decls
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| ae_css::parser::serialize_component_values(&d.value))
+        };
+
+        // Row auto-flow shorthand (e.g. `grid: auto-flow / 1fr 1fr 1fr`).
+        let row_flow = expand_shorthands(&[decl("grid", "auto-flow / 1fr 1fr 1fr", false)]);
+        assert_eq!(row_flow.len(), GRID_LONGHANDS.len());
+        assert_eq!(by(&row_flow, "grid-template-rows").as_deref(), Some("none"));
+        assert_eq!(
+            by(&row_flow, "grid-template-columns").as_deref(),
+            Some("1fr 1fr 1fr")
+        );
+        assert_eq!(
+            by(&row_flow, "grid-template-areas").as_deref(),
+            Some("none")
+        );
+        assert_eq!(by(&row_flow, "grid-auto-rows").as_deref(), Some("auto"));
+        assert_eq!(by(&row_flow, "grid-auto-columns").as_deref(), Some("auto"));
+        assert_eq!(by(&row_flow, "grid-auto-flow").as_deref(), Some("row"));
+
+        // Dense row auto-flow with explicit auto-rows track size.
+        let dense_row =
+            expand_shorthands(&[decl("grid", "dense auto-flow 80px / repeat(2, 1fr)", true)]);
+        assert_eq!(dense_row.len(), 6);
+        assert!(dense_row.iter().all(|d| d.important));
+        assert_eq!(by(&dense_row, "grid-auto-rows").as_deref(), Some("80px"));
+        assert_eq!(
+            by(&dense_row, "grid-auto-flow").as_deref(),
+            Some("row dense")
+        );
+        assert_eq!(
+            by(&dense_row, "grid-template-columns").as_deref(),
+            Some("repeat(2, 1fr)")
+        );
+
+        // Column auto-flow with explicit auto-columns track size.
+        let col_flow =
+            expand_shorthands(&[decl("grid", "100px 200px / auto-flow dense 50px", false)]);
+        assert_eq!(col_flow.len(), 6);
+        assert_eq!(
+            by(&col_flow, "grid-template-rows").as_deref(),
+            Some("100px 200px")
+        );
+        assert_eq!(
+            by(&col_flow, "grid-template-columns").as_deref(),
+            Some("none")
+        );
+        assert_eq!(by(&col_flow, "grid-auto-rows").as_deref(), Some("auto"));
+        assert_eq!(by(&col_flow, "grid-auto-columns").as_deref(), Some("50px"));
+        assert_eq!(
+            by(&col_flow, "grid-auto-flow").as_deref(),
+            Some("column dense")
+        );
+
+        // Template form resets all auto longhands to initial values.
+        let tmpl = expand_shorthands(&[decl("grid", "1fr / 1fr 2fr", false)]);
+        assert_eq!(tmpl.len(), 6);
+        assert_eq!(by(&tmpl, "grid-template-rows").as_deref(), Some("1fr"));
+        assert_eq!(
+            by(&tmpl, "grid-template-columns").as_deref(),
+            Some("1fr 2fr")
+        );
+        assert_eq!(by(&tmpl, "grid-auto-flow").as_deref(), Some("row"));
+
+        // Invalid forms are rejected (both expansion and `@supports` validation).
+        assert_eq!(
+            expand_shorthands(&[decl("grid", "auto-flow / auto-flow", false)]),
+            []
+        );
+        assert_eq!(expand_shorthands(&[decl("grid", "dense / 1fr", false)]), []);
+        assert_eq!(expand_shorthands(&[decl("grid", "bogus", false)]), []);
+
+        // `var()` defers expansion until substitution time.
+        let deferred = expand_shorthands(&[decl("grid", "auto-flow / var(--cols)", false)]);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].name, "grid");
+        assert_eq!(deferred_shorthand("grid"), Some(DeferredShorthand::Grid));
+        assert_eq!(
+            deferred_shorthand("grid-template"),
+            Some(DeferredShorthand::GridTemplate)
+        );
     }
 }

@@ -100,6 +100,8 @@ pub(crate) enum InlineBody<'a> {
     Atomic {
         element: &'a ElementNode<'a>,
         inherited: Inherited,
+        /// Element path of this atomic inline box inside its enclosing flow.
+        path: Vec<usize>,
     },
     /// A ruby container: its bases sit on the line and its annotations
     /// are stacked above them.
@@ -152,8 +154,15 @@ pub(crate) struct LineLayout {
     pub floats: Vec<Fragment>,
     pub end_y: f64,
     pub break_token: Option<BreakToken>,
-    /// Padding boxes of relative inlines, unioned when the inline split.
+    /// Padding boxes of relative inlines, unioned when the inline split, plus
+    /// any relative-inline boxes adopted from nested static atomic inline boxes.
     pub inline_bounds: Vec<(Vec<usize>, PhysicalRect)>,
+    /// Table-row border boxes adopted from nested static atomic inline boxes.
+    pub row_bounds: Vec<(Vec<usize>, PhysicalRect)>,
+    /// Static anchors adopted from nested static atomic inline boxes.
+    pub atomic_static_anchors: Vec<(Vec<usize>, crate::block::StaticAnchor)>,
+    /// Out-of-flow subtrees dropped inside nested atomic inline boxes.
+    pub dropped_out_of_flow: usize,
     /// Inline-start and block-start positions of inline-level out-of-flow boxes in this IFC.
     ///
     /// Spec: CSS 2.2 §10.3.7 and §10.6.4.
@@ -184,6 +193,12 @@ struct AtomicBox {
     font_size: f64,
     /// UAX #9 level of the neutral object the box contributes to the line.
     level: u8,
+    /// Path of this atomic box inside its enclosing flow, for adopting records.
+    path: Vec<usize>,
+    inline_bounds: Vec<(Vec<usize>, PhysicalRect)>,
+    row_bounds: Vec<(Vec<usize>, PhysicalRect)>,
+    static_anchors: Vec<(Vec<usize>, crate::block::StaticAnchor)>,
+    dropped_out_of_flow: usize,
 }
 
 /// `vertical-align` of one inline-level box.
@@ -347,6 +362,10 @@ pub(crate) fn layout_lines(
     let mut lines = Vec::new();
     let mut floats = Vec::new();
     let mut spans = Vec::new();
+    let mut atomic_inline_bounds = Vec::new();
+    let mut atomic_row_bounds = Vec::new();
+    let mut atomic_static_anchors = Vec::new();
+    let mut dropped_out_of_flow = 0usize;
     let mut static_marks = Vec::new();
     let mut placed_floats = std::collections::BTreeSet::new();
     let mut first_line = resume.is_none();
@@ -430,12 +449,17 @@ pub(crate) fn layout_lines(
             && !lines.is_empty()
             && local_y + fitted.height.max(strut_height) > limit + EPS
         {
+            let mut inline_bounds = relative_inline_blocks(spans);
+            inline_bounds.extend(atomic_inline_bounds);
             return Ok(LineLayout {
                 lines,
                 floats,
                 end_y: local_y,
                 break_token: Some(token_at(&runs, cursor)),
-                inline_bounds: relative_inline_blocks(spans),
+                inline_bounds,
+                row_bounds: atomic_row_bounds,
+                atomic_static_anchors,
+                dropped_out_of_flow,
                 static_marks,
             });
         }
@@ -455,9 +479,14 @@ pub(crate) fn layout_lines(
             first_line: use_first_line,
             justify,
         };
-        let (fragment, line_spans, line_static_marks) = build_line(&runs, cursor, &fitted, &frame);
+        let (fragment, line_spans, line_static_marks, adopted) =
+            build_line(&runs, cursor, &fitted, &frame);
         spans.extend(line_spans);
         static_marks.extend(line_static_marks);
+        atomic_inline_bounds.extend(adopted.inline_bounds);
+        atomic_row_bounds.extend(adopted.row_bounds);
+        atomic_static_anchors.extend(adopted.static_anchors);
+        dropped_out_of_flow = dropped_out_of_flow.saturating_add(adopted.dropped_out_of_flow);
         lines.push(fragment);
         local_y += height;
         cursor = if use_first_line {
@@ -470,12 +499,17 @@ pub(crate) fn layout_lines(
             break;
         }
     }
+    let mut inline_bounds = relative_inline_blocks(spans);
+    inline_bounds.extend(atomic_inline_bounds);
     Ok(LineLayout {
         lines,
         floats,
         end_y: local_y,
         break_token: None,
-        inline_bounds: relative_inline_blocks(spans),
+        inline_bounds,
+        row_bounds: atomic_row_bounds,
+        atomic_static_anchors,
+        dropped_out_of_flow,
         static_marks,
     })
 }
@@ -570,6 +604,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
             }
             InlineBody::StaticMark { path } => {
                 let mut run = Run::new(false, false, Some(index));
+                run.edges.clone_from(&item.edges);
                 run.static_mark = Some(path.clone());
                 runs.push(run);
             }
@@ -587,8 +622,12 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 push_break_run(&mut runs, index, element, inherited, ctx)?;
                 collapse_state.note_break();
             }
-            InlineBody::Atomic { element, inherited } => {
-                let atomic = layout_atomic(element, *inherited, ctx)?;
+            InlineBody::Atomic {
+                element,
+                inherited,
+                path,
+            } => {
+                let atomic = layout_atomic(element, *inherited, path, ctx)?;
                 let mut run = Run::new(false, false, Some(index));
                 run.lead = lead;
                 run.tail = tail;
@@ -1617,12 +1656,21 @@ type LineSpans = Vec<(Vec<usize>, PhysicalRect)>;
 /// Static-position marks `(path, x, y)` for absolutely positioned descendants of one line.
 type StaticMarks = Vec<(Vec<usize>, f64, f64)>;
 
+/// Flow records adopted from static atomic inline boxes painted on one line.
+#[derive(Default)]
+struct AdoptedLineRecords {
+    inline_bounds: Vec<(Vec<usize>, PhysicalRect)>,
+    row_bounds: Vec<(Vec<usize>, PhysicalRect)>,
+    static_anchors: Vec<(Vec<usize>, crate::block::StaticAnchor)>,
+    dropped_out_of_flow: usize,
+}
+
 fn build_line(
     runs: &[Run],
     start: Cursor,
     fitted: &Fit,
     frame: &LineFrame<'_>,
-) -> (Fragment, LineSpans, StaticMarks) {
+) -> (Fragment, LineSpans, StaticMarks, AdoptedLineRecords) {
     let units = line_units(runs, start, fitted.content_end, frame.first_line);
     let levels = unit_levels(runs, &units, frame.ctx.block.direction, frame.first_line);
     // A trailing collapsible space is trimmed off the painted line but still
@@ -1671,7 +1719,7 @@ fn build_line(
         .filter(|(_, span)| span.edge.relative)
         .map(|(path, span)| (path, inline_padding_box(&span, painter.baseline)))
         .collect();
-    (line, spans, painter.static_marks)
+    (line, spans, painter.static_marks, painter.adopted)
 }
 
 /// Paints one line's units in visual order.
@@ -1699,6 +1747,7 @@ struct Painter<'a, 'b> {
     first_cluster: bool,
     children: Vec<Fragment>,
     static_marks: Vec<(Vec<usize>, f64, f64)>,
+    adopted: AdoptedLineRecords,
     open: std::collections::BTreeMap<Vec<usize>, OpenInline>,
 }
 
@@ -1755,6 +1804,7 @@ impl<'a, 'b> Painter<'a, 'b> {
             first_cluster: true,
             children: Vec::new(),
             static_marks: Vec::new(),
+            adopted: AdoptedLineRecords::default(),
             open: std::collections::BTreeMap::new(),
         }
     }
@@ -1808,12 +1858,44 @@ impl<'a, 'b> Painter<'a, 'b> {
         let shift = self.runs[run]
             .align
             .shift(atomic.above, atomic.below, &basis);
+        let dx = self.pen + atomic.margin_left;
+        let dy = self.baseline - shift - atomic.baseline;
         let mut placed = atomic.fragment.clone();
-        shift_fragment(
-            &mut placed,
-            self.pen + atomic.margin_left,
-            self.baseline - shift - atomic.baseline,
-        );
+        shift_fragment(&mut placed, dx, dy);
+        if !atomic.path.is_empty() {
+            let prefix_path = |inner: &[usize]| {
+                let mut full = Vec::with_capacity(atomic.path.len() + inner.len());
+                full.extend_from_slice(&atomic.path);
+                full.extend_from_slice(inner);
+                full
+            };
+            for (path, rect) in &atomic.inline_bounds {
+                let mut shifted = *rect;
+                shifted.x += dx;
+                shifted.y += dy;
+                self.adopted
+                    .inline_bounds
+                    .push((prefix_path(path), shifted));
+            }
+            for (path, rect) in &atomic.row_bounds {
+                let mut shifted = *rect;
+                shifted.x += dx;
+                shifted.y += dy;
+                self.adopted.row_bounds.push((prefix_path(path), shifted));
+            }
+            for (path, anchor) in &atomic.static_anchors {
+                let mut shifted = *anchor;
+                shifted.x += dx;
+                shifted.y = shifted.y.map(|y| y + dy);
+                self.adopted
+                    .static_anchors
+                    .push((prefix_path(path), shifted));
+            }
+        }
+        self.adopted.dropped_out_of_flow = self
+            .adopted
+            .dropped_out_of_flow
+            .saturating_add(atomic.dropped_out_of_flow);
         self.children
             .push(wrap_effect_groups(placed, &self.runs[run].effect_groups));
         self.pen += atomic.margin_width;
@@ -2407,6 +2489,7 @@ fn finite_stops(tab_size: f64) -> usize {
 fn layout_atomic(
     element: &ElementNode<'_>,
     inherited: Inherited,
+    path: &[usize],
     ctx: &LineContext<'_>,
 ) -> Result<AtomicBox, LayoutError> {
     let used = resolve(element.style, &inherited)?;
@@ -2432,6 +2515,11 @@ fn layout_atomic(
             align,
             font_size,
             level,
+            path: Vec::new(),
+            inline_bounds: Vec::new(),
+            row_bounds: Vec::new(),
+            static_anchors: Vec::new(),
+            dropped_out_of_flow: 0,
         });
     }
     let constraint = ConstraintSpace {
@@ -2488,6 +2576,11 @@ fn layout_atomic(
         align,
         font_size,
         level,
+        path: path.to_vec(),
+        inline_bounds: laid.inline_bounds.into_iter().collect(),
+        row_bounds: laid.row_bounds.into_iter().collect(),
+        static_anchors: laid.static_anchors.into_iter().collect(),
+        dropped_out_of_flow: laid.dropped_out_of_flow,
     })
 }
 
@@ -2618,6 +2711,11 @@ fn layout_ruby(
         align: vertical_align(element.style, &used)?,
         font_size: used.font_size,
         level: inline_level(&used, ctx.block.direction),
+        path: Vec::new(),
+        inline_bounds: Vec::new(),
+        row_bounds: Vec::new(),
+        static_anchors: Vec::new(),
+        dropped_out_of_flow: 0,
     })
 }
 

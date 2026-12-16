@@ -16678,3 +16678,111 @@ fn flex_column_item_transfers_definite_width_across_aspect_ratio() -> Result<(),
     near("col item h", child.rect.height, 50.0)?;
     Ok(())
 }
+
+#[test]
+fn relative_inline_inside_inline_block_places_absolute_child() -> Result<(), String> {
+    // Spec: CSS Position 3 §2.1 & CSS Inline 3 §2 — a `position: relative`
+    // inline inside an atomic `inline-block` establishes a valid containing
+    // block for its `position: absolute` descendants rather than dropping them.
+    let root_style = mono_styles(&[("display", "block")]);
+    let inline_block_style = mono_styles(&[
+        ("display", "inline-block"),
+        ("width", "120px"),
+        ("padding-left", "10px"),
+        ("padding-top", "5px"),
+    ]);
+    let rel_inline_style = mono_styles(&[("display", "inline"), ("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "4px"),
+        ("left", "6px"),
+        ("width", "18px"),
+        ("height", "12px"),
+    ]);
+    let rel_inline = element(
+        &rel_inline_style,
+        vec![
+            Node::Text("ABCD"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let inline_block = element(&inline_block_style, vec![Node::Element(rel_inline)]);
+    let root = element(&root_style, vec![Node::Element(inline_block)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    assert_eq!(laid.dropped_out_of_flow, 0);
+    let abs_frag = find_box(&laid.fragment_tree.root, 18.0, 12.0)?;
+    // Inline starts at inline-block's content box (x = 10, y = 5); absolute offsets (+6, +4).
+    near("abs x", abs_frag.rect.x, 16.0)?;
+    near("abs y", abs_frag.rect.y, 9.0)?;
+    Ok(())
+}
+
+#[test]
+fn relative_mixed_inline_split_around_block_places_absolute_child() -> Result<(), String> {
+    // Spec: CSS 2.2 §9.2.1.1 & CSS Position 3 §2.1 — a `position: relative`
+    // inline split around a block child forms a containing block from the
+    // bounding box of its split pieces so `position: absolute` descendants
+    // place cleanly without being dropped.
+    let root_style = mono_styles(&[("display", "block"), ("width", "200px")]);
+    let rel_inline_style = mono_styles(&[("display", "inline"), ("position", "relative")]);
+    let inner_block_style = styles(&[("display", "block"), ("width", "80px"), ("height", "30px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "5px"),
+        ("left", "12px"),
+        ("width", "14px"),
+        ("height", "16px"),
+    ]);
+    let rel_inline = element(
+        &rel_inline_style,
+        vec![
+            Node::Element(element(&inner_block_style, Vec::new())),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(rel_inline)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    assert_eq!(laid.dropped_out_of_flow, 0);
+    let abs_frag = find_box(&laid.fragment_tree.root, 14.0, 16.0)?;
+    near("split abs x", abs_frag.rect.x, 12.0)?;
+    near("split abs y", abs_frag.rect.y, 5.0)?;
+    Ok(())
+}
+
+#[test]
+fn transform_on_non_replaced_inline_does_not_drop_absolute_descendant() -> Result<(), String> {
+    // Spec: CSS Transforms 1 §3 — `transform` does not apply to non-replaced
+    // inline boxes, so it must not create an unrepresentable containing block
+    // that drops `position: absolute` descendants.
+    let root_style = mono_styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("width", "200px"),
+    ]);
+    let transformed_inline_style =
+        mono_styles(&[("display", "inline"), ("transform", "translateX(10px)")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "7px"),
+        ("left", "15px"),
+        ("width", "22px"),
+        ("height", "11px"),
+    ]);
+    let inline = element(
+        &transformed_inline_style,
+        vec![
+            Node::Text("hi"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(inline)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    assert_eq!(laid.dropped_out_of_flow, 0);
+    let abs_frag = find_box(&laid.fragment_tree.root, 22.0, 11.0)?;
+    near("abs x", abs_frag.rect.x, 15.0)?;
+    near("abs y", abs_frag.rect.y, 7.0)?;
+    Ok(())
+}

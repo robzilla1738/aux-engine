@@ -258,15 +258,27 @@ enum Slot {
     Failed(ResourceFailure),
 }
 
-/// Thread-safe reusable subresource cache shared across repaints.
+/// Thread-safe reusable subresource cache shared across repaints and
+/// background progressive loaders.
 ///
 /// Interactive embedders repainting the same document on scroll, input, or
 /// animations can pass one instance on [`crate::render::RenderOptions::subresource_cache`]
-/// so already-fetched stylesheets, scripts, images, and fonts are served
-/// without repeating HTTP/HTTPS requests.
-#[derive(Debug, Clone, Default)]
+/// so already-fetched stylesheets, scripts, images (including off-thread
+/// decoded bitmaps), and fonts are served without repeating HTTP/HTTPS
+/// requests.
+#[derive(Clone, Default)]
 pub struct SharedSubresourceCache {
     entries: Arc<std::sync::Mutex<HashMap<String, Slot>>>,
+    decoded_images: Arc<std::sync::Mutex<HashMap<String, Arc<ae_raster::scene::Image>>>>,
+    pending_misses: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl std::fmt::Debug for SharedSubresourceCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedSubresourceCache")
+            .field("entries", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for SharedSubresourceCache {
@@ -282,13 +294,20 @@ impl SharedSubresourceCache {
         Self::default()
     }
 
-    /// Removes all cached subresources.
+    /// Removes all cached subresources, pre-decoded images, and pending misses.
     pub fn clear(&self) {
-        let mut guard = self
-            .entries
+        self.entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.decoded_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.pending_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Returns the number of cached subresource URLs.
@@ -305,6 +324,87 @@ impl SharedSubresourceCache {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether `key` already has a cached entry (ready or terminal failure).
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.contains_key(key)
+    }
+
+    /// Returns a pre-decoded image if a background progressive worker already
+    /// decoded `key` off the window thread.
+    #[must_use]
+    pub fn get_decoded_image(&self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
+        let guard = self
+            .decoded_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(key).cloned()
+    }
+
+    /// Stores a pre-decoded image produced off the window thread (bounded).
+    pub(crate) fn insert_decoded_image(&self, key: String, image: Arc<ae_raster::scene::Image>) {
+        const MAX_SHARED_DECODED_IMAGES: usize = 512;
+        let mut guard = self
+            .decoded_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < MAX_SHARED_DECODED_IMAGES || guard.contains_key(&key) {
+            guard.insert(key, image);
+        }
+    }
+
+    /// Records a resolved subresource URL that missed during a non-blocking
+    /// render so an active background progressive loader can fetch it.
+    pub(crate) fn record_pending_miss(&self, key: String) {
+        const MAX_PENDING_MISSES: usize = 512;
+        let mut guard = self
+            .pending_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < MAX_PENDING_MISSES && !guard.iter().any(|existing| existing == &key) {
+            guard.push(key);
+        }
+    }
+
+    /// Drains any resolved subresource URLs that missed during non-blocking
+    /// rendering since the last drain.
+    #[must_use]
+    pub fn drain_pending_misses(&self) -> Vec<String> {
+        let mut guard = self
+            .pending_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+
+    pub(crate) fn insert_ready(
+        &self,
+        key: String,
+        content_type: Option<String>,
+        body: Vec<u8>,
+        final_url: String,
+    ) {
+        self.insert(
+            key,
+            Slot::Ready {
+                content_type,
+                body,
+                final_url,
+            },
+        );
+    }
+
+    pub(crate) fn insert_failed(&self, key: String, failure: ResourceFailure) {
+        let slot = Slot::Failed(failure);
+        if NetLoader::cacheable_in_shared(&slot) {
+            self.insert(key, slot);
+        }
     }
 
     fn get(&self, key: &str) -> Option<Slot> {
@@ -417,6 +517,10 @@ pub(crate) struct NetLoader {
     parsed_sheets: RefCell<HashMap<ParsedSheetCacheKey, ParsedSheetCacheEntry>>,
     shared_cache: Option<SharedSubresourceCache>,
     failures: RefCell<Vec<ResourceFailure>>,
+    /// When `true`, cache misses never perform synchronous network I/O on the
+    /// render thread; instead they record pending misses for the background
+    /// progressive fetcher.
+    non_blocking: bool,
 }
 
 /// Fetch §2.2.2, forbidden request headers controlled by the transport.
@@ -572,7 +676,14 @@ impl NetLoader {
             parsed_sheets: RefCell::new(HashMap::new()),
             shared_cache,
             failures: RefCell::new(Vec::new()),
+            non_blocking: false,
         })
+    }
+
+    /// Configures whether cache misses avoid synchronous network I/O on the
+    /// render thread (used by progressive non-blocking rendering).
+    pub(crate) fn set_non_blocking(&mut self, non_blocking: bool) {
+        self.non_blocking = non_blocking;
     }
 
     fn record(&self, failure: ResourceFailure) {
@@ -634,6 +745,16 @@ impl NetLoader {
             }
             return hit;
         }
+        if self.non_blocking {
+            if let Some(shared) = &self.shared_cache {
+                shared.record_pending_miss(key.clone());
+            }
+            return Err(ResourceFailure::new(
+                href,
+                Some(key),
+                ResourceFailureReason::Deadline,
+            ));
+        }
         let Some(budget) = self.next_budget() else {
             let failure = ResourceFailure::new(href, Some(key), ResourceFailureReason::Deadline);
             self.record(failure.clone());
@@ -669,6 +790,14 @@ impl NetLoader {
     /// exactly as before.
     fn prefetch_parallel(&self, hrefs: &[String]) {
         if hrefs.is_empty() {
+            return;
+        }
+        if self.non_blocking {
+            if let Some(shared) = &self.shared_cache {
+                for key in self.uncached_keys(hrefs) {
+                    shared.record_pending_miss(key);
+                }
+            }
             return;
         }
         // A prefetch starts a fresh network window. The page budget bounds time
@@ -913,10 +1042,10 @@ fn split_buckets(keys: Vec<String>, count: usize) -> Vec<Vec<String>> {
     buckets
 }
 
-struct ReadyBody {
-    content_type: Option<String>,
-    body: Vec<u8>,
-    final_url: String,
+pub(crate) struct ReadyBody {
+    pub(crate) content_type: Option<String>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) final_url: String,
 }
 
 impl StylesheetLoader for NetLoader {
@@ -1017,6 +1146,10 @@ impl PageLoader for NetLoader {
         Some(self.read_accepted(href, binary_mime)?.body)
     }
 
+    fn read_decoded_image(&self, key: &str) -> Option<Arc<ae_raster::scene::Image>> {
+        self.shared_cache.as_ref()?.get_decoded_image(key)
+    }
+
     fn read_subdocument(&self, href: &str) -> Option<crate::page_loader::SubdocumentLoad> {
         let resolved = match resolve_reference(&self.base, href) {
             Ok(url) => url,
@@ -1025,6 +1158,9 @@ impl PageLoader for NetLoader {
                 return None;
             }
         };
+        if self.non_blocking {
+            return None;
+        }
         let Some(budget) = self.next_budget() else {
             self.record(ResourceFailure::new(
                 href,
@@ -1404,7 +1540,7 @@ pub(crate) fn resolve_reference(base: &Url, href: &str) -> Result<String, Resour
     Ok(url.serialize(true))
 }
 
-fn parse_http_url(url: &str) -> Result<Url, NetworkError> {
+pub(crate) fn parse_http_url(url: &str) -> Result<Url, NetworkError> {
     let parsed = Url::parse(url).map_err(|error| NetworkError::InvalidUrl(error.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(NetworkError::UnsupportedScheme(parsed.scheme().to_owned()));
@@ -1412,7 +1548,7 @@ fn parse_http_url(url: &str) -> Result<Url, NetworkError> {
     Ok(parsed)
 }
 
-fn session_for(
+pub(crate) fn session_for(
     url: &Url,
     budget: Duration,
 ) -> Result<(HttpClient, NetworkPartitionKey), NetworkError> {
@@ -1452,7 +1588,7 @@ fn user_agent() -> UserAgent {
 }
 
 /// Fetches one subresource with `budget` bounding every stage and the total.
-fn fetch_body(
+pub(crate) fn fetch_body(
     client: &mut HttpClient,
     partition: &NetworkPartitionKey,
     reference: &str,
@@ -1571,7 +1707,7 @@ fn decode_document(body: &[u8], content_type: &str) -> String {
     decode_with_bom_sniffing(body, decision.encoding).text
 }
 
-fn decode_subresource(body: &[u8], content_type: Option<&str>) -> String {
+pub(crate) fn decode_subresource(body: &[u8], content_type: Option<&str>) -> String {
     let transport = content_type
         .and_then(MimeType::parse)
         .and_then(|mime| mime.charset_encoding());
@@ -1603,7 +1739,7 @@ fn css_mime(mime: &MimeType) -> bool {
 /// Whether `mime` is one of the HTML spec's JavaScript MIME type essences
 /// (WHATWG HTML §4.12.1). Parameters are ignored; the type and subtype are
 /// compared case-insensitively through [`MimeType`]'s normalization.
-fn script_mime(mime: &MimeType) -> bool {
+pub(crate) fn script_mime(mime: &MimeType) -> bool {
     matches!(
         (mime.type_name.as_str(), mime.subtype.as_str()),
         (

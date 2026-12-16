@@ -3899,16 +3899,23 @@ fn element_sequential_tabindex(
     Ok(None)
 }
 
+/// Maximum wall-clock budget spent fetching un-preloaded non-`async` scripts or
+/// minified ES module dependencies during a progressive `CriticalReady` commit.
+const PRELOADED_FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// Collects unique external HTTP(S) `<script src="...">` URLs from `document`
-/// in document order, skipping `nomodule` and non-JavaScript MIME types.
-///
-/// Spec: WHATWG HTML §4.12.1.1 (preparing classic and module scripts).
-fn collect_external_script_urls(document: &Document, document_url: &str) -> Vec<String> {
+/// in document order, partitioning non-`async` critical/deferred/module scripts
+/// from `<script async>` URLs (WHATWG HTML §4.12.1.1).
+fn collect_document_script_urls(
+    document: &Document,
+    document_url: &str,
+) -> (Vec<String>, HashSet<String>) {
     let Ok(base) = Url::parse(document_url) else {
-        return Vec::new();
+        return (Vec::new(), HashSet::new());
     };
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
+    let mut critical_urls = Vec::new();
+    let mut seen_critical = HashSet::new();
+    let mut async_urls = HashSet::new();
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
         let is_elem = document.node_type(slot).ok() == Some(1);
@@ -3922,6 +3929,7 @@ fn collect_external_script_urls(document: &Document, document_url: &str) -> Vec<
                 .ok()
                 .flatten()
                 .is_some();
+            let has_async = document.attribute(slot, "async").ok().flatten().is_some();
             let script_type = document.attribute(slot, "type").ok().flatten().map(|raw| {
                 raw.split(';')
                     .next()
@@ -3947,8 +3955,10 @@ fn collect_external_script_urls(document: &Document, document_url: &str) -> Vec<
                 && matches!(resolved.protocol().as_str(), "http:" | "https:")
             {
                 let href = resolved.href();
-                if seen.insert(href.clone()) {
-                    urls.push(href);
+                if has_async {
+                    async_urls.insert(href);
+                } else if seen_critical.insert(href.clone()) {
+                    critical_urls.push(href);
                 }
             }
             continue;
@@ -3963,13 +3973,15 @@ fn collect_external_script_urls(document: &Document, document_url: &str) -> Vec<
             stack.push(node);
         }
     }
-    urls
+    async_urls.retain(|url| !seen_critical.contains(url));
+    (critical_urls, async_urls)
 }
 
 /// Prefetches uncached external HTTP(S) scripts in parallel with bounded
 /// concurrency into `cache` so sequential script execution avoids serial TLS
-/// round-trips.
-fn prefetch_external_scripts(urls: &[String], cache: &ScriptCache) {
+/// round-trips. When `deadline` is provided, stops pulling new URLs once
+/// expired so fallback fetches remain bounded.
+fn prefetch_external_scripts(urls: &[String], cache: &ScriptCache, deadline: Option<Instant>) {
     let missing: Vec<&str> = urls
         .iter()
         .map(String::as_str)
@@ -3985,6 +3997,9 @@ fn prefetch_external_scripts(urls: &[String], cache: &ScriptCache) {
             let queue_ref = &queue;
             scope.spawn(move || {
                 loop {
+                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                        break;
+                    }
                     let next = queue_ref.lock().ok().and_then(|mut iter| iter.next());
                     let Some(url) = next else {
                         break;
@@ -4014,7 +4029,7 @@ fn run_view_scripts_with_mode(
     document_url: &str,
     base_dir: Option<&std::path::Path>,
     cache: &ScriptCache,
-    allow_network_fetch: bool,
+    include_async_scripts: bool,
 ) -> Result<ae_embed::ScriptRunReport, InteractionError> {
     let _ = view.embed_mut().set_url_base(document_url);
     if document_url.starts_with("http://") || document_url.starts_with("https://") {
@@ -4023,25 +4038,50 @@ fn run_view_scripts_with_mode(
             ae_shell_headless::net_loader::fetch_for_script_url(&fetch_doc_url, req)
         });
     }
-    if allow_network_fetch && let Some(document) = view.embed().document() {
-        let urls = collect_external_script_urls(&document, document_url);
-        prefetch_external_scripts(&urls, cache);
-    }
+    let fallback_deadline =
+        (!include_async_scripts).then(|| Instant::now() + PRELOADED_FALLBACK_BUDGET);
+    let skipped_async_urls: Arc<HashSet<String>> = if let Some(document) = view.embed().document() {
+        let (mut critical_urls, async_urls) = collect_document_script_urls(&document, document_url);
+        if include_async_scripts {
+            for url in async_urls {
+                critical_urls.push(url);
+            }
+            prefetch_external_scripts(&critical_urls, cache, None);
+            Arc::new(HashSet::new())
+        } else {
+            // Prefetch any critical/deferred/module scripts that exceeded
+            // Phase 1's preload cap under a bounded fallback deadline, while
+            // never blocking first paint on `<script async>` trackers
+            // (WHATWG HTML §4.12.1.1).
+            prefetch_external_scripts(&critical_urls, cache, fallback_deadline);
+            Arc::new(async_urls)
+        }
+    } else {
+        Arc::new(HashSet::new())
+    };
     let doc_url = document_url.to_owned();
     let dir = base_dir.map(std::path::Path::to_path_buf);
     let mod_cache = cache.clone();
     view.embed_mut().set_module_loader(move |spec| {
-        load_script_source_with_mode(
+        load_script_source_with_budget(
             spec,
             &doc_url,
             dir.as_deref(),
             &mod_cache,
-            allow_network_fetch,
+            None,
+            fallback_deadline,
         )
         .ok_or_else(|| format!("module load refused: {spec}"))
     });
     let mut load = |src: &str| {
-        load_script_source_with_mode(src, document_url, base_dir, cache, allow_network_fetch)
+        load_script_source_with_budget(
+            src,
+            document_url,
+            base_dir,
+            cache,
+            Some(&skipped_async_urls),
+            fallback_deadline,
+        )
     };
     let report = view.run_page_scripts(&mut load)?;
     // Install persistent network-backed script and module loaders AFTER initial
@@ -4052,19 +4092,27 @@ fn run_view_scripts_with_mode(
     let dyn_dir = base_dir.map(std::path::Path::to_path_buf);
     let dyn_cache = cache.clone();
     view.set_script_loader(move |src| {
-        load_script_source_with_mode(src, &dyn_doc_url, dyn_dir.as_deref(), &dyn_cache, true)
+        load_script_source_with_budget(
+            src,
+            &dyn_doc_url,
+            dyn_dir.as_deref(),
+            &dyn_cache,
+            None,
+            None,
+        )
     });
-    if !allow_network_fetch {
+    if !include_async_scripts {
         let post_doc_url = document_url.to_owned();
         let post_dir = base_dir.map(std::path::Path::to_path_buf);
         let post_cache = cache.clone();
         view.embed_mut().set_module_loader(move |spec| {
-            load_script_source_with_mode(
+            load_script_source_with_budget(
                 spec,
                 &post_doc_url,
                 post_dir.as_deref(),
                 &post_cache,
-                true,
+                None,
+                None,
             )
             .ok_or_else(|| format!("module load refused: {spec}"))
         });
@@ -4075,18 +4123,20 @@ fn run_view_scripts_with_mode(
 /// Reads one external classic script or ES module, consulting `cache` first for
 /// HTTP(S) URLs.
 ///
-/// `http`/`https` go through the network loader with the JavaScript MIME gate
-/// when `allow_network_fetch` is `true`, or strictly consult preloaded `cache`
-/// entries when `false` (non-blocking window-thread commit).
+/// `http`/`https` consult `cache` first, skip URLs in `skip_urls` (such as
+/// non-blocking `<script async>` elements during initial progressive commit),
+/// and otherwise fetch through the network loader with the JavaScript MIME gate
+/// if `deadline` has not expired.
 /// `file` is read from disk ONLY when the owning document's own URL scheme is
 /// `file:` (never from `http:`/`https:` documents, preventing cross-scheme
 /// local file reads). A refused load returns `None`.
-fn load_script_source_with_mode(
+fn load_script_source_with_budget(
     src: &str,
     document_url: &str,
     base_dir: Option<&std::path::Path>,
     cache: &ScriptCache,
-    allow_network_fetch: bool,
+    skip_urls: Option<&HashSet<String>>,
+    deadline: Option<Instant>,
 ) -> Option<String> {
     let Ok(base) = Url::parse(document_url) else {
         return base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok());
@@ -4103,7 +4153,10 @@ fn load_script_source_with_mode(
                     CachedScript::Refused => None,
                 };
             }
-            if !allow_network_fetch {
+            if skip_urls.is_some_and(|set| set.contains(&href)) {
+                return None;
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 return None;
             }
             let body = ae_shell_headless::net_loader::fetch_script(&href).ok();

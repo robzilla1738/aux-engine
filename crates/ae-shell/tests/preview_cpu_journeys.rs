@@ -7,14 +7,24 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::env;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::fmt::Write as _;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::io::{Read, Write};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use std::path::PathBuf;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::process::Command;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::sync::Arc;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::thread;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +136,13 @@ fn evaluator_catches_deliberate_redundant_redraws_and_frozen_animations() -> Res
     let parsed = parse_window_receipt(
         "window=created 1120x760\nframes_presented=12\nscripts_executed=2\nscript_errors=0\nevents_handled=9\ncrashed=false\nerror_page=false\n",
     )?;
-    if parsed.frames_presented != 12 || parsed.scripts_executed != 2 || parsed.crashed {
+    if parsed.frames_presented != 12
+        || parsed.scripts_executed != 2
+        || parsed.script_errors != 0
+        || parsed.events_handled != 9
+        || parsed.crashed
+        || parsed.error_page
+    {
         return Err(format!("unexpected parsed receipt: {parsed:?}"));
     }
 
@@ -152,12 +168,14 @@ fn evaluator_catches_deliberate_redundant_redraws_and_frozen_animations() -> Res
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 struct LocalFixtureServer {
     origin: String,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl LocalFixtureServer {
     fn start() -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
@@ -206,6 +224,7 @@ impl LocalFixtureServer {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for LocalFixtureServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -216,6 +235,7 @@ impl Drop for LocalFixtureServer {
 }
 
 /// 1x1 valid blue PNG bytes for zero-external-network image-heavy fixtures.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const TINY_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
@@ -224,6 +244,7 @@ const TINY_PNG: &[u8] = &[
     0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn route_response(path: &str) -> (&'static str, Vec<u8>) {
     if path.starts_with("/img/") {
         return ("image/png", TINY_PNG.to_vec());

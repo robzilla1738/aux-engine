@@ -1548,7 +1548,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         self.scope
-            .mutate_cell(cell, |object, _| object.iter_done = true)
+            .mutate_cell_payload(cell, |object| object.iter_done = true)
             .map_err(fail_gc)?;
         let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut entries: Vec<Val<'gc>> = Vec::new();
@@ -1759,7 +1759,7 @@ impl<'gc> Interp<'gc> {
             return Ok(promise);
         }
         self.scope
-            .mutate_cell(cell, |object, _| object.iter_done = true)
+            .mutate_cell_payload(cell, |object| object.iter_done = true)
             .map_err(fail_gc)?;
         let count = self.scope.get(cell).map_err(fail_gc)?.entries_slice().len();
         let mut entries: Vec<Val<'gc>> = Vec::new();
@@ -2009,7 +2009,7 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         };
         self.scope
-            .mutate_cell(cell, |object, _| object.derived = true)
+            .mutate_cell_payload(cell, |object| object.derived = true)
             .map_err(fail_gc)
     }
 

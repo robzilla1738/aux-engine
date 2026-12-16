@@ -168,7 +168,7 @@ impl<'gc> Interp<'gc> {
 
     fn dom_event_set_flags(&mut self, cell: Gc<'gc, JsCell>, flags: u32) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell(cell, |object, _| object.primitive_id = flags)
+            .mutate_cell_payload(cell, |object| object.primitive_id = flags)
             .map_err(fail_gc)
     }
 
@@ -492,7 +492,7 @@ impl<'gc> Interp<'gc> {
         }
         self.dom_event_set_flags(cell, flags)?;
         self.scope
-            .mutate_cell(cell, |object, _| type_name.clone_into(&mut object.text))
+            .mutate_cell_payload(cell, |object| type_name.clone_into(&mut object.text))
             .map_err(fail_gc)?;
         self.dom_event_set_target_key(cell, 0, None)
     }

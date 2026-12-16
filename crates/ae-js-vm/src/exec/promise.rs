@@ -2738,13 +2738,13 @@ impl<'gc> Interp<'gc> {
             if cell.kind != KIND_ASYNC_CONTINUATION {
                 return Err(host("async reaction target is not a continuation"));
             }
-            cell.elements_map()
-                .map(|map| {
-                    map.iter()
-                        .map(|(index, slot)| (*index, slot.slot.imm, slot.slot.edge.raw().raw()))
-                        .collect()
-                })
-                .unwrap_or_default()
+            let mut parts = Vec::new();
+            if let Some(map) = cell.elements_map() {
+                map.for_each_in_order(|index, slot| {
+                    parts.push((index, slot.slot.imm, slot.slot.edge.raw().raw()));
+                });
+            }
+            parts
         };
         let mut values = Vec::new();
         for (expected, (index, imm, raw)) in parts.iter().enumerate() {
@@ -3623,7 +3623,7 @@ impl<'gc> Interp<'gc> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
         Ok(object
             .elements_map()
-            .map(|map| map.keys().copied().collect())
+            .map(crate::cell::ElementTable::keys_vec)
             .unwrap_or_default())
     }
 

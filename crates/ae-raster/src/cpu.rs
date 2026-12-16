@@ -1046,23 +1046,36 @@ fn visit_path_coverage(
         y1 = clamped.y1;
     }
 
-    // Per-scanline edge filtering: a segment can only contribute to pixels on
-    // the sub-scanlines it crosses, so each sub-scanline evaluates the winding
-    // over its active edges instead of every segment in the path. The
-    // predicates are the exact half-open rules the per-sample functions use,
-    // so coverage is bit-identical to the unfiltered evaluation.
+    // Per-scanline active edge filtering + exact scanline-gap interior fill:
+    // On each sub-scanline `py`, every segment crossing `x_cross` and any clip
+    // edge marks a tiny `[floor(e - eps)..=floor(e + eps)]` boundary interval
+    // evaluated per subpixel via `sample_is_filled_refs`. Every strictly
+    // interior gap between boundary intervals has constant winding and clip
+    // state across all 8 subpixels per pixel, so one midpoint evaluation fills
+    // the entire span bit-identically to evaluating every subpixel.
     let samples = usize::try_from(REFERENCE_SAMPLES_PER_AXIS)
         .unwrap_or(1)
         .max(1);
     let mut active: Vec<Vec<&LineSegment>> = vec![Vec::new(); samples];
     let sample_count = REFERENCE_SAMPLES_PER_AXIS.saturating_mul(REFERENCE_SAMPLES_PER_AXIS);
+    let row_len = usize::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+    if row_len == 0 {
+        return Ok(());
+    }
+    let mut row_cov = vec![0_u32; row_len];
+    let mut special: Vec<(u32, u32)> = Vec::new();
+    let inv_samples = 1.0 / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS);
+    let inv_sample_count = 1.0 / exact_u32_to_f32(sample_count);
+
     for y in y0..y1 {
+        row_cov.fill(0);
         for (sample_y, bucket) in active.iter_mut().enumerate() {
-            let sample_y = u32::try_from(sample_y).unwrap_or(0);
-            let py = exact_u32_to_f32(y)
-                + ((exact_u32_to_f32(sample_y) + 0.5)
-                    / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS));
+            let sample_y_u32 = u32::try_from(sample_y).unwrap_or(0);
+            let py = exact_u32_to_f32(y) + (exact_u32_to_f32(sample_y_u32) + 0.5) * inv_samples;
             bucket.clear();
+            if clip.is_some_and(|c| py < c.y0 || py >= c.y1) {
+                continue;
+            }
             for segment in segments {
                 let crosses = match fill_rule {
                     FillRule::NonZero => {
@@ -1075,37 +1088,130 @@ fn visit_path_coverage(
                     bucket.push(segment);
                 }
             }
-        }
-        for x in x0..x1 {
-            let mut covered = 0_u32;
-            for (sample_y, bucket) in active.iter().enumerate() {
-                if bucket.is_empty() {
-                    continue;
-                }
-                let sample_y = u32::try_from(sample_y).unwrap_or(0);
-                let py = exact_u32_to_f32(y)
-                    + ((exact_u32_to_f32(sample_y) + 0.5)
-                        / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS));
-                for sample_x in 0..REFERENCE_SAMPLES_PER_AXIS {
-                    let px = exact_u32_to_f32(x)
-                        + ((exact_u32_to_f32(sample_x) + 0.5)
-                            / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS));
-                    let in_clip = clip.is_none_or(|clip| {
-                        px >= clip.x0 && px < clip.x1 && py >= clip.y0 && py < clip.y1
-                    });
-                    if in_clip && sample_is_filled_refs(px, py, bucket, fill_rule) {
-                        covered += 1;
-                    }
-                }
+            if !bucket.is_empty() {
+                accumulate_subscanline(
+                    py,
+                    x0,
+                    x1,
+                    inv_samples,
+                    bucket,
+                    fill_rule,
+                    clip,
+                    &mut special,
+                    &mut row_cov,
+                );
             }
-            let coverage = exact_u32_to_f32(covered) / exact_u32_to_f32(sample_count);
-            if coverage == 0.0 {
+        }
+        for (col, &covered) in row_cov.iter().enumerate() {
+            if covered == 0 {
                 continue;
             }
+            let coverage = exact_u32_to_f32(covered) * inv_sample_count;
+            let x = x0 + u32::try_from(col).unwrap_or(0);
             on_pixel(x, y, coverage)?;
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_subscanline(
+    py: f32,
+    x0: u32,
+    x1: u32,
+    inv_samples: f32,
+    bucket: &[&LineSegment],
+    fill_rule: FillRule,
+    clip: Option<Rect>,
+    special: &mut Vec<(u32, u32)>,
+    row_cov: &mut [u32],
+) {
+    special.clear();
+    let x0_f = exact_u32_to_f32(x0);
+    let x1_f = exact_u32_to_f32(x1);
+    let push_event = |e: f32, out: &mut Vec<(u32, u32)>| {
+        if !e.is_finite() {
+            return;
+        }
+        let lo_f = (e - 1e-3).floor();
+        let hi_f = (e + 1e-3).floor();
+        if hi_f < x0_f || lo_f >= x1_f {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let lo = if lo_f <= x0_f {
+            x0
+        } else {
+            (lo_f as u32).clamp(x0, x1)
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let hi = if hi_f + 1.0 >= x1_f {
+            x1
+        } else {
+            ((hi_f as u32).saturating_add(1)).clamp(lo, x1)
+        };
+        if lo < hi {
+            out.push((lo, hi));
+        }
+    };
+    for segment in bucket {
+        let dy = segment.to.y - segment.from.y;
+        if dy != 0.0 {
+            let x_cross =
+                segment.from.x + ((py - segment.from.y) * (segment.to.x - segment.from.x)) / dy;
+            push_event(x_cross, special);
+        }
+    }
+    if let Some(c) = clip {
+        push_event(c.x0, special);
+        push_event(c.x1, special);
+    }
+    special.sort_unstable_by_key(|&(lo, _)| lo);
+
+    let mut cursor = x0;
+    let mut idx = 0usize;
+    while idx < special.len() {
+        let (lo, mut hi) = special[idx];
+        idx += 1;
+        while idx < special.len() && special[idx].0 <= hi {
+            hi = hi.max(special[idx].1);
+            idx += 1;
+        }
+        if cursor < lo {
+            let mid_x = exact_u32_to_f32(cursor) + 0.5;
+            let in_clip = clip.is_none_or(|c| mid_x >= c.x0 && mid_x < c.x1);
+            if in_clip && sample_is_filled_refs(mid_x, py, bucket, fill_rule) {
+                let start = (cursor - x0) as usize;
+                let end = (lo - x0) as usize;
+                for cov in &mut row_cov[start..end] {
+                    *cov += REFERENCE_SAMPLES_PER_AXIS;
+                }
+            }
+        }
+        let sp_lo = lo.max(cursor);
+        for x in sp_lo..hi {
+            let mut hits = 0_u32;
+            for sample_x in 0..REFERENCE_SAMPLES_PER_AXIS {
+                let px = exact_u32_to_f32(x) + (exact_u32_to_f32(sample_x) + 0.5) * inv_samples;
+                let in_clip = clip.is_none_or(|c| px >= c.x0 && px < c.x1);
+                if in_clip && sample_is_filled_refs(px, py, bucket, fill_rule) {
+                    hits += 1;
+                }
+            }
+            row_cov[(x - x0) as usize] += hits;
+        }
+        cursor = hi.max(cursor);
+    }
+    if cursor < x1 {
+        let mid_x = exact_u32_to_f32(cursor) + 0.5;
+        let in_clip = clip.is_none_or(|c| mid_x >= c.x0 && mid_x < c.x1);
+        if in_clip && sample_is_filled_refs(mid_x, py, bucket, fill_rule) {
+            let start = (cursor - x0) as usize;
+            for cov in &mut row_cov[start..] {
+                *cov += REFERENCE_SAMPLES_PER_AXIS;
+            }
+        }
+    }
 }
 
 /// Origin and width of the coverage buffer that holds one glyph run.
@@ -1920,6 +2026,7 @@ fn oklab_to_linear_srgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
 /// white is `0.4*102 + 0.6*255 = 194` (WPT `hsla-clamp`), not the
 /// linear-light `211` a linear blend would produce. Transparent pixels keep
 /// the canonical transparent-black form.
+#[inline]
 fn composite_srgb(src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinearColor {
     if src.a <= 0.0 {
         return dst;
@@ -1943,26 +2050,22 @@ fn composite_srgb(src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinea
     }
     // Straighten both sides; a zero alpha carries no color by construction.
     let src_a = src.a.clamp(0.0, 1.0);
-    let (sr, sg, sb) = if src_a <= 0.0 {
-        (0.0, 0.0, 0.0)
-    } else {
-        (
-            crate::color::srgb_encode(src.r / src_a),
-            crate::color::srgb_encode(src.g / src_a),
-            crate::color::srgb_encode(src.b / src_a),
-        )
-    };
+    let inv_src_a = 1.0 / src_a;
+    let (sr, sg, sb) = (
+        crate::color::srgb_encode(src.r * inv_src_a),
+        crate::color::srgb_encode(src.g * inv_src_a),
+        crate::color::srgb_encode(src.b * inv_src_a),
+    );
     let dst_a = dst.a.clamp(0.0, 1.0);
-    let (dr, dg, db) = if dst_a <= 0.0 {
-        (0.0, 0.0, 0.0)
-    } else {
-        (
-            crate::color::srgb_encode(dst.r / dst_a),
-            crate::color::srgb_encode(dst.g / dst_a),
-            crate::color::srgb_encode(dst.b / dst_a),
-        )
-    };
-    let out_a = src_a + dst_a * (1.0 - src_a);
+    let inv_dst_a = 1.0 / dst_a;
+    let (dr, dg, db) = (
+        crate::color::srgb_encode(dst.r * inv_dst_a),
+        crate::color::srgb_encode(dst.g * inv_dst_a),
+        crate::color::srgb_encode(dst.b * inv_dst_a),
+    );
+    let inv_src = 1.0 - src_a;
+    let dst_weight = dst_a * inv_src;
+    let out_a = src_a + dst_weight;
     if out_a <= 0.0 {
         return PremulLinearColor {
             r: 0.0,
@@ -1971,8 +2074,10 @@ fn composite_srgb(src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinea
             a: 0.0,
         };
     }
-    let mix = |s: f32, d: f32| (s * src_a + d * dst_a * (1.0 - src_a)) / out_a;
-    let (or, og, ob) = (mix(sr, dr), mix(sg, dg), mix(sb, db));
+    let inv_out_a = 1.0 / out_a;
+    let or = (sr * src_a + dr * dst_weight) * inv_out_a;
+    let og = (sg * src_a + dg * dst_weight) * inv_out_a;
+    let ob = (sb * src_a + db * dst_weight) * inv_out_a;
     PremulLinearColor {
         r: crate::color::srgb_decode(or) * out_a,
         g: crate::color::srgb_decode(og) * out_a,
@@ -2832,6 +2937,68 @@ mod tests {
         let bounds = compute_layer_bounds(&scene.commands, 32, 32)?;
         assert!(bounds[0].is_some());
         assert!(bounds[1].is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn scanline_gap_path_coverage_matches_brute_force_subpixels() -> Result<(), RasterError> {
+        // Concave star + inner hole tested under both NonZero and EvenOdd with
+        // fractional clip boundaries to prove scanline-gap fill is bit-exact.
+        let mut pb = Path::builder();
+        pb.move_to(2.25, 2.5)?;
+        pb.line_to(29.75, 4.0)?;
+        pb.line_to(20.0, 15.0)?;
+        pb.line_to(28.5, 27.5)?;
+        pb.line_to(3.5, 25.0)?;
+        pb.line_to(11.5, 14.5)?;
+        pb.close();
+        pb.move_to(13.0, 10.0)?;
+        pb.line_to(19.5, 10.0)?;
+        pb.line_to(19.5, 20.5)?;
+        pb.line_to(13.0, 20.5)?;
+        pb.close();
+        let path = pb.finish();
+        let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
+        let seg_refs: Vec<&LineSegment> = segments.iter().collect();
+        let sample_count = REFERENCE_SAMPLES_PER_AXIS * REFERENCE_SAMPLES_PER_AXIS;
+        let inv_samples = 1.0 / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS);
+        let inv_sample_count = 1.0 / exact_u32_to_f32(sample_count);
+
+        for fill_rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            for clip in [None, Some(Rect::new(5.375, 4.125, 25.625, 24.875)?)] {
+                let mut fast = vec![0.0_f32; 32 * 32];
+                visit_path_coverage(&segments, fill_rule, clip, 32, 32, None, |x, y, cov| {
+                    fast[(y as usize) * 32 + (x as usize)] = cov;
+                    Ok(())
+                })?;
+                for y in 0..32_u32 {
+                    for x in 0..32_u32 {
+                        let mut covered = 0_u32;
+                        for sy in 0..REFERENCE_SAMPLES_PER_AXIS {
+                            let py =
+                                exact_u32_to_f32(y) + (exact_u32_to_f32(sy) + 0.5) * inv_samples;
+                            for sx in 0..REFERENCE_SAMPLES_PER_AXIS {
+                                let px = exact_u32_to_f32(x)
+                                    + (exact_u32_to_f32(sx) + 0.5) * inv_samples;
+                                let in_clip = clip.is_none_or(|c| {
+                                    px >= c.x0 && px < c.x1 && py >= c.y0 && py < c.y1
+                                });
+                                if in_clip && sample_is_filled_refs(px, py, &seg_refs, fill_rule) {
+                                    covered += 1;
+                                }
+                            }
+                        }
+                        let want = exact_u32_to_f32(covered) * inv_sample_count;
+                        let got = fast[(y as usize) * 32 + (x as usize)];
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "mismatch at ({x},{y}) rule={fill_rule:?} clip={clip:?}: got={got} want={want}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

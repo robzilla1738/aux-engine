@@ -349,7 +349,7 @@ impl ViewportRenderer {
             return Ok(frame);
         }
 
-        let built = self.prepare_built_scene(document, options, css_w, css_h, dpr)?;
+        let mut built = self.prepare_built_scene(document, options, css_w, css_h, dpr)?;
         let scene_scroll = match built.scroll_mode {
             ScrollMode::Baked => (0, 0),
             ScrollMode::DocumentSpace => built.scroll,
@@ -365,13 +365,21 @@ impl ViewportRenderer {
 
         if let Some(cache) = self.live_cache.as_mut() {
             cache.evict_if_over(self.max_cache_bytes);
+            built.resource_revision = cache.resource_revision();
         }
+        // Snapshot the post-build subresource cache length so resources loaded
+        // during `prepare_built_scene` do not force a redundant full rebuild on
+        // the immediately following animation/scroll frame.
+        let post_subresource_cache_len = options.subresource_cache.as_ref().map_or(
+            0,
+            ae_shell_headless::net_loader::SharedSubresourceCache::len,
+        );
 
         let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(self.record_built_frame(
             surface,
             nav_key,
-            subresource_cache_len,
+            post_subresource_cache_len,
             dom_fp,
             canvas_fp,
             anim_bits,
@@ -1055,13 +1063,15 @@ struct BuiltDocumentScene {
 }
 
 /// One top-level atomic command or balanced layer group (`Begin*`..`End*`) in
-/// document-space device pixels, with its conservative bounding box and max
-/// blur padding.
+/// document-space device pixels, with its conservative bounding box, outward
+/// layer-blur bleed (`paint_pad_px`), and inward `backdrop-filter` sample halo
+/// (`backdrop_pad_px`).
 #[derive(Debug, Clone, PartialEq)]
 struct SceneUnit {
     commands: Vec<DisplayCommand>,
     bounds: Option<Rect>,
-    blur_pad_px: u32,
+    paint_pad_px: u32,
+    backdrop_pad_px: u32,
     has_backdrop_filter: bool,
 }
 
@@ -1995,7 +2005,7 @@ fn collect_backdrop_regions<'a>(
         let Some(output_rect) = PixelRect::from_device_rect(shifted, 0, dev_w, dev_h) else {
             continue;
         };
-        let input_rect = PixelRect::from_device_rect(shifted, unit.blur_pad_px, dev_w, dev_h)
+        let input_rect = PixelRect::from_device_rect(shifted, unit.backdrop_pad_px, dev_w, dev_h)
             .unwrap_or(output_rect);
         out.push(BackdropRegion {
             input_rect,
@@ -2494,7 +2504,8 @@ fn append_diff_dirty_rects(
                 x1: b.x1 - origin_x,
                 y1: b.y1 - origin_y,
             };
-            if let Some(pr) = PixelRect::from_device_rect(shifted, unit.blur_pad_px, dev_w, dev_h) {
+            if let Some(pr) = PixelRect::from_device_rect(shifted, unit.paint_pad_px, dev_w, dev_h)
+            {
                 out.push(DirtyEntry {
                     rect: pr,
                     paint_order: (chunk_idx, idx),
@@ -2599,13 +2610,14 @@ where
         y1: origin_y + f32_from_u32(target.y1),
     };
 
-    // Determine whether any intersecting unit carries a Gaussian blur layer so
-    // we pad the local raster surface (clamped to the viewport edges so edge
-    // sampling matches full-viewport rasterization) and crop back cleanly.
+    // Determine whether any intersecting unit carries a Gaussian blur layer or
+    // backdrop-filter so we pad the local raster surface (clamped to the
+    // viewport edges so edge sampling matches full-viewport rasterization) and
+    // crop back cleanly.
     let mut blur_pad = 0u32;
     for unit in doc_units.clone() {
         if unit_intersects(unit, doc_target) {
-            blur_pad = blur_pad.max(unit.blur_pad_px);
+            blur_pad = blur_pad.max(unit.paint_pad_px).max(unit.backdrop_pad_px);
         }
     }
 
@@ -2666,11 +2678,17 @@ where
     Image::new(target.width(), target.height(), cropped).map_err(|err| err.to_string())
 }
 
+/// Returns whether `unit` can paint any pixel inside `target`.
+///
+/// Spec: Filter Effects Level 2 §2 — a `backdrop-filter` reads from a blur
+/// halo (`backdrop_pad_px`) but only writes inside its own border box, so
+/// `unit_intersects` inflates strictly by outward layer-blur bleed
+/// (`paint_pad_px`), never by `backdrop_pad_px`.
 fn unit_intersects(unit: &SceneUnit, target: Rect) -> bool {
     let Some(b) = unit.bounds else {
         return false;
     };
-    let pad = f32_from_u32(unit.blur_pad_px);
+    let pad = f32_from_u32(unit.paint_pad_px);
     (b.x1 + pad) > target.x0
         && (b.x0 - pad) < target.x1
         && (b.y1 + pad) > target.y0
@@ -2691,11 +2709,12 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
         if !is_open {
             let bounds = command_bounds(&commands[i]);
             let has_backdrop_filter = matches!(commands[i], DisplayCommand::BackdropFilter { .. });
-            let blur_pad_px = command_blur_pad(&commands[i]);
+            let backdrop_pad_px = command_blur_pad(&commands[i]);
             units.push(SceneUnit {
                 commands: vec![commands[i].clone()],
                 bounds,
-                blur_pad_px,
+                paint_pad_px: 0,
+                backdrop_pad_px,
                 has_backdrop_filter,
             });
             i += 1;
@@ -2704,7 +2723,8 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
         let start = i;
         let mut depth = 0usize;
         let mut bounds: Option<Rect> = None;
-        let mut blur_pad_px = 0u32;
+        let mut paint_pad_px = 0u32;
+        let mut backdrop_pad_px = 0u32;
         let mut has_backdrop_filter = false;
         while i < commands.len() {
             match &commands[i] {
@@ -2712,7 +2732,7 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
                 | DisplayCommand::BeginClipLayer
                 | DisplayCommand::BeginAlphaMask => depth += 1,
                 DisplayCommand::EndLayer { filter, .. } => {
-                    blur_pad_px = blur_pad_px.max(filter_blur_pad(*filter));
+                    paint_pad_px = paint_pad_px.max(filter_blur_pad(*filter));
                     depth = depth.saturating_sub(1);
                 }
                 DisplayCommand::EndClipLayer { path, clip, .. } => {
@@ -2730,8 +2750,10 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
                 other => {
                     if matches!(other, DisplayCommand::BackdropFilter { .. }) {
                         has_backdrop_filter = true;
+                        backdrop_pad_px = backdrop_pad_px.max(command_blur_pad(other));
+                    } else {
+                        paint_pad_px = paint_pad_px.max(command_blur_pad(other));
                     }
-                    blur_pad_px = blur_pad_px.max(command_blur_pad(other));
                     bounds = union_opt_rect(bounds, command_bounds(other));
                 }
             }
@@ -2743,7 +2765,8 @@ fn group_scene_units(commands: &[DisplayCommand]) -> Vec<SceneUnit> {
         units.push(SceneUnit {
             commands: commands[start..i].to_vec(),
             bounds,
-            blur_pad_px,
+            paint_pad_px,
+            backdrop_pad_px,
             has_backdrop_filter,
         });
     }
@@ -4877,6 +4900,100 @@ mod tests {
             "removing 2+ elements before a backdrop-filter header must invalidate the backdrop"
         );
         assert_ne!(before_remove.image, after_remove.image);
+        Ok(())
+    }
+
+    #[test]
+    fn aux_trigger_reduced_reuses_scene_from_frame_one_and_skips_unrelated_backdrop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let png = encode_solid_rgba_png(320, 180, [37, 99, 235, 255]);
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let (ct, body): (&str, &[u8]) = if path == "/assets/delayed.css" {
+                        (
+                            "text/css; charset=utf-8",
+                            b"body{border-top:6px solid #2563eb;}\n",
+                        )
+                    } else {
+                        ("image/png", &png)
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        });
+
+        let html = "<!doctype html><html lang='en'><head><meta charset='utf-8'>\
+            <link rel='stylesheet' href='/assets/delayed.css'>\
+            <style>\
+            body{margin:0;background:#0b0d10;color:#f4f4f5}\
+            nav{position:sticky;top:0;height:44px;background:rgba(11,13,16,0.78);backdrop-filter:blur(12px);border-bottom:1px solid #27272a}\
+            .hero{max-width:480px;margin:28px auto;text-align:center;container-type:inline-size}\
+            .badge{display:inline-block;padding:6px 14px;border-radius:999px;background:#1d4ed8;color:#fff;box-shadow:0 6px 20px rgba(29,78,216,0.35)}\
+            .hero-img{display:block;margin:18px auto;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,0.45)}\
+            @keyframes pulse { 0% { opacity: 0.65; transform: translateY(0px); } 50% { opacity: 1; transform: translateY(-4px); } 100% { opacity: 0.65; transform: translateY(0px); } }\
+            .badge { animation: pulse 2s ease-in-out infinite; }\
+            </style></head><body>\
+            <nav>Sticky Nav</nav>\
+            <section class='hero'><div class='badge'>Active</div>\
+            <img class='hero-img' src='/img/card-1.png' width='320' height='180' alt='Hero'></section>\
+            </body></html>";
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let cache = ae_shell_headless::net_loader::SharedSubresourceCache::new();
+        let mut opts = RenderOptions::new(480.0);
+        opts.viewport_height = 360.0;
+        opts.device_scale = 2.0;
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+        opts.subresource_cache = Some(cache);
+        opts.document_url = Some(format!("http://127.0.0.1:{port}/aux-trigger-reduced"));
+
+        let mut renderer = ViewportRenderer::new();
+        for (idx, t_ms) in [0.0, 200.0, 400.0].into_iter().enumerate() {
+            doc.set_transition_time_ms(t_ms);
+            let got = renderer.render_document_view(&doc, &opts)?;
+            let want = render_live_document_view(&doc, &opts)?;
+            assert_eq!(
+                got.image, want.image,
+                "frame {idx} must match cold reference bit-for-bit"
+            );
+            if idx >= 1 {
+                assert!(
+                    renderer.last_stats().reused_scene,
+                    "frame {idx} must reuse retained scene without rebuilding after initial fetch"
+                );
+                assert_eq!(renderer.last_damage_report().path, RenderPath::Incremental);
+                assert!(
+                    renderer.last_stats().dirty_pixels <= 90_000,
+                    "dirty_pixels {} exceeded badge bounds",
+                    renderer.last_stats().dirty_pixels
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
         Ok(())
     }
 }

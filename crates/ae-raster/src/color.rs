@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use crate::RasterError;
 
 const SRGB_LUT_STEPS: u16 = 4096;
+const SRGB_LUT_LEN: usize = (SRGB_LUT_STEPS as usize) + 1;
 const SRGB_LUT_SCALE: f32 = SRGB_LUT_STEPS as f32;
 
 struct SrgbQuantizeTables {
@@ -66,6 +67,7 @@ fn srgb_quantize_tables() -> &'static SrgbQuantizeTables {
 /// IEC 61966-2-1 transfer thresholds without per-pixel `powf`.
 ///
 /// Spec: CSS Color 4 §4.4, §12; IEC 61966-2-1.
+#[inline]
 #[must_use]
 pub fn quantize_srgb_u8(value: f32) -> u8 {
     if value.is_nan() || value <= 0.0 {
@@ -85,6 +87,7 @@ pub fn quantize_srgb_u8(value: f32) -> u8 {
     }
 }
 
+#[inline]
 fn srgb_decode_u8_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -99,27 +102,25 @@ fn srgb_decode_u8_lut() -> &'static [f32; 256] {
     })
 }
 
-fn srgb_decode_lut() -> &'static [f32] {
-    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+#[inline]
+fn srgb_decode_lut() -> &'static [f32; SRGB_LUT_LEN] {
+    static LUT: OnceLock<Box<[f32; SRGB_LUT_LEN]>> = OnceLock::new();
     LUT.get_or_init(|| {
-        (0..=SRGB_LUT_STEPS)
-            .map(|i| {
-                let x = f32::from(i) / SRGB_LUT_SCALE;
-                ((x + 0.055) / 1.055).powf(2.4)
-            })
-            .collect()
+        Box::new(std::array::from_fn(|i| {
+            let x = f32::from(u16::try_from(i).unwrap_or(SRGB_LUT_STEPS)) / SRGB_LUT_SCALE;
+            ((x + 0.055) / 1.055).powf(2.4)
+        }))
     })
 }
 
-fn srgb_encode_sqrt_lut() -> &'static [f32] {
-    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+#[inline]
+fn srgb_encode_sqrt_lut() -> &'static [f32; SRGB_LUT_LEN] {
+    static LUT: OnceLock<Box<[f32; SRGB_LUT_LEN]>> = OnceLock::new();
     LUT.get_or_init(|| {
-        (0..=SRGB_LUT_STEPS)
-            .map(|i| {
-                let u = f32::from(i) / SRGB_LUT_SCALE;
-                (1.055 * (u * u).powf(1.0 / 2.4)) - 0.055
-            })
-            .collect()
+        Box::new(std::array::from_fn(|i| {
+            let u = f32::from(u16::try_from(i).unwrap_or(SRGB_LUT_STEPS)) / SRGB_LUT_SCALE;
+            (1.055 * (u * u).powf(1.0 / 2.4)) - 0.055
+        }))
     })
 }
 
@@ -410,6 +411,7 @@ impl Color {
 /// Decodes an 8-bit sRGB channel directly into linear-light `[0, 1]`.
 ///
 /// Spec: CSS Color 4 §4.4; IEC 61966-2-1.
+#[inline]
 #[must_use]
 pub fn srgb_decode_u8(byte: u8) -> f32 {
     srgb_decode_u8_lut()[usize::from(byte)]
@@ -422,6 +424,7 @@ pub fn srgb_decode_u8(byte: u8) -> f32 {
 /// gamut spaces.
 ///
 /// Spec: CSS Color 4 §4.4; IEC 61966-2-1.
+#[inline]
 #[must_use]
 pub fn srgb_decode(value: f32) -> f32 {
     let sign = if value < 0.0 { -1.0 } else { 1.0 };
@@ -627,6 +630,7 @@ fn transform_srgb_channels(
 /// quantization) and exact `powf` outside `[0, 1]` for extended-gamut spaces.
 ///
 /// Spec: CSS Color 4 §4.4; IEC 61966-2-1.
+#[inline]
 #[must_use]
 pub fn srgb_encode(value: f32) -> f32 {
     let sign = if value < 0.0 { -1.0 } else { 1.0 };

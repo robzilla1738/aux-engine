@@ -993,6 +993,18 @@ pub(super) fn url_origin(raw: &str) -> Option<String> {
 }
 
 fn is_unsafe_journey_href(href_lower: &str) -> bool {
+    let path_lower = href_lower.split(['?', '#']).next().unwrap_or(href_lower);
+    let has_binary_extension = [
+        ".pdf", ".dmg", ".pkg", ".zip", ".exe", ".msi", ".tar.gz", ".tar", ".gz", ".bz2", ".xz",
+        ".7z", ".rar", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".iso", ".apk",
+        ".deb", ".rpm", ".mp4", ".mp3", ".wav", ".mov", ".avi", ".png", ".jpg", ".jpeg", ".gif",
+        ".webp", ".svg",
+    ]
+    .iter()
+    .any(|ext| path_lower.ends_with(ext));
+    if has_binary_extension {
+        return true;
+    }
     [
         "/download",
         "/logout",
@@ -1017,12 +1029,6 @@ fn is_unsafe_journey_href(href_lower: &str) -> bool {
         "action=edit",
         "action=submit",
         "returnto=",
-        ".dmg",
-        ".pkg",
-        ".zip",
-        ".exe",
-        ".msi",
-        ".tar.gz",
     ]
     .iter()
     .any(|token| href_lower.contains(token))
@@ -1592,6 +1598,41 @@ mod tests {
         .ok_or("content link not found")?;
         assert_eq!(href, "https://en.example.test/wiki/World_Wide_Web");
         assert_eq!(label, "World Wide Web");
+        Ok(())
+    }
+
+    #[test]
+    fn same_origin_link_skips_binary_and_pdf_downloads() -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            a { display: block; width: 200px; height: 24px; }
+        </style></head><body>
+            <a href="/reports/annual.pdf">Annual Report PDF</a>
+            <a href="/reports/letter.pdf?v=2">Letter PDF</a>
+            <a href="/files/archive.tar.gz">Archive</a>
+            <a href="/docs/pdf-viewer">PDF Viewer Guide</a>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let ctx = LayoutContext {
+            document_url: Some("https://example.test/"),
+            base_dir: None,
+            stylesheets: None,
+            system_fonts: false,
+        };
+        let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;
+        let (_, _, href, label) = find_visible_same_origin_link_point(
+            &laid,
+            &doc,
+            "https://example.test/",
+            (360, 240),
+            (0, 0),
+            &[],
+        )?
+        .ok_or("HTML content link not found")?;
+        assert_eq!(href, "https://example.test/docs/pdf-viewer");
+        assert_eq!(label, "PDF Viewer Guide");
         Ok(())
     }
 }

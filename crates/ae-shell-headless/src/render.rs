@@ -1545,6 +1545,10 @@ impl DocumentView for PageView {
         (self.options.viewport_width, self.options.viewport_height)
     }
 
+    fn samples_live_animation_clock(&self) -> bool {
+        true
+    }
+
     fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
         self.styles_with_cssom(document, &HashMap::new(), &HashMap::new())
     }
@@ -1581,6 +1585,16 @@ impl DocumentView for PageView {
         sheet_overrides: &HashMap<NodeSlot, String>,
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment), DomHostError> {
+        self.layout_with_cssom_classified(document, sheet_overrides, adopted_sheets)
+            .map(|(styles, fragment, _)| (styles, fragment))
+    }
+
+    fn layout_with_cssom_classified(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment, ae_runtime::dom::AnimationLayoutImpact), DomHostError> {
         let mut opened = self
             .opened
             .try_borrow_mut()
@@ -1603,7 +1617,14 @@ impl DocumentView for PageView {
             Some(&mut caches),
             false,
         )
-        .map(|page| (page.cascade.styles, page.laid.fragment_tree.root))
+        .map(|page| {
+            let impact = ae_runtime::dom::classify_animation_layout_impact(
+                &page.cascade.styles,
+                &page.cascade.sheets,
+                &page.cascade.shadow_sheets,
+            );
+            (page.cascade.styles, page.laid.fragment_tree.root, impact)
+        })
         .map_err(|error| DomHostError::Host(error.to_string()))
     }
 }

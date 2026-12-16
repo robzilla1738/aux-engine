@@ -1019,13 +1019,7 @@ impl<'gc> Interp<'gc> {
             }
             let cache = vm.dom_cache_value()?;
             let task_fn = vm.get_str(cache, KEY_XHR_TASK_FN)?;
-            vm.timer_schedule(
-                task_fn,
-                Val::number(0.0),
-                &[this_root.get(vm), Val::number(send_gen)],
-                false,
-                2,
-            )?;
+            vm.queue_event_loop_task(task_fn, &[this_root.get(vm), Val::number(send_gen)])?;
             Ok(Val::undef())
         })
     }

@@ -64,7 +64,10 @@ use ae_js_vm::{
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 mod hit_test;
-pub use hit_test::{AdoptedSheetMap, DocumentView, FileDocumentView, OfflineView};
+pub use hit_test::{
+    AdoptedSheetMap, AnimationLayoutImpact, DocumentView, FileDocumentView, OfflineView,
+    classify_animation_layout_impact,
+};
 pub mod layout_tree;
 pub mod replaced;
 mod selectors;
@@ -156,6 +159,9 @@ pub(crate) struct SharedDocuments {
         LayoutCacheKey,
         Arc<(ae_render_tree::StyleMap, ae_layout::Fragment)>,
     )>,
+    /// Classified layout/geometry impact of active `@keyframes` animations for
+    /// `(doc_epoch, style_epoch)`.
+    layout_anim_impact: Option<(u64, u64, AnimationLayoutImpact)>,
     cached_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
     cached_cssom_styles: Option<(LayoutCacheKey, Arc<ae_render_tree::StyleMap>)>,
 }
@@ -341,6 +347,7 @@ impl RuntimeDomHost {
             doc_epoch: 0,
             paint_epoch: 0,
             cached_layout: None,
+            layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
         }));
@@ -431,6 +438,7 @@ impl RuntimeDomHost {
             doc_epoch: 0,
             paint_epoch: 0,
             cached_layout: None,
+            layout_anim_impact: None,
             cached_styles: None,
             cached_cssom_styles: None,
         }));
@@ -731,17 +739,62 @@ impl RuntimeDomHost {
         })
     }
 
-    fn layout_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
+    fn cached_anim_impact(&self, shared: &SharedDocuments) -> Option<AnimationLayoutImpact> {
+        let style_epoch = self.style.epoch();
+        shared
+            .layout_anim_impact
+            .filter(|&(de, se, _)| de == shared.doc_epoch && se == style_epoch)
+            .map(|(_, _, impact)| impact)
+    }
+
+    fn resample_time_for_layout(&self, document: &Document) -> Option<f64> {
+        if !self.view.samples_live_animation_clock() {
+            return None;
+        }
+        let shared = self.shared.try_borrow().ok()?;
+        (self.cached_anim_impact(&shared) == Some(AnimationLayoutImpact::CompositorTransformOnly))
+            .then(|| document.transition_time_ms())
+    }
+
+    fn style_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
         let shared = self.shared.try_borrow().ok()?;
         let (vw, vh) = self.view.viewport();
         // Spec: CSS Transitions 1 §3 / CSS Animations 1 §4 / CSSOM View.
-        // `cached_layout` and `cached_styles` depend on the document timeline
-        // while transitions or `@keyframes` animations are active. Gating the
-        // timestamp component avoids busting the cache across idle animation
-        // frames in `deliver_layout_observers`.
+        // `cached_styles` (`getComputedStyle`) depends on the document timeline
+        // while any transition or `@keyframes` animation is active.
         let transition_clock = (document.has_active_transitions()
             || document.has_active_css_animations())
         .then(|| document.transition_time_ms().to_bits());
+        Some((
+            shared.doc_epoch,
+            self.style.epoch(),
+            transition_clock,
+            vw.to_bits(),
+            vh.to_bits(),
+        ))
+    }
+
+    fn layout_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
+        let shared = self.shared.try_borrow().ok()?;
+        let (vw, vh) = self.view.viewport();
+        // Spec: CSS Transitions 1 §3 / CSS Animations 1 §3 / CSSOM View.
+        // `cached_layout` (`StyleMap` + `Fragment`) only depends on the
+        // document timeline when a geometry-affecting transition is running or
+        // the view samples live `@keyframes` that require a full layout rebuild
+        // (`AnimationLayoutImpact::FullRebuild`). Strictly paint-only or
+        // `CompositorTransformOnly` animations leave `Fragment` invariant.
+        let layout_depends_on_clock = document.has_geometry_affecting_transitions()
+            || (self.view.samples_live_animation_clock()
+                && document.has_active_css_animations()
+                && !matches!(
+                    self.cached_anim_impact(&shared),
+                    Some(
+                        AnimationLayoutImpact::None
+                            | AnimationLayoutImpact::CompositorTransformOnly
+                    )
+                ));
+        let transition_clock =
+            layout_depends_on_clock.then(|| document.transition_time_ms().to_bits());
         Some((
             shared.doc_epoch,
             self.style.epoch(),
@@ -765,9 +818,17 @@ impl RuntimeDomHost {
         {
             return Ok(Arc::clone(cached));
         }
-        let built = Arc::new(self.view.layout_with_cssom(document, overrides, adopted)?);
+        let (styles, fragment, impact) = self
+            .view
+            .layout_with_cssom_classified(document, overrides, adopted)?;
+        let built = Arc::new((styles, fragment));
         self.style.clear_dirty();
-        if let Some(key) = key
+        let style_epoch = self.style.epoch();
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            let doc_epoch = shared.doc_epoch;
+            shared.layout_anim_impact = Some((doc_epoch, style_epoch, impact));
+        }
+        if let Some(key) = self.layout_cache_key(document)
             && let Ok(mut shared) = self.shared.try_borrow_mut()
         {
             shared.cached_layout = Some((key, Arc::clone(&built)));
@@ -782,7 +843,7 @@ impl RuntimeDomHost {
         overrides: &std::collections::HashMap<NodeSlot, String>,
         adopted: &hit_test::AdoptedSheetMap,
     ) -> Result<Arc<ae_render_tree::StyleMap>, DomHostError> {
-        let key = self.layout_cache_key(document);
+        let key = self.style_cache_key(document);
         if let Some(key) = key
             && let Ok(shared) = self.shared.try_borrow()
         {
@@ -3554,7 +3615,8 @@ impl DomHost for RuntimeDomHost {
         let viewport = self.view.viewport();
         self.read_host_at(index, |doc| {
             let cached = self.cached_layout(doc, &overrides, &adopted)?;
-            let boxes = hit_test::boxes_in(&cached.0, &cached.1, viewport, doc, slot)?;
+            let resample = self.resample_time_for_layout(doc);
+            let boxes = hit_test::boxes_in(&cached.0, &cached.1, viewport, doc, slot, resample)?;
             Ok(boxes.into_iter().map(hit_test::client_rect).collect())
         })
     }
@@ -3568,7 +3630,9 @@ impl DomHost for RuntimeDomHost {
         let viewport = self.view.viewport();
         self.read_host_at(index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
-            let boxes = hit_test::boxes_in(&cached.0, &cached.1, viewport, document, slot)?;
+            let resample = self.resample_time_for_layout(document);
+            let boxes =
+                hit_test::boxes_in(&cached.0, &cached.1, viewport, document, slot, resample)?;
             Ok(hit_test::union_border_boxes(&boxes))
         })
     }
@@ -3612,8 +3676,9 @@ impl DomHost for RuntimeDomHost {
         let viewport = self.view.viewport();
         self.read_host_at(t_index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
+            let resample = self.resample_time_for_layout(document);
             hit_test::intersection_clip_rect_in(
-                &cached.0, &cached.1, viewport, document, root_slot, t_slot,
+                &cached.0, &cached.1, viewport, document, root_slot, t_slot, resample,
             )
         })
     }
@@ -3691,13 +3756,23 @@ impl DomHost for RuntimeDomHost {
         let doc = shared.documents.first()?.try_borrow().ok()?;
         let (vw, vh) = self.view.viewport();
         let scroll = doc.scroll_offset();
-        let has_active_anims = doc.has_active_transitions() || doc.has_active_css_animations();
-        let transition_clock = if has_active_anims {
+        // Spec: CSS Animations 1 §3 / Intersection Observer §2.4 / Resize
+        // Observer §3.4. Only advance the observer layout revision with the
+        // document timeline when a geometry-affecting transition is running or
+        // the view samples live `@keyframes` that can move or resize boxes.
+        let has_geometry_anims = doc.has_geometry_affecting_transitions()
+            || (self.view.samples_live_animation_clock()
+                && doc.has_active_css_animations()
+                && !matches!(
+                    self.cached_anim_impact(&shared),
+                    Some(AnimationLayoutImpact::None)
+                ));
+        let transition_clock = if has_geometry_anims {
             doc.transition_time_ms().to_bits()
         } else {
             0
         };
-        let active_flag = u64::from(has_active_anims);
+        let active_flag = u64::from(has_geometry_anims);
         Some(mix_revision(&[
             shared.doc_epoch,
             self.style.epoch(),
@@ -4913,6 +4988,265 @@ mod forms_tests {
              b.getBoundingClientRect().width;",
         )?;
         assert_eq!(layouts.get(), 2);
+        Ok(())
+    }
+
+    struct CountingLiveClockView {
+        layouts: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl super::DocumentView for CountingLiveClockView {
+        fn viewport(&self) -> (f64, f64) {
+            (800.0, 600.0)
+        }
+        fn samples_live_animation_clock(&self) -> bool {
+            true
+        }
+        fn styles(
+            &self,
+            document: &super::Document,
+        ) -> Result<ae_render_tree::StyleMap, super::DomHostError> {
+            self.styles_with_cssom(
+                document,
+                &std::collections::HashMap::new(),
+                &std::collections::HashMap::new(),
+            )
+        }
+        fn styles_with_cssom(
+            &self,
+            document: &super::Document,
+            sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<ae_render_tree::StyleMap, super::DomHostError> {
+            let mut loader = super::stylesheets::NoLoader;
+            let collected = super::stylesheets::collect_stylesheets_with_overrides(
+                document,
+                &mut loader,
+                sheet_overrides,
+            )
+            .map_err(super::dom_host_error)?;
+            let media = ae_css::media::MediaEnvironment::default();
+            let mut sheets = collected.sheets_matching(&media);
+            if let Some(adopted) = adopted_sheets.get(&None) {
+                sheets.extend(adopted.iter().cloned());
+            }
+            let shadow_sheets = collected.shadow_sheets_matching(&media);
+            ae_render_tree::RenderTree::build_scoped_with_options(
+                document,
+                &sheets,
+                &shadow_sheets,
+                &media,
+                ae_render_tree::ScopedBuildOptions {
+                    animation_time_ms: document.transition_time_ms(),
+                    ..ae_render_tree::ScopedBuildOptions::default()
+                },
+            )
+            .map_err(super::dom_host_error)
+        }
+        fn layout(
+            &self,
+            document: &super::Document,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layout_with_cssom(
+                document,
+                &std::collections::HashMap::new(),
+                &std::collections::HashMap::new(),
+            )
+        }
+        fn layout_with_cssom(
+            &self,
+            document: &super::Document,
+            sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), super::DomHostError> {
+            self.layout_with_cssom_classified(document, sheet_overrides, adopted_sheets)
+                .map(|(styles, fragment, _)| (styles, fragment))
+        }
+        fn layout_with_cssom_classified(
+            &self,
+            document: &super::Document,
+            sheet_overrides: &std::collections::HashMap<super::NodeSlot, String>,
+            adopted_sheets: &super::AdoptedSheetMap,
+        ) -> Result<
+            (
+                ae_render_tree::StyleMap,
+                ae_layout::Fragment,
+                super::AnimationLayoutImpact,
+            ),
+            super::DomHostError,
+        > {
+            self.layouts.set(self.layouts.get() + 1);
+            let mut loader = super::stylesheets::NoLoader;
+            let collected = super::stylesheets::collect_stylesheets_with_overrides(
+                document,
+                &mut loader,
+                sheet_overrides,
+            )
+            .map_err(super::dom_host_error)?;
+            let media = ae_css::media::MediaEnvironment::default();
+            let mut sheets = collected.sheets_matching(&media);
+            if let Some(adopted) = adopted_sheets.get(&None) {
+                sheets.extend(adopted.iter().cloned());
+            }
+            let shadow_sheets = collected.shadow_sheets_matching(&media);
+            let styles = ae_render_tree::RenderTree::build_scoped_with_options(
+                document,
+                &sheets,
+                &shadow_sheets,
+                &media,
+                ae_render_tree::ScopedBuildOptions {
+                    animation_time_ms: document.transition_time_ms(),
+                    ..ae_render_tree::ScopedBuildOptions::default()
+                },
+            )
+            .map_err(super::dom_host_error)?;
+            let impact = super::classify_animation_layout_impact(&styles, &sheets, &shadow_sheets);
+            let fonts = std::sync::Arc::new(
+                ae_text::FontSet::builtin()
+                    .map_err(|e| super::DomHostError::Host(e.to_string()))?,
+            );
+            let arena = super::layout_tree::LayoutArena::build(document, &styles, fonts)
+                .map_err(|e| super::DomHostError::Host(e.to_string()))?;
+            let laid = arena
+                .layout(&ae_layout::ConstraintSpace::horizontal(800.0))
+                .map_err(|e| super::DomHostError::Host(e.to_string()))?;
+            Ok((styles, laid.fragment_tree.root, impact))
+        }
+    }
+
+    /// Spec: CSS Animations 1 §3 / Intersection Observer §2.4 / Resize Observer
+    /// §3.4. An opacity-only infinite `@keyframes` animation must not bust
+    /// `cached_layout` or `layout_revision()` across animation frames, while
+    /// `getComputedStyle` still reflects the live animated opacity.
+    #[test]
+    fn opacity_only_css_animation_reuses_cached_layout_across_observer_ticks() -> TestResult {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let layouts = Rc::new(Cell::new(0));
+        let mut window = crate::WindowProxy::new()?;
+        window.install_dom_with_view(Rc::new(CountingLiveClockView {
+            layouts: Rc::clone(&layouts),
+        }))?;
+        window.set_document_html(
+            "<!doctype html><head><style>
+             @keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }
+             #box { width: 80px; height: 40px; animation: pulse 100ms linear infinite; }
+             </style></head><body><div id='box'></div></body>",
+        )?;
+        let _ = check(
+            &mut window,
+            "var b = document.getElementById('box');
+             new IntersectionObserver(function(){}).observe(b);
+             new ResizeObserver(function(){}).observe(b);",
+        )?;
+        for step in 0..8 {
+            if let Some(doc) = window.document() {
+                doc.set_transition_time_ms(f64::from(step) * 20.0);
+            }
+            window.pump_animation_frames()?;
+        }
+        assert_eq!(
+            layouts.get(),
+            1,
+            "opacity-only infinite @keyframes must not rebuild layout across observer ticks"
+        );
+        // `getComputedStyle` still samples live opacity at the document clock.
+        if let Some(doc) = window.document() {
+            doc.set_transition_time_ms(0.0);
+        }
+        let initial_opacity: f64 = check(
+            &mut window,
+            "getComputedStyle(document.getElementById('box')).opacity",
+        )?
+        .parse()
+        .map_err(|e: std::num::ParseFloatError| {
+            crate::RuntimeError::Realm(ae_js_vm::VmError::Host(e.to_string()))
+        })?;
+        if let Some(doc) = window.document() {
+            doc.set_transition_time_ms(50.0);
+        }
+        let midpoint_opacity: f64 = check(
+            &mut window,
+            "getComputedStyle(document.getElementById('box')).opacity",
+        )?
+        .parse()
+        .map_err(|e: std::num::ParseFloatError| {
+            crate::RuntimeError::Realm(ae_js_vm::VmError::Host(e.to_string()))
+        })?;
+        assert!(
+            (midpoint_opacity - initial_opacity).abs() > 0.2,
+            "getComputedStyle must reflect live animated opacity ({initial_opacity} -> {midpoint_opacity})"
+        );
+        Ok(())
+    }
+
+    /// Spec: CSS Animations 1 §3 / CSSOM View §6. A compositor-only `transform`
+    /// `@keyframes` animation reuses the cached fragment tree and resamples the
+    /// live transform in O(1) identically to a cold cascade.
+    #[test]
+    fn compositor_transform_css_animation_reuses_fragment_and_resamples_live() -> TestResult {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let html = "<!doctype html><head><style>
+             body { margin: 0; }
+             @keyframes slide { from { transform: translateX(0px); } to { transform: translateX(100px); } }
+             #mover { width: 40px; height: 40px; animation: slide 100ms linear infinite; }
+             </style></head><body><div id='mover'></div></body>";
+        let tf_layouts = Rc::new(Cell::new(0));
+        let mut tf_window = crate::WindowProxy::new()?;
+        tf_window.install_dom_with_view(Rc::new(CountingLiveClockView {
+            layouts: Rc::clone(&tf_layouts),
+        }))?;
+        tf_window.set_document_html(html)?;
+        if let Some(doc) = tf_window.document() {
+            doc.set_transition_time_ms(0.0);
+        }
+        let initial_left: f64 = check(
+            &mut tf_window,
+            "String(document.getElementById('mover').getBoundingClientRect().left)",
+        )?
+        .parse()
+        .map_err(|e: std::num::ParseFloatError| {
+            crate::RuntimeError::Realm(ae_js_vm::VmError::Host(e.to_string()))
+        })?;
+        if let Some(doc) = tf_window.document() {
+            doc.set_transition_time_ms(50.0);
+        }
+        let midpoint_left: f64 = check(
+            &mut tf_window,
+            "String(document.getElementById('mover').getBoundingClientRect().left)",
+        )?
+        .parse()
+        .map_err(|e: std::num::ParseFloatError| {
+            crate::RuntimeError::Realm(ae_js_vm::VmError::Host(e.to_string()))
+        })?;
+        assert_eq!(
+            tf_layouts.get(),
+            1,
+            "compositor-only transform animation must reuse cached Fragment without full layout"
+        );
+        let mut cold_window = crate::WindowProxy::new()?;
+        cold_window.install_dom_with_view(Rc::new(CountingLiveClockView {
+            layouts: Rc::new(Cell::new(0)),
+        }))?;
+        cold_window.set_document_html(html)?;
+        if let Some(doc) = cold_window.document() {
+            doc.set_transition_time_ms(50.0);
+        }
+        let cold_left: f64 = check(
+            &mut cold_window,
+            "String(document.getElementById('mover').getBoundingClientRect().left)",
+        )?
+        .parse()
+        .map_err(|e: std::num::ParseFloatError| {
+            crate::RuntimeError::Realm(ae_js_vm::VmError::Host(e.to_string()))
+        })?;
+        assert!(
+            midpoint_left > initial_left && (midpoint_left - cold_left).abs() < 1e-6,
+            "getBoundingClientRect must resample live transform identically to cold layout ({initial_left} -> {midpoint_left}, cold={cold_left})"
+        );
         Ok(())
     }
 }

@@ -2,10 +2,10 @@ use ae_base::NodeSlot;
 use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};
 
 use crate::{
-    ActiveOpacityTransition, ClosedBy, CustomElementDefinition, CustomElementState, DialogPointer,
-    Document, DomError, EventInit, EventPhase, ListenerEffect, ListenerOptions, MutationKind,
-    ObserveOptions, PopoverKind, PopoverToggle, Reaction, ShadowOptions, StorageEvent,
-    StorageEventInit, dialog_command_valid,
+    ActiveCssAnimation, ActiveOpacityTransition, ActivePropertyTransition, ClosedBy,
+    CustomElementDefinition, CustomElementState, DialogPointer, Document, DomError, EventInit,
+    EventPhase, ListenerEffect, ListenerOptions, MutationKind, ObserveOptions, PopoverKind,
+    PopoverToggle, Reaction, ShadowOptions, StorageEvent, StorageEventInit, dialog_command_valid,
 };
 
 fn document() -> Result<Document, DomError> {
@@ -63,8 +63,109 @@ fn active_transition_counts_only_while_connected() -> Result<(), DomError> {
         });
     })?;
     assert!(doc.has_active_transitions());
+    assert!(!doc.has_geometry_affecting_transitions());
     doc.remove_child(root, host)?;
     assert!(!doc.has_active_transitions());
+    Ok(())
+}
+
+/// Spec: CSS Animations 1 §4.2 / Web Animations 1 §3.5.3. A finite CSS
+/// `@keyframes` animation stops reporting active once the document timeline
+/// reaches `start_ms + delay_ms + duration_ms * iterations`, even on scriptless
+/// pages that never drain JS animation events.
+#[test]
+fn finite_css_animation_settles_without_event_drain() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.root();
+    let host = doc.create_element("div")?;
+    doc.append_child(root, host)?;
+    doc.set_transition_time_ms(0.0);
+    doc.with_transitions_mut(host, |state| {
+        state.active_animations.insert(
+            "fade".to_owned(),
+            ActiveCssAnimation {
+                start_ms: 0.0,
+                paused_at_ms: None,
+                duration_ms: 200.0,
+                delay_ms: 50.0,
+                iterations: 1.0,
+                started: false,
+                last_iteration: 0,
+                finished: false,
+            },
+        );
+    })?;
+    // Active during delay and active phase.
+    assert!(doc.has_active_css_animations());
+    doc.set_transition_time_ms(249.0);
+    assert!(doc.has_active_css_animations());
+    // Settles immediately at active end without needing `drain_pending_animation_events`.
+    doc.set_transition_time_ms(250.0);
+    assert!(!doc.has_active_css_animations());
+
+    // Infinite animations stay active while unpaused and stop when paused.
+    doc.with_transitions_mut(host, |state| {
+        state.active_animations.insert(
+            "spin".to_owned(),
+            ActiveCssAnimation {
+                start_ms: 0.0,
+                paused_at_ms: None,
+                duration_ms: 100.0,
+                delay_ms: 0.0,
+                iterations: f64::INFINITY,
+                started: true,
+                last_iteration: 0,
+                finished: false,
+            },
+        );
+    })?;
+    assert!(doc.has_active_css_animations());
+    doc.with_transitions_mut(host, |state| {
+        if let Some(anim) = state.active_animations.get_mut("spin") {
+            anim.paused_at_ms = Some(250.0);
+        }
+    })?;
+    assert!(!doc.has_active_css_animations());
+    Ok(())
+}
+
+/// Spec: CSS Transitions 1 §3 / CSSOM View §5. Strictly paint-only transitions
+/// (`opacity`, `background-color`) do not affect layout or observer bounding
+/// geometry, whereas `display`, `width`, and `transform` do.
+#[test]
+fn geometry_affecting_transitions_distinguishes_paint_only_from_layout() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.root();
+    let host = doc.create_element("div")?;
+    doc.append_child(root, host)?;
+    doc.with_transitions_mut(host, |state| {
+        state.active_properties.insert(
+            "background-color".to_owned(),
+            ActivePropertyTransition {
+                from: "rgb(0, 0, 0)".to_owned(),
+                to: "rgb(255, 255, 255)".to_owned(),
+                start_ms: 0.0,
+                duration_ms: 100.0,
+                delay_ms: 0.0,
+            },
+        );
+    })?;
+    assert!(doc.has_active_transitions());
+    assert!(!doc.has_geometry_affecting_transitions());
+
+    doc.with_transitions_mut(host, |state| {
+        state.active_properties.insert(
+            "transform".to_owned(),
+            ActivePropertyTransition {
+                from: "translateX(0px)".to_owned(),
+                to: "translateX(50px)".to_owned(),
+                start_ms: 0.0,
+                duration_ms: 100.0,
+                delay_ms: 0.0,
+            },
+        );
+    })?;
+    assert!(doc.has_geometry_affecting_transitions());
     Ok(())
 }
 

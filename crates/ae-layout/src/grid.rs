@@ -4361,13 +4361,13 @@ fn line_index(line: i32, line_count: usize) -> Result<usize, LayoutError> {
         return usize_from_i32(line - 1);
     }
     if line < 0 {
-        let mag = usize_from_i32(
-            line.checked_neg()
-                .ok_or_else(|| LayoutError::unsupported("grid-line", "range"))?,
-        )?;
-        return line_count
-            .checked_sub(mag)
-            .ok_or_else(|| LayoutError::unsupported("grid-line", "range"));
+        // Spec: CSS Grid 1 §8.3.1 — negative integers count backwards from the
+        // explicit grid's end edge (`line_count`). A negative line that reaches
+        // before line 1 grows into the implicit grid; like `named_line` and
+        // `Span / Index`, this formatter clamps lines before the explicit start
+        // edge to `0` instead of failing layout.
+        let mag = usize::try_from(line.unsigned_abs()).unwrap_or(usize::MAX);
+        return Ok(line_count.saturating_sub(mag));
     }
     Err(LayoutError::unsupported("grid-line", "0"))
 }

@@ -3187,8 +3187,91 @@ fn registered_property(rule: &ae_css::stylesheet::PropertyRule) -> Option<Regist
     Some(RegisteredProperty {
         syntax: rule.syntax.clone(),
         inherits: rule.inherits,
-        initial_value: Some(initial.clone()),
+        initial_value: Some(canonicalize_registered_tokens(syntax, initial)),
     })
+}
+
+/// Canonicalizes a validated registered custom-property value at computed-value time.
+///
+/// Spec: CSS Properties and Values API Level 1 §2.4 & CSS Values 4 §5 — a
+/// registered `<length>` or `<length-percentage>` value whose unitless `0`
+/// matched as a length computes to `0px`, so substituting it into `calc()`
+/// (for example `calc(8px + var(--offset) / 4)`) preserves length typing.
+#[allow(clippy::float_cmp)]
+fn canonicalize_registered_tokens(syntax: &str, tokens: &[ComponentValue]) -> Vec<ComponentValue> {
+    let syntax = syntax.trim();
+    if syntax == "*" {
+        return tokens.to_vec();
+    }
+    let trimmed = ae_css::parser::trim_whitespace_slice(tokens);
+    let Some(branch) = syntax
+        .split('|')
+        .map(str::trim)
+        .find(|branch| syntax_branch_matches(branch, trimmed))
+    else {
+        return tokens.to_vec();
+    };
+    let Some((core, multiplier)) = split_syntax_branch(branch) else {
+        return tokens.to_vec();
+    };
+    let is_length = matches!(data_type_name(core), Some("length" | "length-percentage"));
+    if !is_length {
+        return tokens.to_vec();
+    }
+    let zero_px = || {
+        ComponentValue::PreservedToken(Token::Dimension {
+            value: 0.0,
+            int_value: Some(0),
+            has_sign: false,
+            unit: "px".to_owned(),
+        })
+    };
+    let is_unitless_zero = |slice: &[ComponentValue]| {
+        matches!(
+            slice,
+            [ComponentValue::PreservedToken(Token::Number { value, .. })] if *value == 0.0
+        )
+    };
+    match multiplier {
+        SyntaxMultiplier::Single => {
+            if is_unitless_zero(trimmed) {
+                vec![zero_px()]
+            } else {
+                tokens.to_vec()
+            }
+        }
+        SyntaxMultiplier::Space => {
+            let groups = crate::cascade::whitespace_groups(trimmed);
+            let mut out = Vec::with_capacity(trimmed.len());
+            for (idx, group) in groups.iter().enumerate() {
+                if idx > 0 {
+                    out.push(ComponentValue::PreservedToken(Token::Whitespace));
+                }
+                if is_unitless_zero(group) {
+                    out.push(zero_px());
+                } else {
+                    out.extend(group.iter().cloned());
+                }
+            }
+            out
+        }
+        SyntaxMultiplier::Comma => {
+            let parts = ae_css::parser::split_top_level_commas(trimmed);
+            let mut out = Vec::with_capacity(trimmed.len());
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    out.push(ComponentValue::PreservedToken(Token::Comma));
+                }
+                let part = ae_css::parser::trim_whitespace_slice(part);
+                if is_unitless_zero(part) {
+                    out.push(zero_px());
+                } else {
+                    out.extend(part.iter().cloned());
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Whether `syntax` is a universal definition or a list of supported components.
@@ -4069,7 +4152,19 @@ fn compute_custom_properties_overlay(
             };
             match valid_value {
                 Some(substituted) => {
-                    result_changes.insert(name.clone(), Some(substituted));
+                    let canonical = match reg {
+                        Some(r) => canonicalize_registered_tokens(&r.syntax, &substituted),
+                        None => substituted,
+                    };
+                    let cur_lookup = OverlayLookup {
+                        base: inherited,
+                        changes: &lookup_changes,
+                    };
+                    if cur_lookup.get_custom_property(name) != Some(&canonical) {
+                        lookup_changes.insert(name.clone(), Some(canonical.clone()));
+                        changed = true;
+                    }
+                    result_changes.insert(name.clone(), Some(canonical));
                 }
                 None => {
                     if let Some(fallback) = registered_fallback(name, inherited, reg) {
@@ -4938,6 +5033,33 @@ mod probe_regressions {
         let css = "@property --brand { syntax: '<color>'; inherits: false; initial-value: rgb(1, 1, 1); } div { color: var(--brand, rgb(2, 2, 2)); }";
         let style = resolve_single(css);
         assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn property_length_zero_canonicalizes_to_px_for_calc() {
+        // Spec: CSS Properties & Values API 1 §2.4 — unitless `0` in a registered
+        // `<length>` computes to `0px` so `calc(8px + var(--x) / 4)` remains a valid length.
+        let css = r#"
+            @property --overscroll { syntax: "<length>"; inherits: false; initial-value: 0; }
+            @property --corner { syntax: "<length>"; inherits: false; initial-value: 0; }
+            div {
+                --inset: 8px;
+                --radius: 12px;
+                --gutter: calc(var(--inset) + var(--overscroll) / 4);
+                --corner: calc(var(--radius) + var(--overscroll) / 4);
+                margin-left: var(--gutter);
+                margin-right: var(--corner);
+            }
+        "#;
+        let style = resolve_single(css);
+        let resolve_px = |prop: &str| match style.properties.get(prop) {
+            Some(crate::PropertyValue::LengthPercentage(lp)) => {
+                lp.resolve(&ae_css::ValueContext::default())
+            }
+            _ => None,
+        };
+        assert_eq!(resolve_px("margin-left"), Some(8.0));
+        assert_eq!(resolve_px("margin-right"), Some(12.0));
     }
 
     #[test]

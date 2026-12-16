@@ -16845,3 +16845,27 @@ fn table_cell_vertical_align_top_middle_bottom_shifts_content() -> Result<(), St
     near("bottom child y", cells[3].children[0].rect.y, 40.0)?;
     Ok(())
 }
+
+#[test]
+fn grid_negative_line_past_explicit_start_clamps_to_start_edge() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.3.1 — negative grid lines reaching before line 1
+    // (for example `grid-column: -3 / -1` on a 1-column implicit grid) must
+    // clamp cleanly to the start edge instead of failing layout.
+    let grid_style = styles(&[("display", "grid"), ("width", "200px")]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("grid-column", "-3 / -1"),
+        ("height", "24px"),
+    ]);
+    let root = element(
+        &grid_style,
+        vec![Node::Element(element(&item_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("item x", item.rect.x, 0.0)?;
+    near("item width", item.rect.width, 200.0)?;
+    near("item height", item.rect.height, 24.0)?;
+    Ok(())
+}

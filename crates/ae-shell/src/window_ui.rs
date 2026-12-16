@@ -4503,12 +4503,16 @@ fn idle_tick(
         && session.active().browser.has_active_dom_animations();
     let script_due = is_script_tick_due(session);
 
-    let (tick_ran_callbacks, tick_mutated, spa_url_changed) =
-        if script_due || anim_due || has_dom_anim {
-            run_scheduled_browser_tick(session, anim_due || has_dom_anim, script_due)
-        } else {
-            (false, false, false)
-        };
+    let (tick_ran_callbacks, tick_mutated, spa_url_changed) = if script_due || has_dom_anim {
+        run_scheduled_browser_tick(session, anim_due || has_dom_anim, script_due)
+    } else if anim_due {
+        let now_ms =
+            i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let _ = session.active_mut().browser.advance_animation_clock(now_ms);
+        (false, false, false)
+    } else {
+        (false, false, false)
+    };
 
     if tick_mutated || anim_due || spa_url_changed {
         let reason = if tick_mutated {

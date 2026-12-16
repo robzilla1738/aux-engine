@@ -1531,6 +1531,24 @@ impl InteractiveBrowser {
             .min()
     }
 
+    /// Advances every frame's document animation timeline to `now_ms` without
+    /// entering the JS timer/observer pump. Used for pure visual CSS animation
+    /// ticks when `next_wake_deadline_ms` reports no due script or lifecycle
+    /// event work.
+    ///
+    /// Spec: CSS Animations 1 §4.2, CSS Transitions 2 §2.3.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when updating a frame's transition clock fails.
+    pub fn advance_animation_clock(&mut self, now_ms: i64) -> Result<(), InteractionError> {
+        #[allow(clippy::cast_precision_loss)]
+        let now = now_ms as f64;
+        for frame in self.frames.values_mut() {
+            frame.view.set_transition_time_ms(now)?;
+        }
+        Ok(())
+    }
+
     /// Advances every frame's timers and animation-frame callbacks to `now_ms`,
     /// separating callback execution from observable DOM/style/canvas mutation
     /// via `WebView::tick_detailed` and avoiding accessibility snapshot rebuilds

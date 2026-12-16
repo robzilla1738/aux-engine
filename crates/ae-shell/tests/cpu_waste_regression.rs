@@ -429,3 +429,72 @@ fn cpu_trace_contract_serializes_frozen_schema_and_bounds_samples() -> TestResul
     }
     Ok(())
 }
+
+#[test]
+fn advance_animation_clock_updates_timeline_without_running_script_timers() -> TestResult {
+    let html = "<!doctype html><html><head><style>\
+        @keyframes pulse { 0% { opacity: 0.4; } 50% { opacity: 1; } 100% { opacity: 0.4; } }\
+        #badge { width: 80px; height: 24px; animation: pulse 2s linear infinite; }\
+        </style></head><body><div id=\"badge\">live</div><span id=\"out\">init</span>\
+        <script>\
+          var io = new IntersectionObserver(function(){});\
+          io.observe(document.getElementById('badge'));\
+          setTimeout(function(){ document.getElementById('out').textContent = 'fired'; }, 500);\
+        </script></body></html>";
+    let mut browser = InteractiveBrowser::open_for_window(
+        HostSurface::Headless {
+            width: 800,
+            height: 600,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://example.invalid/anim-clock-fast-path",
+        html,
+        None,
+        (800, 600),
+    )
+    .map_err(|err| err.to_string())?;
+
+    // Before the 500ms timer is due, `next_wake_deadline_ms(100)` reports the
+    // future timer (> 100ms), so visual CSS animation ticks use
+    // `advance_animation_clock` without invoking JS timers/observers.
+    let deadline = browser.next_wake_deadline_ms(100);
+    if deadline.is_none_or(|d| d <= 100) {
+        return Err(format!(
+            "expected future timer deadline > 100ms, got {deadline:?}"
+        ));
+    }
+    browser
+        .advance_animation_clock(250)
+        .map_err(|err| err.to_string())?;
+    let clock_ms = browser
+        .with_root_document(ae_dom::Document::transition_time_ms)
+        .map_err(|err| err.to_string())?;
+    if (clock_ms - 250.0).abs() > f64::EPSILON {
+        return Err(format!(
+            "expected document transition_time_ms == 250.0, got {clock_ms}"
+        ));
+    }
+    let text_before = browser.visible_text().map_err(|err| err.to_string())?;
+    if text_before.contains("fired") {
+        return Err(format!(
+            "advance_animation_clock must not fire JS timers; got {text_before:?}"
+        ));
+    }
+
+    // Once the 500ms timer is due, `tick_scheduled` runs it accurately.
+    let due = browser
+        .tick_scheduled(550, true)
+        .map_err(|err| err.to_string())?;
+    if !due.callbacks_ran || !due.dom_mutated {
+        return Err(format!(
+            "due timer must still fire via tick_scheduled, got {due:?}"
+        ));
+    }
+    let text_after = browser.visible_text().map_err(|err| err.to_string())?;
+    if !text_after.contains("fired") {
+        return Err(format!(
+            "expected timer DOM mutation after 550ms, got {text_after:?}"
+        ));
+    }
+    Ok(())
+}

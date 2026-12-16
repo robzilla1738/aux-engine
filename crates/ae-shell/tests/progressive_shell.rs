@@ -448,3 +448,109 @@ fn progressive_shell_rapid_replace_cancel_and_back_forward_never_flash_stale_ori
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn interactive_shell_spa_link_click_runs_fetch_and_dynamic_chunk_script() -> TestResult {
+    let html = br#"<!doctype html>
+<html>
+<body style="margin:0;padding:16px;font-family:sans-serif;font-size:16px;">
+  <a id="spa-link" href="/versions" style="display:inline-block;padding:8px;">Versions</a>
+  <main id="content">Home View</main>
+  <script>
+    localStorage.setItem("boot", "ok");
+    document.getElementById("spa-link").addEventListener("click", function(e) {
+      e.preventDefault();
+      fetch("/_next/data/versions.json")
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+          window.__routeData = data;
+          var s = document.createElement("script");
+          s.src = "/_next/static/chunks/versions.js";
+          document.head.appendChild(s);
+        });
+    });
+  </script>
+</body>
+</html>"#;
+    let json = br#"{"title":"React Versions 19.3"}"#;
+    let chunk_js = br#"
+document.getElementById("content").textContent =
+  window.__routeData.title + " (" + localStorage.getItem("boot") + ")";
+history.pushState({ route: "versions" }, "", "/versions");
+"#;
+
+    let server = ScriptedServer::start(move |path| match path {
+        "/" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        "/_next/data/versions.json" => (Duration::ZERO, http_reply(200, "application/json", json)),
+        "/_next/static/chunks/versions.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", chunk_js),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let mut renderer = ViewportRenderer::new();
+    let cache = SharedSubresourceCache::new();
+    let mut coord = NavigationCoordinator::new(1);
+
+    let home_url = server.url("/");
+    let _ = commit_get(&mut browser, &mut coord, &cache, &home_url)?;
+    let _ = render_pixel(
+        &browser,
+        &mut renderer,
+        &home_url,
+        &cache,
+        (640.0, 480.0),
+        (10, 10),
+    )?;
+
+    // Click the SPA <Link> via HitTestScene; preventDefault() keeps navigation=None
+    // while fetch() + dynamic chunk <script> update the DOM and call history.pushState.
+    let (vx, vy, _, _) = browser
+        .visible_link_center_with_renderer(&renderer, "Versions")?
+        .ok_or("missing Versions link")?;
+    let _ = browser.pointer_down_with_renderer(&renderer, vx, vy, 1)?;
+    let up = browser.pointer_up_with_renderer(&renderer, vx, vy)?;
+    assert!(
+        up.navigation.is_none(),
+        "SPA Link preventDefault must suppress full nav"
+    );
+
+    let expected_url = server.url("/versions");
+    let spa_url = browser.sync_root_spa_url();
+    assert_eq!(spa_url.as_deref(), Some(expected_url.as_str()));
+    assert!(
+        browser.visible_text()?.contains("React Versions 19.3 (ok)"),
+        "expected dynamic chunk + fetch + localStorage output, got: {}",
+        browser.visible_text()?
+    );
+
+    // Verify an HTTP(S) page cannot load a `file://` script into its realm.
+    let secret_path =
+        std::env::temp_dir().join(format!("ae-shell-no-file-script-{}.js", std::process::id()));
+    std::fs::write(&secret_path, b"window.__leakedLocalFile = 'EXFIL';")?;
+    let file_url = format!("file://{}", secret_path.display());
+    let inject_expr = format!(
+        "(function(){{ var s = document.createElement('script'); s.src = {file_url:?}; document.head.appendChild(s); }})()"
+    );
+    let _ = browser.evaluate_in_frame(browser.root_frame(), &inject_expr)?;
+    let _ = browser.tick_scheduled(100, false)?;
+    let leaked =
+        browser.evaluate_in_frame(browser.root_frame(), "typeof window.__leakedLocalFile")?;
+    let _ = std::fs::remove_file(&secret_path);
+    assert_eq!(
+        leaked, "undefined",
+        "HTTP document must never load or execute a file:// script"
+    );
+
+    // Back returns cleanly to the home URL.
+    let _ = browser.go_back()?;
+    assert_eq!(browser.current_url(), home_url);
+
+    browser.shutdown()?;
+    Ok(())
+}

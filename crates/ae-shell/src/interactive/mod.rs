@@ -4017,6 +4017,12 @@ fn run_view_scripts_with_mode(
     allow_network_fetch: bool,
 ) -> Result<ae_embed::ScriptRunReport, InteractionError> {
     let _ = view.embed_mut().set_url_base(document_url);
+    if document_url.starts_with("http://") || document_url.starts_with("https://") {
+        let fetch_doc_url = document_url.to_owned();
+        view.set_fetch_handler(move |req| {
+            ae_shell_headless::net_loader::fetch_for_script_url(&fetch_doc_url, req)
+        });
+    }
     if allow_network_fetch && let Some(document) = view.embed().document() {
         let urls = collect_external_script_urls(&document, document_url);
         prefetch_external_scripts(&urls, cache);
@@ -4038,6 +4044,31 @@ fn run_view_scripts_with_mode(
         load_script_source_with_mode(src, document_url, base_dir, cache, allow_network_fetch)
     };
     let report = view.run_page_scripts(&mut load)?;
+    // Install persistent network-backed script and module loaders AFTER initial
+    // document scripts finish so post-interaction dynamic SPA chunks (e.g.
+    // Next.js/Vite route scripts appended on click or fetch) execute cleanly
+    // without blocking initial progressive paint on `<script async>` trackers.
+    let dyn_doc_url = document_url.to_owned();
+    let dyn_dir = base_dir.map(std::path::Path::to_path_buf);
+    let dyn_cache = cache.clone();
+    view.set_script_loader(move |src| {
+        load_script_source_with_mode(src, &dyn_doc_url, dyn_dir.as_deref(), &dyn_cache, true)
+    });
+    if !allow_network_fetch {
+        let post_doc_url = document_url.to_owned();
+        let post_dir = base_dir.map(std::path::Path::to_path_buf);
+        let post_cache = cache.clone();
+        view.embed_mut().set_module_loader(move |spec| {
+            load_script_source_with_mode(
+                spec,
+                &post_doc_url,
+                post_dir.as_deref(),
+                &post_cache,
+                true,
+            )
+            .ok_or_else(|| format!("module load refused: {spec}"))
+        });
+    }
     Ok(report)
 }
 
@@ -4047,8 +4078,9 @@ fn run_view_scripts_with_mode(
 /// `http`/`https` go through the network loader with the JavaScript MIME gate
 /// when `allow_network_fetch` is `true`, or strictly consult preloaded `cache`
 /// entries when `false` (non-blocking window-thread commit).
-/// `file` (and a relative reference against a non-URL base) is read from disk.
-/// A refused load returns `None`, which the script runner reports as an error.
+/// `file` is read from disk ONLY when the owning document's own URL scheme is
+/// `file:` (never from `http:`/`https:` documents, preventing cross-scheme
+/// local file reads). A refused load returns `None`.
 fn load_script_source_with_mode(
     src: &str,
     document_url: &str,
@@ -4078,11 +4110,11 @@ fn load_script_source_with_mode(
             cache.insert(href, body.clone());
             body
         }
-        "file:" => {
+        "file:" if base.protocol() == "file:" => {
             let decoded = ae_url::percent_decode_str(resolved.pathname().trim_start_matches('/'));
             std::fs::read_to_string(format!("/{decoded}")).ok()
         }
-        _ => base_dir.and_then(|dir| std::fs::read_to_string(dir.join(src)).ok()),
+        _ => None,
     }
 }
 

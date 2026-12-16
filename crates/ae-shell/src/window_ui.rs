@@ -2478,7 +2478,11 @@ impl Session {
             }
         } else {
             if let Some(spa_url) = self.active_mut().browser.sync_root_spa_url() {
-                self.active_mut().url.clone_from(&spa_url);
+                let tab = self.active_mut();
+                if let Ok(tok) = tab.nav.begin(&spa_url, NavigationMethod::Get) {
+                    let _ = tab.nav.commit(tok, &spa_url, 200, NavigationMethod::Get);
+                }
+                tab.url.clone_from(&spa_url);
                 self.counters.navigations = self.counters.navigations.saturating_add(1);
                 if self.trace.is_some() {
                     let ids = self.active_trace_ids();
@@ -6168,6 +6172,9 @@ fn run_scheduled_browser_tick(
     }
     let mut spa_url_changed = false;
     if let Some(spa_url) = tab.browser.sync_root_spa_url() {
+        if let Ok(tok) = tab.nav.begin(&spa_url, NavigationMethod::Get) {
+            let _ = tab.nav.commit(tok, &spa_url, 200, NavigationMethod::Get);
+        }
         tab.url = spa_url;
         session.counters.navigations = session.counters.navigations.saturating_add(1);
         spa_url_changed = true;

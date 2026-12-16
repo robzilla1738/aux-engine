@@ -927,9 +927,17 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
         // (negative durations invalid, negative delays valid).
         "transition-duration" => ae_css::transition::parse_transition_duration(trimmed).is_ok(),
         "transition-delay" => ae_css::transition::parse_transition_delay(trimmed).is_ok(),
-        // CSS Grid Layout 2 §7.3: validate `grid-template-areas` strings, cell
-        // counts, and rectangular area shapes at parse/cascade time.
+        // CSS Grid Layout 2 §7.3–§7.5: validate `grid-template-areas`, `grid-template`,
+        // and `grid` shorthands at parse/cascade time.
         "grid-template-areas" => validate_grid_template_areas(trimmed),
+        "grid-template" | "grid" => {
+            !crate::cascade::expand_shorthands(&[ae_css::parser::RawDeclaration {
+                name: name.to_owned(),
+                value: trimmed.to_vec(),
+                important: false,
+            }])
+            .is_empty()
+        }
         _ => return None,
     })
 }

@@ -144,12 +144,12 @@ pub(crate) struct LaidBox {
     /// Spec: CSS Position 3 §2 and §3.1. The counter is summed at every
     /// adoption boundary so the layout result reports the whole document.
     pub dropped_out_of_flow: usize,
-    static_anchors: BTreeMap<Vec<usize>, StaticAnchor>,
+    pub(crate) static_anchors: BTreeMap<Vec<usize>, StaticAnchor>,
     /// Border box of each explicit table row, keyed by its element path.
-    row_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
+    pub(crate) row_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
     /// Padding box of a relative inline, unioned across its line fragments when
     /// it split (CSS Position 3 §2.1).
-    inline_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
+    pub(crate) inline_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
 }
 
 /// How one fragment of a block container's line boxes divided them.
@@ -861,12 +861,12 @@ pub(crate) struct FlowState {
 }
 
 #[derive(Clone, Copy)]
-struct StaticAnchor {
-    x: f64,
-    y: Option<f64>,
-    ltr: bool,
-    inline_align: f64,
-    block_align: f64,
+pub(crate) struct StaticAnchor {
+    pub(crate) x: f64,
+    pub(crate) y: Option<f64>,
+    pub(crate) ltr: bool,
+    pub(crate) inline_align: f64,
+    pub(crate) block_align: f64,
 }
 
 impl FlowState {
@@ -1458,6 +1458,15 @@ fn layout_run(
     for (path, rect) in lines.inline_bounds {
         state.inline_bounds.insert(path, rect);
     }
+    for (path, rect) in lines.row_bounds {
+        state.row_bounds.insert(path, rect);
+    }
+    for (path, anchor) in lines.atomic_static_anchors {
+        state.static_anchors.insert(path, anchor);
+    }
+    state.dropped_out_of_flow = state
+        .dropped_out_of_flow
+        .saturating_add(lines.dropped_out_of_flow);
     if env.style.direction == ae_text::BaseDirection::Ltr {
         for (path, x, y) in lines.static_marks {
             state.static_anchors.insert(
@@ -1656,17 +1665,15 @@ fn layout_grouped(
                 if node_used.display == Display::Inline
                     && inline_contains_block(node, &ctx.inherited.child(&node_used))?
                 {
-                    push_mixed_inline(
-                        node,
-                        index,
+                    let mut flow = MixedInlineFlow {
                         element,
                         env,
                         exclusions,
                         state,
-                        &mut run,
-                        &mut run_has_inline,
-                        &[],
-                    )?;
+                        run: &mut run,
+                        run_has_inline: &mut run_has_inline,
+                    };
+                    push_mixed_inline(node, index, &[index], &mut flow, &[])?;
                     if state.break_token.is_some() {
                         break;
                     }
@@ -1991,6 +1998,7 @@ fn push_inline<'a>(
             InlineBody::Atomic {
                 element,
                 inherited: *inherited,
+                path: path.to_vec(),
             },
         );
         item.edges.extend_from_slice(emit.ancestors);
@@ -2306,6 +2314,63 @@ fn inline_font_box(fonts: &FontSet, used: &UsedStyle) -> (f64, f64) {
     )
 }
 
+fn union_fragment_rects(acc: &mut Option<PhysicalRect>, frags: &[Fragment]) {
+    for frag in frags {
+        let rect = frag.rect;
+        *acc = Some(match *acc {
+            None => rect,
+            Some(prev) => {
+                let x = prev.x.min(rect.x);
+                let y = prev.y.min(rect.y);
+                let right = (prev.x + prev.width).max(rect.x + rect.width);
+                let bottom = (prev.y + prev.height).max(rect.y + rect.height);
+                PhysicalRect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+            }
+        });
+    }
+}
+
+fn record_new_fragments(
+    track: bool,
+    acc: &mut Option<PhysicalRect>,
+    state: &FlowState,
+    before: usize,
+) {
+    if track {
+        union_fragment_rects(acc, &state.children[before..]);
+    }
+}
+
+struct MixedInlineFlow<'a, 'b> {
+    element: &'b ElementNode<'b>,
+    env: &'b BoxEnv<'b>,
+    exclusions: &'b mut ExclusionSpace,
+    state: &'b mut FlowState,
+    run: &'b mut Vec<InlineItem<'a>>,
+    run_has_inline: &'b mut bool,
+}
+
+impl MixedInlineFlow<'_, '_> {
+    fn flush(
+        &mut self,
+        track_relative: bool,
+        rel_bounds: &mut Option<PhysicalRect>,
+    ) -> Result<(), LayoutError> {
+        let before = self.state.children.len();
+        flush_run(
+            self.element,
+            self.env,
+            self.exclusions,
+            self.state,
+            self.run,
+            *self.run_has_inline,
+        )?;
+        *self.run_has_inline = false;
+        record_new_fragments(track_relative, rel_bounds, self.state, before);
+        Ok(())
+    }
+}
+
 /// Flattens an inline element that contains in-flow block-level boxes.
 ///
 /// Spec: CSS 2.2 §9.2.1.1 — leading and trailing inline content joins the open
@@ -2313,20 +2378,19 @@ fn inline_font_box(fonts: &FontSet, used: &UsedStyle) -> (f64, f64) {
 /// fragments), while each block child flushes the run and places as a block
 /// sibling of the surrounding flow. Table-internal boxes inside an inline keep
 /// the previous explicit refusal: only plain block-level children split.
-#[allow(clippy::too_many_arguments)]
 fn push_mixed_inline<'a>(
     node: &'a ElementNode<'a>,
     origin: usize,
-    element: &ElementNode<'_>,
-    env: &BoxEnv<'_>,
-    exclusions: &mut ExclusionSpace,
-    state: &mut FlowState,
-    run: &mut Vec<InlineItem<'a>>,
-    run_has_inline: &mut bool,
+    path: &[usize],
+    flow: &mut MixedInlineFlow<'a, '_>,
     parent_groups: &[NodeSlot],
 ) -> Result<(), LayoutError> {
-    let node_used = resolve_cached(node.style, &env.ctx.inherited, Some(env.ctx.cache.as_ref()))?;
-    let inherited = env.ctx.inherited.child(&node_used);
+    let node_used = resolve_cached(
+        node.style,
+        &flow.env.ctx.inherited,
+        Some(flow.env.ctx.cache.as_ref()),
+    )?;
+    let inherited = flow.env.ctx.inherited.child(&node_used);
     let mut groups = parent_groups.to_vec();
     if inline_effect_group(node.style)
         && let Some(slot) = node.node
@@ -2334,15 +2398,19 @@ fn push_mixed_inline<'a>(
         groups.push(slot);
     }
     let emit = InlineEmit {
-        fonts: env.ctx.fonts,
-        basis: env.metrics.solved.content,
+        fonts: flow.env.ctx.fonts,
+        basis: flow.env.metrics.solved.content,
         ancestors: &[],
         effect_groups: &groups,
     };
-    for child in &node.children {
+    let track_relative = node_used.position == Position::Relative;
+    let mut rel_bounds: Option<PhysicalRect> = None;
+    for (child_index, child) in node.children.iter().enumerate() {
+        let mut child_path = path.to_vec();
+        child_path.push(child_index);
         match child {
             Node::Text(text) => {
-                *run_has_inline = true;
+                *flow.run_has_inline = true;
                 let mut item = InlineItem::new(
                     origin,
                     InlineBody::Text {
@@ -2353,58 +2421,61 @@ fn push_mixed_inline<'a>(
                     },
                 );
                 item.effect_groups.clone_from(&groups);
-                run.push(item);
+                flow.run.push(item);
             }
             Node::Element(nested) => {
-                let used = resolve_cached(nested.style, &inherited, Some(env.ctx.cache.as_ref()))?;
+                let used =
+                    resolve_cached(nested.style, &inherited, Some(flow.env.ctx.cache.as_ref()))?;
                 if used.display == Display::None || used.position.is_out_of_flow() {
-                    // Mirrors `push_inline`: out-of-flow and hidden boxes inside
-                    // inlines generate no inline item on this milestone.
                     continue;
                 }
                 if used.float_side.is_some()
                     || used.display == Display::Ruby
                     || is_atomic_inline(used.display)
                 {
-                    *run_has_inline = true;
-                    push_inline(nested, origin, &inherited, run, &[origin], &emit)?;
-                    continue;
-                }
-                if is_block_level(used.display) {
+                    *flow.run_has_inline = true;
+                    push_inline(nested, origin, &inherited, flow.run, &child_path, &emit)?;
+                } else if is_block_level(used.display) {
                     if is_table_internal(used.display) {
                         return Err(LayoutError::unsupported("display", "block"));
                     }
-                    flush_run(element, env, exclusions, state, run, *run_has_inline)?;
-                    *run_has_inline = false;
-                    if state.break_token.is_some() {
-                        return Ok(());
+                    flow.flush(track_relative, &mut rel_bounds)?;
+                    if flow.state.break_token.is_some() {
+                        break;
                     }
-                    place_block_child(nested, origin, Some(origin), env, exclusions, state)?;
-                    if state.break_token.is_some() {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                if inline_contains_block(nested, &inherited.child(&used))? {
-                    push_mixed_inline(
+                    let before = flow.state.children.len();
+                    place_block_child(
                         nested,
                         origin,
-                        element,
-                        env,
-                        exclusions,
-                        state,
-                        run,
-                        run_has_inline,
-                        &groups,
+                        Some(origin),
+                        flow.env,
+                        flow.exclusions,
+                        flow.state,
                     )?;
-                    if state.break_token.is_some() {
-                        return Ok(());
+                    record_new_fragments(track_relative, &mut rel_bounds, flow.state, before);
+                    if flow.state.break_token.is_some() {
+                        break;
                     }
-                    continue;
+                } else if inline_contains_block(nested, &inherited.child(&used))? {
+                    let before = flow.state.children.len();
+                    push_mixed_inline(nested, origin, &child_path, flow, &groups)?;
+                    record_new_fragments(track_relative, &mut rel_bounds, flow.state, before);
+                    if flow.state.break_token.is_some() {
+                        break;
+                    }
+                } else {
+                    *flow.run_has_inline = true;
+                    push_inline(nested, origin, &inherited, flow.run, &child_path, &emit)?;
                 }
-                *run_has_inline = true;
-                push_inline(nested, origin, &inherited, run, &[origin], &emit)?;
             }
+        }
+    }
+    if track_relative {
+        if *flow.run_has_inline {
+            flow.flush(true, &mut rel_bounds)?;
+        }
+        if let Some(rect) = rel_bounds {
+            flow.state.inline_bounds.insert(path.to_vec(), rect);
         }
     }
     Ok(())
@@ -3505,12 +3576,16 @@ fn place_abs_descendant(
     }
     if fixed_cb {
         // A box already ran `place_absolutes` for both absolute and fixed
-        // descendants. A boxless element cannot be their containing block:
-        // CSS Transforms 1 §3 does not apply `transform` to a non-replaced
-        // inline, and CSS Display 3 §2.5 gives `display: contents` no box at
-        // all, so the walk cannot carry a containing block on it.
+        // descendants.
         if laid_out_as_box(parent_display, &used) {
             return Ok(());
+        }
+        // Spec: CSS Transforms 1 §3 — `transform` / `translate` / `rotate` /
+        // `scale` / `perspective` do not apply to non-replaced inline boxes,
+        // so they do not establish a containing block there; out-of-flow
+        // descendants resolve against the nearest ancestor containing block.
+        if !forms_inline_fixed_containing_block(element.style) {
+            return descend_through(element, inherited, &used, fixed_only, walk);
         }
         let next = inherited.child(&used);
         return drop_out_of_flow(element, &next, used.display, fixed_only, walk);
@@ -3818,6 +3893,35 @@ const FIXED_CB_PROPERTIES: [&str; 8] = [
     "backdrop-filter",
     "-webkit-backdrop-filter",
 ];
+
+/// Filter properties that still establish a containing block on non-replaced
+/// inline boxes (CSS Filter Effects 1 §2 / Filter Effects 2).
+const INLINE_FIXED_CB_PROPERTIES: [&str; 3] =
+    ["filter", "backdrop-filter", "-webkit-backdrop-filter"];
+
+fn forms_inline_fixed_containing_block(style: &ComputedStyle) -> bool {
+    INLINE_FIXED_CB_PROPERTIES
+        .iter()
+        .any(|property| specified_not_none(style, property))
+        || matches!(
+            style.get("will-change"),
+            Some(PropertyValue::Keyword(kw))
+                if INLINE_FIXED_CB_PROPERTIES
+                    .iter()
+                    .any(|name| kw.eq_ignore_ascii_case(name))
+        )
+        || matches!(
+            style.get("will-change"),
+            Some(PropertyValue::Tokens(tokens))
+                if tokens.iter().any(|tok| matches!(
+                    tok,
+                    ComponentValue::PreservedToken(Token::Ident(id))
+                        if INLINE_FIXED_CB_PROPERTIES
+                            .iter()
+                            .any(|name| id.eq_ignore_ascii_case(name))
+                ))
+        )
+}
 
 /// CSS Positioned Layout §2.1. Properties establishing a containing block
 /// for fixed descendants, shared by layout and CSSOM View offset queries.

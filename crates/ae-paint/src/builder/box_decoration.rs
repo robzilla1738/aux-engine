@@ -2132,6 +2132,23 @@ fn background_layer_size(
                 None
             }
         }
+        // Spec: CSS Backgrounds and Borders 3 §3.9 — a single `<length-percentage>`
+        // sets the width and defaults the height to `auto` (preserving the image's
+        // intrinsic aspect ratio). `compute_property` stores single-token percentages,
+        // lengths, and bare `0` as typed `PropertyValue` variants rather than `Tokens`.
+        Some(PropertyValue::Percentage(pct)) => {
+            let w = (area_w * *pct / 100.0).max(0.0);
+            Some((w, (w * img_h / img_w).max(0.0)))
+        }
+        Some(PropertyValue::LengthPercentage(lp)) => {
+            let context = ValueContext {
+                percentage_basis: Some(area_w),
+                ..*ctx
+            };
+            let w = lp.resolve(&context)?.max(0.0);
+            Some((w, (w * img_h / img_w).max(0.0)))
+        }
+        Some(PropertyValue::Number(value)) if *value == 0.0 => Some((0.0, 0.0)),
         Some(PropertyValue::Tokens(_)) => {
             let slice = property_layer_slice(computed, "background-size", layer_idx)?;
             let comps: Vec<&ComponentValue> = slice
@@ -2257,6 +2274,26 @@ fn resolve_position_property(
                 return Some((pct_pos(50.0, area_w, tile_w), y));
             }
             return None;
+        }
+        // Spec: CSS Values 4 §4.2 / CSS Backgrounds 3 §3.6 — a single non-keyword
+        // `<length-percentage>` sets the horizontal position and defaults vertical to `50%`.
+        Some(PropertyValue::Percentage(pct)) => {
+            return Some((pct_pos(*pct, area_w, tile_w), pct_pos(50.0, area_h, tile_h)));
+        }
+        Some(PropertyValue::Number(value)) if *value == 0.0 => {
+            return Some((0.0, pct_pos(50.0, area_h, tile_h)));
+        }
+        Some(PropertyValue::LengthPercentage(lp)) => {
+            let x = if let LengthPercentage::Percentage(pct) = lp {
+                pct_pos(*pct, area_w, tile_w)
+            } else {
+                let context = ValueContext {
+                    percentage_basis: Some(area_w - tile_w),
+                    ..*ctx
+                };
+                lp.resolve(&context)?
+            };
+            return Some((x, pct_pos(50.0, area_h, tile_h)));
         }
         Some(PropertyValue::Tokens(_)) => property_layer_slice(computed, property, layer_idx)?,
         Some(_) => return None,
@@ -2664,6 +2701,12 @@ fn gradient_box_supported_inner(computed: &ComputedStyle, allow_text_clip: bool)
     let size_or_pos_full = |prop: &str, allowed_kw: &[&str]| match computed.get(prop) {
         None => true,
         Some(PropertyValue::Keyword(kw)) => allowed_kw.iter().any(|a| kw.eq_ignore_ascii_case(a)),
+        Some(PropertyValue::Percentage(value)) => {
+            prop == "background-position"
+                && (*value == 0.0 || (*value - 50.0).abs() <= f64::EPSILON)
+                || prop == "background-size" && (*value - 100.0).abs() <= f64::EPSILON
+        }
+        Some(PropertyValue::Number(value)) => *value == 0.0,
         Some(PropertyValue::Tokens(tokens)) => tokens.iter().all(|t| match t {
             ComponentValue::PreservedToken(Token::Whitespace | Token::Comma) => true,
             ComponentValue::PreservedToken(Token::Ident(kw)) => {
@@ -6333,6 +6376,51 @@ mod tests {
             return Err("expected image tiles".to_owned());
         };
         assert!(std::sync::Arc::ptr_eq(&ta.image, &tb.image));
+        Ok(())
+    }
+
+    #[test]
+    fn single_percentage_and_zero_background_size_and_position_resolve() -> Result<(), String> {
+        // Spec: CSS Backgrounds 3 §3.6 & §3.9, CSS Values 4 §4.2 — single-value
+        // percentages and bare `0` stored as `PropertyValue::Percentage`/`Number`
+        // by `compute_property` must resolve rather than dropping the layer.
+        let ctx = ValueContext::default();
+
+        let mut pct_size = ComputedStyle::default();
+        pct_size.properties.insert(
+            "background-size".to_owned(),
+            value("background-size", "100%"),
+        );
+        pct_size.properties.insert(
+            "background-position".to_owned(),
+            value("background-position", "50%"),
+        );
+        let (w, h) = background_layer_size(&pct_size, 0, 150.0, 25.0, 176.0, 880.0, &ctx)
+            .ok_or_else(|| "expected background-size: 100% to resolve".to_owned())?;
+        assert!((w - 150.0).abs() < 1e-6);
+        assert!((h - 750.0).abs() < 1e-6);
+        let (px, py) = background_layer_position(&pct_size, 0, 150.0, 25.0, 50.0, 15.0, &ctx)
+            .ok_or_else(|| "expected background-position: 50% to resolve".to_owned())?;
+        assert!((px - 50.0).abs() < 1e-6);
+        assert!((py - 5.0).abs() < 1e-6);
+        assert!(gradient_box_supported_inner(&pct_size, false));
+
+        let mut zero_style = ComputedStyle::default();
+        zero_style
+            .properties
+            .insert("background-size".to_owned(), value("background-size", "0"));
+        zero_style.properties.insert(
+            "background-position".to_owned(),
+            value("background-position", "0"),
+        );
+        assert_eq!(
+            background_layer_size(&zero_style, 0, 100.0, 50.0, 200.0, 100.0, &ctx),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            background_layer_position(&zero_style, 0, 100.0, 50.0, 20.0, 10.0, &ctx),
+            Some((0.0, 20.0))
+        );
         Ok(())
     }
 }

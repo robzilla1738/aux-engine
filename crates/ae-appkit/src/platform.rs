@@ -23,8 +23,9 @@ mod platform_impl {
     };
     use crate::ffi::{self, Id, NsRect, Sel};
     use crate::{
-        ContentPoint, RawEvent, RichRawEvent, classify_raw_event, classify_rich_raw_event,
-        classify_window_visibility, compute_wait_duration, content_point_inside,
+        ContentPoint, DeadKeyComposer, RawEvent, RichRawEvent, classify_raw_event,
+        classify_rich_raw_event, classify_window_visibility, compute_wait_duration,
+        content_point_inside,
     };
     use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, c_void};
@@ -1151,6 +1152,7 @@ mod platform_impl {
         ids: &WindowIds,
         event: Id,
         content: (f64, f64),
+        composer: &mut DeadKeyComposer,
         counts: &mut EventCounts,
         handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
     ) -> Result<(), AppKitError> {
@@ -1158,6 +1160,7 @@ mod platform_impl {
         let raw = extract_rich_raw_event(event, event_type)?;
         let mut disposition = EventDisposition::ForwardToAppKit;
         if let Some(classified) = classify_rich_raw_event(&raw) {
+            let classified = composer.process(classified);
             let inside = match &classified {
                 RichEvent::MouseDown { point, .. }
                 | RichEvent::MouseUp { point, .. }
@@ -1165,6 +1168,9 @@ mod platform_impl {
                 | RichEvent::MouseDragged { point, .. }
                 | RichEvent::ScrollWheel { point, .. } => content_point_inside(*point, content),
                 RichEvent::KeyDown { .. }
+                | RichEvent::ImePreedit { .. }
+                | RichEvent::ImeCommit { .. }
+                | RichEvent::ImeCancel
                 | RichEvent::Resized { .. }
                 | RichEvent::AppearanceChanged { .. }
                 | RichEvent::VisibilityChanged { .. } => true,
@@ -1241,12 +1247,14 @@ mod platform_impl {
         Ok(until)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drain_rich_event_burst(
         ids: &WindowIds,
         first_event: Id,
         next_event_sel: Sel,
         date_class: Id,
         distant_past_sel: Sel,
+        composer: &mut DeadKeyComposer,
         counts: &mut EventCounts,
         handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
     ) -> Result<usize, AppKitError> {
@@ -1254,7 +1262,7 @@ mod platform_impl {
             return Ok(0);
         }
         let content = content_size(ids.window)?;
-        dispatch_rich_event(ids, first_event, content, counts, handler)?;
+        dispatch_rich_event(ids, first_event, content, composer, counts, handler)?;
         let mut events_drained: usize = 1;
         let past = ffi::send_id0(date_class, distant_past_sel);
         if !past.is_null() {
@@ -1271,7 +1279,7 @@ mod platform_impl {
                     break;
                 }
                 let content = content_size(ids.window)?;
-                dispatch_rich_event(ids, next_event, content, counts, handler)?;
+                dispatch_rich_event(ids, next_event, content, composer, counts, handler)?;
                 events_drained += 1;
             }
         }
@@ -1287,6 +1295,7 @@ mod platform_impl {
     ) -> Result<(CloseReason, EventCounts), AppKitError> {
         let deadline = timeout.map(|span| Instant::now() + span);
         let mut counts = EventCounts::default();
+        let mut composer = DeadKeyComposer::default();
         let initial_ids = window_ids(platform)?;
         let mut last_appearance = appearance_of(initial_ids.window)?;
         let mut last_visibility = visibility_of(initial_ids.window)?.unwrap_or(Visibility::Visible);
@@ -1344,6 +1353,7 @@ mod platform_impl {
                 next_event_sel,
                 date_class,
                 distant_past_sel,
+                &mut composer,
                 &mut counts,
                 handler,
             )?;

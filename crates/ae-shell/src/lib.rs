@@ -20,10 +20,12 @@ pub mod viewport_renderer;
 pub mod window_chrome;
 
 pub use interactive::{
-    A11yBounds, A11yLandmarkSummary, ClickNavigation, ClickOutcome, CrashRecoveryReceipt, DomHit,
-    FrameRenderReceipt, HitTargetSummary, InteractionDigest, InteractionError, InteractionStep,
-    InteractionTelemetry, InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
-    PartitionIsolationReceipt, ProcessLauncher, SelectionOutcome, StitchedA11yNode, TickOutcome,
-    locate_renderer_binary, printable_key_text, replay_canonical_journey,
+    A11yBounds, A11yLandmarkSummary, CaretMove, ClickNavigation, ClickOutcome,
+    ClipboardCopyOutcome, CrashRecoveryReceipt, DomHit, FrameRenderReceipt, HitTargetSummary,
+    HoverOutcome, InteractionDigest, InteractionError, InteractionStep, InteractionTelemetry,
+    InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
+    PartitionIsolationReceipt, PointerDownOutcome, ProcessLauncher, SelectionOutcome,
+    StitchedA11yNode, TickOutcome, locate_renderer_binary, printable_key_text,
+    replay_canonical_journey,
 };
 pub use viewport_renderer::{FrameRenderStats, ViewportRenderer};

@@ -29,8 +29,12 @@ pub(crate) enum JourneyStep {
     ScrollUp(f64),
     ClickLink(String),
     RightClickLink(String),
+    HoverLink(String),
     ClickSameOriginLink(Vec<String>),
     FocusTextInput,
+    ImePreedit(String),
+    ImeCommit(String),
+    ImeCancel,
     WaitIdle {
         timeout_ms: u64,
     },
@@ -47,6 +51,10 @@ pub(crate) enum JourneyStep {
     AssertText(String),
     AssertVisibleWordsGte(usize),
     AssertFocusedValueContains(String),
+    AssertFocusedId(String),
+    AssertSelectionContains(String),
+    AssertClipboardEquals(String),
+    AssertTabCount(usize),
     AssertScrollGt(i32),
     AssertScrollOrFocusChanged(i32),
     AssertScrollNear {
@@ -105,8 +113,12 @@ pub(crate) fn parse_script(input: &str) -> Result<Vec<JourneyStep>, String> {
             "scroll_up" => JourneyStep::ScrollUp(parse_positive_f64(line_no, cmd, rest)?),
             "click_link" => JourneyStep::ClickLink(rest.to_owned()),
             "right_click_link" => JourneyStep::RightClickLink(rest.to_owned()),
+            "hover_link" => require_arg(line_no, cmd, rest, JourneyStep::HoverLink)?,
             "click_same_origin_link" => JourneyStep::ClickSameOriginLink(parse_csv_list(rest)),
             "focus_text_input" => JourneyStep::FocusTextInput,
+            "ime_preedit" => require_arg(line_no, cmd, rest, JourneyStep::ImePreedit)?,
+            "ime_commit" => require_arg(line_no, cmd, rest, JourneyStep::ImeCommit)?,
+            "ime_cancel" => JourneyStep::ImeCancel,
             "wait_idle" => JourneyStep::WaitIdle {
                 timeout_ms: if rest.is_empty() {
                     30_000
@@ -159,6 +171,16 @@ fn parse_assert_command(line_no: usize, cmd: &str, rest: &str) -> Result<Journey
         "assert_focused_value_contains" => {
             require_arg(line_no, cmd, rest, JourneyStep::AssertFocusedValueContains)
         }
+        "assert_focused_id" => require_arg(line_no, cmd, rest, JourneyStep::AssertFocusedId),
+        "assert_selection_contains" => {
+            require_arg(line_no, cmd, rest, JourneyStep::AssertSelectionContains)
+        }
+        "assert_clipboard_equals" => {
+            require_arg(line_no, cmd, rest, JourneyStep::AssertClipboardEquals)
+        }
+        "assert_tab_count" => Ok(JourneyStep::AssertTabCount(parse_usize(
+            line_no, cmd, rest,
+        )?)),
         "assert_scroll_gt" => Ok(JourneyStep::AssertScrollGt(parse_i32(line_no, cmd, rest)?)),
         "assert_scroll_or_focus_changed" => Ok(JourneyStep::AssertScrollOrFocusChanged(parse_i32(
             line_no, cmd, rest,

@@ -453,6 +453,20 @@ pub enum RichEvent {
         /// Active modifier keys.
         modifiers: Modifiers,
     },
+    /// Marked text (IME / dead-key) composition update.
+    ImePreedit {
+        /// Current uncommitted marked string.
+        text: String,
+        /// Selected UTF-16 code-unit range inside `text`.
+        selection_utf16: (u32, u32),
+    },
+    /// Marked text (IME / dead-key) composition committed.
+    ImeCommit {
+        /// Final committed string replacing any active marked text.
+        text: String,
+    },
+    /// Active marked text (IME / dead-key) composition cancelled.
+    ImeCancel,
     /// Scroll wheel / trackpad gesture over content bounds.
     ScrollWheel {
         /// Content point (bottom-left origin, points).
@@ -529,6 +543,166 @@ impl RichRawEvent {
             modifier_flags: 0,
             click_count: 1,
         }
+    }
+}
+
+/// Pure macOS dead-key / marked-text composer turning `Option+e/u/n/i/grave`
+/// `NSEvent` key sequences into [`RichEvent::ImePreedit`],
+/// [`RichEvent::ImeCommit`], and [`RichEvent::ImeCancel`] events without
+/// expanding `ae-appkit`'s FFI unsafe surface.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeadKeyComposer {
+    pending_accent: Option<char>,
+}
+
+impl DeadKeyComposer {
+    /// Whether a dead-key accent is currently marked.
+    #[must_use]
+    pub const fn has_marked_text(self) -> bool {
+        self.pending_accent.is_some()
+    }
+
+    /// Filters a classified [`RichEvent`], translating macOS Option dead-key
+    /// sequences into marked-text preedit/commit/cancel events.
+    pub fn process(&mut self, event: RichEvent) -> RichEvent {
+        match event {
+            RichEvent::KeyDown {
+                text,
+                unmodified,
+                key_code,
+                modifiers,
+            } => self.process_key_down(text, unmodified, key_code, modifiers),
+            other => other,
+        }
+    }
+
+    fn process_key_down(
+        &mut self,
+        text: String,
+        unmodified: String,
+        key_code: KeyCode,
+        modifiers: Modifiers,
+    ) -> RichEvent {
+        if let Some(accent) = self.pending_accent {
+            if modifiers.command() || modifiers.control() {
+                self.pending_accent = None;
+                return RichEvent::KeyDown {
+                    text,
+                    unmodified,
+                    key_code,
+                    modifiers,
+                };
+            }
+            match key_code {
+                KeyCode::Escape | KeyCode::Backspace => {
+                    self.pending_accent = None;
+                    return RichEvent::ImeCancel;
+                }
+                KeyCode::Enter | KeyCode::Space => {
+                    self.pending_accent = None;
+                    return RichEvent::ImeCommit {
+                        text: accent.to_string(),
+                    };
+                }
+                _ => {
+                    if let Some(base) = text.chars().next().filter(|ch| !ch.is_control()) {
+                        self.pending_accent = None;
+                        let composed = compose_dead_key(accent, base)
+                            .map_or_else(|| format!("{accent}{base}"), |ch| ch.to_string());
+                        return RichEvent::ImeCommit { text: composed };
+                    }
+                }
+            }
+            return RichEvent::KeyDown {
+                text,
+                unmodified,
+                key_code,
+                modifiers,
+            };
+        }
+        if modifiers.option()
+            && !modifiers.command()
+            && !modifiers.control()
+            && text.is_empty()
+            && let Some(accent) = dead_key_accent(&unmodified)
+        {
+            self.pending_accent = Some(accent);
+            let len_u16 = u32::try_from(accent.len_utf16()).unwrap_or(1);
+            return RichEvent::ImePreedit {
+                text: accent.to_string(),
+                selection_utf16: (0, len_u16),
+            };
+        }
+        RichEvent::KeyDown {
+            text,
+            unmodified,
+            key_code,
+            modifiers,
+        }
+    }
+}
+
+fn dead_key_accent(unmodified: &str) -> Option<char> {
+    match unmodified.chars().next()?.to_ascii_lowercase() {
+        'e' => Some('\u{00B4}'), // ´ acute
+        '`' => Some('`'),        // ` grave
+        'u' => Some('\u{00A8}'), // ¨ diaeresis
+        'n' => Some('\u{02DC}'), // ˜ tilde
+        'i' => Some('\u{02C6}'), // ˆ circumflex
+        _ => None,
+    }
+}
+
+const fn compose_dead_key(accent: char, base: char) -> Option<char> {
+    match (accent, base) {
+        ('\u{00B4}', 'a') => Some('á'),
+        ('\u{00B4}', 'e') => Some('é'),
+        ('\u{00B4}', 'i') => Some('í'),
+        ('\u{00B4}', 'o') => Some('ó'),
+        ('\u{00B4}', 'u') => Some('ú'),
+        ('\u{00B4}', 'A') => Some('Á'),
+        ('\u{00B4}', 'E') => Some('É'),
+        ('\u{00B4}', 'I') => Some('Í'),
+        ('\u{00B4}', 'O') => Some('Ó'),
+        ('\u{00B4}', 'U') => Some('Ú'),
+        ('`', 'a') => Some('à'),
+        ('`', 'e') => Some('è'),
+        ('`', 'i') => Some('ì'),
+        ('`', 'o') => Some('ò'),
+        ('`', 'u') => Some('ù'),
+        ('`', 'A') => Some('À'),
+        ('`', 'E') => Some('È'),
+        ('`', 'I') => Some('Ì'),
+        ('`', 'O') => Some('Ò'),
+        ('`', 'U') => Some('Ù'),
+        ('\u{00A8}', 'a') => Some('ä'),
+        ('\u{00A8}', 'e') => Some('ë'),
+        ('\u{00A8}', 'i') => Some('ï'),
+        ('\u{00A8}', 'o') => Some('ö'),
+        ('\u{00A8}', 'u') => Some('ü'),
+        ('\u{00A8}', 'y') => Some('ÿ'),
+        ('\u{00A8}', 'A') => Some('Ä'),
+        ('\u{00A8}', 'E') => Some('Ë'),
+        ('\u{00A8}', 'I') => Some('Ï'),
+        ('\u{00A8}', 'O') => Some('Ö'),
+        ('\u{00A8}', 'U') => Some('Ü'),
+        ('\u{02DC}', 'a') => Some('ã'),
+        ('\u{02DC}', 'n') => Some('ñ'),
+        ('\u{02DC}', 'o') => Some('õ'),
+        ('\u{02DC}', 'A') => Some('Ã'),
+        ('\u{02DC}', 'N') => Some('Ñ'),
+        ('\u{02DC}', 'O') => Some('Õ'),
+        ('\u{02C6}', 'a') => Some('â'),
+        ('\u{02C6}', 'e') => Some('ê'),
+        ('\u{02C6}', 'i') => Some('î'),
+        ('\u{02C6}', 'o') => Some('ô'),
+        ('\u{02C6}', 'u') => Some('û'),
+        ('\u{02C6}', 'A') => Some('Â'),
+        ('\u{02C6}', 'E') => Some('Ê'),
+        ('\u{02C6}', 'I') => Some('Î'),
+        ('\u{02C6}', 'O') => Some('Ô'),
+        ('\u{02C6}', 'U') => Some('Û'),
+        _ => None,
     }
 }
 
@@ -1523,5 +1697,55 @@ mod tests {
             super::compute_wait_duration(Some(Duration::ZERO), Some(Duration::from_secs(10))),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn dead_key_composer_emits_marked_preedit_commit_and_cancel() {
+        let mut composer = super::DeadKeyComposer::default();
+        let opt = super::Modifiers::from_flags(super::MODIFIER_FLAG_OPTION);
+        let start = composer.process(super::RichEvent::KeyDown {
+            text: String::new(),
+            unmodified: "e".to_owned(),
+            key_code: super::KeyCode::Character('e'),
+            modifiers: opt,
+        });
+        assert_eq!(
+            start,
+            super::RichEvent::ImePreedit {
+                text: "\u{00B4}".to_owned(),
+                selection_utf16: (0, 1),
+            }
+        );
+        assert!(composer.has_marked_text());
+
+        let commit = composer.process(super::RichEvent::KeyDown {
+            text: "e".to_owned(),
+            unmodified: "e".to_owned(),
+            key_code: super::KeyCode::Character('e'),
+            modifiers: super::Modifiers::NONE,
+        });
+        assert_eq!(
+            commit,
+            super::RichEvent::ImeCommit {
+                text: "é".to_owned()
+            }
+        );
+        assert!(!composer.has_marked_text());
+
+        // Escape cancels pending marked text cleanly.
+        let _ = composer.process(super::RichEvent::KeyDown {
+            text: String::new(),
+            unmodified: "n".to_owned(),
+            key_code: super::KeyCode::Character('n'),
+            modifiers: opt,
+        });
+        let cancelled = composer.process(super::RichEvent::KeyDown {
+            text: "\u{1b}".to_owned(),
+            unmodified: "\u{1b}".to_owned(),
+            key_code: super::KeyCode::Escape,
+            modifiers: super::Modifiers::NONE,
+        });
+        assert_eq!(cancelled, super::RichEvent::ImeCancel);
+        assert!(!composer.has_marked_text());
     }
 }

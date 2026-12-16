@@ -305,6 +305,8 @@ pub struct OmniboxEditState {
     pub caret: usize,
     /// Optional selection anchor in char indices.
     pub anchor: Option<usize>,
+    /// Active marked-text (IME composition) range in char indices `(start, end)`.
+    pub marked: Option<(usize, usize)>,
 }
 
 impl OmniboxEditState {
@@ -317,11 +319,80 @@ impl OmniboxEditState {
             text,
             caret,
             anchor: None,
+            marked: None,
         }
+    }
+
+    /// Whether an active marked-text (IME) composition range is present.
+    #[must_use]
+    pub const fn has_marked_text(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    /// Updates or starts marked-text (IME) composition, replacing any active
+    /// marked range or selection.
+    pub fn set_marked_text(&mut self, text: &str) {
+        let start = if let Some((m0, m1)) = self.marked.take() {
+            let b0 = char_to_byte(&self.text, m0);
+            let b1 = char_to_byte(&self.text, m1);
+            self.text.replace_range(b0..b1, "");
+            m0
+        } else {
+            let _ = self.delete_selection();
+            self.caret
+        };
+        if text.is_empty() {
+            self.caret = start;
+            self.anchor = None;
+            return;
+        }
+        let byte_idx = char_to_byte(&self.text, start);
+        self.text.insert_str(byte_idx, text);
+        let end = start.saturating_add(text.chars().count());
+        self.marked = Some((start, end));
+        self.caret = end;
+        self.anchor = None;
+    }
+
+    /// Commits marked-text composition with `text` (or keeps the current marked
+    /// text when `text` is `None`).
+    pub fn commit_marked_text(&mut self, text: Option<&str>) {
+        if let Some(committed) = text {
+            let start = if let Some((m0, m1)) = self.marked.take() {
+                let b0 = char_to_byte(&self.text, m0);
+                let b1 = char_to_byte(&self.text, m1);
+                self.text.replace_range(b0..b1, "");
+                m0
+            } else {
+                let _ = self.delete_selection();
+                self.caret
+            };
+            let byte_idx = char_to_byte(&self.text, start);
+            self.text.insert_str(byte_idx, committed);
+            self.caret = start.saturating_add(committed.chars().count());
+            self.anchor = None;
+        } else if let Some((_, end)) = self.marked.take() {
+            self.caret = end;
+            self.anchor = None;
+        }
+    }
+
+    /// Cancels any active marked-text composition, removing the uncommitted slice.
+    pub fn cancel_marked_text(&mut self) -> bool {
+        let Some((m0, m1)) = self.marked.take() else {
+            return false;
+        };
+        let b0 = char_to_byte(&self.text, m0);
+        let b1 = char_to_byte(&self.text, m1);
+        self.text.replace_range(b0..b1, "");
+        self.caret = m0;
+        self.anchor = None;
+        true
     }
 
     /// Selects the entire buffer (`Cmd+A`).
     pub fn select_all(&mut self) {
+        self.marked = None;
         let len = self.text.chars().count();
         self.anchor = Some(0);
         self.caret = len;
@@ -329,6 +400,7 @@ impl OmniboxEditState {
 
     /// Replaces the buffer and selects all (for `Cmd+L` or clicking the omnibox).
     pub fn focus_and_select_all(&mut self, text: &str) {
+        self.marked = None;
         text.clone_into(&mut self.text);
         self.select_all();
     }

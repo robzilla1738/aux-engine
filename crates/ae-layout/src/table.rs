@@ -681,11 +681,28 @@ fn spread_rowspans(
     }
 }
 
+/// Vertical alignment of a table cell's content box within the row (CSS 2.2 §17.5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellAlign {
+    Top,
+    Middle,
+    Bottom,
+}
+
+fn cell_vertical_align(style: &ComputedStyle) -> CellAlign {
+    match style.get("vertical-align") {
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("middle") => CellAlign::Middle,
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("bottom") => CellAlign::Bottom,
+        _ => CellAlign::Top,
+    }
+}
+
 struct PlacedCell {
     laid: LaidBox,
     margin_left: f64,
     margin_top: f64,
     margin_block: f64,
+    align: CellAlign,
     index: usize,
     column: usize,
     col_span: usize,
@@ -780,6 +797,7 @@ fn lay_row(
             margin_left,
             margin_top,
             margin_block,
+            align: cell_vertical_align(cell.element.style),
             index: cell.index,
             column: cell.column,
             col_span: cell.colspan,
@@ -902,14 +920,36 @@ fn place_packed(
     row_box: &mut Fragment,
     containers: &mut Vec<LaidQueryContainer>,
 ) {
-    if cell.row_span > 1 || pack.stretch {
-        let end = (pack.row + cell.row_span).min(pack.heights.len());
-        let span = end - pack.row;
-        let covered =
-            pack.heights[pack.row..end].iter().sum::<f64>() + pack.gap_y * unit_px(span - 1);
-        cell.laid.fragment.rect.height = (covered - cell.margin_block).max(0.0);
+    // Spec: CSS 2.2 §17.5.3 — every cell box spans the height of its row(s),
+    // and `vertical-align` positions the cell's inner content within the extra space.
+    let old_height = cell.laid.fragment.rect.height;
+    let end = (pack.row + cell.row_span).min(pack.heights.len());
+    let span = end.saturating_sub(pack.row);
+    let covered = if span > 0 {
+        pack.heights[pack.row..end].iter().sum::<f64>()
+            + pack.gap_y * unit_px(span.saturating_sub(1))
+            + if cell.row_span == 1 && !pack.stretch {
+                pack.share
+            } else {
+                0.0
+            }
     } else {
-        cell.laid.fragment.rect.height += pack.share;
+        old_height + cell.margin_block
+    };
+    let target_height = (covered - cell.margin_block).max(old_height);
+    cell.laid.fragment.rect.height = target_height;
+    let extra = (target_height - old_height).max(0.0);
+    if extra > 0.0 {
+        let dy = match cell.align {
+            CellAlign::Top => 0.0,
+            CellAlign::Middle => extra * 0.5,
+            CellAlign::Bottom => extra,
+        };
+        if dy > 0.0 {
+            for child in &mut cell.laid.fragment.children {
+                shift_fragment(child, 0.0, dy);
+            }
+        }
     }
     shift_fragment(
         &mut cell.laid.fragment,

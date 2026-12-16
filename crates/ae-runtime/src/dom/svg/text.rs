@@ -5,7 +5,7 @@
 use ae_base::NodeSlot;
 use ae_css::{LengthPercentage, LengthUnit, Rgba, parse_component_values_str};
 use ae_dom::DomError;
-use ae_layout::{SvgDraw, SvgTextRun};
+use ae_layout::{SampledSvgPath, SvgDraw, SvgTextRun};
 use ae_style::{ComputedStyle, PropertyValue};
 
 use super::effects::{PaintRequest, Units};
@@ -100,6 +100,17 @@ impl Cursor {
         }
         text
     }
+}
+
+fn resolved_fill_color(presentation: Presentation<'_>, unsupported: &mut usize) -> Rgba {
+    let mut color = if let PaintRequest::Solid(color) = presentation.fill {
+        color
+    } else {
+        *unsupported += 1;
+        Rgba::TRANSPARENT
+    };
+    color.a *= presentation.opacity * presentation.fill_opacity;
+    color
 }
 
 impl<'a> Viewport<'a> {
@@ -244,9 +255,7 @@ impl<'a> Viewport<'a> {
     }
 
     fn content_unsupported(&self, node: NodeSlot) -> Result<bool, DomError> {
-        if self.has_transform(node, false)?
-            || self.document.attribute(node, "textLength")?.is_some()
-        {
+        if self.has_transform(node, false)? {
             return Ok(true);
         }
         for name in ["rotate", "filter", "clip-path", "stroke"] {
@@ -255,6 +264,194 @@ impl<'a> Viewport<'a> {
             }
         }
         Ok(false)
+    }
+
+    fn collect_text_path_segments<'b>(
+        &self,
+        node: NodeSlot,
+        presentation: Presentation<'b>,
+        budget: &mut usize,
+        unsupported: &mut usize,
+    ) -> Result<Vec<(String, NodeSlot, Presentation<'b>)>, LayoutTreeError>
+    where
+        Self: 'b,
+    {
+        let mut local_pen = Cursor::default();
+        let mut segments: Vec<(String, NodeSlot, Presentation<'b>)> = Vec::new();
+        let mut stack = vec![(self.document.first_child(node)?, node, presentation)];
+        while let Some((Some(child), parent, pres)) = stack.pop() {
+            let Some(remaining) = budget.checked_sub(1) else {
+                *unsupported += 1;
+                return Ok(Vec::new());
+            };
+            *budget = remaining;
+            if let Some(next) = self.document.next_sibling(child)? {
+                stack.push((Some(next), parent, pres));
+            }
+            match self.document.node_type(child)? {
+                1 if self.document.element_namespace_uri(child)? == Some(SVG_NAMESPACE_URI) => {
+                    if self.hidden(child) {
+                        continue;
+                    }
+                    match self.document.element_local_name(child)? {
+                        "tspan" | "a" => {
+                            let contents = self.contents(child)?;
+                            let style = self.presentation(child, pres, contents)?;
+                            if let Some(first) = self.document.first_child(child)? {
+                                stack.push((Some(first), child, style));
+                            }
+                        }
+                        "title" | "desc" | "metadata" => {}
+                        _ => *unsupported += 1,
+                    }
+                }
+                3 => {
+                    let raw = self.document.character_data(child)?;
+                    let Some(remaining) = budget.checked_sub(raw.len()) else {
+                        *unsupported += 1;
+                        return Ok(Vec::new());
+                    };
+                    *budget = remaining;
+                    let text = local_pen.collapse(raw);
+                    if !text.is_empty() && pres.size != Some(0.0) {
+                        segments.push((text, parent, pres));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(segments)
+    }
+
+    fn text_path_extra_spacing(
+        &self,
+        target_len: f64,
+        segments: &[(String, NodeSlot, Presentation<'_>)],
+        scale: f64,
+    ) -> Result<f64, LayoutTreeError> {
+        let mut natural_len = 0.0_f64;
+        let mut cluster_count = 0usize;
+        for (text, parent, pres) in segments {
+            let Some(style) = self.styles.style(*parent) else {
+                return Err(LayoutTreeError::MissingStyle(*parent));
+            };
+            let (adv, count) = SvgTextRun::measure_clusters(
+                text,
+                &pres.text_style(style, Rgba::BLACK),
+                self.fonts,
+                scale,
+            )?;
+            natural_len += adv;
+            cluster_count += count;
+        }
+        if cluster_count > 1 {
+            let gaps = u32::try_from(cluster_count - 1).unwrap_or(u32::MAX);
+            Ok((target_len - natural_len) / f64::from(gaps))
+        } else {
+            Ok(0.0)
+        }
+    }
+
+    /// Spec: SVG 2 §11.6 (`<textPath>`) & §11.7.1 (`textLength` spacing).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_path<'b>(
+        &self,
+        node: NodeSlot,
+        parent_text: NodeSlot,
+        presentation: Presentation<'b>,
+        units: Units,
+        perp_dy: f64,
+        budget: &mut usize,
+        draws: &mut Vec<SvgDraw>,
+        unsupported: &mut usize,
+    ) -> Result<(), LayoutTreeError>
+    where
+        Self: 'b,
+    {
+        if self.content_unsupported(node)? {
+            *unsupported += 1;
+            return Ok(());
+        }
+        let Some(href) = self.use_href_attr(node)? else {
+            return Ok(());
+        };
+        let Some(id) = href.trim().strip_prefix('#') else {
+            *unsupported += 1;
+            return Ok(());
+        };
+        let Some(&target) = self.ids.get(&(self.scope, id)) else {
+            return Ok(());
+        };
+        if !is_svg(self.document, target, "path")? {
+            *unsupported += 1;
+            return Ok(());
+        }
+        let Some(d) = self.document.attribute(target, "d")? else {
+            return Ok(());
+        };
+        let sampled = SampledSvgPath::from_path_data(d);
+        if sampled.total_length() <= 0.0 {
+            return Ok(());
+        }
+        let mut distance = self.text_path_start_offset(node, units, sampled.total_length())?;
+        let target_text_length = self
+            .document
+            .attribute(node, "textLength")?
+            .or(self.document.attribute(parent_text, "textLength")?)
+            .and_then(|raw| units.coordinate(raw, 0))
+            .filter(|&len| len > 0.0);
+        let segments = self.collect_text_path_segments(node, presentation, budget, unsupported)?;
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let map = units.transform;
+        let extra_spacing = match target_text_length {
+            Some(target_len) => self.text_path_extra_spacing(target_len, &segments, map.scale_x)?,
+            None => 0.0,
+        };
+        for (text, parent, pres) in segments {
+            let Some(style) = self.styles.style(parent) else {
+                return Err(LayoutTreeError::MissingStyle(parent));
+            };
+            let color = resolved_fill_color(pres, unsupported);
+            let runs = SvgTextRun::shape_along_path(
+                &text,
+                pres.text_style(style, color),
+                self.fonts,
+                &sampled,
+                &mut distance,
+                perp_dy,
+                extra_spacing,
+                map,
+            )?;
+            if pres.visible && color.a > 0.0 {
+                for run in runs {
+                    draws.push(SvgDraw::Text(Box::new(run)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn text_path_start_offset(
+        &self,
+        node: NodeSlot,
+        units: Units,
+        total_length: f64,
+    ) -> Result<f64, DomError> {
+        let Some(raw) = self.document.attribute(node, "startOffset")? else {
+            return Ok(0.0);
+        };
+        let trimmed = raw.trim();
+        if let Some(pct) = trimmed.strip_suffix('%') {
+            return Ok(pct
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map_or(0.0, |p| p * 0.01 * total_length));
+        }
+        Ok(units.coordinate(trimmed, 0).unwrap_or(0.0))
     }
 
     pub(super) fn draw_text(
@@ -294,6 +491,21 @@ impl<'a> Viewport<'a> {
                     }
                     match self.document.element_local_name(node)? {
                         "tspan" | "a" => {}
+                        "textPath" => {
+                            let style =
+                                self.presentation(node, presentation, self.contents(node)?)?;
+                            self.draw_text_path(
+                                node,
+                                root,
+                                style,
+                                units,
+                                pen.y - shift,
+                                budget,
+                                draws,
+                                unsupported,
+                            )?;
+                            continue;
+                        }
                         "title" | "desc" | "metadata" => continue,
                         _ => {
                             *unsupported += 1;
@@ -328,13 +540,7 @@ impl<'a> Viewport<'a> {
                     let Some(style) = self.styles.style(parent) else {
                         return Err(LayoutTreeError::MissingStyle(parent));
                     };
-                    let mut color = if let PaintRequest::Solid(color) = presentation.fill {
-                        color
-                    } else {
-                        *unsupported += 1;
-                        Rgba::TRANSPARENT
-                    };
-                    color.a *= presentation.opacity * presentation.fill_opacity;
+                    let color = resolved_fill_color(presentation, unsupported);
                     let run = SvgTextRun::shape(
                         &text,
                         presentation.text_style(style, color),

@@ -1292,8 +1292,18 @@ fn walk_svg_node<'a>(
         }
         None => None,
     };
+    // Spec: CSS Masking 1 §5.1 — `clip-path="url(#id)"` clips the element's
+    // subtree to the union of shapes inside the referenced `<clipPath>`.
+    let clip_arc = match svg_prop(node, "clip-path").and_then(extract_url_fragment_id) {
+        Some(clip_id) => match resolve_svg_clip_path(clip_id, tx, viewport, defs, depth) {
+            Some(arc) if arc.is_empty() => return,
+            other => other,
+        },
+        None => None,
+    };
+    let effective_mask = mask_arc.or(clip_arc);
     let mut masked_buf = Vec::new();
-    let target_out: &mut Vec<SvgDraw> = if mask_arc.is_some() {
+    let target_out: &mut Vec<SvgDraw> = if effective_mask.is_some() {
         &mut masked_buf
     } else {
         &mut *out
@@ -1327,7 +1337,7 @@ fn walk_svg_node<'a>(
         "use" => walk_svg_use(node, &state, tx, viewport, defs, grads, depth, target_out),
         _ => push_svg_shape_draw(node, &state, tx, viewport, grads, target_out),
     }
-    if let Some(mask) = mask_arc {
+    if let Some(mask) = effective_mask {
         for mut draw in masked_buf {
             if let SvgDraw::Path(ref mut path) = draw
                 && path.mask.is_none()
@@ -1399,6 +1409,247 @@ fn extract_url_fragment_id(raw: &str) -> Option<&str> {
         .trim()
         .trim_matches(['"', '\'']);
     inner.strip_prefix('#').filter(|id| !id.is_empty())
+}
+
+fn parse_clip_rule(node: &SvgNode<'_>, inherited: SvgFillRule) -> SvgFillRule {
+    match svg_prop(node, "clip-rule").map(|r| r.trim().to_ascii_lowercase()) {
+        Some(ref r) if r == "evenodd" => SvgFillRule::EvenOdd,
+        Some(ref r) if r == "nonzero" => SvgFillRule::NonZero,
+        _ => inherited,
+    }
+}
+
+/// Walks `<clipPath>` descendants collecting pure clip geometry (CSS Masking 1 §5.1),
+/// ignoring `fill`/`stroke`/`opacity` on clip shapes while honoring `display: none`,
+/// `transform`, `<use>`, and `clip-rule`.
+fn collect_clip_path_shapes<'a>(
+    parent: &SvgNode<'a>,
+    parent_tx: [f64; 6],
+    viewport: (f64, f64),
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+    inherited_rule: SvgFillRule,
+    depth: &mut usize,
+    out: &mut Vec<SvgPathDraw>,
+) {
+    if *depth > 28 {
+        return;
+    }
+    for child in parent.children {
+        if svg_prop(child, "display").is_some_and(|d| d.trim().eq_ignore_ascii_case("none")) {
+            continue;
+        }
+        let mut tx = parent_tx;
+        if let Some(local) = child.attribute("transform").and_then(parse_svg_transform) {
+            tx = mul_svg_affine(tx, local);
+        }
+        let rule = parse_clip_rule(child, inherited_rule);
+        match child.name {
+            "use" => {
+                if let Some(id) = child
+                    .attribute("href")
+                    .or_else(|| child.attribute("xlink:href"))
+                    .and_then(|raw| raw.trim().strip_prefix('#'))
+                    && let Some(&target) = defs.get(id)
+                {
+                    let dx = attr_len(child, "x", viewport.0).unwrap_or(0.0);
+                    let dy = attr_len(child, "y", viewport.1).unwrap_or(0.0);
+                    let use_tx = mul_svg_affine(tx, [1.0, 0.0, 0.0, 1.0, dx, dy]);
+                    let mut target_tx = use_tx;
+                    if let Some(local) = target.attribute("transform").and_then(parse_svg_transform)
+                    {
+                        target_tx = mul_svg_affine(target_tx, local);
+                    }
+                    if let Some(ops) = shape_ops(target, viewport) {
+                        out.push(SvgPathDraw {
+                            ops,
+                            fill: Some((
+                                SvgPaint::Solid(Rgba::WHITE),
+                                parse_clip_rule(target, rule),
+                                1.0,
+                            )),
+                            radial_fill: None,
+                            stroke: None,
+                            transform: target_tx,
+                            mask: None,
+                        });
+                    }
+                }
+            }
+            "g" => {
+                *depth += 1;
+                collect_clip_path_shapes(child, tx, viewport, defs, rule, depth, out);
+                *depth -= 1;
+            }
+            _ => {
+                if let Some(ops) = shape_ops(child, viewport) {
+                    out.push(SvgPathDraw {
+                        ops,
+                        fill: Some((SvgPaint::Solid(Rgba::WHITE), rule, 1.0)),
+                        radial_fill: None,
+                        stroke: None,
+                        transform: tx,
+                        mask: None,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Resolves an SVG `<clipPath id="...">` element into solid-white alpha-mask
+/// [`SvgPathDraw`]s representing the union of its child shapes.
+///
+/// Spec: CSS Masking 1 §5.1 — `clipPath` geometry is the union of all child
+/// shapes filled opaquely (ignoring fill/stroke/opacity on the clip shapes,
+/// honoring `clip-rule` and transforms). An empty `<clipPath>` returns an empty
+/// slice so the caller clips the target completely.
+fn resolve_svg_clip_path<'a>(
+    clip_id: &str,
+    tx: [f64; 6],
+    viewport: (f64, f64),
+    defs: &HashMap<&'a str, &'a SvgNode<'a>>,
+    depth: &mut usize,
+) -> Option<Arc<[SvgPathDraw]>> {
+    if *depth > 28 {
+        return None;
+    }
+    let &clip_node = defs.get(clip_id)?;
+    if clip_node.name != "clipPath" {
+        return None;
+    }
+    if clip_node
+        .attribute("clipPathUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"))
+    {
+        return None;
+    }
+    let mut clip_tx = tx;
+    if let Some(local) = clip_node
+        .attribute("transform")
+        .and_then(parse_svg_transform)
+    {
+        clip_tx = mul_svg_affine(clip_tx, local);
+    }
+    let root_rule = parse_clip_rule(clip_node, SvgFillRule::NonZero);
+    let mut paths = Vec::new();
+    *depth += 1;
+    collect_clip_path_shapes(
+        clip_node, clip_tx, viewport, defs, root_rule, depth, &mut paths,
+    );
+    *depth -= 1;
+    Some(Arc::from(paths))
+}
+
+/// Flattened polyline representation of an SVG `<path>` for arc-length sampling
+/// (used by SVG 2 §11.6 `<textPath>`).
+#[derive(Debug, Clone)]
+pub struct SampledSvgPath {
+    segments: Vec<([f64; 2], [f64; 2], f64, f64)>,
+    total_length: f64,
+}
+
+impl SampledSvgPath {
+    /// Parses `d` and flattens curves into linear segments with cumulative arc length.
+    ///
+    /// Spec: SVG 2 §9.3 & §11.6.1.
+    #[must_use]
+    pub fn from_path_data(d: &str) -> Self {
+        let ops = parse_svg_path_data(d).unwrap_or_default();
+        let mut segments = Vec::new();
+        let mut total = 0.0_f64;
+        let mut cur = [0.0_f64; 2];
+        let mut sub_start = [0.0_f64; 2];
+        let mut push_seg = |a: [f64; 2], b: [f64; 2]| {
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if len > 1e-6 && len.is_finite() {
+                let start_d = total;
+                total += len;
+                segments.push((a, b, start_d, total));
+            }
+        };
+        for op in ops {
+            match op {
+                SvgPathOp::MoveTo(p) => {
+                    cur = p;
+                    sub_start = p;
+                }
+                SvgPathOp::LineTo(p) => {
+                    push_seg(cur, p);
+                    cur = p;
+                }
+                SvgPathOp::QuadTo { c, end } => {
+                    let steps = 16_u32;
+                    let mut prev = cur;
+                    for i in 1..=steps {
+                        let t = f64::from(i) / f64::from(steps);
+                        let mt = 1.0 - t;
+                        let pt = [
+                            mt * mt * cur[0] + 2.0 * mt * t * c[0] + t * t * end[0],
+                            mt * mt * cur[1] + 2.0 * mt * t * c[1] + t * t * end[1],
+                        ];
+                        push_seg(prev, pt);
+                        prev = pt;
+                    }
+                    cur = end;
+                }
+                SvgPathOp::CubicTo { c1, c2, end } => {
+                    let steps = 24_u32;
+                    let mut prev = cur;
+                    for i in 1..=steps {
+                        let t = f64::from(i) / f64::from(steps);
+                        let mt = 1.0 - t;
+                        let pt = [
+                            mt * mt * mt * cur[0]
+                                + 3.0 * mt * mt * t * c1[0]
+                                + 3.0 * mt * t * t * c2[0]
+                                + t * t * t * end[0],
+                            mt * mt * mt * cur[1]
+                                + 3.0 * mt * mt * t * c1[1]
+                                + 3.0 * mt * t * t * c2[1]
+                                + t * t * t * end[1],
+                        ];
+                        push_seg(prev, pt);
+                        prev = pt;
+                    }
+                    cur = end;
+                }
+                SvgPathOp::Close => {
+                    push_seg(cur, sub_start);
+                    cur = sub_start;
+                }
+            }
+        }
+        Self {
+            segments,
+            total_length: total,
+        }
+    }
+
+    /// Total user-space arc length of the flattened path.
+    #[must_use]
+    pub fn total_length(&self) -> f64 {
+        self.total_length
+    }
+
+    /// Samples `(point, tangent_angle_radians)` at `distance` along the path.
+    ///
+    /// Returns `None` when `distance` lies outside `[0, total_length]` (SVG 2 §11.6.1).
+    #[must_use]
+    pub fn sample(&self, distance: f64) -> Option<([f64; 2], f64)> {
+        if self.segments.is_empty() || distance < 0.0 || distance > self.total_length {
+            return None;
+        }
+        let idx = self
+            .segments
+            .partition_point(|(_, _, _, end_d)| *end_d < distance)
+            .min(self.segments.len() - 1);
+        let (a, b, start_d, end_d) = self.segments[idx];
+        let seg_len = (end_d - start_d).max(1e-9);
+        let t = ((distance - start_d) / seg_len).clamp(0.0, 1.0);
+        let point = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let angle = (b[1] - a[1]).atan2(b[0] - a[0]);
+        Some((point, angle))
+    }
 }
 
 /// Resolves an SVG `<mask id="...">` element into alpha-mask [`SvgPathDraw`]s.
@@ -2019,6 +2270,92 @@ mod tests {
         assert!((rad.rx - 80.0).abs() < 1e-6, "got rx={}", rad.rx);
         assert!((rad.ry - 40.0).abs() < 1e-6, "got ry={}", rad.ry);
         assert!((rad.stops[0].1.a - 0.1).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn svg_clip_path_attaches_solid_white_mask_and_empty_clip_drops_target() -> Result<(), String> {
+        // Spec: CSS Masking 1 §5.1 — `<clipPath>` clips its target group to
+        // solid-white union geometry, and an empty `<clipPath>` clips everything.
+        let clip_circle = SvgNode::new(
+            "circle",
+            &[("cx", "50"), ("cy", "50"), ("r", "25"), ("fill", "none")],
+            &[],
+        );
+        let clip_children = [clip_circle];
+        let clip = SvgNode::new(
+            "clipPath",
+            &[("id", "c"), ("clip-rule", "evenodd")],
+            &clip_children,
+        );
+        let empty_clip = SvgNode::new("clipPath", &[("id", "empty")], &[]);
+        let defs_children = [clip, empty_clip];
+        let defs = SvgNode::new("defs", &[], &defs_children);
+
+        let rect1 = SvgNode::new(
+            "rect",
+            &[("width", "100"), ("height", "100"), ("fill", "#ff0000")],
+            &[],
+        );
+        let g1_children = [rect1];
+        let g1 = SvgNode::new("g", &[("clip-path", "url(#c)")], &g1_children);
+
+        let rect2 = SvgNode::new(
+            "rect",
+            &[("width", "100"), ("height", "100"), ("fill", "#00ff00")],
+            &[],
+        );
+        let g2_children = [rect2];
+        let g2 = SvgNode::new("g", &[("clip-path", "url(#empty)")], &g2_children);
+
+        let root_children = [defs, g1, g2];
+        let svg = SvgNode::new("svg", &[("viewBox", "0 0 100 100")], &root_children);
+        let draws = collect_svg_node_draws(&svg, 100.0, 100.0, Rgba::BLACK);
+        assert_eq!(draws.len(), 1, "empty clipPath must drop its target");
+        let SvgDraw::Path(path) = &draws[0] else {
+            return Err("expected SvgDraw::Path".to_owned());
+        };
+        let mask = path.mask.as_ref().ok_or("expected clipPath mask")?;
+        assert_eq!(mask.len(), 1);
+        let Some((SvgPaint::Solid(color), rule, opacity)) = &mask[0].fill else {
+            return Err("expected solid white clip fill".to_owned());
+        };
+        assert_eq!(*color, Rgba::WHITE);
+        assert_eq!(*rule, SvgFillRule::EvenOdd);
+        assert!((*opacity - 1.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_svg_path_computes_length_midpoint_and_tangent() -> Result<(), String> {
+        // Spec: SVG 2 §9.3 & §11.6.1 — arc-length sampling returns points and
+        // tangent angles inside `[0, total_length]` and `None` outside.
+        let line = SampledSvgPath::from_path_data("M 0 0 L 30 40");
+        assert!((line.total_length() - 50.0).abs() < 1e-6);
+        let (pt, angle) = line.sample(25.0).ok_or("expected midpoint sample")?;
+        assert!((pt[0] - 15.0).abs() < 1e-6);
+        assert!((pt[1] - 20.0).abs() < 1e-6);
+        assert!((angle - 40.0_f64.atan2(30.0)).abs() < 1e-6);
+        assert!(line.sample(-1.0).is_none());
+        assert!(line.sample(51.0).is_none());
+
+        // Full circle radius 100 centered at (100, 100): circumference ~ 2*pi*100.
+        let circle = SampledSvgPath::from_path_data(
+            "M100,100 m-100,0 a100,100 0 1,1 200,0 a100,100 0 1,1 -200,0",
+        );
+        let expected_len = std::f64::consts::TAU * 100.0;
+        assert!(
+            (circle.total_length() - expected_len).abs() < 1.0,
+            "got len={}",
+            circle.total_length()
+        );
+        // Quarter circumference from left (0,100) clockwise reaches top (100,0) with tangent angle ~0.
+        let (top, top_angle) = circle
+            .sample(circle.total_length() * 0.25)
+            .ok_or("expected top sample")?;
+        assert!((top[0] - 100.0).abs() < 1.0, "got top_x={}", top[0]);
+        assert!(top[1].abs() < 1.0, "got top_y={}", top[1]);
+        assert!(top_angle.abs() < 0.05, "got top_angle={top_angle}");
         Ok(())
     }
 }

@@ -54,10 +54,10 @@ pub use svg::{
     layout_svg_with_sizing, layout_svg_with_sizing_and_font,
 };
 pub use svg_path::{
-    SvgFillRule, SvgLineCap, SvgLineJoin, SvgPathDraw, SvgPathOp, SvgRadialGradient, SvgStroke,
-    circle_to_svg_ops, collect_svg_node_draws, ellipse_to_svg_ops, line_to_svg_ops, mul_svg_affine,
-    parse_svg_path_data, parse_svg_transform, poly_to_svg_ops, rect_to_svg_ops,
-    svg_viewport_affine,
+    SampledSvgPath, SvgFillRule, SvgLineCap, SvgLineJoin, SvgPathDraw, SvgPathOp,
+    SvgRadialGradient, SvgStroke, circle_to_svg_ops, collect_svg_node_draws, ellipse_to_svg_ops,
+    line_to_svg_ops, mul_svg_affine, parse_svg_path_data, parse_svg_transform, poly_to_svg_ops,
+    rect_to_svg_ops, svg_viewport_affine,
 };
 pub use token::BreakToken;
 pub use tree::{ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break};

@@ -35,6 +35,8 @@ const SVG_CSS_PROPERTIES: &[&str] = &[
     "opacity",
     "stop-color",
     "stop-opacity",
+    "clip-path",
+    "clip-rule",
 ];
 
 const SVG_ATTR_NAMES: &[&str] = &[
@@ -79,6 +81,9 @@ const SVG_ATTR_NAMES: &[&str] = &[
     "mask-type",
     "maskUnits",
     "maskContentUnits",
+    "clip-path",
+    "clip-rule",
+    "clipPathUnits",
     "style",
     "gradientUnits",
     "gradientTransform",
@@ -688,7 +693,7 @@ fn collect_local_defs(
         collect_node_id_refs(view, slot, external_refs)?;
         let is_def = matches!(
             name,
-            "defs" | "symbol" | "linearGradient" | "radialGradient" | "mask"
+            "defs" | "symbol" | "linearGradient" | "radialGradient" | "mask" | "clipPath"
         ) || view
             .document
             .attribute(slot, "id")?
@@ -722,7 +727,7 @@ fn collect_node_id_refs(
     {
         out.push(id.to_owned());
     }
-    for key in ["fill", "stroke", "mask"] {
+    for key in ["fill", "stroke", "mask", "clip-path"] {
         if let Some(raw) = view.value(node, key)?
             && let Some(id) = super::local_fragment(&raw)
         {

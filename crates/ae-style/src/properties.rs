@@ -123,11 +123,16 @@ pub fn font_feature_settings(values: &[ComponentValue]) -> Option<BTreeMap<[u8; 
     Some(features)
 }
 
+fn is_resolvable_number_calc(values: &[ComponentValue]) -> bool {
+    resolve_math_number_or_percentage(trim_whitespace_slice(values))
+        .is_some_and(|(_, is_percentage)| !is_percentage)
+}
+
 fn is_non_negative_number(values: &[ComponentValue]) -> bool {
     matches!(
         trim_whitespace_slice(values),
         [ComponentValue::PreservedToken(Token::Number { value, .. })] if *value >= 0.0
-    )
+    ) || is_resolvable_number_calc(values)
 }
 
 /// Whether the value is a valid specified `<number> | <percentage>` for `opacity`.
@@ -155,7 +160,7 @@ fn is_number(values: &[ComponentValue]) -> bool {
     matches!(
         trim_whitespace_slice(values),
         [ComponentValue::PreservedToken(Token::Number { .. })]
-    )
+    ) || is_resolvable_number_calc(values)
 }
 
 fn is_integer(values: &[ComponentValue]) -> bool {
@@ -1106,12 +1111,9 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     if coverage == GrammarCoverage::Structural {
         return validate_structural(&lname, trimmed);
     }
+    // Spec: Filter Effects 1 §9.13 & SVG 2 §13.4 — `flood-opacity`/`stop-opacity` accept `<number> | <percentage>`.
     if grammar == Grammar::Number && matches!(lname.as_str(), "flood-opacity" | "stop-opacity") {
-        return is_number(trimmed)
-            || matches!(
-                trimmed,
-                [ComponentValue::PreservedToken(Token::Percentage { .. })]
-            );
+        return is_opacity_value(trimmed);
     }
     if let Some(valid) = numeric_grammar(grammar, trimmed) {
         return valid;
@@ -1251,6 +1253,7 @@ fn numeric_grammar(grammar: Grammar, trimmed: &[ComponentValue]) -> Option<bool>
                     [ComponentValue::PreservedToken(Token::Number { value, .. })]
                         if (1.0..=1000.0).contains(value)
                 )
+                || is_resolvable_number_calc(trimmed)
         }
         Grammar::Number => is_number(trimmed),
         Grammar::Opacity => is_opacity_value(trimmed),

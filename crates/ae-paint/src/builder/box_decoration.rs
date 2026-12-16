@@ -191,6 +191,13 @@ pub(super) struct ItemClip {
     pub items: std::ops::Range<usize>,
 }
 
+/// Local affine transform applied to a subrange of emitted display items
+/// (used for rotated `<textPath>` glyphs, SVG 2 §11.6.1).
+pub(super) struct ItemTransform {
+    pub local: ae_raster::AffineTransform,
+    pub items: std::ops::Range<usize>,
+}
+
 pub(super) struct BoxPaint<'a> {
     pub images: Option<&'a crate::display::ImagePaintStore>,
     pub text: &'a mut super::text::TextDiagnostics,
@@ -206,15 +213,16 @@ pub(super) fn emit_box(
     paint: &mut BoxPaint<'_>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
-) -> (Vec<ItemClip>, usize) {
+) -> (Vec<ItemClip>, Vec<ItemTransform>, usize) {
     let images = paint.images;
     let mut clips = Vec::new();
+    let mut transforms = Vec::new();
     if !paints_visible(computed) {
-        return (clips, items.len());
+        return (clips, transforms, items.len());
     }
     let Some(rect) = BoxRect::from_physical(fragment.rect) else {
         diagnostics.invalid_rects += 1;
-        return (clips, items.len());
+        return (clips, transforms, items.len());
     };
     let fieldset = fragment.fieldset_border().and_then(|(border, gap)| {
         Some((
@@ -343,7 +351,18 @@ pub(super) fn emit_box(
     let svg_clip = fragment
         .node
         .and_then(|node| images?.svg.get(&node))
-        .and_then(|draws| emit_svg(rect, corners, draws, slot, paint.text, diagnostics, items));
+        .and_then(|draws| {
+            emit_svg(
+                rect,
+                corners,
+                draws,
+                slot,
+                paint.text,
+                diagnostics,
+                items,
+                &mut transforms,
+            )
+        });
     if let Some(clip) = svg_clip {
         clips.push(clip);
     }
@@ -390,7 +409,7 @@ pub(super) fn emit_box(
     // shows its outline (for example a focus ring on an empty element).
     let outline_start = items.len();
     emit_outline(rect, corners, computed, slot, diagnostics, items);
-    (clips, outline_start)
+    (clips, transforms, outline_start)
 }
 
 /// WHATWG HTML §15.3.12. Intersect the border with three disjoint
@@ -1570,6 +1589,7 @@ fn emit_element_image(
 /// nonzero path for each shape's clipped area and trim to `border-radius` when
 /// rounded. Paint order and opacity remain those of the viewport's existing
 /// display-list context.
+#[allow(clippy::too_many_arguments)]
 fn emit_svg(
     viewport: BoxRect,
     corners: Corners,
@@ -1578,6 +1598,7 @@ fn emit_svg(
     text: &mut super::text::TextDiagnostics,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
+    transforms: &mut Vec<ItemTransform>,
 ) -> Option<ItemClip> {
     let Some(bounds) = viewport.raster() else {
         diagnostics.invalid_rects += 1;
@@ -1631,6 +1652,7 @@ fn emit_svg(
             ae_layout::SvgDraw::Text(run) => {
                 // Glyph ink can extend outside its typographic bounds.
                 overflows = true;
+                let text_start = items.len();
                 let fragment = run.placed(viewport.x0, viewport.y0);
                 super::text::emit_text(
                     &fragment,
@@ -1641,6 +1663,26 @@ fn emit_svg(
                     text,
                     items,
                 );
+                if let Some(([rx, ry], angle)) = run.rotation
+                    && angle.abs() > 1e-6
+                    && text_start < items.len()
+                {
+                    let cx = viewport.x0 + rx;
+                    let cy = viewport.y0 + ry;
+                    let cos = angle.cos();
+                    let sin = angle.sin();
+                    transforms.push(ItemTransform {
+                        local: ae_raster::AffineTransform {
+                            a: cos as f32,
+                            b: sin as f32,
+                            c: (-sin) as f32,
+                            d: cos as f32,
+                            e: (cx - cos * cx + sin * cy) as f32,
+                            f: (cy - sin * cx - cos * cy) as f32,
+                        },
+                        items: text_start..items.len(),
+                    });
+                }
                 draw_idx += 1;
                 continue;
             }
@@ -6069,7 +6111,7 @@ mod tests {
         };
         let mut diagnostics = BuildDiagnostics::default();
         let mut items = Vec::new();
-        let (clips, _) = emit_box(
+        let (clips, _, _) = emit_box(
             fragment,
             None,
             slot,
@@ -6106,7 +6148,7 @@ mod tests {
             value("object-position", "left top"),
         );
         let mut items = Vec::new();
-        let (clips, _) = emit_box(
+        let (clips, _, _) = emit_box(
             fragment,
             None,
             slot,

@@ -114,13 +114,13 @@ fn decode_content_encoding(method: &str, response: &mut FetchResponse) -> Result
         for coding in codings.iter().rev() {
             decoded = match coding.as_str() {
                 "gzip" | "x-gzip" => ae_codec::inflate_gzip(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::Transport(format!("gzip decode: {e}")))?,
+                    .map_err(|e| ClientError::ContentDecoding(format!("gzip decode: {e}")))?,
                 "deflate" => ae_codec::inflate_http_deflate(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::Transport(format!("deflate decode: {e}")))?,
+                    .map_err(|e| ClientError::ContentDecoding(format!("deflate decode: {e}")))?,
                 "br" => ae_codec::decompress_brotli(&decoded, MAX_DECODED_BODY_BYTES)
-                    .map_err(|e| ClientError::Transport(format!("brotli decode: {e}")))?,
+                    .map_err(|e| ClientError::ContentDecoding(format!("brotli decode: {e}")))?,
                 other => {
-                    return Err(ClientError::Transport(format!(
+                    return Err(ClientError::ContentDecoding(format!(
                         "unsupported content-encoding {other}"
                     )));
                 }
@@ -153,18 +153,24 @@ fn is_h2_forbidden_field(name: &str) -> bool {
 /// Errors surfaced by the client API.
 #[derive(Debug)]
 pub enum ClientError {
-    /// URL parse or unsupported-scheme error.
+    /// URL parse or same-origin policy error.
     InvalidUrl(String),
-    /// TCP/TLS/connectivity failure.
+    /// Non-HTTP(S) URL scheme (either initial target or redirect target).
+    UnsupportedScheme(String),
+    /// TCP/connectivity failure.
     Transport(String),
     /// HTTP/1.1 protocol error.
     Http1(crate::http1::Http1Error),
     /// HTTP/2 protocol error.
     Http2(crate::h2::H2Error),
+    /// Response `Content-Encoding` decoding failed or was unsupported (RFC 9110 §8.4).
+    ContentDecoding(String),
     /// Reputation delegate blocked the URL.
     BlockedByReputation,
-    /// Too many redirects.
+    /// Too many redirects (WHATWG Fetch §4.4).
     RedirectLimit,
+    /// Redirect refused because `RedirectMode::Error` was requested (WHATWG Fetch §4.4).
+    RedirectBlocked,
     /// A [`Timeouts`] budget expired.
     Timeout(TimeoutStage),
     /// TLS-specific failure.
@@ -175,11 +181,14 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidUrl(m) => write!(f, "invalid URL: {m}"),
+            Self::UnsupportedScheme(scheme) => write!(f, "unsupported scheme: {scheme}"),
             Self::Transport(m) => write!(f, "transport error: {m}"),
             Self::Http1(e) => write!(f, "HTTP/1.1 error: {e}"),
             Self::Http2(e) => write!(f, "HTTP/2 error: {e}"),
+            Self::ContentDecoding(m) => write!(f, "content decoding error: {m}"),
             Self::BlockedByReputation => f.write_str("blocked by URL reputation verdict"),
             Self::RedirectLimit => f.write_str("redirect limit exceeded"),
+            Self::RedirectBlocked => f.write_str("redirect blocked by redirect mode 'error'"),
             Self::Timeout(stage) => write!(f, "network timeout during {stage}"),
             Self::Tls(e) => write!(f, "TLS error: {e}"),
         }
@@ -352,6 +361,8 @@ pub struct FetchResponse {
     pub from_cache: bool,
     /// Whether one or more redirects were followed.
     pub redirected: bool,
+    /// Sequence of redirect target URLs followed in order (empty when not redirected).
+    pub redirect_chain: Vec<String>,
 }
 
 /// One pooled transport: plaintext or TLS stream over TCP.
@@ -525,10 +536,12 @@ impl HttpClient {
     ) -> Result<FetchResponse, ClientError> {
         let mut current = request.clone();
         let mut redirects = 0u8;
+        let mut redirect_chain = Vec::new();
         let deadline = self.timeouts.total.map(|total| Instant::now() + total);
         loop {
             let mut response = self.fetch_once(&current, deadline, document)?;
             response.redirected = redirects > 0;
+            response.redirect_chain.clone_from(&redirect_chain);
             if is_redirect(response.status) {
                 // Fetch §2.2.6 `location URL`: no `Location` field means the
                 // redirect response is returned to the caller unchanged.
@@ -542,9 +555,7 @@ impl HttpClient {
                 match current.redirect_mode {
                     RedirectMode::Manual => return Ok(response),
                     RedirectMode::Error => {
-                        return Err(ClientError::Transport(
-                            "redirect blocked by redirect mode 'error'".to_owned(),
-                        ));
+                        return Err(ClientError::RedirectBlocked);
                     }
                     RedirectMode::Follow => {}
                 }
@@ -557,10 +568,7 @@ impl HttpClient {
                     .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
                 // Fetch §4.5: a non-HTTP(S) target can never be followed.
                 if !matches!(next.scheme(), "http" | "https") {
-                    return Err(ClientError::InvalidUrl(format!(
-                        "unsupported redirect scheme {}",
-                        next.scheme()
-                    )));
+                    return Err(ClientError::UnsupportedScheme(next.scheme().to_owned()));
                 }
                 // Fetch §4.5: cross-origin redirects must strip sensitive
                 // credential headers and update same-site-for-cookies.
@@ -582,7 +590,9 @@ impl HttpClient {
                     current.same_site_for_cookies = current.same_site_for_cookies && next_same_site;
                 }
                 redirects += 1;
-                current.url = next.serialize(true);
+                let next_url = next.serialize(true);
+                redirect_chain.push(next_url.clone());
+                current.url = next_url;
                 // Fetch §4.5: only 301/302 on POST and 303 on anything except
                 // GET or HEAD rewrite the method. 303 on HEAD keeps HEAD.
                 let rewrite = (response.status == 303
@@ -649,9 +659,7 @@ impl HttpClient {
         }
         let scheme = url.scheme().to_owned();
         if scheme != "http" && scheme != "https" {
-            return Err(ClientError::InvalidUrl(format!(
-                "unsupported scheme {scheme}"
-            )));
+            return Err(ClientError::UnsupportedScheme(scheme));
         }
         let host = url.hostname();
         let authority = url.host();
@@ -695,6 +703,7 @@ impl HttpClient {
                     protocol: NegotiatedProtocol::Http11,
                     from_cache: true,
                     redirected: false,
+                    redirect_chain: Vec::new(),
                 });
             }
         }
@@ -1025,7 +1034,15 @@ impl HttpClient {
                     if io_expired(&e) {
                         ClientError::Timeout(TimeoutStage::Connect)
                     } else {
-                        ClientError::Transport(format!("tls handshake: {e}"))
+                        let msg = e.to_string();
+                        if let Some(rustls_err) = e
+                            .into_inner()
+                            .and_then(|inner| inner.downcast::<rustls::Error>().ok())
+                        {
+                            ClientError::Tls(tls::AuxTlsError::Rustls(*rustls_err))
+                        } else {
+                            ClientError::Tls(tls::AuxTlsError::Handshake(msg))
+                        }
                     }
                 })?;
         }
@@ -1175,6 +1192,7 @@ impl HttpClient {
                 protocol: NegotiatedProtocol::Http11,
                 from_cache: false,
                 redirected: false,
+                redirect_chain: Vec::new(),
             },
             if keep_alive { Some(transport) } else { None },
         ))
@@ -1398,6 +1416,7 @@ impl HttpClient {
                         protocol: NegotiatedProtocol::Http2,
                         from_cache: false,
                         redirected: false,
+                        redirect_chain: Vec::new(),
                     },
                     reusable,
                 ));
@@ -2169,7 +2188,7 @@ mod fetch_client_tests {
         err_req.redirect_mode = super::RedirectMode::Error;
         assert!(matches!(
             http.fetch(&err_req),
-            Err(ClientError::Transport(_))
+            Err(ClientError::RedirectBlocked)
         ));
         Ok(())
     }
@@ -2339,6 +2358,59 @@ mod fetch_client_tests {
             super::interleave_socket_addrs(vec![v4a, v4b, v6a]),
             vec![v4a, v6a, v4b]
         );
+    }
+
+    #[test]
+    fn typed_client_errors_preserve_decoding_scheme_redirect_and_tls_causes() -> TestResult<()> {
+        use std::io::Write as _;
+
+        // 1. Unsupported scheme returns typed `UnsupportedScheme`.
+        let mut http = client()?;
+        let ftp = http.fetch(&FetchRequest::get("ftp://example.com/a", partition()?));
+        assert!(matches!(ftp, Err(ClientError::UnsupportedScheme(ref s)) if s == "ftp"));
+
+        // 2. Corrupt gzip returns typed `ContentDecoding`.
+        let bad_gzip = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"not-gzip".to_vec()).header("content-encoding", "gzip"),
+        ])?;
+        let decode_res = http.fetch(&FetchRequest::get(&bad_gzip.url("/"), partition()?));
+        assert!(matches!(decode_res, Err(ClientError::ContentDecoding(_))));
+
+        // 3. `RedirectMode::Error` returns typed `RedirectBlocked`.
+        let redir = ScriptedServer::start(vec![ScriptedResponse::redirect(302, "/next")])?;
+        let mut blocked_req = FetchRequest::get(&redir.url("/"), partition()?);
+        blocked_req.redirect_mode = super::RedirectMode::Error;
+        let blocked_res = http.fetch(&blocked_req);
+        assert!(matches!(blocked_res, Err(ClientError::RedirectBlocked)));
+
+        // 4. Followed redirect populates `redirect_chain` in order.
+        let chain_srv = ScriptedServer::start(vec![
+            ScriptedResponse::redirect(302, "/two"),
+            ScriptedResponse::ok(b"done".to_vec()),
+        ])?;
+        let chain_res = http.fetch(&FetchRequest::get(&chain_srv.url("/one"), partition()?))?;
+        assert!(chain_res.redirected);
+        assert_eq!(chain_res.redirect_chain, vec![chain_srv.url("/two")]);
+
+        // 5. Non-TLS server on an `https://` URL fails with typed `ClientError::Tls`
+        //    (TLS validation is strictly enforced, never relaxed).
+        let plain_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let tls_port = plain_listener.local_addr()?.port();
+        let peer = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = plain_listener.accept() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+            }
+        });
+        let tls_res = http.fetch(&FetchRequest::get(
+            &format!("https://127.0.0.1:{tls_port}/"),
+            partition()?,
+        ));
+        let _ = peer.join();
+        assert!(
+            matches!(tls_res, Err(ClientError::Tls(_))),
+            "expected typed ClientError::Tls, got {tls_res:?}"
+        );
+        Ok(())
     }
 }
 

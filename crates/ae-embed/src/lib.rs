@@ -14,6 +14,7 @@
 //! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
 mod json;
+pub mod navigation;
 pub mod sdk;
 
 use std::cell::Ref;

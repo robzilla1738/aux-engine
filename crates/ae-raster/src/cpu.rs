@@ -141,6 +141,19 @@ impl LayerSurface {
             self.pixels[idx] = composite_srgb(color, self.pixels[idx]);
         }
     }
+
+    #[inline]
+    fn blend_pixel_with(
+        &mut self,
+        x: u32,
+        y: u32,
+        color: PremulLinearColor,
+        blender: &mut SrgbBlender,
+    ) {
+        if let Some(idx) = self.index(x, y) {
+            self.pixels[idx] = blender.blend(color, self.pixels[idx]);
+        }
+    }
 }
 
 fn union_bounds(slot: &mut Option<PixelBounds>, add: Option<PixelBounds>) {
@@ -440,6 +453,7 @@ impl CpuRasterizer {
             PremulLinearColor::from_straight(scene.background),
         )?];
 
+        let mut blender = SrgbBlender::new();
         for (idx, command) in scene.commands.iter().enumerate() {
             match command {
                 DisplayCommand::BeginLayer
@@ -451,7 +465,7 @@ impl CpuRasterizer {
                     )?);
                 }
                 DisplayCommand::EndLayer { opacity, filter } => {
-                    composite_top_layer(&mut stack, *opacity, *filter)?;
+                    composite_top_layer(&mut stack, *opacity, *filter, &mut blender)?;
                 }
                 DisplayCommand::EndClipLayer {
                     path,
@@ -472,7 +486,7 @@ impl CpuRasterizer {
                 }
                 drawn => {
                     let frame = current_frame(&mut stack)?;
-                    draw_command(frame, scene.width, scene.height, drawn)?;
+                    draw_command(frame, scene.width, scene.height, drawn, &mut blender)?;
                 }
             }
         }
@@ -485,9 +499,39 @@ impl CpuRasterizer {
             .pop()
             .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))?;
 
-        let mut pixels = Vec::with_capacity(pixel_count.saturating_mul(4));
-        for color in framebuffer.pixels {
-            pixels.extend_from_slice(&color.to_straight().to_rgba8_srgb());
+        let tables = crate::color::srgb_quantize_tables();
+        let mut pixels = vec![0_u8; pixel_count.saturating_mul(4)];
+        let mut q_cache: [([u32; 4], [u8; 4], bool); 256] = [([0; 4], [0; 4], false); 256];
+        let mut last_bits: Option<[u32; 4]> = None;
+        let mut last_rgba = [0_u8; 4];
+        for (color, dst) in framebuffer
+            .pixels
+            .into_iter()
+            .zip(pixels.as_chunks_mut::<4>().0)
+        {
+            let bits = [
+                color.r.to_bits(),
+                color.g.to_bits(),
+                color.b.to_bits(),
+                color.a.to_bits(),
+            ];
+            let rgba = if last_bits == Some(bits) {
+                last_rgba
+            } else {
+                let slot = hash_color_bits(bits);
+                let entry = &mut q_cache[slot];
+                let encoded = if entry.2 && entry.0 == bits {
+                    entry.1
+                } else {
+                    let e = color.to_rgba8_srgb_with_tables(tables);
+                    *entry = (bits, e, true);
+                    e
+                };
+                last_bits = Some(bits);
+                last_rgba = encoded;
+                encoded
+            };
+            *dst = rgba;
         }
         Image::new(scene.width, scene.height, pixels)
     }
@@ -589,6 +633,7 @@ fn composite_top_layer(
     stack: &mut Vec<LayerSurface>,
     opacity: f32,
     filter: crate::scene::LayerFilter,
+    blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
     if stack.len() < 2 {
         return Err(RasterError::Validation(
@@ -623,23 +668,37 @@ fn composite_top_layer(
         }
         other => other,
     };
+    let region_w = (region.x1 - region.x0) as usize;
+    let src_stride = layer.width as usize;
+    let dst_stride = parent.width as usize;
+    let src_x_off = (region.x0 - layer.ox) as usize;
+    let dst_x_off = (region.x0 - parent.ox) as usize;
+    let no_filter = per_pixel_filter == crate::scene::LayerFilter::None;
     for y in region.y0..region.y1 {
-        for x in region.x0..region.x1 {
-            let src = layer.pixel(x, y).unwrap_or_else(transparent);
-            let filtered = apply_layer_filter(src, per_pixel_filter);
-            if filtered.a <= 0.0 {
-                continue;
-            }
-            parent.blend_pixel(
-                x,
-                y,
-                PremulLinearColor {
-                    r: filtered.r * opacity,
-                    g: filtered.g * opacity,
-                    b: filtered.b * opacity,
-                    a: filtered.a * opacity,
-                },
-            );
+        let src_start = ((y - layer.oy) as usize) * src_stride + src_x_off;
+        let dst_start = ((y - parent.oy) as usize) * dst_stride + dst_x_off;
+        let src_row = &layer.pixels[src_start..src_start + region_w];
+        let dst_row = &mut parent.pixels[dst_start..dst_start + region_w];
+        for (&src, dst) in src_row.iter().zip(dst_row.iter_mut()) {
+            let filtered = if no_filter {
+                if src.a <= 0.0 {
+                    continue;
+                }
+                src
+            } else {
+                let f = apply_layer_filter(src, per_pixel_filter);
+                if f.a <= 0.0 {
+                    continue;
+                }
+                f
+            };
+            let scaled = PremulLinearColor {
+                r: filtered.r * opacity,
+                g: filtered.g * opacity,
+                b: filtered.b * opacity,
+                a: filtered.a * opacity,
+            };
+            *dst = blender.blend(scaled, *dst);
         }
     }
     Ok(())
@@ -931,6 +990,90 @@ fn apply_layer_filter(
     }
 }
 
+fn draw_solid_rect(
+    framebuffer: &mut LayerSurface,
+    width: u32,
+    height: u32,
+    rect: Rect,
+    color: LinearColor,
+    clip: Option<Rect>,
+    blender: &mut SrgbBlender,
+) {
+    if rect.is_empty() || color.a <= 0.0 {
+        return;
+    }
+    let effective = if let Some(clip) = clip {
+        let Some(intersection) = rect.intersection(clip) else {
+            return;
+        };
+        intersection
+    } else {
+        rect
+    };
+    let Some((x0, y0, x1, y1)) = effective.pixel_bounds(width, height) else {
+        return;
+    };
+    let Some((x0, y0, x1, y1)) = framebuffer.clamp_region(x0, y0, x1, y1) else {
+        return;
+    };
+    let premul = PremulLinearColor::from_straight(color);
+    let opaque_clamped = (color.a >= 1.0).then_some(PremulLinearColor {
+        r: premul.r.clamp(0.0, 1.0),
+        g: premul.g.clamp(0.0, 1.0),
+        b: premul.b.clamp(0.0, 1.0),
+        a: 1.0,
+    });
+    let fb_w = framebuffer.width as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let inner_x0 = (effective.x0.ceil().max(0.0) as u32).clamp(x0, x1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let inner_x1 = (effective.x1.floor().max(0.0) as u32).clamp(inner_x0, x1);
+    for y in y0..y1 {
+        let center_y = exact_u32_to_f32(y) + 0.5;
+        let oy = axis_coverage(effective.y0, effective.y1, center_y);
+        if oy <= 0.0 {
+            continue;
+        }
+        let row_start = ((y - framebuffer.oy) as usize) * fb_w;
+        let dst_row = &mut framebuffer.pixels[row_start..row_start + fb_w];
+        let full_y = (oy - 1.0).abs() == 0.0;
+        if full_y && inner_x0 < inner_x1 {
+            for x in x0..inner_x0 {
+                let cov = axis_coverage(effective.x0, effective.x1, exact_u32_to_f32(x) + 0.5);
+                if cov > 0.0 {
+                    let lx = (x - framebuffer.ox) as usize;
+                    dst_row[lx] = blender.blend(premul.scaled_coverage(cov), dst_row[lx]);
+                }
+            }
+            let lx0 = (inner_x0 - framebuffer.ox) as usize;
+            let lx1 = (inner_x1 - framebuffer.ox) as usize;
+            if let Some(fill) = opaque_clamped {
+                dst_row[lx0..lx1].fill(fill);
+            } else {
+                for dst in &mut dst_row[lx0..lx1] {
+                    *dst = blender.blend(premul, *dst);
+                }
+            }
+            for x in inner_x1..x1 {
+                let cov = axis_coverage(effective.x0, effective.x1, exact_u32_to_f32(x) + 0.5);
+                if cov > 0.0 {
+                    let lx = (x - framebuffer.ox) as usize;
+                    dst_row[lx] = blender.blend(premul.scaled_coverage(cov), dst_row[lx]);
+                }
+            }
+        } else {
+            for x in x0..x1 {
+                let ox = axis_coverage(effective.x0, effective.x1, exact_u32_to_f32(x) + 0.5);
+                let cov = ox * oy;
+                if cov > 0.0 {
+                    let lx = (x - framebuffer.ox) as usize;
+                    dst_row[lx] = blender.blend(premul.scaled_coverage(cov), dst_row[lx]);
+                }
+            }
+        }
+    }
+}
+
 fn rasterize_rect(
     framebuffer: &mut LayerSurface,
     width: u32,
@@ -971,6 +1114,7 @@ fn rasterize_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_path(
     framebuffer: &mut LayerSurface,
     width: u32,
@@ -979,6 +1123,7 @@ fn rasterize_path(
     fill_rule: FillRule,
     color: LinearColor,
     clip: Option<Rect>,
+    blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
     let region = framebuffer.bounds();
     if region.is_none() {
@@ -993,7 +1138,7 @@ fn rasterize_path(
         height,
         region,
         |x, y, coverage| {
-            framebuffer.blend_pixel(x, y, premul.scaled_coverage(coverage));
+            framebuffer.blend_pixel_with(x, y, premul.scaled_coverage(coverage), blender);
             Ok(())
         },
     )
@@ -1252,6 +1397,7 @@ fn rasterize_glyph_run(
     glyphs: &[GlyphPlacement],
     color: LinearColor,
     clip: Option<Rect>,
+    blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
     let mut placed = Vec::new();
     for glyph in glyphs {
@@ -1291,7 +1437,7 @@ fn rasterize_glyph_run(
             if sample == 0.0 {
                 continue;
             }
-            framebuffer.blend_pixel(x, y, premultiplied.scaled_coverage(sample));
+            framebuffer.blend_pixel_with(x, y, premultiplied.scaled_coverage(sample), blender);
         }
     }
     Ok(())
@@ -1451,6 +1597,89 @@ fn image_sample(center: f32, origin: f32, span: f32, pixels: f32, repeat: bool) 
     (distance / span * pixels).floor().clamp(0.0, pixels - 1.0)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_image_x_samples(
+    x0: u32,
+    x1: u32,
+    fb_ox: u32,
+    dest_x0: f32,
+    dest_w: f32,
+    src_w: f32,
+    img_stride: usize,
+    repeat: bool,
+    clip: Option<Rect>,
+) -> Vec<(usize, usize)> {
+    let mut x_samples = Vec::with_capacity((x1 - x0) as usize);
+    for x in x0..x1 {
+        let center_x = exact_u32_to_f32(x) + 0.5;
+        if clip.is_some_and(|c| center_x < c.x0 || center_x >= c.x1) {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let sx = image_sample(center_x, dest_x0, dest_w, src_w, repeat) as u32;
+        let px_off = (sx as usize).saturating_mul(4);
+        if px_off + 4 <= img_stride {
+            x_samples.push(((x - fb_ox) as usize, px_off));
+        }
+    }
+    x_samples
+}
+
+fn blend_image_row(
+    src_row: &[u8],
+    dst_row: &mut [PremulLinearColor],
+    x_samples: &[(usize, usize)],
+    opacity: f32,
+    decode_lut: &[f32; 256],
+    blender: &mut SrgbBlender,
+) -> Result<(), RasterError> {
+    let mut last_rgba: Option<[u8; 4]> = None;
+    let mut last_premul = transparent();
+    for &(lx, px_off) in x_samples {
+        let pixel = [
+            src_row[px_off],
+            src_row[px_off + 1],
+            src_row[px_off + 2],
+            src_row[px_off + 3],
+        ];
+        if pixel[3] == 0 {
+            continue;
+        }
+        let premul = if last_rgba == Some(pixel) {
+            last_premul
+        } else {
+            let alpha = f32::from(pixel[3]) / 255.0 * opacity;
+            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+                return Err(RasterError::Validation(
+                    "image pixel is not representable".into(),
+                ));
+            }
+            let p = PremulLinearColor::from_straight(LinearColor {
+                r: decode_lut[usize::from(pixel[0])],
+                g: decode_lut[usize::from(pixel[1])],
+                b: decode_lut[usize::from(pixel[2])],
+                a: alpha,
+            });
+            last_rgba = Some(pixel);
+            last_premul = p;
+            p
+        };
+        let dst = &mut dst_row[lx];
+        if dst.a <= 0.0 && premul.a < 1.0 {
+            let src_a = premul.a.clamp(0.0, 1.0);
+            *dst = PremulLinearColor {
+                r: premul.r.clamp(0.0, src_a),
+                g: premul.g.clamp(0.0, src_a),
+                b: premul.b.clamp(0.0, src_a),
+                a: src_a,
+            };
+        } else {
+            *dst = blender.blend(premul, *dst);
+        }
+    }
+    Ok(())
+}
+
 /// Blits an sRGB image over the destination rect with nearest-neighbour
 /// sampling, premultiplied source-over compositing, and an effect opacity.
 ///
@@ -1466,6 +1695,7 @@ fn rasterize_image(
     image: &Image,
     opacity: f32,
     clip: Option<Rect>,
+    blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
     if opacity == 0.0 {
         return Ok(());
@@ -1493,42 +1723,42 @@ fn rasterize_image(
     }
     let src_w = exact_u32_to_f32(image.width);
     let src_h = exact_u32_to_f32(image.height);
+    let decode_lut = crate::color::srgb_decode_u8_lut();
+    let img_stride = (image.width as usize).saturating_mul(4);
+    let fb_w = framebuffer.width as usize;
+    let x_samples = build_image_x_samples(
+        x0,
+        x1,
+        framebuffer.ox,
+        destination.x0,
+        dest_w,
+        src_w,
+        img_stride,
+        repeat,
+        clip,
+    );
+    if x_samples.is_empty() {
+        return Ok(());
+    }
     for y in y0..y1 {
         let center_y = exact_u32_to_f32(y) + 0.5;
         if clip.is_some_and(|clip| center_y < clip.y0 || center_y >= clip.y1) {
             continue;
         }
-        let src_y = image_sample(center_y, destination.y0, dest_h, src_h, repeat);
-        for x in x0..x1 {
-            let center_x = exact_u32_to_f32(x) + 0.5;
-            if clip.is_some_and(|clip| center_x < clip.x0 || center_x >= clip.x1) {
-                continue;
-            }
-            let src_x = image_sample(center_x, destination.x0, dest_w, src_w, repeat);
-            // `src_x`/`src_y` are clamped to `[0, dimension - 1]` above, so the
-            // casts below are non-negative by construction.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let (sx, sy) = (src_x as u32, src_y as u32);
-            let Some(pixel) = image.pixel(sx, sy) else {
-                continue;
-            };
-            if pixel[3] == 0 {
-                continue;
-            }
-            let alpha = f32::from(pixel[3]) / 255.0 * opacity;
-            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
-                return Err(RasterError::Validation(
-                    "image pixel is not representable".into(),
-                ));
-            }
-            let linear = LinearColor {
-                r: crate::color::srgb_decode_u8(pixel[0]),
-                g: crate::color::srgb_decode_u8(pixel[1]),
-                b: crate::color::srgb_decode_u8(pixel[2]),
-                a: alpha,
-            };
-            framebuffer.blend_pixel(x, y, PremulLinearColor::from_straight(linear));
-        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let sy = image_sample(center_y, destination.y0, dest_h, src_h, repeat) as u32;
+        let Some(src_row_start) = (sy as usize).checked_mul(img_stride) else {
+            continue;
+        };
+        let Some(src_row) = image
+            .pixels
+            .get(src_row_start..src_row_start.saturating_add(img_stride))
+        else {
+            continue;
+        };
+        let dst_row_start = ((y - framebuffer.oy) as usize) * fb_w;
+        let dst_row = &mut framebuffer.pixels[dst_row_start..dst_row_start + fb_w];
+        blend_image_row(src_row, dst_row, &x_samples, opacity, decode_lut, blender)?;
     }
     Ok(())
 }
@@ -1542,10 +1772,11 @@ fn draw_command(
     width: u32,
     height: u32,
     command: &DisplayCommand,
+    blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
     match command {
         DisplayCommand::SolidRect { rect, color, clip } => {
-            rasterize_rect(framebuffer, width, height, *rect, *clip, |_, _| *color);
+            draw_solid_rect(framebuffer, width, height, *rect, *color, *clip, blender);
         }
         DisplayCommand::LinearGradientRect {
             rect,
@@ -1569,6 +1800,7 @@ fn draw_command(
                 *fill_rule,
                 *color,
                 *clip,
+                blender,
             )?;
         }
         DisplayCommand::FillGradient {
@@ -1612,10 +1844,10 @@ fn draw_command(
             color,
             clip,
         } => {
-            rasterize_glyph_run(framebuffer, width, height, glyphs, *color, *clip)?;
+            rasterize_glyph_run(framebuffer, width, height, glyphs, *color, *clip, blender)?;
         }
         DisplayCommand::Image { .. } | DisplayCommand::RepeatedImage { .. } => {
-            draw_image_command(framebuffer, width, height, command)?;
+            draw_image_command(framebuffer, width, height, command, blender)?;
         }
         DisplayCommand::BeginLayer
         | DisplayCommand::EndLayer { .. }
@@ -1636,6 +1868,7 @@ fn draw_image_command(
     width: u32,
     height: u32,
     command: &DisplayCommand,
+    blender: &mut SrgbBlender,
 ) -> Result<(), RasterError> {
     match command {
         DisplayCommand::Image {
@@ -1652,6 +1885,7 @@ fn draw_image_command(
             image,
             *opacity,
             *clip,
+            blender,
         ),
         DisplayCommand::RepeatedImage {
             rect,
@@ -1668,6 +1902,7 @@ fn draw_image_command(
             image,
             *opacity,
             *clip,
+            blender,
         ),
         _ => Ok(()),
     }
@@ -2026,6 +2261,151 @@ fn oklab_to_linear_srgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
 /// white is `0.4*102 + 0.6*255 = 194` (WPT `hsla-clamp`), not the
 /// linear-light `211` a linear blend would produce. Transparent pixels keep
 /// the canonical transparent-black form.
+#[inline]
+fn hash_color_bits(bits: [u32; 4]) -> usize {
+    let h = bits[0] ^ bits[1].rotate_left(7) ^ bits[2].rotate_left(13) ^ bits[3].rotate_left(21);
+    (h.wrapping_mul(0x9E37_79B9) >> 24) as usize
+}
+
+#[derive(Clone, Copy)]
+struct BlendCacheEntry {
+    src_bits: [u32; 4],
+    dst_bits: [u32; 4],
+    out: PremulLinearColor,
+    valid: bool,
+}
+
+/// Hoisted-LUT, 256-entry direct-mapped sRGB source-over blender bit-identical
+/// to [`composite_srgb`]. Eliminates per-pixel `OnceLock` checks and redundant
+/// sRGB transfer evaluations across shadows, solid fills, and glyph runs.
+struct SrgbBlender {
+    enc_lut: &'static [f32; crate::color::SRGB_LUT_LEN],
+    dec_lut: &'static [f32; crate::color::SRGB_LUT_LEN],
+    last_pair: Option<([u32; 4], [u32; 4])>,
+    last_out: PremulLinearColor,
+    pair_cache: [BlendCacheEntry; 256],
+    last_dst: Option<[u32; 4]>,
+    last_dst_enc: (f32, f32, f32),
+    last_dst_a: f32,
+}
+
+impl SrgbBlender {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            enc_lut: crate::color::srgb_encode_sqrt_lut(),
+            dec_lut: crate::color::srgb_decode_lut(),
+            last_pair: None,
+            last_out: transparent(),
+            pair_cache: [BlendCacheEntry {
+                src_bits: [0; 4],
+                dst_bits: [0; 4],
+                out: transparent(),
+                valid: false,
+            }; 256],
+            last_dst: None,
+            last_dst_enc: (0.0, 0.0, 0.0),
+            last_dst_a: 0.0,
+        }
+    }
+
+    #[inline]
+    fn color_bits(c: PremulLinearColor) -> [u32; 4] {
+        [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+    }
+
+    #[inline]
+    fn blend(&mut self, src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinearColor {
+        if src.a <= 0.0 {
+            return dst;
+        }
+        if src.a >= 1.0 {
+            return PremulLinearColor {
+                r: src.r.clamp(0.0, 1.0),
+                g: src.g.clamp(0.0, 1.0),
+                b: src.b.clamp(0.0, 1.0),
+                a: 1.0,
+            };
+        }
+        if dst.a <= 0.0 {
+            let src_a = src.a.clamp(0.0, 1.0);
+            return PremulLinearColor {
+                r: src.r.clamp(0.0, src_a),
+                g: src.g.clamp(0.0, src_a),
+                b: src.b.clamp(0.0, src_a),
+                a: src_a,
+            };
+        }
+        let src_bits = Self::color_bits(src);
+        let dst_bits = Self::color_bits(dst);
+        if self.last_pair == Some((src_bits, dst_bits)) {
+            return self.last_out;
+        }
+        let slot = hash_color_bits([
+            src_bits[0] ^ dst_bits[0],
+            src_bits[1] ^ dst_bits[1],
+            src_bits[2] ^ dst_bits[2],
+            src_bits[3] ^ dst_bits[3],
+        ]);
+        let cached = self.pair_cache[slot];
+        if cached.valid && cached.src_bits == src_bits && cached.dst_bits == dst_bits {
+            self.last_pair = Some((src_bits, dst_bits));
+            self.last_out = cached.out;
+            return cached.out;
+        }
+        let src_a = src.a.clamp(0.0, 1.0);
+        let inv_src_a = 1.0 / src_a;
+        let sr = crate::color::srgb_encode_with_lut(src.r * inv_src_a, self.enc_lut);
+        let sg = crate::color::srgb_encode_with_lut(src.g * inv_src_a, self.enc_lut);
+        let sb = crate::color::srgb_encode_with_lut(src.b * inv_src_a, self.enc_lut);
+        let (dr, dg, db, dst_a) = if self.last_dst == Some(dst_bits) {
+            (
+                self.last_dst_enc.0,
+                self.last_dst_enc.1,
+                self.last_dst_enc.2,
+                self.last_dst_a,
+            )
+        } else {
+            let da = dst.a.clamp(0.0, 1.0);
+            let inv_da = 1.0 / da;
+            let enc = (
+                crate::color::srgb_encode_with_lut(dst.r * inv_da, self.enc_lut),
+                crate::color::srgb_encode_with_lut(dst.g * inv_da, self.enc_lut),
+                crate::color::srgb_encode_with_lut(dst.b * inv_da, self.enc_lut),
+            );
+            self.last_dst = Some(dst_bits);
+            self.last_dst_enc = enc;
+            self.last_dst_a = da;
+            (enc.0, enc.1, enc.2, da)
+        };
+        let dst_weight = dst_a * (1.0 - src_a);
+        let out_a = src_a + dst_weight;
+        let out = if out_a <= 0.0 {
+            transparent()
+        } else {
+            let inv_out_a = 1.0 / out_a;
+            let or = (sr * src_a + dr * dst_weight) * inv_out_a;
+            let og = (sg * src_a + dg * dst_weight) * inv_out_a;
+            let ob = (sb * src_a + db * dst_weight) * inv_out_a;
+            PremulLinearColor {
+                r: crate::color::srgb_decode_with_lut(or, self.dec_lut) * out_a,
+                g: crate::color::srgb_decode_with_lut(og, self.dec_lut) * out_a,
+                b: crate::color::srgb_decode_with_lut(ob, self.dec_lut) * out_a,
+                a: out_a,
+            }
+        };
+        self.pair_cache[slot] = BlendCacheEntry {
+            src_bits,
+            dst_bits,
+            out,
+            valid: true,
+        };
+        self.last_pair = Some((src_bits, dst_bits));
+        self.last_out = out;
+        out
+    }
+}
+
 #[inline]
 fn composite_srgb(src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinearColor {
     if src.a <= 0.0 {
@@ -3000,5 +3380,44 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn srgb_blender_matches_reference_composite_bit_identically() {
+        let mut blender = SrgbBlender::new();
+        let samples = [
+            PremulLinearColor::from_straight(LinearColor::TRANSPARENT),
+            PremulLinearColor::from_straight(LinearColor {
+                r: 0.012,
+                g: 0.076,
+                b: 0.686,
+                a: 0.68,
+            }),
+            PremulLinearColor::from_straight(LinearColor {
+                r: 0.003,
+                g: 0.004,
+                b: 0.006,
+                a: 1.0,
+            }),
+            PremulLinearColor::from_straight(LinearColor {
+                r: 0.9,
+                g: 0.35,
+                b: 0.12,
+                a: 0.35,
+            }),
+        ];
+        // Exercise both cold misses, repeated dst hits, and repeated (src, dst) hits.
+        for &dst in &samples {
+            for &src in &samples {
+                for _ in 0..2 {
+                    let got = blender.blend(src, dst);
+                    let want = composite_srgb(src, dst);
+                    assert_eq!(got.r.to_bits(), want.r.to_bits());
+                    assert_eq!(got.g.to_bits(), want.g.to_bits());
+                    assert_eq!(got.b.to_bits(), want.b.to_bits());
+                    assert_eq!(got.a.to_bits(), want.a.to_bits());
+                }
+            }
+        }
     }
 }

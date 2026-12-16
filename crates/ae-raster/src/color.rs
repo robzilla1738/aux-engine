@@ -8,10 +8,10 @@ use std::sync::OnceLock;
 use crate::RasterError;
 
 const SRGB_LUT_STEPS: u16 = 4096;
-const SRGB_LUT_LEN: usize = (SRGB_LUT_STEPS as usize) + 1;
+pub(crate) const SRGB_LUT_LEN: usize = (SRGB_LUT_STEPS as usize) + 1;
 const SRGB_LUT_SCALE: f32 = SRGB_LUT_STEPS as f32;
 
-struct SrgbQuantizeTables {
+pub(crate) struct SrgbQuantizeTables {
     coarse: [u8; 512],
     thresholds: [f32; 255],
 }
@@ -34,7 +34,7 @@ fn exact_srgb_decode(value: f32) -> f32 {
     sign * ((abs + 0.055) / 1.055).powf(2.4)
 }
 
-fn srgb_quantize_tables() -> &'static SrgbQuantizeTables {
+pub(crate) fn srgb_quantize_tables() -> &'static SrgbQuantizeTables {
     static TABLES: OnceLock<SrgbQuantizeTables> = OnceLock::new();
     TABLES.get_or_init(|| {
         // Exact smallest f32 for each byte transition `k -> k + 1` under
@@ -62,14 +62,8 @@ fn srgb_quantize_tables() -> &'static SrgbQuantizeTables {
     })
 }
 
-/// Encodes and quantizes a linear-light sRGB channel to an 8-bit sRGB byte,
-/// bit-for-bit identical to `quantize_u8(srgb_encode(value))` using exact
-/// IEC 61966-2-1 transfer thresholds without per-pixel `powf`.
-///
-/// Spec: CSS Color 4 §4.4, §12; IEC 61966-2-1.
 #[inline]
-#[must_use]
-pub fn quantize_srgb_u8(value: f32) -> u8 {
+pub(crate) fn quantize_srgb_u8_with_tables(value: f32, tables: &SrgbQuantizeTables) -> u8 {
     if value.is_nan() || value <= 0.0 {
         return 0;
     }
@@ -78,7 +72,6 @@ pub fn quantize_srgb_u8(value: f32) -> u8 {
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let idx = ((value.sqrt() * 512.0) as usize).min(511);
-    let tables = srgb_quantize_tables();
     let byte = tables.coarse[idx];
     if byte < 255 && value >= tables.thresholds[usize::from(byte)] {
         byte + 1
@@ -87,8 +80,19 @@ pub fn quantize_srgb_u8(value: f32) -> u8 {
     }
 }
 
+/// Encodes and quantizes a linear-light sRGB channel to an 8-bit sRGB byte,
+/// bit-for-bit identical to `quantize_u8(srgb_encode(value))` using exact
+/// IEC 61966-2-1 transfer thresholds without per-pixel `powf`.
+///
+/// Spec: CSS Color 4 §4.4, §12; IEC 61966-2-1.
 #[inline]
-fn srgb_decode_u8_lut() -> &'static [f32; 256] {
+#[must_use]
+pub fn quantize_srgb_u8(value: f32) -> u8 {
+    quantize_srgb_u8_with_tables(value, srgb_quantize_tables())
+}
+
+#[inline]
+pub(crate) fn srgb_decode_u8_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| {
         std::array::from_fn(|i| {
@@ -103,7 +107,7 @@ fn srgb_decode_u8_lut() -> &'static [f32; 256] {
 }
 
 #[inline]
-fn srgb_decode_lut() -> &'static [f32; SRGB_LUT_LEN] {
+pub(crate) fn srgb_decode_lut() -> &'static [f32; SRGB_LUT_LEN] {
     static LUT: OnceLock<Box<[f32; SRGB_LUT_LEN]>> = OnceLock::new();
     LUT.get_or_init(|| {
         Box::new(std::array::from_fn(|i| {
@@ -114,7 +118,7 @@ fn srgb_decode_lut() -> &'static [f32; SRGB_LUT_LEN] {
 }
 
 #[inline]
-fn srgb_encode_sqrt_lut() -> &'static [f32; SRGB_LUT_LEN] {
+pub(crate) fn srgb_encode_sqrt_lut() -> &'static [f32; SRGB_LUT_LEN] {
     static LUT: OnceLock<Box<[f32; SRGB_LUT_LEN]>> = OnceLock::new();
     LUT.get_or_init(|| {
         Box::new(std::array::from_fn(|i| {
@@ -299,17 +303,39 @@ impl PremulLinearColor {
 
     /// Converts back to straight alpha for final encoding. Fully transparent
     /// pixels have indeterminate straight color and canonically become black.
+    #[inline]
     #[must_use]
     pub(crate) fn to_straight(self) -> LinearColor {
         if self.a == 0.0 {
             return LinearColor::TRANSPARENT;
         }
+        if (self.a - 1.0).abs() == 0.0 {
+            return LinearColor {
+                r: self.r,
+                g: self.g,
+                b: self.b,
+                a: 1.0,
+            };
+        }
+        let inv_a = 1.0 / self.a;
         LinearColor {
-            r: self.r / self.a,
-            g: self.g / self.a,
-            b: self.b / self.a,
+            r: self.r * inv_a,
+            g: self.g * inv_a,
+            b: self.b * inv_a,
             a: self.a,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_rgba8_srgb_with_tables(self, tables: &SrgbQuantizeTables) -> [u8; 4] {
+        let straight = self.to_straight();
+        [
+            quantize_srgb_u8_with_tables(straight.r, tables),
+            quantize_srgb_u8_with_tables(straight.g, tables),
+            quantize_srgb_u8_with_tables(straight.b, tables),
+            quantize_u8(straight.a),
+        ]
     }
 }
 
@@ -417,16 +443,8 @@ pub fn srgb_decode_u8(byte: u8) -> f32 {
     srgb_decode_u8_lut()[usize::from(byte)]
 }
 
-/// Decodes the sRGB electro-optical transfer function.
-///
-/// Uses a 4096-segment piecewise-linear LUT on `[0.04045, 1.0]` (`< 3e-8` max
-/// error vs exact `powf(2.4)`) and exact `powf` outside `[0, 1]` for extended-
-/// gamut spaces.
-///
-/// Spec: CSS Color 4 §4.4; IEC 61966-2-1.
 #[inline]
-#[must_use]
-pub fn srgb_decode(value: f32) -> f32 {
+pub(crate) fn srgb_decode_with_lut(value: f32, lut: &[f32; SRGB_LUT_LEN]) -> f32 {
     let sign = if value < 0.0 { -1.0 } else { 1.0 };
     let abs = value.abs();
     if abs <= 0.04045 {
@@ -437,12 +455,24 @@ pub fn srgb_decode(value: f32) -> f32 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let idx = (scaled as u16).min(SRGB_LUT_STEPS - 1);
         let frac = scaled - f32::from(idx);
-        let lut = srgb_decode_lut();
         let lo = lut[usize::from(idx)];
         let hi = lut[usize::from(idx) + 1];
         return sign * (lo + (hi - lo) * frac);
     }
     sign * ((abs + 0.055) / 1.055).powf(2.4)
+}
+
+/// Decodes the sRGB electro-optical transfer function.
+///
+/// Uses a 4096-segment piecewise-linear LUT on `[0.04045, 1.0]` (`< 3e-8` max
+/// error vs exact `powf(2.4)`) and exact `powf` outside `[0, 1]` for extended-
+/// gamut spaces.
+///
+/// Spec: CSS Color 4 §4.4; IEC 61966-2-1.
+#[inline]
+#[must_use]
+pub fn srgb_decode(value: f32) -> f32 {
+    srgb_decode_with_lut(value, srgb_decode_lut())
 }
 
 /// `invert(amount)` on one straight color channel.
@@ -623,16 +653,8 @@ fn transform_srgb_channels(
     (decode(out_r), decode(out_g), decode(out_b))
 }
 
-/// Encodes the sRGB electro-optical transfer function.
-///
-/// Uses a `sqrt`-indexed 4096-segment piecewise-linear LUT on `(0.0031308, 1.0]`
-/// (`< 4e-8` max error vs exact `powf(1.0 / 2.4)` and bit-identical `u8`
-/// quantization) and exact `powf` outside `[0, 1]` for extended-gamut spaces.
-///
-/// Spec: CSS Color 4 §4.4; IEC 61966-2-1.
 #[inline]
-#[must_use]
-pub fn srgb_encode(value: f32) -> f32 {
+pub(crate) fn srgb_encode_with_lut(value: f32, lut: &[f32; SRGB_LUT_LEN]) -> f32 {
     let sign = if value < 0.0 { -1.0 } else { 1.0 };
     let abs = value.abs();
     if abs <= 0.003_130_8 {
@@ -643,12 +665,24 @@ pub fn srgb_encode(value: f32) -> f32 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let idx = (scaled as u16).min(SRGB_LUT_STEPS - 1);
         let frac = scaled - f32::from(idx);
-        let lut = srgb_encode_sqrt_lut();
         let lo = lut[usize::from(idx)];
         let hi = lut[usize::from(idx) + 1];
         return sign * (lo + (hi - lo) * frac);
     }
     sign * ((1.055 * abs.powf(1.0 / 2.4)) - 0.055)
+}
+
+/// Encodes the sRGB electro-optical transfer function.
+///
+/// Uses a `sqrt`-indexed 4096-segment piecewise-linear LUT on `(0.0031308, 1.0]`
+/// (`< 4e-8` max error vs exact `powf(1.0 / 2.4)` and bit-identical `u8`
+/// quantization) and exact `powf` outside `[0, 1]` for extended-gamut spaces.
+///
+/// Spec: CSS Color 4 §4.4; IEC 61966-2-1.
+#[inline]
+#[must_use]
+pub fn srgb_encode(value: f32) -> f32 {
+    srgb_encode_with_lut(value, srgb_encode_sqrt_lut())
 }
 
 fn mul_row(row: [f32; 3], r: f32, g: f32, b: f32) -> f32 {

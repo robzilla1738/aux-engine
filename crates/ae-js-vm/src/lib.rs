@@ -15772,10 +15772,43 @@ mod gc_native_root_tests {
             const s1 = "\uD800";
             const s2 = "\uD800";
             const s3 = "\uD801";
-            [a1 === a2, u1 === u2, u1 === a1, s1 === s2, s1 === s3].join(",")
+            // Boxed String wrapper objects must compare by identity, never by primitive text (ECMA-262 §7.2.15).
+            const w1 = new String("abc");
+            const w2 = new String("abc");
+            const m = new Map();
+            const s = new Set();
+            for (let i = 0; i < 24; i++) {
+              m.set("k" + i, i);
+              s.add("k" + i);
+            }
+            m.set("abc", "prim");
+            m.set(w1, "box1");
+            m.set(w2, "box2");
+            s.add("abc");
+            s.add(w1);
+            [
+              a1 === a2,
+              u1 === u2,
+              u1 === a1,
+              s1 === s2,
+              s1 === s3,
+              w1 === "abc",
+              "abc" === w1,
+              w1 === w2,
+              w1 === w1,
+              m.get("abc"),
+              m.get(w1),
+              m.get(w2),
+              s.has("abc"),
+              s.has(w1),
+              s.has(w2),
+            ].join(",")
             "#,
         )?;
-        assert_eq!(value, "true,true,false,true,false");
+        assert_eq!(
+            value,
+            "true,true,false,true,false,false,false,false,true,prim,box1,box2,true,true,false"
+        );
         Ok(())
     }
 

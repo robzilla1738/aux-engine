@@ -857,7 +857,18 @@ impl<'gc> Interp<'gc> {
         if let (Some(a), Some(b)) = (left.cell, right.cell) {
             let a_obj = self.scope.get(a).map_err(fail_gc)?;
             let b_obj = self.scope.get(b).map_err(fail_gc)?;
-            if a_obj.kind == KIND_STRING && b_obj.kind == KIND_STRING {
+            // Only unboxed `(KIND_STRING, false, false)` cells are primitive
+            // strings; `new String(...)` wrapper objects compare by identity
+            // (ECMA-262 §7.2.15).
+            let a_prim_str = matches!(
+                (a_obj.kind, a_obj.derived, a_obj.extensible),
+                (KIND_STRING, false, false)
+            );
+            let b_prim_str = matches!(
+                (b_obj.kind, b_obj.derived, b_obj.extensible),
+                (KIND_STRING, false, false)
+            );
+            if a_prim_str && b_prim_str {
                 if a.compressed().raw() == b.compressed().raw() {
                     return Ok(true);
                 }
@@ -872,7 +883,7 @@ impl<'gc> Interp<'gc> {
                     (true, false) => b_units.iter().copied().eq(a_obj.text.encode_utf16()),
                 });
             }
-            if self.is_object(left)? && self.is_object(right)? {
+            if !a_prim_str && !b_prim_str {
                 return Ok(a.compressed().raw() == b.compressed().raw());
             }
         }

@@ -8851,7 +8851,13 @@ impl<'gc> Interp<'gc> {
         }
         if let Some(cell) = key.cell {
             let obj = self.scope.get(cell).map_err(fail_gc)?;
-            if obj.kind == KIND_STRING {
+            // Only unboxed `(KIND_STRING, false, false)` cells are primitive
+            // strings; boxed `new String(...)` wrappers key by object identity
+            // (ECMA-262 §7.2.11 SameValueZero).
+            if matches!(
+                (obj.kind, obj.derived, obj.extensible),
+                (KIND_STRING, false, false)
+            ) {
                 let mut h = (FNV_OFFSET ^ 7).wrapping_mul(FNV_PRIME);
                 let units = obj.code_units_slice();
                 if !units.is_empty() {

@@ -375,6 +375,12 @@ impl WebView {
         self.embed.set_script_loader(loader);
     }
 
+    /// Replaces the [`crate::DocumentView`] used for CSSOM, layout, and media
+    /// queries inside this view's script realm (CSSOM View §4 & §5).
+    pub fn set_document_view(&mut self, view: std::rc::Rc<dyn crate::DocumentView>) {
+        self.embed.set_document_view(view);
+    }
+
     /// Executes any newly connected `<script>` elements using the installed
     /// script loader (WHATWG HTML §4.12.1).
     ///

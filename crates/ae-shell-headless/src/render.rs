@@ -573,6 +573,8 @@ fn load_page_images(
             loader.prefetch(&hrefs);
         }
     }
+    let mut svg_intrinsic: std::collections::HashMap<String, (u32, u32)> =
+        std::collections::HashMap::new();
     // Key URLs by their resolved absolute form so layout, paint, and the
     // `background-image` resolver all name one decode. A missing loader or a
     // failed read leaves the image out of the store.
@@ -582,13 +584,26 @@ fn load_page_images(
         if !pixels.contains_key(&key) {
             if let Some(image) = cache.as_deref().and_then(|c| c.get(&key)).cloned() {
                 pixels.insert(key.clone(), image);
+                if let Some(bytes) = loader.read_bytes(raw)
+                    && let Some(dims) = svg_natural_intrinsic_px(&bytes)
+                {
+                    svg_intrinsic.insert(key.clone(), dims);
+                }
             } else if let Some(image) = loader.read_decoded_image(&key) {
                 if let Some(cached) = cache.as_deref_mut() {
                     cached.insert(key.clone(), std::sync::Arc::clone(&image));
                 }
                 pixels.insert(key.clone(), image);
+                if let Some(bytes) = loader.read_bytes(raw)
+                    && let Some(dims) = svg_natural_intrinsic_px(&bytes)
+                {
+                    svg_intrinsic.insert(key.clone(), dims);
+                }
             } else {
                 let bytes = loader.read_bytes(raw)?;
+                if let Some(dims) = svg_natural_intrinsic_px(&bytes) {
+                    svg_intrinsic.insert(key.clone(), dims);
+                }
                 let (width, height, rgba) = decode_image_bytes(&bytes)?;
                 let image =
                     std::sync::Arc::new(ae_raster::scene::Image::new(width, height, rgba).ok()?);
@@ -604,9 +619,13 @@ fn load_page_images(
     for url in style_image_references(styles) {
         load_url(&url);
     }
-    // Intrinsic sizes for layout come from the decoded pixels named above.
+    // Intrinsic sizes for layout come from the natural SVG dimensions when
+    // available (CSS Images 3 §4.3.1 / SVG 2 §8.12), otherwise the decoded
+    // raster pixel dimensions.
     for (slot, key) in &by_slot {
-        if let Some(image) = pixels.get(key) {
+        if let Some(&dims) = svg_intrinsic.get(key) {
+            intrinsic.insert(*slot, dims);
+        } else if let Some(image) = pixels.get(key) {
             intrinsic.insert(*slot, (image.width, image.height));
         }
     }
@@ -625,25 +644,32 @@ fn load_page_images(
     })
 }
 
-/// Image URLs named by computed background and mask image properties, in
-/// style-map order. The paint store resolves each through the loader.
+/// Image URLs named by computed background, mask, list-marker, and generated
+/// content image properties across elements and `::before`/`::after`
+/// pseudo-elements, in style-map order (CSS Pseudo-Elements 4 §2.1, CSS Images
+/// 3 §2). The paint store resolves each through the loader.
 fn style_image_references(styles: &ae_render_tree::StyleMap) -> Vec<String> {
     let mut hrefs = Vec::new();
-    for style in styles.map().values() {
-        for property in [
-            "background-image",
-            "background",
-            "mask-image",
-            "-webkit-mask-image",
-            "mask",
-            "-webkit-mask",
-        ] {
-            let Some(ae_style::computed::PropertyValue::Tokens(tokens)) = style.get(property)
-            else {
-                continue;
-            };
-            if let Some(url) = first_page_url(tokens) {
-                hrefs.push(url);
+    for (&slot, element_style) in styles.map() {
+        for style in [Some(element_style), styles.before(slot), styles.after(slot)]
+            .into_iter()
+            .flatten()
+        {
+            for property in [
+                "background-image",
+                "background",
+                "mask-image",
+                "-webkit-mask-image",
+                "mask",
+                "-webkit-mask",
+                "list-style-image",
+                "content",
+            ] {
+                let Some(ae_style::computed::PropertyValue::Tokens(tokens)) = style.get(property)
+                else {
+                    continue;
+                };
+                collect_page_urls(tokens, &mut hrefs);
             }
         }
     }
@@ -679,6 +705,36 @@ fn collect_canvas_bitmaps(
         canvas.insert(*slot, std::sync::Arc::new(image));
     }
     canvas
+}
+
+/// Computes the CSS Images 3 §4.3.1 / SVG 2 §8.12 natural intrinsic size (in
+/// CSS px) for a standalone `.svg` image asset, preventing ratio-only `viewBox`
+/// SVGs from expanding to the rasterizer's fallback bitmap dimensions.
+fn svg_natural_intrinsic_px(bytes: &[u8]) -> Option<(u32, u32)> {
+    let size = ae_runtime::dom::svg::svg_intrinsic_size(bytes)?;
+    let ratio = size.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
+    let (w, h) = match (size.width, size.height, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (Some(w), None, None) => (w, 150.0),
+        (None, Some(h), None) => (300.0, h),
+        (None, None, Some(r)) => {
+            // CSS Images 3 §4.3.1 default object size (300×150) constrained by
+            // the natural aspect ratio.
+            if r >= 2.0 {
+                (300.0, 300.0 / r)
+            } else {
+                (150.0 * r, 150.0)
+            }
+        }
+        (None, None, None) => (300.0, 150.0),
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let w_px = w.round().clamp(1.0, 16_384.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let h_px = h.round().clamp(1.0, 16_384.0) as u32;
+    Some((w_px, h_px))
 }
 
 /// Decodes one raster image or standalone `.svg` asset to straight RGBA8.
@@ -1016,12 +1072,12 @@ fn select_img_source(
     Ok(src.map(str::to_owned))
 }
 
-/// First `url()` reference in a token stream.
-fn first_page_url(tokens: &[ae_css::ComponentValue]) -> Option<String> {
+/// Appends every `url()` reference in a token stream to `out`.
+fn collect_page_urls(tokens: &[ae_css::ComponentValue], out: &mut Vec<String>) {
     for token in tokens {
         match token {
             ae_css::ComponentValue::PreservedToken(ae_css::Token::Url(url)) => {
-                return Some(url.clone());
+                out.push(url.clone());
             }
             ae_css::ComponentValue::Function { name, value }
                 if name.eq_ignore_ascii_case("url") =>
@@ -1029,14 +1085,14 @@ fn first_page_url(tokens: &[ae_css::ComponentValue]) -> Option<String> {
                 for arg in value {
                     if let ae_css::ComponentValue::PreservedToken(ae_css::Token::String(text)) = arg
                     {
-                        return Some(text.clone());
+                        out.push(text.clone());
+                        break;
                     }
                 }
             }
             _ => {}
         }
     }
-    None
 }
 
 /// Spec: CSS Content 3 §1. An HTML element's replacement image wins over
@@ -2084,6 +2140,41 @@ fn pump_animation_frames(
             Err(error) => {
                 errors.push(error.to_string());
                 break;
+            }
+        }
+    }
+    // For budgeted live renders, also settle short post-load fallback timers
+    // (<= 1.5s, matching the compositor transition timeline below — e.g.
+    // experiment/hydration overlay fallback `setTimeout(..., 900)`) under a
+    // tight 2s wall-clock cap so repeating timers cannot extend page load.
+    if let Some(budget) = budget {
+        const LIVE_TIMER_SETTLE_HORIZON_MS: i64 = 1_500;
+        const LIVE_TIMER_SETTLE_MAX_STEPS: usize = 16;
+        const LIVE_TIMER_SETTLE_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+        let settle_deadline =
+            (std::time::Instant::now() + LIVE_TIMER_SETTLE_CAP).min(started + budget);
+        event_loop.window().set_task_deadline(Some(settle_deadline));
+        for _ in 0..LIVE_TIMER_SETTLE_MAX_STEPS {
+            if std::time::Instant::now() >= settle_deadline {
+                break;
+            }
+            match event_loop.next_timer_deadline() {
+                Ok(Some(deadline)) if deadline <= LIVE_TIMER_SETTLE_HORIZON_MS => {
+                    match event_loop.run_due_timers(deadline) {
+                        Ok(outcome) => {
+                            if outcome.fired == 0 {
+                                break;
+                            }
+                            pumped += 1;
+                            let _ = event_loop.pump(1);
+                        }
+                        Err(error) => {
+                            errors.push(error.to_string());
+                            break;
+                        }
+                    }
+                }
+                _ => break,
             }
         }
     }
@@ -6972,6 +7063,44 @@ document.getElementById('t').style.backgroundColor = 'green';
             fixed_doc.next_animation_event_deadline_ms().is_some(),
             "position: fixed infinite animation must never be throttled"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn svg_natural_intrinsic_px_uses_css_images_ratio_sizing() {
+        let square = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300"></svg>"#;
+        assert_eq!(super::svg_natural_intrinsic_px(square), Some((150, 150)));
+        let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 100"></svg>"#;
+        assert_eq!(super::svg_natural_intrinsic_px(wide), Some((300, 75)));
+        let explicit =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"></svg>"#;
+        assert_eq!(super::svg_natural_intrinsic_px(explicit), Some((24, 24)));
+    }
+
+    #[test]
+    fn style_image_references_includes_pseudo_elements_and_multiple_urls() -> TestResult {
+        use super::{Document, LiveRenderCache, prepare_live_document_scene};
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(
+            r#"<!doctype html>
+            <style>
+              .card { background-image: url("/a.png"), url("/b.png"); }
+              .card::before { content: ""; mask-image: url("/icon-before.svg"); }
+              .card::after { content: ""; background-image: url("/icon-after.svg"); }
+            </style>
+            <div class="card">hi</div>"#,
+        )?;
+        let mut cache = LiveRenderCache::new();
+        let scene = prepare_live_document_scene(&doc, &options(800.0), &mut cache)?;
+        let refs = super::style_image_references(&scene.styles);
+        assert!(refs.iter().any(|u| u == "/a.png"), "refs={refs:?}");
+        assert!(refs.iter().any(|u| u == "/b.png"), "refs={refs:?}");
+        assert!(
+            refs.iter().any(|u| u == "/icon-before.svg"),
+            "refs={refs:?}"
+        );
+        assert!(refs.iter().any(|u| u == "/icon-after.svg"), "refs={refs:?}");
         Ok(())
     }
 }

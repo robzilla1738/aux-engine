@@ -729,7 +729,22 @@ impl<'gc> Interp<'gc> {
         let scope = scope_text
             .parse::<u64>()
             .map_err(|_| host("DOM collection holds a corrupt scope handle"))?;
-        match source {
+        let epoch = self
+            .dom_host
+            .as_ref()
+            .map_or(0, |host| host.dom_mutation_epoch());
+        if epoch != 0
+            && let Some((c_epoch, c_scope, c_source, c_arg, c_local, c_handles)) =
+                &self.dom_collection_cache
+            && *c_epoch == epoch
+            && *c_scope == scope
+            && *c_source == source
+            && *c_arg == argument
+            && *c_local == local_name
+        {
+            return Ok(c_handles.clone());
+        }
+        let handles = match source {
             COLLECTION_CHILD_NODES => self.dom_host_call(|host| host.child_nodes(scope)),
             COLLECTION_STYLE_SHEETS => self.dom_host_call(|host| host.style_sheet_owners(scope)),
             COLLECTION_CHILDREN => self.dom_host_call(|host| host.children(scope)),
@@ -753,7 +768,85 @@ impl<'gc> Interp<'gc> {
                 })
             }
             _ => Err(host("DOM collection has an unknown source")),
+        }?;
+        if epoch != 0 {
+            self.dom_collection_cache =
+                Some((epoch, scope, source, argument, local_name, handles.clone()));
         }
+        Ok(handles)
+    }
+
+    /// Fast-path lookup into `dom_collection_cache` for live collections
+    /// without cloning the cached handle vector on `.length` or `[i]`.
+    fn dom_live_collection_cached_slice(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Option<&[u64]>, Fail<'gc>> {
+        let (source, scope_text, argument, local_name) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            if object.iter_index == COLLECTION_SNAPSHOT {
+                return Ok(None);
+            }
+            (
+                object.iter_index,
+                object.text.clone(),
+                object.name.clone(),
+                object.keys_slice().first().cloned().unwrap_or_default(),
+            )
+        };
+        let epoch = self
+            .dom_host
+            .as_ref()
+            .map_or(0, |host| host.dom_mutation_epoch());
+        if epoch == 0 {
+            return Ok(None);
+        }
+        let scope = scope_text
+            .parse::<u64>()
+            .map_err(|_| host("DOM collection holds a corrupt scope handle"))?;
+        let hit = self.dom_collection_cache.as_ref().is_some_and(
+            |(c_epoch, c_scope, c_source, c_arg, c_local, _)| {
+                *c_epoch == epoch
+                    && *c_scope == scope
+                    && *c_source == source
+                    && *c_arg == argument
+                    && *c_local == local_name
+            },
+        );
+        if !hit {
+            let handles = match source {
+                COLLECTION_CHILD_NODES => self.dom_host_call(|host| host.child_nodes(scope)),
+                COLLECTION_STYLE_SHEETS => {
+                    self.dom_host_call(|host| host.style_sheet_owners(scope))
+                }
+                COLLECTION_CHILDREN => self.dom_host_call(|host| host.children(scope)),
+                COLLECTION_TAG_NAME => {
+                    self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &argument))
+                }
+                COLLECTION_CLASS_NAME => {
+                    self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
+                }
+                COLLECTION_NAME => {
+                    self.dom_host_call(|host| host.get_elements_by_name(scope, &argument))
+                }
+                COLLECTION_TAG_NAME_NS => {
+                    let namespace = if argument.is_empty() {
+                        None
+                    } else {
+                        Some(argument.as_str())
+                    };
+                    self.dom_host_call(|host| {
+                        host.get_elements_by_tag_name_ns(scope, namespace, &local_name)
+                    })
+                }
+                _ => Err(host("DOM collection has an unknown source")),
+            }?;
+            self.dom_collection_cache = Some((epoch, scope, source, argument, local_name, handles));
+        }
+        Ok(self
+            .dom_collection_cache
+            .as_ref()
+            .map(|(_, _, _, _, _, h)| h.as_slice()))
     }
 
     /// Whether a collection cell is host-backed (live) rather than a fixed
@@ -767,6 +860,9 @@ impl<'gc> Interp<'gc> {
         &mut self,
         cell: Gc<'gc, JsCell>,
     ) -> Result<u32, Fail<'gc>> {
+        if let Some(slice) = self.dom_live_collection_cached_slice(cell)? {
+            return Ok(u32::try_from(slice.len()).unwrap_or(u32::MAX));
+        }
         let length = self.dom_collection_handles(cell)?.len();
         Ok(u32::try_from(length).unwrap_or(u32::MAX))
     }
@@ -777,6 +873,9 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         index: u32,
     ) -> Result<bool, Fail<'gc>> {
+        if let Some(slice) = self.dom_live_collection_cached_slice(cell)? {
+            return Ok((index as usize) < slice.len());
+        }
         let handles = self.dom_collection_handles(cell)?;
         Ok((index as usize) < handles.len())
     }
@@ -797,6 +896,13 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         index: u32,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        if let Some(slice) = self.dom_live_collection_cached_slice(cell)? {
+            let handle = slice.get(index as usize).copied();
+            return match handle {
+                Some(h) => Ok(Some(self.dom_collection_member(cell, h)?)),
+                None => Ok(None),
+            };
+        }
         let handles = self.dom_collection_handles(cell)?;
         match handles.get(index as usize) {
             Some(handle) => Ok(Some(self.dom_collection_member(cell, *handle)?)),
@@ -4223,6 +4329,25 @@ impl<'gc> Interp<'gc> {
         let document = self.dom_document_handle(this)?;
         let quirks = self.dom_host_call(|host| host.document_in_quirks_mode(document))?;
         self.new_string(if quirks { "BackCompat" } else { "CSS1Compat" })
+    }
+
+    /// `Document.readyState` (WHATWG HTML §3.1.3, §13.2.7).
+    ///
+    /// Tracks the primary document's readiness (`"loading"` -> `"interactive"`
+    /// -> `"complete"`); secondary documents (`DOMParser`, `createHTMLDocument`)
+    /// report `"complete"`.
+    pub(crate) fn dom_document_ready_state(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let primary = self.dom_primary_document_handle()?;
+        let state = if document == primary {
+            self.document_ready_state
+        } else {
+            "complete"
+        };
+        self.new_string(state)
     }
 
     /// `Document.characterSet` (WHATWG DOM §4.5). The tier decodes everything

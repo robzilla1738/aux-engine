@@ -31,6 +31,7 @@ pub use ae_devtools::{
 };
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
+pub use ae_runtime::dom::DocumentView;
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
 
 use json::Json;
@@ -56,6 +57,13 @@ impl fmt::Debug for ScriptLoaderSlot {
 /// [`Embed`], aligned with `ae-runtime` so production React/Next hydration
 /// completes cleanly while runaway loops unwind.
 const EMBED_SCRIPT_FUEL: u64 = 40_000_000;
+/// Cooperative wall-clock budget for queued macrotasks inside one embedded
+/// `tick_detailed` call so multi-timer hydration chains yield across frames
+/// instead of freezing the UI thread (WHATWG HTML §8.4).
+const EMBED_TICK_TASK_BUDGET: std::time::Duration = std::time::Duration::from_millis(60);
+/// Hard wall-clock cap for a single embedded tick or input-event callback so a
+/// pathological loop cannot hang native navigation or pointer dispatch.
+const EMBED_TICK_EVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// One embedder session. JavaScript state and the document survive across
 /// [`Embed::eval_js`].
@@ -65,6 +73,7 @@ pub struct Embed {
     snapshot: Snapshot,
     session: Session,
     document: Option<DocumentRef>,
+    dom_host: Option<RuntimeDomHost>,
     url_base: Option<String>,
     prepared_scripts: std::collections::HashSet<NodeSlot>,
     module_index: usize,
@@ -136,12 +145,13 @@ impl Embed {
         session.attach_document(Box::new(LiveDocument {
             root: node_handle(document.borrow().root()),
             document: document.clone(),
-            host,
+            host: host.clone(),
         }));
         Ok(Self {
             snapshot,
             session,
             document: Some(document),
+            dom_host: Some(host),
             url_base: None,
             prepared_scripts: std::collections::HashSet::new(),
             module_index: 0,
@@ -192,6 +202,16 @@ impl Embed {
     #[must_use]
     pub fn document(&self) -> Option<Ref<'_, Document>> {
         self.document.as_ref().map(|document| document.borrow())
+    }
+
+    /// Replaces the [`DocumentView`] used for `window.innerWidth`/`innerHeight`,
+    /// `matchMedia`, `getComputedStyle`, and `getBoundingClientRect` inside the
+    /// live session realm, invalidating cached style and layout snapshots
+    /// (CSSOM View §4 & §5).
+    pub fn set_document_view(&mut self, view: std::rc::Rc<dyn DocumentView>) {
+        if let Some(host) = self.dom_host.as_ref() {
+            host.set_document_view(view);
+        }
     }
 
     /// Updates the document's CSS transition/animation timeline clock without
@@ -585,10 +605,20 @@ impl Embed {
         {
             doc.advance_transition_time_ms(now_f64);
         }
-        let mut report = self
+        let tick_start = std::time::Instant::now();
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        self.session
+            .set_task_deadline(Some(tick_start + EMBED_TICK_TASK_BUDGET));
+        self.session
+            .set_eval_deadline(Some(tick_start + EMBED_TICK_EVAL_BUDGET));
+        let tick_result = self
             .session
             .tick_detailed(now_ms)
-            .map_err(EmbedError::Session)?;
+            .map_err(EmbedError::Session);
+        self.session.set_task_deadline(None);
+        self.session.set_eval_deadline(None);
+        self.session.set_instruction_fuel(u64::MAX);
+        let mut report = tick_result?;
         let fired_lifecycle = self.dispatch_document_animation_and_transition_events()?;
         if fired_lifecycle {
             report.ran_callbacks = true;
@@ -737,10 +767,17 @@ impl Embed {
         client_y: f64,
         button: u16,
     ) -> Result<bool, EmbedError> {
-        let allowed = self
+        let event_start = std::time::Instant::now();
+        self.session.set_instruction_fuel(EMBED_SCRIPT_FUEL);
+        self.session
+            .set_eval_deadline(Some(event_start + EMBED_TICK_EVAL_BUDGET));
+        let dispatch_result = self
             .session
             .fire_mouse_event(node_handle(slot), kind, client_x, client_y, button)
-            .map_err(EmbedError::Session)?;
+            .map_err(EmbedError::Session);
+        self.session.set_eval_deadline(None);
+        self.session.set_instruction_fuel(u64::MAX);
+        let allowed = dispatch_result?;
         if self.script_loader.0.is_some() {
             let _ = self.drain_dynamic_scripts();
         }
@@ -1978,6 +2015,59 @@ mod tests {
                 .map_err(|e| e.to_string())?,
             "v"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tick_detailed_bounds_runaway_timer_chain_cooperatively() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html("<!doctype html><body><div id='out'>0</div></body>")
+            .map_err(|e| e.to_string())?;
+        embed
+            .eval_js(
+                "window.__n = 0; function spin() { window.__n++; var s = 0; for (var i = 0; i < 4000; i++) s += i; setTimeout(spin, 0); } setTimeout(spin, 0);",
+            )
+            .map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        let report = embed.tick_detailed(16).map_err(|e| e.to_string())?;
+        let elapsed = started.elapsed();
+        assert!(report.ran_callbacks);
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "bounded tick_detailed took too long: {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn set_document_view_loads_external_css_and_invalidates_style_cache() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("ae-embed-doc-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let css_path = dir.join("theme.css");
+        std::fs::write(&css_path, "#box { width: 320px; }").map_err(|e| e.to_string())?;
+
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html(
+                "<!doctype html><head><link rel='stylesheet' href='theme.css'></head><body><div id='box'>hi</div></body>",
+            )
+            .map_err(|e| e.to_string())?;
+        // Default OfflineView has no external stylesheet loader.
+        let before = embed
+            .eval_js("getComputedStyle(document.getElementById('box')).width")
+            .map_err(|e| e.to_string())?;
+        assert_ne!(before, "320px");
+
+        // Installing a DocumentView with an external stylesheet loader must
+        // invalidate cached styles and serve the external CSS to JS.
+        let view = ae_runtime::dom::FileDocumentView::new(Some(dir.clone()), Some(dir.clone()));
+        embed.set_document_view(std::rc::Rc::new(view));
+        let after = embed
+            .eval_js("getComputedStyle(document.getElementById('box')).width")
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "320px");
         Ok(())
     }
 }

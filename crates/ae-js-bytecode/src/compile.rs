@@ -3948,9 +3948,8 @@ impl Compiler {
                 } else {
                     "set "
                 };
-                let mut cloned = func.clone();
-                cloned.name = Some(format!("{prefix}{name}"));
-                return self.compile_func(&cloned, Role::Method, None);
+                let prefixed = format!("{prefix}{name}");
+                return self.compile_func_with_name(func, Role::Method, None, Some(&prefixed));
             }
         }
         self.compile_func(func, Role::Method, None)
@@ -5574,7 +5573,17 @@ impl Compiler {
         role: Role,
         hint: Option<&str>,
     ) -> Result<u32, CompileError> {
-        self.compile_func_mode(func, role, hint, false)
+        self.compile_func_mode(func, role, hint, None, false)
+    }
+
+    fn compile_func_with_name(
+        &mut self,
+        func: &Func,
+        role: Role,
+        hint: Option<&str>,
+        name_override: Option<&str>,
+    ) -> Result<u32, CompileError> {
+        self.compile_func_mode(func, role, hint, name_override, false)
     }
 
     fn compile_func_expr(
@@ -5583,7 +5592,7 @@ impl Compiler {
         role: Role,
         hint: Option<&str>,
     ) -> Result<u32, CompileError> {
-        self.compile_func_mode(func, role, hint, true)
+        self.compile_func_mode(func, role, hint, None, true)
     }
 
     fn compile_func_mode(
@@ -5591,9 +5600,10 @@ impl Compiler {
         func: &Func,
         role: Role,
         hint: Option<&str>,
+        name_override: Option<&str>,
         expression: bool,
     ) -> Result<u32, CompileError> {
-        let idx = self.function_index(func, role, hint)?;
+        let idx = self.function_index_with_name(func, role, hint, name_override)?;
         let func_id = u32::try_from(idx).map_err(|_| err("function index overflow"))?;
         // The name of a function expression lives in its own environment
         // outside the parameter and body environment (ECMA-262 §15.2.5).
@@ -5621,6 +5631,16 @@ impl Compiler {
         role: Role,
         hint: Option<&str>,
     ) -> Result<usize, CompileError> {
+        self.function_index_with_name(func, role, hint, None)
+    }
+
+    fn function_index_with_name(
+        &mut self,
+        func: &Func,
+        role: Role,
+        hint: Option<&str>,
+        name_override: Option<&str>,
+    ) -> Result<usize, CompileError> {
         let (arrow, derived, construct, class_ctor) = match role {
             Role::Function => (false, false, true, false),
             Role::Arrow => (true, false, false, false),
@@ -5637,7 +5657,9 @@ impl Compiler {
         // binding identifier as their name (ECMA-262 §9.2.11 SetFunctionName);
         // each evaluation instantiates a fresh closure, so compile-time
         // metadata is observationally exact.
-        let inferred = if matches!(role, Role::Constructor { .. }) {
+        let inferred = if let Some(explicit) = name_override {
+            Some(explicit.to_owned())
+        } else if matches!(role, Role::Constructor { .. }) {
             // ECMA-262 §15.7.1 step 15.d: the class constructor is never
             // exposed under its method name — SetFunctionName applies the
             // class binding identifier unconditionally, so the hint takes

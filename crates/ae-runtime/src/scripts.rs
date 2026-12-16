@@ -160,6 +160,123 @@ pub const SCRIPT_ELEMENT_REFLECTION: &str = "\
       });\
     }\
   }\
+  var reflectOn = function (ctor, prop, attr) {\
+    if (typeof ctor !== 'function' || !ctor.prototype) { return; }\
+    var p = ctor.prototype;\
+    if (Object.getOwnPropertyDescriptor(p, prop)) { return; }\
+    Object.defineProperty(p, prop, {\
+      configurable: true,\
+      enumerable: true,\
+      get: function () {\
+        var value = this.getAttribute(attr);\
+        return value === null ? '' : value;\
+      },\
+      set: function (value) { this.setAttribute(attr, String(value)); }\
+    });\
+  };\
+  if (typeof HTMLMetaElement === 'function') {\
+    reflectOn(HTMLMetaElement, 'name', 'name');\
+    reflectOn(HTMLMetaElement, 'httpEquiv', 'http-equiv');\
+    reflectOn(HTMLMetaElement, 'content', 'content');\
+    reflectOn(HTMLMetaElement, 'media', 'media');\
+    reflectOn(HTMLMetaElement, 'scheme', 'scheme');\
+  }\
+  if (typeof HTMLLinkElement === 'function' && HTMLLinkElement.prototype) {\
+    if (!Object.getOwnPropertyDescriptor(HTMLLinkElement.prototype, 'type')) {\
+      reflectOn(HTMLLinkElement, 'type', 'type');\
+    }\
+  }\
+  if (typeof HTMLMediaElement === 'function' && HTMLMediaElement.prototype) {\
+    var mp = HTMLMediaElement.prototype;\
+    var reflectBoolOn = function (p, prop, attr) {\
+      if (Object.getOwnPropertyDescriptor(p, prop)) { return; }\
+      Object.defineProperty(p, prop, {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.hasAttribute(attr); },\
+        set: function (v) { if (v) { this.setAttribute(attr, ''); } else { this.removeAttribute(attr); } }\
+      });\
+    };\
+    reflectOn(HTMLMediaElement, 'src', 'src');\
+    reflectOn(HTMLMediaElement, 'preload', 'preload');\
+    if (!Object.getOwnPropertyDescriptor(mp, 'crossOrigin')) {\
+      Object.defineProperty(mp, 'crossOrigin', {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.getAttribute('crossorigin'); },\
+        set: function (v) { if (v === null || v === undefined) { this.removeAttribute('crossorigin'); } else { this.setAttribute('crossorigin', String(v)); } }\
+      });\
+    }\
+    reflectBoolOn(mp, 'autoplay', 'autoplay');\
+    reflectBoolOn(mp, 'loop', 'loop');\
+    reflectBoolOn(mp, 'controls', 'controls');\
+    reflectBoolOn(mp, 'defaultMuted', 'muted');\
+    if (!Object.getOwnPropertyDescriptor(mp, 'paused')) {\
+      Object.defineProperty(mp, 'paused', {\
+        configurable: true, enumerable: true,\
+        get: function () { return this.__aeMediaPaused === undefined ? true : !!this.__aeMediaPaused; }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'muted')) {\
+      Object.defineProperty(mp, 'muted', {\
+        configurable: true, enumerable: true,\
+        get: function () { return this.__aeMediaMuted === undefined ? this.hasAttribute('muted') : !!this.__aeMediaMuted; },\
+        set: function (v) { this.__aeMediaMuted = !!v; }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'currentTime')) {\
+      Object.defineProperty(mp, 'currentTime', {\
+        configurable: true, enumerable: true,\
+        get: function () { return typeof this.__aeMediaTime === 'number' ? this.__aeMediaTime : 0; },\
+        set: function (v) { var n = Number(v); if (Number.isFinite(n) && n >= 0) { this.__aeMediaTime = n; } }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'volume')) {\
+      Object.defineProperty(mp, 'volume', {\
+        configurable: true, enumerable: true,\
+        get: function () { return typeof this.__aeMediaVol === 'number' ? this.__aeMediaVol : 1; },\
+        set: function (v) { var n = Number(v); if (n >= 0 && n <= 1) { this.__aeMediaVol = n; } }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'playbackRate')) {\
+      Object.defineProperty(mp, 'playbackRate', {\
+        configurable: true, enumerable: true,\
+        get: function () { return typeof this.__aeMediaRate === 'number' ? this.__aeMediaRate : 1; },\
+        set: function (v) { var n = Number(v); if (Number.isFinite(n)) { this.__aeMediaRate = n; } }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'readyState')) {\
+      Object.defineProperty(mp, 'readyState', { configurable: true, enumerable: true, get: function () { return 0; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'networkState')) {\
+      Object.defineProperty(mp, 'networkState', { configurable: true, enumerable: true, get: function () { return 0; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'ended')) {\
+      Object.defineProperty(mp, 'ended', { configurable: true, enumerable: true, get: function () { return false; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'duration')) {\
+      Object.defineProperty(mp, 'duration', { configurable: true, enumerable: true, get: function () { return NaN; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'currentSrc')) {\
+      Object.defineProperty(mp, 'currentSrc', { configurable: true, enumerable: true, get: function () { return this.getAttribute('src') || ''; } });\
+    }\
+    if (typeof mp.play !== 'function') {\
+      mp.play = function () { this.__aeMediaPaused = false; return Promise.resolve(); };\
+    }\
+    if (typeof mp.pause !== 'function') {\
+      mp.pause = function () { this.__aeMediaPaused = true; };\
+    }\
+    if (typeof mp.load !== 'function') {\
+      mp.load = function () { this.__aeMediaPaused = true; };\
+    }\
+    if (typeof mp.canPlayType !== 'function') {\
+      mp.canPlayType = function () { return ''; };\
+    }\
+    if (typeof HTMLVideoElement === 'function' && HTMLVideoElement.prototype) {\
+      reflectBoolOn(HTMLVideoElement.prototype, 'playsInline', 'playsinline');\
+      reflectOn(HTMLVideoElement, 'poster', 'poster');\
+    }\
+  }\
 })()";
 
 /// Installs the script-element members and the `document.currentScript`
@@ -223,6 +340,123 @@ pub(crate) const SCRIPT_BRIDGE: &str = "\
         get: function () { return this.textContent; },\
         set: function (value) { this.textContent = String(value); }\
       });\
+    }\
+  }\
+  var reflectOn = function (ctor, prop, attr) {\
+    if (typeof ctor !== 'function' || !ctor.prototype) { return; }\
+    var p = ctor.prototype;\
+    if (Object.getOwnPropertyDescriptor(p, prop)) { return; }\
+    Object.defineProperty(p, prop, {\
+      configurable: true,\
+      enumerable: true,\
+      get: function () {\
+        var value = this.getAttribute(attr);\
+        return value === null ? '' : value;\
+      },\
+      set: function (value) { this.setAttribute(attr, String(value)); }\
+    });\
+  };\
+  if (typeof HTMLMetaElement === 'function') {\
+    reflectOn(HTMLMetaElement, 'name', 'name');\
+    reflectOn(HTMLMetaElement, 'httpEquiv', 'http-equiv');\
+    reflectOn(HTMLMetaElement, 'content', 'content');\
+    reflectOn(HTMLMetaElement, 'media', 'media');\
+    reflectOn(HTMLMetaElement, 'scheme', 'scheme');\
+  }\
+  if (typeof HTMLLinkElement === 'function' && HTMLLinkElement.prototype) {\
+    if (!Object.getOwnPropertyDescriptor(HTMLLinkElement.prototype, 'type')) {\
+      reflectOn(HTMLLinkElement, 'type', 'type');\
+    }\
+  }\
+  if (typeof HTMLMediaElement === 'function' && HTMLMediaElement.prototype) {\
+    var mp = HTMLMediaElement.prototype;\
+    var reflectBoolOn = function (p, prop, attr) {\
+      if (Object.getOwnPropertyDescriptor(p, prop)) { return; }\
+      Object.defineProperty(p, prop, {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.hasAttribute(attr); },\
+        set: function (v) { if (v) { this.setAttribute(attr, ''); } else { this.removeAttribute(attr); } }\
+      });\
+    };\
+    reflectOn(HTMLMediaElement, 'src', 'src');\
+    reflectOn(HTMLMediaElement, 'preload', 'preload');\
+    if (!Object.getOwnPropertyDescriptor(mp, 'crossOrigin')) {\
+      Object.defineProperty(mp, 'crossOrigin', {\
+        configurable: true,\
+        enumerable: true,\
+        get: function () { return this.getAttribute('crossorigin'); },\
+        set: function (v) { if (v === null || v === undefined) { this.removeAttribute('crossorigin'); } else { this.setAttribute('crossorigin', String(v)); } }\
+      });\
+    }\
+    reflectBoolOn(mp, 'autoplay', 'autoplay');\
+    reflectBoolOn(mp, 'loop', 'loop');\
+    reflectBoolOn(mp, 'controls', 'controls');\
+    reflectBoolOn(mp, 'defaultMuted', 'muted');\
+    if (!Object.getOwnPropertyDescriptor(mp, 'paused')) {\
+      Object.defineProperty(mp, 'paused', {\
+        configurable: true, enumerable: true,\
+        get: function () { return this.__aeMediaPaused === undefined ? true : !!this.__aeMediaPaused; }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'muted')) {\
+      Object.defineProperty(mp, 'muted', {\
+        configurable: true, enumerable: true,\
+        get: function () { return this.__aeMediaMuted === undefined ? this.hasAttribute('muted') : !!this.__aeMediaMuted; },\
+        set: function (v) { this.__aeMediaMuted = !!v; }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'currentTime')) {\
+      Object.defineProperty(mp, 'currentTime', {\
+        configurable: true, enumerable: true,\
+        get: function () { return typeof this.__aeMediaTime === 'number' ? this.__aeMediaTime : 0; },\
+        set: function (v) { var n = Number(v); if (Number.isFinite(n) && n >= 0) { this.__aeMediaTime = n; } }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'volume')) {\
+      Object.defineProperty(mp, 'volume', {\
+        configurable: true, enumerable: true,\
+        get: function () { return typeof this.__aeMediaVol === 'number' ? this.__aeMediaVol : 1; },\
+        set: function (v) { var n = Number(v); if (n >= 0 && n <= 1) { this.__aeMediaVol = n; } }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'playbackRate')) {\
+      Object.defineProperty(mp, 'playbackRate', {\
+        configurable: true, enumerable: true,\
+        get: function () { return typeof this.__aeMediaRate === 'number' ? this.__aeMediaRate : 1; },\
+        set: function (v) { var n = Number(v); if (Number.isFinite(n)) { this.__aeMediaRate = n; } }\
+      });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'readyState')) {\
+      Object.defineProperty(mp, 'readyState', { configurable: true, enumerable: true, get: function () { return 0; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'networkState')) {\
+      Object.defineProperty(mp, 'networkState', { configurable: true, enumerable: true, get: function () { return 0; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'ended')) {\
+      Object.defineProperty(mp, 'ended', { configurable: true, enumerable: true, get: function () { return false; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'duration')) {\
+      Object.defineProperty(mp, 'duration', { configurable: true, enumerable: true, get: function () { return NaN; } });\
+    }\
+    if (!Object.getOwnPropertyDescriptor(mp, 'currentSrc')) {\
+      Object.defineProperty(mp, 'currentSrc', { configurable: true, enumerable: true, get: function () { return this.getAttribute('src') || ''; } });\
+    }\
+    if (typeof mp.play !== 'function') {\
+      mp.play = function () { this.__aeMediaPaused = false; return Promise.resolve(); };\
+    }\
+    if (typeof mp.pause !== 'function') {\
+      mp.pause = function () { this.__aeMediaPaused = true; };\
+    }\
+    if (typeof mp.load !== 'function') {\
+      mp.load = function () { this.__aeMediaPaused = true; };\
+    }\
+    if (typeof mp.canPlayType !== 'function') {\
+      mp.canPlayType = function () { return ''; };\
+    }\
+    if (typeof HTMLVideoElement === 'function' && HTMLVideoElement.prototype) {\
+      reflectBoolOn(HTMLVideoElement.prototype, 'playsInline', 'playsinline');\
+      reflectOn(HTMLVideoElement, 'poster', 'poster');\
     }\
   }\
   if (Object.getOwnPropertyDescriptor(document, 'currentScript')) { return; }\

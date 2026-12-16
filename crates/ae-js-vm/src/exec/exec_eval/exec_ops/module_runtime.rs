@@ -1336,6 +1336,7 @@ impl<'gc> Interp<'gc> {
                     source: String::new(),
                     bytes: None,
                     kind: ModuleType::Source,
+                    script: None,
                 });
                 continue;
             }
@@ -1362,9 +1363,11 @@ impl<'gc> Interp<'gc> {
             if kind == ModuleType::Json && !crate::native::json_source_is_valid(&source) {
                 return Err(self.syntax_error("invalid JSON module"));
             }
-            if kind == ModuleType::Source {
-                let script = ae_js_syntax::parse_module(&source)
-                    .map_err(|err| self.syntax_error(&err.to_string()))?;
+            let parsed_script = if kind == ModuleType::Source {
+                let script = std::sync::Arc::new(
+                    ae_js_syntax::parse_module(&source)
+                        .map_err(|err| self.syntax_error(&err.to_string()))?,
+                );
                 let requests = crate::module_rec::typed_requests_with_map(
                     &script,
                     &id,
@@ -1372,12 +1375,16 @@ impl<'gc> Interp<'gc> {
                 )
                 .map_err(|err| self.type_error(&err.message))?;
                 pending.extend(requests);
-            }
+                Some(script)
+            } else {
+                None
+            };
             loaded.push(crate::module_rec::NewModule {
                 id,
                 source,
                 bytes,
                 kind,
+                script: parsed_script,
             });
         }
         Ok(loaded)

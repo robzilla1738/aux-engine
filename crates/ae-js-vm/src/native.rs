@@ -1325,6 +1325,8 @@ pub(crate) const N_FONT_SET_LOAD: u32 = 3059;
 /// `Document.cookie` getter/setter (WHATWG HTML §3.1.3).
 pub(crate) const N_DOM_COOKIE: u32 = 4088;
 pub(crate) const N_DOM_COOKIE_SET: u32 = 4089;
+/// `Document.readyState` getter (WHATWG HTML §3.1.3, §13.2.7).
+pub(crate) const N_DOM_READY_STATE: u32 = 4090;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -6443,6 +6445,7 @@ pub(crate) fn call<'gc>(
         N_DOM_DOMAIN_SET => vm.dom_document_set_domain(this, arg(0)),
         N_DOM_COOKIE => vm.dom_document_cookie(this),
         N_DOM_COOKIE_SET => vm.dom_document_set_cookie(this, arg(0)),
+        N_DOM_READY_STATE => vm.dom_document_ready_state(this),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
         N_DOM_INNER_HTML_SET => {
             let value = vm.dom_set_inner_html(this, arg(0))?;
@@ -19113,6 +19116,7 @@ pub(crate) fn install_dom(
         ("contentType", N_DOM_CONTENT_TYPE),
         ("referrer", N_DOM_REFERRER),
         ("defaultView", N_DOM_DEFAULT_VIEW),
+        ("readyState", N_DOM_READY_STATE),
     ] {
         def_accessor(scope, document_proto, key, id, function_proto)?;
     }

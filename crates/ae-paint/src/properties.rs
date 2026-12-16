@@ -83,6 +83,56 @@ impl TransformTree {
         Ok(id)
     }
 
+    /// Updates an existing transform node's local matrix in place (for
+    /// compositor-only animation retargeting without rebuilding display items).
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if `id` is out of range or `local`
+    /// has non-finite entries.
+    pub fn set_local(
+        &mut self,
+        id: TransformNodeId,
+        local: AffineTransform,
+    ) -> Result<(), PaintError> {
+        if ![local.a, local.b, local.c, local.d, local.e, local.f]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(PaintError::Validation(
+                "transform matrix must have finite components".into(),
+            ));
+        }
+        let node = self
+            .nodes
+            .get_mut(id.index())
+            .ok_or_else(|| PaintError::Validation(format!("invalid transform node {}", id.0)))?;
+        node.local = local;
+        Ok(())
+    }
+
+    /// Returns whether `ancestor` equals `id` or appears on `id`'s parent chain.
+    #[must_use]
+    pub fn is_ancestor_of(&self, ancestor: TransformNodeId, mut id: TransformNodeId) -> bool {
+        let mut hops = 0usize;
+        while hops <= self.nodes.len() {
+            if id == ancestor {
+                return true;
+            }
+            let Some(node) = self.nodes.get(id.index()) else {
+                return false;
+            };
+            let Some(parent) = node.parent else {
+                return false;
+            };
+            if parent == id {
+                return false;
+            }
+            id = parent;
+            hops += 1;
+        }
+        false
+    }
+
     /// Returns a node or structured error.
     ///
     /// # Errors
@@ -322,6 +372,51 @@ impl EffectTree {
                 filter: FilterEffect::None,
             }],
         }
+    }
+
+    /// Updates an existing effect node's opacity and filter in place (for
+    /// compositor-only animation retargeting without rebuilding display items).
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] if `id` is out of range or `opacity`
+    /// is outside `[0, 1]`.
+    pub fn set_node(
+        &mut self,
+        id: EffectNodeId,
+        opacity: f32,
+        filter: FilterEffect,
+    ) -> Result<(), PaintError> {
+        validate_opacity(opacity)?;
+        let node = self
+            .nodes
+            .get_mut(id.index())
+            .ok_or_else(|| PaintError::Validation(format!("invalid effect node {}", id.0)))?;
+        node.opacity = opacity;
+        node.filter = filter;
+        Ok(())
+    }
+
+    /// Returns whether `ancestor` equals `id` or appears on `id`'s parent chain.
+    #[must_use]
+    pub fn is_ancestor_of(&self, ancestor: EffectNodeId, mut id: EffectNodeId) -> bool {
+        let mut hops = 0usize;
+        while hops <= self.nodes.len() {
+            if id == ancestor {
+                return true;
+            }
+            let Some(node) = self.nodes.get(id.index()) else {
+                return false;
+            };
+            let Some(parent) = node.parent else {
+                return false;
+            };
+            if parent == id {
+                return false;
+            }
+            id = parent;
+            hops += 1;
+        }
+        false
     }
 
     /// Inserts an effect child node.

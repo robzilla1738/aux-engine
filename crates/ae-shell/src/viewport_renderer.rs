@@ -31,8 +31,10 @@ use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_paint::{
-    DecorationGeometry, DecorationMetrics, DisplayListBuilder, FontFaceId, ImagePaintStore,
-    PaintError, TextProvider, fragment_slot, lower_display_list_with_text_scaled,
+    AnimatedPropertyHandles, ClipNodeId, DecorationGeometry, DecorationMetrics, DisplayItemKind,
+    DisplayList, DisplayListBuilder, EffectNodeId, FontFaceId, ImagePaintStore, PaintError,
+    PaintPropertyTrees, TextProvider, fragment_slot, lower_display_list_with_text_scaled,
+    resolve_animated_property_values,
 };
 use ae_raster::{
     AffineTransform, CpuRasterizer, DisplayCommand, DisplayScene, FaceId, FillRule, GlyphAtlas,
@@ -290,7 +292,7 @@ impl ViewportRenderer {
         let dev_h = scale_dimension(css_h, dpr)?;
         let surface = SurfaceKey::new(css_w, css_h, dev_w, dev_h, dpr, options);
         let requested_scroll = document.scroll_offset();
-        let dom_fp = document_fingerprint(document).map_err(|err| err.to_string())?;
+        let (dom_fp, canvas_fp) = document_fingerprints(document).map_err(|err| err.to_string())?;
         let anim_bits = document.transition_time_ms().to_bits();
         let nav_key = NavigationKey::from_options(options);
         let subresource_cache_len = options.subresource_cache.as_ref().map_or(
@@ -316,6 +318,30 @@ impl ViewportRenderer {
                 live_rev,
                 requested_scroll,
                 dom_fp,
+                canvas_fp,
+                anim_bits,
+                started,
+            )?
+        {
+            return Ok(frame);
+        }
+
+        // Fast path 2: sub-millisecond compositor `@keyframes` property-tree
+        // retargeting, offscreen paint-only animation culling, and `<canvas>`-
+        // only bitmap swaps with zero cascade, layout, or full display-list
+        // rebuild.
+        if !force_refresh
+            && let Some(frame) = self.try_fast_property_or_canvas_render(
+                document,
+                surface,
+                dpr,
+                options,
+                &nav_key,
+                subresource_cache_len,
+                live_rev,
+                requested_scroll,
+                dom_fp,
+                canvas_fp,
                 anim_bits,
                 started,
             )?
@@ -347,6 +373,7 @@ impl ViewportRenderer {
             nav_key,
             subresource_cache_len,
             dom_fp,
+            canvas_fp,
             anim_bits,
             built,
             result,
@@ -361,6 +388,7 @@ impl ViewportRenderer {
         nav_key: NavigationKey,
         subresource_cache_len: usize,
         dom_fp: u64,
+        canvas_fp: u64,
         anim_bits: u64,
         built: BuiltDocumentScene,
         result: CompositeResult,
@@ -393,7 +421,10 @@ impl ViewportRenderer {
             has_fixed_or_sticky: built.has_fixed_or_sticky,
             scroll_mode: built.scroll_mode,
             dom_fingerprint: dom_fp,
+            canvas_fingerprint: canvas_fp,
             anim_time_bits: anim_bits,
+            has_stale_offscreen_animations: false,
+            retained_paint: built.retained_paint,
             doc_units: built.doc_units,
             image: result.image,
         });
@@ -465,7 +496,7 @@ impl ViewportRenderer {
             ScrollMode::DocumentSpace
         };
 
-        let doc_units = lower_fragment_tree_to_units(
+        let (doc_units, retained_paint) = lower_fragment_tree_to_units(
             document,
             &prepared.styles,
             &prepared.fragment_tree,
@@ -492,6 +523,7 @@ impl ViewportRenderer {
             has_fixed_or_sticky,
             scroll_mode,
             resource_revision: prepared.resource_revision,
+            retained_paint,
             doc_units,
         })
     }
@@ -507,6 +539,7 @@ impl ViewportRenderer {
         live_rev: u64,
         requested_scroll: (i32, i32),
         dom_fp: u64,
+        canvas_fp: u64,
         anim_bits: u64,
         started: Instant,
     ) -> Result<Option<LiveFrame>, String> {
@@ -518,6 +551,7 @@ impl ViewportRenderer {
             && prev.subresource_cache_len == subresource_cache_len
             && prev.resource_revision == live_rev
             && prev.dom_fingerprint == dom_fp
+            && prev.canvas_fingerprint == canvas_fp
             && (!prev.has_active_animations || prev.anim_time_bits == anim_bits))
         {
             return Ok(None);
@@ -556,8 +590,13 @@ impl ViewportRenderer {
             }));
         }
         // Pure-scroll fast path without re-layout requires no fixed/sticky
-        // overlays and exact integer DPR scroll steps.
-        if prev.has_fixed_or_sticky || prev.scroll_mode == ScrollMode::Baked || dpr.fract() != 0.0 {
+        // overlays, no stale offscreen animations entering view, and exact
+        // integer DPR scroll steps.
+        if prev.has_fixed_or_sticky
+            || prev.has_stale_offscreen_animations
+            || prev.scroll_mode == ScrollMode::Baked
+            || dpr.fract() != 0.0
+        {
             return Ok(None);
         }
         let result = composite_scroll_only(
@@ -595,6 +634,157 @@ impl ViewportRenderer {
             scroll,
             has_active_animations: prev.has_active_animations,
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_property_or_canvas_render(
+        &mut self,
+        document: &Document,
+        surface: SurfaceKey,
+        dpr: f64,
+        options: &RenderOptions,
+        nav_key: &NavigationKey,
+        subresource_cache_len: usize,
+        live_rev: u64,
+        requested_scroll: (i32, i32),
+        dom_fp: u64,
+        canvas_fp: u64,
+        anim_bits: u64,
+        started: Instant,
+    ) -> Result<Option<LiveFrame>, String> {
+        let Some(prev) = self.last.as_mut() else {
+            return Ok(None);
+        };
+        if !prev.can_fast_update(
+            document,
+            surface,
+            nav_key,
+            subresource_cache_len,
+            live_rev,
+            dom_fp,
+        ) {
+            return Ok(None);
+        }
+        let scroll = clamp_scroll_dims(
+            requested_scroll,
+            prev.root_width,
+            prev.content_height.max(prev.root_height),
+            options,
+        );
+        if scroll != prev.scroll {
+            return Ok(None);
+        }
+        let Some(retained) = prev.retained_paint.as_mut() else {
+            return Ok(None);
+        };
+        let Some(glyph_text) = self.glyph_text.as_mut() else {
+            return Ok(None);
+        };
+
+        let anim_changed = prev.has_active_animations && prev.anim_time_bits != anim_bits;
+        let canvas_changed = prev.canvas_fingerprint != canvas_fp;
+        if !anim_changed && !canvas_changed {
+            return Ok(None);
+        }
+
+        let scene_scroll = match prev.scroll_mode {
+            ScrollMode::Baked => (0, 0),
+            ScrollMode::DocumentSpace => prev.scroll,
+        };
+        let mut dirty_chunks: Vec<usize> = Vec::new();
+        let mut any_still_active = prev.has_active_animations;
+        let mut skipped_offscreen = prev.has_stale_offscreen_animations;
+
+        if anim_changed {
+            let Some((still_active, offscreen_skipped)) = apply_fast_animation_tick(
+                retained,
+                document.transition_time_ms(),
+                scene_scroll,
+                surface,
+                dpr,
+                &mut dirty_chunks,
+            )?
+            else {
+                return Ok(None);
+            };
+            any_still_active = still_active;
+            skipped_offscreen |= offscreen_skipped;
+        }
+
+        if canvas_changed && !apply_fast_canvas_updates(document, retained, &mut dirty_chunks) {
+            return Ok(None);
+        }
+
+        prev.anim_time_bits = anim_bits;
+        prev.canvas_fingerprint = canvas_fp;
+        prev.has_active_animations = any_still_active;
+        prev.has_stale_offscreen_animations = skipped_offscreen;
+
+        dirty_chunks.sort_unstable();
+        dirty_chunks.dedup();
+        let result = composite_fast_chunks(
+            prev,
+            glyph_text,
+            &dirty_chunks,
+            scene_scroll,
+            surface,
+            dpr,
+            options.background,
+        )?;
+        let content_height = prev.content_height;
+        let out_img = result.image.clone();
+        Ok(Some(self.record_reused_frame(
+            out_img,
+            content_height,
+            scroll,
+            surface,
+            any_still_active,
+            result,
+            started,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_reused_frame(
+        &mut self,
+        image: Image,
+        content_height: f64,
+        scroll: (i32, i32),
+        surface: SurfaceKey,
+        has_active_animations: bool,
+        result: CompositeResult,
+        started: Instant,
+    ) -> LiveFrame {
+        let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let pixels_uploaded = if result.path == RenderPath::NoOp {
+            0
+        } else {
+            u64::from(surface.dev_w).saturating_mul(u64::from(surface.dev_h))
+        };
+        self.last_stats = FrameRenderStats {
+            incremental: true,
+            reused_scene: true,
+            blitted_previous: result.blitted,
+            dirty_rects: result.dirty_rects.len(),
+            dirty_pixels: result.dirty_pixels,
+        };
+        self.last_damage_report = DamageReport {
+            path: result.path,
+            reused_scene: true,
+            blitted_previous: result.blitted,
+            dirty_rects: result.dirty_rects,
+            pixels_rasterized: u64::try_from(result.dirty_pixels).unwrap_or(u64::MAX),
+            pixels_uploaded,
+            render_us,
+            present_us: 0,
+            has_active_animations,
+        };
+        LiveFrame {
+            image,
+            content_height,
+            scroll,
+            has_active_animations,
+        }
     }
 
     fn composite_or_rasterize_built(
@@ -754,6 +944,42 @@ struct CompositeResult {
     path: RenderPath,
 }
 
+struct LoweredChunk {
+    item_start: usize,
+    item_end: usize,
+    units: Vec<SceneUnit>,
+}
+
+struct AnimatedNodeState {
+    style: Arc<ae_style::ComputedStyle>,
+    handles: Vec<AnimatedPropertyHandles>,
+    chunk_indices: Vec<usize>,
+    /// Conservative document-space CSS pixel bounds of this animated element
+    /// (used for offscreen culling).
+    css_bounds: Option<Rect>,
+    /// Whether this entry came from a `::before` / `::after` pseudo-element
+    /// (eligible for offscreen culling only; visible pseudo animations fall
+    /// back to full cascade).
+    is_pseudo: bool,
+}
+
+struct RetainedCanvasNode {
+    item_indices: Vec<usize>,
+    chunk_indices: Vec<usize>,
+    width: u32,
+    height: u32,
+    last_revision: u64,
+}
+
+struct RetainedPaintScene {
+    display_list: DisplayList,
+    properties: PaintPropertyTrees,
+    chunks: Vec<LoweredChunk>,
+    animated_nodes: Vec<AnimatedNodeState>,
+    all_animations_non_layout: bool,
+    canvas_nodes: HashMap<NodeSlot, RetainedCanvasNode>,
+}
+
 struct CachedViewport {
     surface: SurfaceKey,
     nav_key: NavigationKey,
@@ -765,11 +991,33 @@ struct CachedViewport {
     content_height: f64,
     has_active_animations: bool,
     has_fixed_or_sticky: bool,
+    has_stale_offscreen_animations: bool,
     scroll_mode: ScrollMode,
     dom_fingerprint: u64,
+    canvas_fingerprint: u64,
     anim_time_bits: u64,
+    retained_paint: Option<RetainedPaintScene>,
     doc_units: Vec<SceneUnit>,
     image: Image,
+}
+
+impl CachedViewport {
+    fn can_fast_update(
+        &self,
+        document: &Document,
+        surface: SurfaceKey,
+        nav_key: &NavigationKey,
+        subresource_cache_len: usize,
+        live_rev: u64,
+        dom_fp: u64,
+    ) -> bool {
+        self.surface == surface
+            && self.nav_key == *nav_key
+            && self.subresource_cache_len == subresource_cache_len
+            && self.resource_revision == live_rev
+            && self.dom_fingerprint == dom_fp
+            && !document.has_active_transitions()
+    }
 }
 
 struct BuiltDocumentScene {
@@ -781,6 +1029,7 @@ struct BuiltDocumentScene {
     has_fixed_or_sticky: bool,
     scroll_mode: ScrollMode,
     resource_revision: u64,
+    retained_paint: Option<RetainedPaintScene>,
     doc_units: Vec<SceneUnit>,
 }
 
@@ -875,56 +1124,50 @@ impl PixelRect {
     }
 }
 
-/// Fast deterministic fingerprint over DOM tree structure (including shadow
-/// roots), attributes, text, `<canvas>` bitmaps, stylesheet disabled flags,
-/// form control values, focus, hover, and selection so pure scroll / no-op
-/// fast-paths never serve stale content after any mutation.
-fn document_fingerprint(document: &Document) -> Result<u64, DomError> {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    document.focused_element().hash(&mut hasher);
-    document.hovered_element().hash(&mut hasher);
+/// Fast deterministic fingerprints split into `(dom_structure_fp, canvas_rev)`
+/// using O(1) `Document::canvas_revision()` so pure `<canvas>` 2D draws update
+/// only the changed canvas tile without hashing megabytes of RGBA or running
+/// DOM cascade/layout, while any DOM/shadow/attribute/text/form/selection/
+/// focus/hover/stylesheet-disabled mutation invalidates cleanly.
+fn document_fingerprints(document: &Document) -> Result<(u64, u64), DomError> {
+    let mut dom_hasher = std::collections::hash_map::DefaultHasher::new();
+    document.focused_element().hash(&mut dom_hasher);
+    document.hovered_element().hash(&mut dom_hasher);
     if let Some(range) = document.selection().range() {
-        1u8.hash(&mut hasher);
-        range.start().node.hash(&mut hasher);
-        range.start().offset.hash(&mut hasher);
-        range.end().node.hash(&mut hasher);
-        range.end().offset.hash(&mut hasher);
+        1u8.hash(&mut dom_hasher);
+        range.start().node.hash(&mut dom_hasher);
+        range.start().offset.hash(&mut dom_hasher);
+        range.end().node.hash(&mut dom_hasher);
+        range.end().offset.hash(&mut dom_hasher);
     } else {
-        0u8.hash(&mut hasher);
+        0u8.hash(&mut dom_hasher);
     }
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
-        slot.hash(&mut hasher);
+        slot.hash(&mut dom_hasher);
         let ntype = document.node_type(slot)?;
-        ntype.hash(&mut hasher);
+        ntype.hash(&mut dom_hasher);
         match ntype {
             1 => {
                 let tag = document.element_local_name(slot)?;
-                tag.hash(&mut hasher);
+                tag.hash(&mut dom_hasher);
                 for name in document.attribute_names(slot)? {
-                    name.hash(&mut hasher);
-                    document.attribute(slot, &name)?.hash(&mut hasher);
+                    name.hash(&mut dom_hasher);
+                    document.attribute(slot, &name)?.hash(&mut dom_hasher);
                 }
                 if let Some(display) = document.control_display(slot)? {
-                    format!("{display:?}").hash(&mut hasher);
+                    format!("{display:?}").hash(&mut dom_hasher);
                 }
                 if matches!(tag, "style" | "link") {
-                    document.style_sheet_disabled(slot)?.hash(&mut hasher);
-                }
-                if let Some(bitmap) = document.canvas_bitmap(slot) {
-                    1u8.hash(&mut hasher);
-                    bitmap.width.hash(&mut hasher);
-                    bitmap.height.hash(&mut hasher);
-                    bitmap.color_space.as_str().hash(&mut hasher);
-                    bitmap.rgba.hash(&mut hasher);
+                    document.style_sheet_disabled(slot)?.hash(&mut dom_hasher);
                 }
                 if let Some(shadow) = document.shadow_root_for_rendering(slot)? {
-                    2u8.hash(&mut hasher);
+                    2u8.hash(&mut dom_hasher);
                     stack.push(shadow);
                 }
             }
             TEXT_NODE | 4 => {
-                document.character_data(slot)?.hash(&mut hasher);
+                document.character_data(slot)?.hash(&mut dom_hasher);
             }
             _ => {}
         }
@@ -934,7 +1177,7 @@ fn document_fingerprint(document: &Document) -> Result<u64, DomError> {
             child = document.previous_sibling(c)?;
         }
     }
-    Ok(hasher.finish())
+    Ok((dom_hasher.finish(), document.canvas_revision()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,9 +1195,28 @@ fn lower_fragment_tree_to_units(
     root_height: f64,
     scrollable_height: f64,
     glyph_text: &mut ShellGlyphText,
-) -> Result<Vec<SceneUnit>, String> {
+) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
+    let (animated_candidates, all_animations_non_layout) =
+        collect_animated_candidates(styles, fragment_tree);
+    let force_nodes: HashSet<NodeSlot> =
+        animated_candidates
+            .iter()
+            .filter(|cand| {
+                !cand.is_pseudo
+                    && cand.style.fast_animations.as_ref().is_some_and(|fast| {
+                        fast.kind() == ae_style::AnimationFastKind::CompositorOnly
+                    })
+            })
+            .map(|cand| cand.slot)
+            .collect();
+    let has_canvases = !image_store.canvas.is_empty();
+    let retain_chunks = !animated_candidates.is_empty() || has_canvases;
+
     let paint_styles = build_paint_styles(fragment_tree, styles, document);
     let mut builder = DisplayListBuilder::with_images(fragment_tree, &paint_styles, image_store);
+    if !force_nodes.is_empty() {
+        builder.set_force_property_nodes(force_nodes);
+    }
     if let Some(root) = fragment_tree.root.node
         && let Some(style) = styles.style(root)
     {
@@ -981,22 +1243,651 @@ fn lower_fragment_tree_to_units(
     builder.set_tree_order(document_tree_order(document, styles).map_err(|err| err.to_string())?);
     let display_list = builder.build();
 
-    let lowered = lower_display_list_with_text_scaled(
+    if !retain_chunks {
+        let lowered = lower_display_list_with_text_scaled(
+            css_w,
+            css_h,
+            dpr,
+            options.background,
+            &display_list,
+            builder.properties(),
+            glyph_text,
+        )
+        .map_err(|err| err.to_string())?;
+
+        let mut optimized_cmds = Vec::with_capacity(lowered.commands.len());
+        for cmd in lowered.commands {
+            optimize_command(cmd, &mut optimized_cmds);
+        }
+        return Ok((group_scene_units(&optimized_cmds), None));
+    }
+
+    build_retained_paint_scene(
+        document,
+        fragment_tree,
+        display_list,
+        builder.properties().clone(),
+        builder.animated_handles(),
+        animated_candidates,
+        all_animations_non_layout,
         css_w,
         css_h,
         dpr,
         options.background,
-        &display_list,
-        builder.properties(),
+        glyph_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_retained_paint_scene(
+    document: &Document,
+    fragment_tree: &FragmentTree,
+    display_list: DisplayList,
+    properties: PaintPropertyTrees,
+    animated_handles: &HashMap<NodeSlot, Vec<AnimatedPropertyHandles>>,
+    animated_candidates: Vec<AnimatedCandidate>,
+    all_animations_non_layout: bool,
+    css_w: u32,
+    css_h: u32,
+    dpr: f64,
+    background: LinearColor,
+    glyph_text: &mut ShellGlyphText,
+) -> Result<(Vec<SceneUnit>, Option<RetainedPaintScene>), String> {
+    let chunk_ranges = partition_display_list_chunks(&display_list, &properties);
+    let mut chunks = Vec::with_capacity(chunk_ranges.len());
+    let mut item_to_chunk = vec![0usize; display_list.items.len()];
+    for (chunk_idx, (item_start, item_end)) in chunk_ranges.into_iter().enumerate() {
+        for slot in &mut item_to_chunk[item_start..item_end] {
+            *slot = chunk_idx;
+        }
+        let units = lower_item_slice_to_units(
+            &display_list.items[item_start..item_end],
+            &properties,
+            css_w,
+            css_h,
+            dpr,
+            background,
+            glyph_text,
+        )?;
+        chunks.push(LoweredChunk {
+            item_start,
+            item_end,
+            units,
+        });
+    }
+    let doc_units = flatten_chunk_units(&chunks);
+
+    let animated_nodes: Vec<AnimatedNodeState> = animated_candidates
+        .into_iter()
+        .map(|cand| {
+            let handles = if cand.is_pseudo {
+                Vec::new()
+            } else {
+                animated_handles
+                    .get(&cand.slot)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let mut chunk_indices = Vec::new();
+            for (item_idx, item) in display_list.items.iter().enumerate() {
+                let matched = handles.iter().any(|h| {
+                    properties
+                        .transforms
+                        .is_ancestor_of(h.transform, item.transform)
+                        || properties.effects.is_ancestor_of(h.effect, item.effect)
+                });
+                if matched {
+                    chunk_indices.push(item_to_chunk[item_idx]);
+                }
+            }
+            chunk_indices.sort_unstable();
+            chunk_indices.dedup();
+            AnimatedNodeState {
+                style: cand.style,
+                handles,
+                chunk_indices,
+                css_bounds: cand.css_bounds,
+                is_pseudo: cand.is_pseudo,
+            }
+        })
+        .collect();
+
+    let canvas_nodes =
+        map_retained_canvas_nodes(document, fragment_tree, &display_list, &item_to_chunk);
+
+    let retained = RetainedPaintScene {
+        display_list,
+        properties,
+        chunks,
+        animated_nodes,
+        all_animations_non_layout,
+        canvas_nodes,
+    };
+    Ok((doc_units, Some(retained)))
+}
+
+struct AnimatedCandidate {
+    slot: NodeSlot,
+    style: Arc<ae_style::ComputedStyle>,
+    css_bounds: Option<Rect>,
+    is_pseudo: bool,
+}
+
+fn collect_animated_candidates(
+    styles: &StyleMap,
+    fragment_tree: &FragmentTree,
+) -> (Vec<AnimatedCandidate>, bool) {
+    if !styles.has_active_animations() {
+        return (Vec::new(), true);
+    }
+    let mut node_bounds: HashMap<NodeSlot, Rect> = HashMap::new();
+    collect_fragment_css_bounds(&fragment_tree.root, &mut node_bounds);
+
+    let mut out = Vec::new();
+    let mut all_non_layout = true;
+
+    for (&slot, style) in styles.map() {
+        if !style.active_animations.is_empty() {
+            if style.fast_animations.is_none() {
+                all_non_layout = false;
+            }
+            out.push(AnimatedCandidate {
+                slot,
+                style: Arc::clone(style),
+                css_bounds: node_bounds.get(&slot).copied(),
+                is_pseudo: false,
+            });
+        }
+        if let Some(fl) = styles.first_line(slot)
+            && !fl.active_animations.is_empty()
+        {
+            all_non_layout = false;
+        }
+        if let Some(fl) = styles.first_letter(slot)
+            && !fl.active_animations.is_empty()
+        {
+            all_non_layout = false;
+        }
+    }
+    for (&slot, style) in styles.befores().iter().chain(styles.afters().iter()) {
+        if !style.active_animations.is_empty() {
+            if style.fast_animations.is_none() {
+                all_non_layout = false;
+            }
+            out.push(AnimatedCandidate {
+                slot,
+                style: Arc::clone(style),
+                css_bounds: node_bounds.get(&slot).copied(),
+                is_pseudo: true,
+            });
+        }
+    }
+    if out.is_empty() {
+        // Active animation lives on another pseudo-element not enumerated above.
+        all_non_layout = false;
+    }
+    (out, all_non_layout)
+}
+
+fn collect_fragment_css_bounds(fragment: &Fragment, out: &mut HashMap<NodeSlot, Rect>) {
+    if let Some(node) = fragment.node {
+        #[allow(clippy::cast_possible_truncation)]
+        let rect = Rect {
+            x0: fragment.rect.x as f32,
+            y0: fragment.rect.y as f32,
+            x1: (fragment.rect.x + fragment.rect.width) as f32,
+            y1: (fragment.rect.y + fragment.rect.height) as f32,
+        };
+        out.entry(node)
+            .and_modify(|existing| {
+                existing.x0 = existing.x0.min(rect.x0);
+                existing.y0 = existing.y0.min(rect.y0);
+                existing.x1 = existing.x1.max(rect.x1);
+                existing.y1 = existing.y1.max(rect.y1);
+            })
+            .or_insert(rect);
+    }
+    for child in &fragment.children {
+        collect_fragment_css_bounds(child, out);
+    }
+}
+
+fn map_retained_canvas_nodes(
+    document: &Document,
+    fragment_tree: &FragmentTree,
+    display_list: &DisplayList,
+    item_to_chunk: &[usize],
+) -> HashMap<NodeSlot, RetainedCanvasNode> {
+    let mut frag_slot_to_dom: HashMap<NodeSlot, NodeSlot> = HashMap::new();
+    let mut idx = 0u32;
+    collect_canvas_fragment_slots(
+        &fragment_tree.root,
+        document,
+        &mut idx,
+        &mut frag_slot_to_dom,
+    );
+
+    let mut by_dom: HashMap<NodeSlot, RetainedCanvasNode> = HashMap::new();
+    for (item_idx, item) in display_list.items.iter().enumerate() {
+        let DisplayItemKind::Image(_) = &item.kind else {
+            continue;
+        };
+        let Some(&dom_slot) = frag_slot_to_dom.get(&item.node) else {
+            continue;
+        };
+        let Some(bitmap) = document.canvas_bitmap(dom_slot) else {
+            continue;
+        };
+        let entry = by_dom
+            .entry(dom_slot)
+            .or_insert_with(|| RetainedCanvasNode {
+                item_indices: Vec::new(),
+                chunk_indices: Vec::new(),
+                width: bitmap.width,
+                height: bitmap.height,
+                last_revision: document.canvas_slot_revision(dom_slot),
+            });
+        entry.item_indices.push(item_idx);
+        let chunk_idx = item_to_chunk[item_idx];
+        if !entry.chunk_indices.contains(&chunk_idx) {
+            entry.chunk_indices.push(chunk_idx);
+        }
+    }
+    by_dom
+}
+
+fn collect_canvas_fragment_slots(
+    fragment: &Fragment,
+    document: &Document,
+    index: &mut u32,
+    out: &mut HashMap<NodeSlot, NodeSlot>,
+) {
+    let slot = fragment_slot(*index);
+    *index = index.saturating_add(1);
+    if let Some(dom_node) = fragment.node
+        && document.canvas_bitmap(dom_node).is_some()
+    {
+        out.insert(slot, dom_node);
+    }
+    for child in &fragment.children {
+        collect_canvas_fragment_slots(child, document, index, out);
+    }
+}
+
+fn topmost_non_root_effect(
+    trees: &PaintPropertyTrees,
+    mut id: EffectNodeId,
+) -> Option<EffectNodeId> {
+    if id == EffectNodeId::ROOT {
+        return None;
+    }
+    let mut last = id;
+    for _ in 0..1024 {
+        let Ok(node) = trees.effects.node(id) else {
+            return Some(last);
+        };
+        match node.parent {
+            Some(parent) if parent != EffectNodeId::ROOT => {
+                last = parent;
+                id = parent;
+            }
+            _ => return Some(last),
+        }
+    }
+    Some(last)
+}
+
+fn topmost_clip(trees: &PaintPropertyTrees, mut id: ClipNodeId) -> ClipNodeId {
+    for _ in 0..1024 {
+        let Ok(node) = trees.clips.node(id) else {
+            return id;
+        };
+        match node.parent {
+            Some(parent) => id = parent,
+            None => return id,
+        }
+    }
+    id
+}
+
+/// Partitions `display_list.items` into minimal independent contiguous chunks
+/// such that every non-root `EffectNodeId` and every `ClipNodeId` stays
+/// strictly inside a single chunk. Lowering each chunk independently produces
+/// bit-identical commands to lowering the full display list.
+fn partition_display_list_chunks(
+    display_list: &DisplayList,
+    trees: &PaintPropertyTrees,
+) -> Vec<(usize, usize)> {
+    let n = display_list.items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut effect_spans: HashMap<EffectNodeId, (usize, usize)> = HashMap::new();
+    let mut clip_spans: HashMap<ClipNodeId, (usize, usize)> = HashMap::new();
+    for (idx, item) in display_list.items.iter().enumerate() {
+        if let Some(root_eff) = topmost_non_root_effect(trees, item.effect) {
+            effect_spans
+                .entry(root_eff)
+                .and_modify(|span| span.1 = idx)
+                .or_insert((idx, idx));
+        }
+        if let Some(clip) = item.clip {
+            let root_clip = topmost_clip(trees, clip);
+            clip_spans
+                .entry(root_clip)
+                .and_modify(|span| span.1 = idx)
+                .or_insert((idx, idx));
+        }
+    }
+    let mut max_end = vec![0usize; n];
+    for (i, slot) in max_end.iter_mut().enumerate() {
+        *slot = i;
+    }
+    for (start, end) in effect_spans.into_values().chain(clip_spans.into_values()) {
+        if end > max_end[start] {
+            max_end[start] = end;
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        let mut end = max_end[start];
+        let mut i = start;
+        while i <= end {
+            if max_end[i] > end {
+                end = max_end[i];
+            }
+            i += 1;
+        }
+        ranges.push((start, end + 1));
+        start = end + 1;
+    }
+    ranges
+}
+
+fn lower_item_slice_to_units(
+    items: &[ae_paint::DisplayItem],
+    properties: &PaintPropertyTrees,
+    css_w: u32,
+    css_h: u32,
+    dpr: f64,
+    background: LinearColor,
+    glyph_text: &mut ShellGlyphText,
+) -> Result<Vec<SceneUnit>, String> {
+    let slice_list = DisplayList {
+        items: items.to_vec(),
+    };
+    let lowered = lower_display_list_with_text_scaled(
+        css_w,
+        css_h,
+        dpr,
+        background,
+        &slice_list,
+        properties,
         glyph_text,
     )
     .map_err(|err| err.to_string())?;
-
     let mut optimized_cmds = Vec::with_capacity(lowered.commands.len());
     for cmd in lowered.commands {
         optimize_command(cmd, &mut optimized_cmds);
     }
     Ok(group_scene_units(&optimized_cmds))
+}
+
+fn flatten_chunk_units(chunks: &[LoweredChunk]) -> Vec<SceneUnit> {
+    let total: usize = chunks.iter().map(|c| c.units.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for chunk in chunks {
+        out.extend(chunk.units.iter().cloned());
+    }
+    out
+}
+
+fn rect_intersects_viewport_css(
+    bounds: Option<Rect>,
+    scroll: (i32, i32),
+    surface: SurfaceKey,
+) -> bool {
+    const OFFSCREEN_MARGIN_CSS: f32 = 256.0;
+    let Some(b) = bounds else {
+        return true;
+    };
+    let vx0 = f32_from_i32(scroll.0) - OFFSCREEN_MARGIN_CSS;
+    let vy0 = f32_from_i32(scroll.1) - OFFSCREEN_MARGIN_CSS;
+    let vx1 = f32_from_i32(scroll.0) + f32_from_u32(surface.css_w) + OFFSCREEN_MARGIN_CSS;
+    let vy1 = f32_from_i32(scroll.1) + f32_from_u32(surface.css_h) + OFFSCREEN_MARGIN_CSS;
+    b.x1 > vx0 && b.x0 < vx1 && b.y1 > vy0 && b.y0 < vy1
+}
+
+/// Applies a wall-clock `@keyframes` tick directly to `retained.properties`,
+/// culling offscreen paint-only animations and retargeting visible compositor-
+/// only nodes in place. Returns `Ok(None)` when full cascade/layout is needed.
+fn apply_fast_animation_tick(
+    retained: &mut RetainedPaintScene,
+    time_ms: f64,
+    scene_scroll: (i32, i32),
+    surface: SurfaceKey,
+    _dpr: f64,
+    dirty_chunks: &mut Vec<usize>,
+) -> Result<Option<(bool, bool)>, String> {
+    if !retained.all_animations_non_layout {
+        return Ok(None);
+    }
+    let mut any_still_active = false;
+    let mut skipped_offscreen = false;
+    for anim_node in &mut retained.animated_nodes {
+        let Some(fast) = anim_node.style.fast_animations.as_ref() else {
+            return Ok(None);
+        };
+        if !rect_intersects_viewport_css(anim_node.css_bounds, scene_scroll, surface) {
+            if fast.has_time_active_at(time_ms) {
+                any_still_active = true;
+            }
+            skipped_offscreen = true;
+            continue;
+        }
+        if anim_node.is_pseudo || anim_node.handles.is_empty() {
+            return Ok(None);
+        }
+        let Some((next_style, node_still_active)) =
+            fast.resample_compositor(&anim_node.style, time_ms)
+        else {
+            return Ok(None);
+        };
+        if node_still_active {
+            any_still_active = true;
+        }
+        let mut node_changed = false;
+        for handle in &anim_node.handles {
+            let Some((new_local, new_opacity, new_filter)) =
+                resolve_animated_property_values(&next_style, handle.border_box)
+            else {
+                return Ok(None);
+            };
+            let prev_tx = retained
+                .properties
+                .transforms
+                .node(handle.transform)
+                .map_err(|err| err.to_string())?;
+            let prev_eff = retained
+                .properties
+                .effects
+                .node(handle.effect)
+                .map_err(|err| err.to_string())?;
+            if prev_tx.local != new_local {
+                retained
+                    .properties
+                    .transforms
+                    .set_local(handle.transform, new_local)
+                    .map_err(|err| err.to_string())?;
+                node_changed = true;
+            }
+            if prev_eff.opacity.to_bits() != new_opacity.to_bits() || prev_eff.filter != new_filter
+            {
+                retained
+                    .properties
+                    .effects
+                    .set_node(handle.effect, new_opacity, new_filter)
+                    .map_err(|err| err.to_string())?;
+                node_changed = true;
+            }
+        }
+        if node_changed {
+            dirty_chunks.extend_from_slice(&anim_node.chunk_indices);
+        }
+        anim_node.style = Arc::new(next_style);
+    }
+    Ok(Some((any_still_active, skipped_offscreen)))
+}
+
+fn canvas_bitmap_to_image(bitmap: &ae_dom::CanvasBitmap) -> Option<Arc<Image>> {
+    if bitmap.width == 0 || bitmap.height == 0 {
+        return None;
+    }
+    let rgba = if bitmap.color_space == ae_dom::CanvasColorSpace::DisplayP3 {
+        let mut converted = bitmap.rgba.clone();
+        for px in converted.as_chunks_mut::<4>().0 {
+            let mapped = ae_css::color::convert_pixel_color_space(
+                [px[0], px[1], px[2], px[3]],
+                ae_css::color::PredefinedColorSpace::DisplayP3,
+                ae_css::color::PredefinedColorSpace::Srgb,
+            );
+            px.copy_from_slice(&mapped);
+        }
+        converted
+    } else {
+        bitmap.rgba.clone()
+    };
+    Image::new(bitmap.width, bitmap.height, rgba)
+        .ok()
+        .map(Arc::new)
+}
+
+/// Swaps updated `<canvas>` bitmaps directly inside the retained `DisplayList`
+/// without DOM cascade or layout. Returns `false` if any canvas was added,
+/// removed, or resized (triggering a one-shot full scene build).
+fn apply_fast_canvas_updates(
+    document: &Document,
+    retained: &mut RetainedPaintScene,
+    dirty_chunks: &mut Vec<usize>,
+) -> bool {
+    let live_bitmaps = document.canvas_bitmaps();
+    let live_non_empty = live_bitmaps
+        .values()
+        .filter(|b| b.width > 0 && b.height > 0)
+        .count();
+    if live_non_empty != retained.canvas_nodes.len() {
+        return false;
+    }
+    for (&slot, node) in &mut retained.canvas_nodes {
+        let Some(bitmap) = live_bitmaps.get(&slot) else {
+            return false;
+        };
+        if bitmap.width != node.width || bitmap.height != node.height {
+            return false;
+        }
+        let slot_rev = document.canvas_slot_revision(slot);
+        if slot_rev == node.last_revision {
+            continue;
+        }
+        let Some(new_img) = canvas_bitmap_to_image(bitmap) else {
+            return false;
+        };
+        node.last_revision = slot_rev;
+        let mut changed = false;
+        for &item_idx in &node.item_indices {
+            let Some(item) = retained.display_list.items.get_mut(item_idx) else {
+                return false;
+            };
+            let DisplayItemKind::Image(tile) = &mut item.kind else {
+                return false;
+            };
+            if tile.image.pixels != new_img.pixels {
+                tile.image = Arc::clone(&new_img);
+                changed = true;
+            }
+        }
+        if changed {
+            dirty_chunks.extend_from_slice(&node.chunk_indices);
+        }
+    }
+    true
+}
+
+fn composite_fast_chunks(
+    prev: &mut CachedViewport,
+    glyph_text: &mut ShellGlyphText,
+    dirty_chunks: &[usize],
+    scene_scroll: (i32, i32),
+    surface: SurfaceKey,
+    dpr: f64,
+    background: LinearColor,
+) -> Result<CompositeResult, String> {
+    if dirty_chunks.is_empty() {
+        return Ok(CompositeResult {
+            image: prev.image.clone(),
+            dirty_rects: Vec::new(),
+            dirty_pixels: 0,
+            blitted: true,
+            path: RenderPath::NoOp,
+        });
+    }
+    let retained = prev
+        .retained_paint
+        .as_mut()
+        .ok_or_else(|| "retained paint scene missing".to_owned())?;
+    let (old_dirty_units, new_dirty_units) = relower_dirty_chunks(
+        retained,
+        dirty_chunks,
+        surface.css_w,
+        surface.css_h,
+        dpr,
+        background,
+        glyph_text,
+    )?;
+    prev.doc_units = flatten_chunk_units(&retained.chunks);
+    let result = composite_dirty_units_in_place(
+        &prev.image,
+        scene_scroll,
+        dpr,
+        background,
+        &prev.doc_units,
+        &old_dirty_units,
+        &new_dirty_units,
+    )?;
+    prev.image = result.image.clone();
+    Ok(result)
+}
+
+fn relower_dirty_chunks(
+    retained: &mut RetainedPaintScene,
+    dirty_chunks: &[usize],
+    css_w: u32,
+    css_h: u32,
+    dpr: f64,
+    background: LinearColor,
+    glyph_text: &mut ShellGlyphText,
+) -> Result<(Vec<SceneUnit>, Vec<SceneUnit>), String> {
+    let mut old_units = Vec::new();
+    let mut new_units = Vec::new();
+    for &chunk_idx in dirty_chunks {
+        let Some(chunk) = retained.chunks.get_mut(chunk_idx) else {
+            continue;
+        };
+        let replacement = lower_item_slice_to_units(
+            &retained.display_list.items[chunk.item_start..chunk.item_end],
+            &retained.properties,
+            css_w,
+            css_h,
+            dpr,
+            background,
+            glyph_text,
+        )?;
+        old_units.extend(chunk.units.iter().cloned());
+        new_units.extend(replacement.iter().cloned());
+        chunk.units = replacement;
+    }
+    Ok((old_units, new_units))
 }
 
 fn tree_has_fixed_or_sticky(fragment: &Fragment, styles: &StyleMap) -> bool {
@@ -1025,7 +1916,8 @@ fn rasterize_full_fallback(
     reason: FallbackReason,
 ) -> Result<CompositeResult, String> {
     let full = PixelRect::new(0, 0, dev_w, dev_h);
-    let image = rasterize_viewport_rect(doc_units, scene_scroll, dpr, full, background)?;
+    let image =
+        rasterize_viewport_rect(doc_units, scene_scroll, dpr, dev_w, dev_h, full, background)?;
     Ok(CompositeResult {
         image,
         dirty_rects: vec![full.to_damage_rect()],
@@ -1033,6 +1925,67 @@ fn rasterize_full_fallback(
         blitted: false,
         path: RenderPath::FullFallback(reason),
     })
+}
+
+/// Collects viewport-space dirty rectangles (expanded by blur padding) for
+/// every `BackdropFilter` unit in `units`. Returns `None` if any backdrop-
+/// filter unit is unbounded (requiring honest `FallbackReason::BackdropFilter`).
+fn collect_backdrop_rects(
+    units: &[SceneUnit],
+    origin_x: f32,
+    origin_y: f32,
+    dev_w: u32,
+    dev_h: u32,
+    out: &mut Vec<PixelRect>,
+) -> bool {
+    for unit in units {
+        if !unit.has_backdrop_filter {
+            continue;
+        }
+        let Some(b) = unit.bounds else {
+            return false;
+        };
+        let shifted = Rect {
+            x0: b.x0 - origin_x,
+            y0: b.y0 - origin_y,
+            x1: b.x1 - origin_x,
+            y1: b.y1 - origin_y,
+        };
+        if let Some(pr) = PixelRect::from_device_rect(shifted, unit.blur_pad_px, dev_w, dev_h) {
+            out.push(pr);
+        }
+    }
+    true
+}
+
+/// Expands `dirty` to include any `BackdropFilter` region whose input pixels
+/// changed (on scroll, or by fixpoint overlap with an existing dirty rect).
+fn expand_dirty_for_backdrops(
+    dirty: &mut Vec<PixelRect>,
+    backdrop_rects: &[PixelRect],
+    scrolled: bool,
+) {
+    if backdrop_rects.is_empty() {
+        return;
+    }
+    if scrolled {
+        dirty.extend_from_slice(backdrop_rects);
+        return;
+    }
+    let mut included = vec![false; backdrop_rects.len()];
+    loop {
+        let mut added = false;
+        for (idx, &bf) in backdrop_rects.iter().enumerate() {
+            if !included[idx] && dirty.iter().any(|r| r.touches_or_overlaps(bf)) {
+                included[idx] = true;
+                dirty.push(bf);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
 }
 
 fn composite_scroll_only(
@@ -1046,9 +1999,16 @@ fn composite_scroll_only(
     let dev_w = prev_image.width;
     let dev_h = prev_image.height;
     let (delta_x, delta_y) = scroll_delta_px(prev_scroll, new_scroll, dpr);
-    let has_backdrop = doc_units.iter().any(|u| u.has_backdrop_filter);
-
-    if has_backdrop {
+    let (origin_x, origin_y) = scroll_origin_px(new_scroll, dpr);
+    let mut backdrop_rects = Vec::new();
+    if !collect_backdrop_rects(
+        doc_units,
+        origin_x,
+        origin_y,
+        dev_w,
+        dev_h,
+        &mut backdrop_rects,
+    ) {
         return rasterize_full_fallback(
             doc_units,
             new_scroll,
@@ -1071,22 +2031,38 @@ fn composite_scroll_only(
         );
     }
 
+    let mut dirty = exposed_scroll_strips(dev_w, dev_h, delta_x, delta_y);
+    expand_dirty_for_backdrops(&mut dirty, &backdrop_rects, true);
+    let merged = coalesce_dirty_rects(dirty);
+    let total_dirty_area: usize = merged.iter().map(|r| r.area()).sum();
+    let viewport_area = (dev_w as usize).saturating_mul(dev_h as usize).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    if (total_dirty_area as f64) / (viewport_area as f64) >= FULL_REPAINT_AREA_RATIO {
+        return rasterize_full_fallback(
+            doc_units,
+            new_scroll,
+            dpr,
+            dev_w,
+            dev_h,
+            background,
+            FallbackReason::LargeDirtyArea,
+        );
+    }
+
     let mut pixels = vec![0_u8; prev_image.pixels.len()];
     blit_shifted_pixels(prev_image, &mut pixels, delta_x, delta_y);
-    let dirty = exposed_scroll_strips(dev_w, dev_h, delta_x, delta_y);
-    let mut dirty_pixels = 0usize;
-    let mut damage_rects = Vec::with_capacity(dirty.len());
-    for rect in &dirty {
-        dirty_pixels = dirty_pixels.saturating_add(rect.area());
+    let mut damage_rects = Vec::with_capacity(merged.len());
+    for rect in &merged {
         damage_rects.push(rect.to_damage_rect());
-        let patch = rasterize_viewport_rect(doc_units, new_scroll, dpr, *rect, background)?;
+        let patch =
+            rasterize_viewport_rect(doc_units, new_scroll, dpr, dev_w, dev_h, *rect, background)?;
         copy_patch_into(&mut pixels, dev_w, &patch, *rect);
     }
     let image = Image::new(dev_w, dev_h, pixels).map_err(|err| err.to_string())?;
     Ok(CompositeResult {
         image,
         dirty_rects: damage_rects,
-        dirty_pixels,
+        dirty_pixels: total_dirty_area,
         blitted: true,
         path: RenderPath::Incremental,
     })
@@ -1104,10 +2080,23 @@ fn composite_incremental(
     let dev_w = prev_image.width;
     let dev_h = prev_image.height;
     let (delta_x, delta_y) = scroll_delta_px(prev_scroll, new_scroll, dpr);
-    let has_backdrop = prev_units.iter().any(|u| u.has_backdrop_filter)
-        || new_units.iter().any(|u| u.has_backdrop_filter);
-
-    if has_backdrop {
+    let (origin_x, origin_y) = scroll_origin_px(new_scroll, dpr);
+    let mut backdrop_rects = Vec::new();
+    if !collect_backdrop_rects(
+        prev_units,
+        origin_x,
+        origin_y,
+        dev_w,
+        dev_h,
+        &mut backdrop_rects,
+    ) || !collect_backdrop_rects(
+        new_units,
+        origin_x,
+        origin_y,
+        dev_w,
+        dev_h,
+        &mut backdrop_rects,
+    ) {
         return rasterize_full_fallback(
             new_units,
             new_scroll,
@@ -1131,10 +2120,10 @@ fn composite_incremental(
     }
 
     let mut dirty = exposed_scroll_strips(dev_w, dev_h, delta_x, delta_y);
-    let (origin_x, origin_y) = scroll_origin_px(new_scroll, dpr);
     append_diff_dirty_rects(
         prev_units, new_units, origin_x, origin_y, dev_w, dev_h, &mut dirty,
     );
+    expand_dirty_for_backdrops(&mut dirty, &backdrop_rects, delta_x != 0 || delta_y != 0);
     let merged = coalesce_dirty_rects(dirty);
     if merged.is_empty() && delta_x == 0 && delta_y == 0 {
         return Ok(CompositeResult {
@@ -1166,7 +2155,105 @@ fn composite_incremental(
     let mut damage_rects = Vec::with_capacity(merged.len());
     for rect in &merged {
         damage_rects.push(rect.to_damage_rect());
-        let patch = rasterize_viewport_rect(new_units, new_scroll, dpr, *rect, background)?;
+        let patch =
+            rasterize_viewport_rect(new_units, new_scroll, dpr, dev_w, dev_h, *rect, background)?;
+        copy_patch_into(&mut pixels, dev_w, &patch, *rect);
+    }
+    let image = Image::new(dev_w, dev_h, pixels).map_err(|err| err.to_string())?;
+    Ok(CompositeResult {
+        image,
+        dirty_rects: damage_rects,
+        dirty_pixels: total_dirty_area,
+        blitted: true,
+        path: RenderPath::Incremental,
+    })
+}
+
+/// Fast in-place dirty patch composition for zero-scroll compositor animation
+/// and `<canvas>` updates where only `old_dirty_units -> new_dirty_units`
+/// changed.
+fn composite_dirty_units_in_place(
+    prev_image: &Image,
+    scene_scroll: (i32, i32),
+    dpr: f64,
+    background: LinearColor,
+    full_doc_units: &[SceneUnit],
+    old_dirty_units: &[SceneUnit],
+    new_dirty_units: &[SceneUnit],
+) -> Result<CompositeResult, String> {
+    let dev_w = prev_image.width;
+    let dev_h = prev_image.height;
+    let (origin_x, origin_y) = scroll_origin_px(scene_scroll, dpr);
+    let mut backdrop_rects = Vec::new();
+    if !collect_backdrop_rects(
+        full_doc_units,
+        origin_x,
+        origin_y,
+        dev_w,
+        dev_h,
+        &mut backdrop_rects,
+    ) {
+        return rasterize_full_fallback(
+            full_doc_units,
+            scene_scroll,
+            dpr,
+            dev_w,
+            dev_h,
+            background,
+            FallbackReason::BackdropFilter,
+        );
+    }
+
+    let mut dirty = Vec::new();
+    append_diff_dirty_rects(
+        old_dirty_units,
+        new_dirty_units,
+        origin_x,
+        origin_y,
+        dev_w,
+        dev_h,
+        &mut dirty,
+    );
+    expand_dirty_for_backdrops(&mut dirty, &backdrop_rects, false);
+    let merged = coalesce_dirty_rects(dirty);
+    if merged.is_empty() {
+        return Ok(CompositeResult {
+            image: prev_image.clone(),
+            dirty_rects: Vec::new(),
+            dirty_pixels: 0,
+            blitted: true,
+            path: RenderPath::NoOp,
+        });
+    }
+
+    let total_dirty_area: usize = merged.iter().map(|r| r.area()).sum();
+    let viewport_area = (dev_w as usize).saturating_mul(dev_h as usize).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    if (total_dirty_area as f64) / (viewport_area as f64) >= FULL_REPAINT_AREA_RATIO {
+        return rasterize_full_fallback(
+            full_doc_units,
+            scene_scroll,
+            dpr,
+            dev_w,
+            dev_h,
+            background,
+            FallbackReason::LargeDirtyArea,
+        );
+    }
+
+    let mut pixels = prev_image.pixels.clone();
+    let mut damage_rects = Vec::with_capacity(merged.len());
+    for rect in &merged {
+        damage_rects.push(rect.to_damage_rect());
+        let patch = rasterize_viewport_rect(
+            full_doc_units,
+            scene_scroll,
+            dpr,
+            dev_w,
+            dev_h,
+            *rect,
+            background,
+        )?;
         copy_patch_into(&mut pixels, dev_w, &patch, *rect);
     }
     let image = Image::new(dev_w, dev_h, pixels).map_err(|err| err.to_string())?;
@@ -1353,6 +2440,8 @@ fn rasterize_viewport_rect(
     doc_units: &[SceneUnit],
     scroll: (i32, i32),
     dpr: f64,
+    dev_w: u32,
+    dev_h: u32,
     target: PixelRect,
     background: LinearColor,
 ) -> Result<Image, String> {
@@ -1365,7 +2454,8 @@ fn rasterize_viewport_rect(
     };
 
     // Determine whether any intersecting unit carries a Gaussian blur layer so
-    // we pad the local raster surface and crop back cleanly.
+    // we pad the local raster surface (clamped to the viewport edges so edge
+    // sampling matches full-viewport rasterization) and crop back cleanly.
     let mut blur_pad = 0u32;
     for unit in doc_units {
         if unit_intersects(unit, doc_target) {
@@ -1375,8 +2465,8 @@ fn rasterize_viewport_rect(
 
     let pad_left = target.x0.saturating_sub(blur_pad);
     let pad_top = target.y0.saturating_sub(blur_pad);
-    let pad_right = target.x1.saturating_add(blur_pad);
-    let pad_bottom = target.y1.saturating_add(blur_pad);
+    let pad_right = target.x1.saturating_add(blur_pad).min(dev_w);
+    let pad_bottom = target.y1.saturating_add(blur_pad).min(dev_h);
     let padded_w = pad_right.saturating_sub(pad_left);
     let padded_h = pad_bottom.saturating_sub(pad_top);
 
@@ -3291,31 +4381,61 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_filter_reports_honest_fallback_and_cache_evicts_across_navigation()
+    fn scoped_backdrop_filter_stays_incremental_and_cache_evicts_across_navigation()
     -> Result<(), Box<dyn std::error::Error>> {
-        let html = r#"<!doctype html><html><body style="margin:0;background:#fff">
-            <div style="height:80px;background:#ef4444"></div>
-            <div style="position:fixed;top:0;left:0;width:120px;height:40px;background:rgba(255,255,255,0.4);backdrop-filter:blur(4px)"></div>
+        // Fixed blurred header + animated dot well below the header:
+        // 1) Animating the dot below the header stays incremental AND skips the header.
+        // 2) Scrolling shifts content behind the fixed backdrop-filter header,
+        //    incrementally updating header + exposed strip with 0-LSB pixel parity.
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; background: #fff; }
+            @keyframes pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1.0; } }
+            .nav { position: fixed; top: 0; left: 0; width: 240px; height: 28px;
+                   background: rgba(255,255,255,0.45); backdrop-filter: blur(4px); }
+            .dot { width: 16px; height: 16px; margin-top: 120px; margin-left: 24px;
+                   background: #2563eb; animation: pulse 1s linear infinite; }
+        </style></head><body>
+            <div class="nav"></div>
+            <div style="height:60px;background:#ef4444"></div>
+            <div class="dot"></div>
             <div style="height:260px;background:#3b82f6"></div>
         </body></html>"#;
         let mut doc = Document::new()?;
         doc.set_document_html(html)?;
-        let mut opts = RenderOptions::new(160.0);
-        opts.viewport_height = 120.0;
+        let mut opts = RenderOptions::new(240.0);
+        opts.viewport_height = 240.0;
         opts.device_scale = 1.0;
         opts.canvas_covers_viewport = true;
         opts.system_fonts = false;
 
         let mut renderer = ViewportRenderer::new();
+        doc.set_transition_time_ms(0.0);
         let f0 = renderer.render_document_view(&doc, &opts)?;
         assert_eq!(f0.image, render_live_document_view(&doc, &opts)?.image);
-        doc.set_scroll_offset(0, 20);
-        let f1 = renderer.render_document_view(&doc, &opts)?;
-        assert_eq!(f1.image, render_live_document_view(&doc, &opts)?.image);
-        assert_eq!(
-            renderer.last_damage_report().path,
-            RenderPath::FullFallback(FallbackReason::BackdropFilter)
+
+        // Advance animation below the blurred header: zero cascade/layout AND
+        // zero BackdropFilter fallback, dirty rect strictly below header!
+        doc.set_transition_time_ms(250.0);
+        let f_anim = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(f_anim.image, render_live_document_view(&doc, &opts)?.image);
+        assert_eq!(renderer.last_damage_report().path, RenderPath::Incremental);
+        assert!(renderer.last_stats().reused_scene);
+        assert!(renderer.last_stats().blitted_previous);
+        assert!(
+            renderer.last_stats().dirty_pixels < (240 * 240) / 10,
+            "localized dot animation below backdrop-filter header dirtied {} px",
+            renderer.last_stats().dirty_pixels
         );
+
+        // Scroll behind the fixed blurred header: incremental blit + exact match.
+        doc.set_scroll_offset(0, 20);
+        let f_scroll = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(
+            f_scroll.image,
+            render_live_document_view(&doc, &opts)?.image
+        );
+        assert_eq!(renderer.last_damage_report().path, RenderPath::Incremental);
+        assert!(renderer.last_stats().blitted_previous);
 
         // Bounded cache byte eviction across repeated navigations.
         let dir_a = unique_temp_dir("nav-a")?;
@@ -3357,6 +4477,123 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+        Ok(())
+    }
+
+    #[test]
+    fn compositor_keyframes_retarget_without_cascade_and_cull_offscreen_paint_animations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Combines:
+        // 1) A visible finite opacity + transform animation (compositor-only).
+        // 2) An offscreen `mask-position` paint-only animation below the fold
+        //    (like `withaux.com`'s `.read--lit`/`.motif--dots`), which must be
+        //    culled while offscreen without disqualifying the visible fast path!
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; background: #ffffff; }
+            @keyframes slideFade {
+                0% { opacity: 0.25; transform: translateX(0px); }
+                100% { opacity: 1.0; transform: translateX(40px); }
+            }
+            @keyframes offscreenMask {
+                0% { mask-position: 0% 0%; }
+                100% { mask-position: 100% 0%; }
+            }
+            .pill { width: 32px; height: 20px; margin: 16px; background: #0ea5e9;
+                    border-radius: 6px; animation: slideFade 400ms linear 1 forwards; }
+            .spacer { height: 900px; background: #f8fafc; }
+            .offscreen { width: 80px; height: 40px; background: #10b981;
+                         animation: offscreenMask 2s linear infinite; }
+        </style></head><body>
+            <div class="pill"></div>
+            <div class="spacer"></div>
+            <div class="offscreen"></div>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let mut opts = RenderOptions::new(220.0);
+        opts.viewport_height = 160.0;
+        opts.device_scale = 2.0;
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+
+        let mut renderer = ViewportRenderer::new();
+        for (idx, t_ms) in [0.0, 200.0, 400.0, 600.0].into_iter().enumerate() {
+            doc.set_transition_time_ms(t_ms);
+            let got = renderer.render_document_view(&doc, &opts)?;
+            let want = render_live_document_view(&doc, &opts)?;
+            assert_eq!(
+                got.image, want.image,
+                "fast compositor animation frame idx={idx} t={t_ms} must match cold reference"
+            );
+            if idx == 1 || idx == 2 {
+                assert!(renderer.last_stats().reused_scene);
+                assert_eq!(renderer.last_damage_report().path, RenderPath::Incremental);
+                assert!(renderer.last_stats().dirty_pixels < (440 * 320) / 4);
+            } else if idx == 3 {
+                // Visible finite animation settled; only offscreen animation remains -> NoOp!
+                assert!(renderer.last_stats().reused_scene);
+                assert_eq!(renderer.last_damage_report().path, RenderPath::NoOp);
+                assert_eq!(renderer.last_damage_report().pixels_rasterized, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_only_draws_reuse_scene_and_match_cold_pixels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><body style="margin:0;background:#ffffff">
+            <div style="height:28px;background:#0f172a"></div>
+            <canvas id="c" width="60" height="40" style="display:block;margin:12px"></canvas>
+            <div style="height:140px;background:#e2e8f0"></div>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let canvas = doc.get_element_by_id("c")?.ok_or("missing #c")?;
+        let mut fill = ae_dom::CanvasFill {
+            bitmap_width: 60,
+            bitmap_height: 40,
+            color_space: ae_dom::CanvasColorSpace::Srgb,
+            x: 0.0,
+            y: 0.0,
+            width: 60.0,
+            height: 40.0,
+            color: [37, 99, 235, 255],
+        };
+        doc.fill_canvas_rect(canvas, fill)?;
+
+        let mut opts = RenderOptions::new(220.0);
+        opts.viewport_height = 200.0;
+        opts.device_scale = 2.0;
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+
+        let mut renderer = ViewportRenderer::new();
+        let f0 = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(f0.image, render_live_document_view(&doc, &opts)?.image);
+
+        // Mutate ONLY the `<canvas>` bitmap (zero DOM/style mutations):
+        fill.x = 10.0;
+        fill.y = 8.0;
+        fill.width = 24.0;
+        fill.height = 20.0;
+        fill.color = [234, 88, 12, 255];
+        doc.fill_canvas_rect(canvas, fill)?;
+
+        let f1 = renderer.render_document_view(&doc, &opts)?;
+        let ref1 = render_live_document_view(&doc, &opts)?;
+        assert_ne!(f0.image, f1.image);
+        assert_eq!(f1.image, ref1.image);
+        assert!(renderer.last_stats().reused_scene);
+        assert!(renderer.last_stats().blitted_previous);
+        assert_eq!(renderer.last_damage_report().path, RenderPath::Incremental);
+        assert!(
+            renderer.last_stats().dirty_pixels < (440 * 400) / 8,
+            "canvas-only update dirtied {} px",
+            renderer.last_stats().dirty_pixels
+        );
         Ok(())
     }
 }

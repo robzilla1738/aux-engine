@@ -245,6 +245,62 @@ impl FragmentProperties {
     fn suppresses_children(&self) -> bool {
         self.suppresses_own() || matches!(self.clip, ClipPlan::Unsupported)
     }
+
+    /// Whether this box's real authored transform, opacity/filter, or
+    /// `backdrop-filter` establishes a stacking context (ignoring identity
+    /// nodes forced for compositor animation retargeting).
+    pub(crate) fn creates_effect_stacking_context(&self) -> bool {
+        !matches!(self.transform, TransformPlan::Identity)
+            || !matches!(self.effect, EffectPlan::Identity)
+            || self.has_backdrop_filter
+    }
+
+    /// Whether this box has more than one chained filter node.
+    pub(crate) fn has_multi_filter(&self) -> bool {
+        matches!(&self.effect, EffectPlan::Group { filters, .. } if filters.len() > 1)
+    }
+}
+
+/// Dedicated property-tree handles recorded for a compositor-animated element
+/// fragment so transform/opacity/filter ticks can retarget `PaintPropertyTrees`
+/// in place without rebuilding the display list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimatedPropertyHandles {
+    /// Dedicated transform property node for this fragment.
+    pub transform: TransformNodeId,
+    /// Dedicated effect property node for this fragment.
+    pub effect: EffectNodeId,
+    /// Fragment border box in CSS pixels used as `transform-origin` reference.
+    pub border_box: PhysicalRect,
+}
+
+/// Resolves compositor-eligible `(local_transform, opacity, filter)` for
+/// `style` on `border_box`, returning `None` if the style requires multiple
+/// chained filters or unsupported values.
+///
+/// Spec: CSS Transforms 1 §5; CSS Color 4 §3.2; CSS Filter Effects 1 §9.
+#[must_use]
+pub fn resolve_animated_property_values(
+    style: &ComputedStyle,
+    border_box: PhysicalRect,
+) -> Option<(AffineTransform, f32, FilterEffect)> {
+    let mut diag = PropertyDiagnostics::default();
+    let ctx = style_value_context(style, None);
+    let local = match transform_plan(style, border_box, &ctx, &mut diag) {
+        TransformPlan::Identity => AffineTransform::IDENTITY,
+        TransformPlan::Local(m) => m,
+        TransformPlan::Unsupported => return None,
+    };
+    let (opacity, filter) = match effect_plan(style, &ctx, &mut diag) {
+        EffectPlan::Identity => (1.0, FilterEffect::None),
+        EffectPlan::Group { opacity, filters } => match filters.as_slice() {
+            [] => (opacity, FilterEffect::None),
+            [single] => (opacity, *single),
+            _ => return None,
+        },
+        EffectPlan::Unsupported => return None,
+    };
+    Some((local, opacity, filter))
 }
 
 /// Property contexts after installing one box's nodes.
@@ -329,6 +385,7 @@ pub(crate) fn install(
     plan: &FragmentProperties,
     parent: PropertyContext,
     suppressed: bool,
+    force_nodes: bool,
     trees: &mut PaintPropertyTrees,
     diagnostics: &mut PropertyDiagnostics,
 ) -> Installed {
@@ -347,7 +404,12 @@ pub(crate) fn install(
         return installed;
     }
 
-    if let TransformPlan::Local(local) = plan.transform {
+    let local_transform = match plan.transform {
+        TransformPlan::Local(local) => Some(local),
+        TransformPlan::Identity if force_nodes => Some(AffineTransform::IDENTITY),
+        TransformPlan::Identity | TransformPlan::Unsupported => None,
+    };
+    if let Some(local) = local_transform {
         let Ok(id) = trees.transforms.insert(parent.transform, local) else {
             diagnostics.property_node_failures += 1;
             installed.suppress_own = true;
@@ -387,6 +449,17 @@ pub(crate) fn install(
             }
         }
         installed.own.effect = current;
+    } else if force_nodes && matches!(plan.effect, EffectPlan::Identity) {
+        let Ok(id) = trees.effects.insert(parent.effect, 1.0, FilterEffect::None) else {
+            diagnostics.property_node_failures += 1;
+            installed.suppress_own = true;
+            installed.suppress_children = true;
+            installed.own = parent;
+            installed.children = parent;
+            return installed;
+        };
+        installed.own.effect = id;
+        diagnostics.effect_nodes += 1;
     }
 
     installed.children = installed.own;

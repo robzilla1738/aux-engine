@@ -20,7 +20,7 @@ use ae_css::{ComponentValue, Token};
 use crate::scroll_timeline::AnimationTimeline;
 use crate::{ComputedStyle, PropertyValue};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 enum MarkerValue {
     Literal(String),
     Deferred(Vec<ComponentValue>),
@@ -50,7 +50,7 @@ impl MarkerValue {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct Frame {
     offset: f64,
     marker: Option<Arc<MarkerValue>>,
@@ -58,7 +58,7 @@ struct Frame {
     easing: Option<Arc<EasingFunction>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MarkerAnimation {
     frames: Vec<Frame>,
 }
@@ -828,6 +828,235 @@ pub(crate) fn sample<'a>(
         }
         let value = find(name.as_str())?.at(style, timing)?;
         Some((name.as_str().to_owned(), value))
+    })
+}
+
+/// Fast-path classification for an element's active `@keyframes` animations.
+///
+/// Spec: CSS Animations 1 §3; Aux Engine SPEC §13 (compositor-driven transform,
+/// opacity, and paint-only animations skip full DOM cascade and layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimationFastKind {
+    /// Every animated property maps directly to `PaintPropertyTrees`
+    /// (`opacity`, `transform`, `translate`, `scale`, `rotate`, `filter`),
+    /// allowing sub-millisecond property-tree retargeting without cascade or
+    /// layout.
+    CompositorOnly,
+    /// Every animated property is non-layout and non-inherited (e.g.
+    /// `mask-position`, `clip-path`, `box-shadow`, `background-color`), so
+    /// offscreen instances can be culled safely without disqualifying the page
+    /// from fast-path updates.
+    PaintOnly,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FastAnimationEntry {
+    name: String,
+    timing: AnimationTiming,
+    timeline: AnimationTimeline,
+    animation: MarkerAnimation,
+}
+
+/// Self-contained pre-animation snapshot attached only to elements whose active
+/// `@keyframes` rules animate non-layout, non-inherited paint properties.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintOnlyAnimationState {
+    kind: AnimationFastKind,
+    base_properties: Vec<(String, Option<PropertyValue>)>,
+    important_props: Vec<String>,
+    entries: Vec<FastAnimationEntry>,
+}
+
+impl PaintOnlyAnimationState {
+    /// Returns whether every animated property is compositor-eligible or
+    /// paint-only.
+    #[must_use]
+    pub const fn kind(&self) -> AnimationFastKind {
+        self.kind
+    }
+
+    /// Returns whether any attached animation is still wall-clock active at
+    /// `time_ms`.
+    #[must_use]
+    pub fn has_time_active_at(&self, time_ms: f64) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| is_time_active(&entry.timing, &entry.timeline, time_ms))
+    }
+
+    /// Re-samples all attached animations onto `style` at `time_ms`, returning
+    /// `(updated_style, still_time_active)`.
+    ///
+    /// Returns `None` when [`Self::kind`] is not
+    /// [`AnimationFastKind::CompositorOnly`].
+    #[must_use]
+    pub fn resample_compositor(
+        &self,
+        style: &ComputedStyle,
+        time_ms: f64,
+    ) -> Option<(ComputedStyle, bool)> {
+        if self.kind != AnimationFastKind::CompositorOnly {
+            return None;
+        }
+        let mut next = style.clone();
+        for (prop, base_val) in &self.base_properties {
+            if let Some(value) = base_val {
+                next.properties.insert(prop.clone(), value.clone());
+            } else {
+                next.properties.remove(prop);
+            }
+        }
+        let mut active_names = Vec::new();
+        let mut decls = Vec::new();
+        for entry in &self.entries {
+            if is_time_active(&entry.timing, &entry.timeline, time_ms) {
+                active_names.push(entry.name.clone());
+            }
+            decls.extend(entry.animation.declarations_at_time(
+                &next,
+                &entry.timing,
+                &entry.timeline,
+                time_ms,
+            ));
+        }
+        for raw in decls {
+            for decl in crate::expand_shorthands(std::slice::from_ref(&raw)) {
+                let name = decl.name.as_str();
+                if self.important_props.iter().any(|p| p == name) {
+                    continue;
+                }
+                let Ok(resolved_tokens) =
+                    crate::substitute_var(&decl.value, &next.custom_properties)
+                else {
+                    continue;
+                };
+                if !crate::properties::validate_declaration_value(name, &resolved_tokens) {
+                    continue;
+                }
+                let value = crate::computed::compute_value(name, &resolved_tokens);
+                next.properties.insert(name.to_owned(), value);
+            }
+        }
+        let still_active = !active_names.is_empty();
+        next.active_animations = active_names;
+        Some((next, still_active))
+    }
+}
+
+/// Returns whether a CSS longhand property maps directly to compositor
+/// property trees (`TransformTree` / `EffectTree`) without layout or repaint
+/// of geometry.
+#[must_use]
+pub fn is_compositor_animation_property(name: &str) -> bool {
+    matches!(
+        name,
+        "opacity" | "transform" | "translate" | "scale" | "rotate" | "filter"
+    )
+}
+
+/// Returns whether a CSS longhand property is strictly non-layout and
+/// non-inherited so animating it cannot affect layout geometry or descendants'
+/// inherited styles.
+#[must_use]
+pub fn is_paint_only_animation_property(name: &str) -> bool {
+    is_compositor_animation_property(name)
+        || matches!(
+            name,
+            "background-color"
+                | "background-position"
+                | "background-position-x"
+                | "background-position-y"
+                | "border-color"
+                | "border-top-color"
+                | "border-right-color"
+                | "border-bottom-color"
+                | "border-left-color"
+                | "outline-color"
+                | "box-shadow"
+                | "clip-path"
+                | "mask-position"
+                | "-webkit-mask-position"
+                | "mask-image"
+                | "-webkit-mask-image"
+        )
+}
+
+/// Captures a [`PaintOnlyAnimationState`] from the pre-animation `style` when
+/// every resolved `@keyframes` rule on this element only declares paint-only,
+/// non-inherited properties.
+pub(crate) fn capture_fast_animations<'a>(
+    style: &ComputedStyle,
+    important_props: &std::collections::HashSet<&str>,
+    find: impl Fn(&str) -> Option<&'a MarkerAnimation>,
+) -> Option<PaintOnlyAnimationState> {
+    if style.get("animation").is_none() && style.get("animation-name").is_none() {
+        return None;
+    }
+    let timelines = animation_timelines(style);
+    let mut entries = Vec::new();
+    let mut all_compositor = true;
+    let mut touched_props: Vec<String> = Vec::new();
+    for (idx, timing) in timings(style).into_iter().enumerate() {
+        let AnimationName::Named(name) = &timing.name else {
+            continue;
+        };
+        let timeline = timelines
+            .get(idx % timelines.len().max(1))
+            .cloned()
+            .unwrap_or(AnimationTimeline::Auto);
+        if matches!(timeline, AnimationTimeline::None) {
+            continue;
+        }
+        let Some(anim) = find(name.as_str()) else {
+            continue;
+        };
+        for frame in &anim.frames {
+            if frame.marker.is_some() {
+                return None;
+            }
+            for raw in &frame.declarations {
+                for decl in crate::expand_shorthands(std::slice::from_ref(raw)) {
+                    let prop = decl.name.as_str();
+                    if !is_paint_only_animation_property(prop) {
+                        return None;
+                    }
+                    if !is_compositor_animation_property(prop) {
+                        all_compositor = false;
+                    }
+                    if !touched_props.iter().any(|existing| existing == prop) {
+                        touched_props.push(prop.to_owned());
+                    }
+                }
+            }
+        }
+        entries.push(FastAnimationEntry {
+            name: name.as_str().to_owned(),
+            timing,
+            timeline,
+            animation: anim.clone(),
+        });
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let base_properties = touched_props
+        .iter()
+        .map(|prop| (prop.clone(), style.properties.get(prop).cloned()))
+        .collect();
+    let important = touched_props
+        .iter()
+        .filter(|prop| important_props.contains(prop.as_str()))
+        .cloned()
+        .collect();
+    Some(PaintOnlyAnimationState {
+        kind: if all_compositor {
+            AnimationFastKind::CompositorOnly
+        } else {
+            AnimationFastKind::PaintOnly
+        },
+        base_properties,
+        important_props: important,
+        entries,
     })
 }
 

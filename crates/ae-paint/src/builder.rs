@@ -177,6 +177,11 @@ pub struct DisplayListBuilder<'a> {
     /// DOM preorder of each element. Positioned boxes sort by this, not by
     /// the slot allocated at `createElement`.
     tree_order: HashMap<NodeSlot, u32>,
+    /// DOM nodes that should always allocate dedicated transform + effect
+    /// property nodes so compositor animation ticks can retarget them in place.
+    force_property_nodes: HashSet<NodeSlot>,
+    /// Recorded transform/effect property handles for forced animated nodes.
+    animated_handles: HashMap<NodeSlot, Vec<effects::AnimatedPropertyHandles>>,
 }
 
 impl<'a> DisplayListBuilder<'a> {
@@ -194,6 +199,8 @@ impl<'a> DisplayListBuilder<'a> {
             text: text::TextDiagnostics::default(),
             selection: HashSet::new(),
             tree_order: HashMap::new(),
+            force_property_nodes: HashSet::new(),
+            animated_handles: HashMap::new(),
         }
     }
 
@@ -219,6 +226,8 @@ impl<'a> DisplayListBuilder<'a> {
             text: text::TextDiagnostics::default(),
             selection: HashSet::new(),
             tree_order: HashMap::new(),
+            force_property_nodes: HashSet::new(),
+            animated_handles: HashMap::new(),
         }
     }
 
@@ -254,6 +263,22 @@ impl<'a> DisplayListBuilder<'a> {
         self.tree_order = order;
     }
 
+    /// Marks DOM element slots that must allocate dedicated transform and
+    /// effect property nodes (even when identity on this frame) so subsequent
+    /// compositor animation ticks can retarget them in place.
+    pub fn set_force_property_nodes(&mut self, nodes: impl IntoIterator<Item = NodeSlot>) {
+        self.force_property_nodes.clear();
+        self.force_property_nodes.extend(nodes);
+    }
+
+    /// Returns the dedicated transform/effect handles captured during the most
+    /// recent [`Self::build`] for nodes requested via
+    /// [`Self::set_force_property_nodes`].
+    #[must_use]
+    pub fn animated_handles(&self) -> &HashMap<NodeSlot, Vec<effects::AnimatedPropertyHandles>> {
+        &self.animated_handles
+    }
+
     ///
     /// Calling this again restarts from the beginning of the tree and rebuilds both the
     /// diagnostics counters and the property trees from scratch.
@@ -278,6 +303,8 @@ impl<'a> DisplayListBuilder<'a> {
             clips_at: HashMap::new(),
             selection: self.selection.clone(),
             tree_order: &self.tree_order,
+            force_property_nodes: &self.force_property_nodes,
+            animated_handles: HashMap::new(),
             text_clip_layers: None,
         };
         recorder.walk(
@@ -293,6 +320,7 @@ impl<'a> DisplayListBuilder<'a> {
         self.diagnostics = recorder.diagnostics;
         self.property_diagnostics = recorder.property_diagnostics;
         self.text = recorder.text;
+        self.animated_handles = recorder.animated_handles;
         DisplayList {
             items: ordered_items,
         }
@@ -447,6 +475,8 @@ struct Recorder<'a> {
     /// [`DisplayListBuilder::set_selected_fragments`].
     selection: HashSet<NodeSlot>,
     tree_order: &'a HashMap<NodeSlot, u32>,
+    force_property_nodes: &'a HashSet<NodeSlot>,
+    animated_handles: HashMap<NodeSlot, Vec<effects::AnimatedPropertyHandles>>,
     /// Active `background-clip: text` layers inherited from an enclosing box fragment.
     text_clip_layers: Option<std::sync::Arc<Vec<DisplayItemKind>>>,
 }
@@ -520,18 +550,35 @@ impl Recorder<'_> {
                     ],
                     &mut self.property_diagnostics,
                 );
+                let force_nodes = fragment
+                    .node
+                    .is_some_and(|node| self.force_property_nodes.contains(&node));
                 let installed = effects::install(
                     &plan,
                     context,
                     suppressed,
+                    force_nodes,
                     &mut self.properties,
                     &mut self.property_diagnostics,
                 );
+                if force_nodes
+                    && !installed.suppress_own
+                    && !plan.has_multi_filter()
+                    && let Some(dom_node) = fragment.node
+                    && installed.own.transform != context.transform
+                    && installed.own.effect != context.effect
+                {
+                    self.animated_handles.entry(dom_node).or_default().push(
+                        effects::AnimatedPropertyHandles {
+                            transform: installed.own.transform,
+                            effect: installed.own.effect,
+                            border_box: fragment.rect,
+                        },
+                    );
+                }
                 children_context = installed.children;
                 children_suppressed = suppressed || installed.suppress_children;
-                let created_effect = installed.own.effect != context.effect
-                    || installed.own.transform != context.transform
-                    || plan.has_backdrop_filter;
+                let created_effect = plan.creates_effect_stacking_context();
                 let (sc_id, _) = self.enter_stacking_for_style(
                     Some(style.as_ref()),
                     fragment.node,
@@ -603,18 +650,35 @@ impl Recorder<'_> {
                 ],
                 &mut self.property_diagnostics,
             );
+            let force_nodes = fragment
+                .node
+                .is_some_and(|node| self.force_property_nodes.contains(&node));
             let installed = effects::install(
                 &plan,
                 context,
                 suppressed,
+                force_nodes,
                 &mut self.properties,
                 &mut self.property_diagnostics,
             );
+            if force_nodes
+                && !installed.suppress_own
+                && !plan.has_multi_filter()
+                && let Some(dom_node) = fragment.node
+                && installed.own.transform != context.transform
+                && installed.own.effect != context.effect
+            {
+                self.animated_handles.entry(dom_node).or_default().push(
+                    effects::AnimatedPropertyHandles {
+                        transform: installed.own.transform,
+                        effect: installed.own.effect,
+                        border_box: fragment.rect,
+                    },
+                );
+            }
             children_context = installed.children;
             children_suppressed = suppressed || installed.suppress_children;
-            let creates_effect_sc = installed.own.effect != context.effect
-                || installed.own.transform != context.transform
-                || plan.has_backdrop_filter;
+            let creates_effect_sc = plan.creates_effect_stacking_context();
             let (_, is_sc_root) = self.enter_stacking_for_style(
                 Some(style.as_ref()),
                 fragment.node,

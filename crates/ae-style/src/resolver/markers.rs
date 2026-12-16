@@ -221,16 +221,23 @@ impl MarkerScope {
             source.bind(style);
         }
 
-        let (active_names, sampled_decls) =
-            marker_animation::evaluate_active(style, animation_time_ms, |key| {
-                scope.animation(key).map(|(_, frame)| frame)
-            });
         let is_display_none = matches!(
             style.get("display"),
             Some(PropertyValue::Keyword(kw)) if kw == "none"
         );
+        let (active_names, sampled_decls) =
+            marker_animation::evaluate_active(style, animation_time_ms, |key| {
+                scope.animation(key).map(|(_, frame)| frame)
+            });
         if !is_display_none {
             style.active_animations = active_names;
+            if !style.active_animations.is_empty() {
+                style.fast_animations =
+                    marker_animation::capture_fast_animations(style, &important_props, |key| {
+                        scope.animation(key).map(|(_, frame)| frame)
+                    })
+                    .map(std::sync::Arc::new);
+            }
         }
         for raw in sampled_decls {
             for decl in expand_shorthands(std::slice::from_ref(&raw)) {

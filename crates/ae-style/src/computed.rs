@@ -469,6 +469,9 @@ pub struct ComputedStyle {
     pub reversed_list: bool,
     /// Resolved tree-scoped `@keyframes` animation names active on this box.
     pub active_animations: Vec<String>,
+    /// Pre-animation snapshot attached only when every active `@keyframes` rule
+    /// on this box animates non-layout, non-inherited paint properties.
+    pub fast_animations: Option<Arc<crate::PaintOnlyAnimationState>>,
     /// Root element's computed `font-size` in CSS pixels, propagated down the tree
     /// for `rem` and `rlh` resolution (CSS Values 4 §6.1.1).
     pub root_font_size_px: Option<f64>,

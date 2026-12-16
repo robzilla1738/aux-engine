@@ -23,8 +23,7 @@ use ae_embed::sdk::HostSurface;
 use ae_raster::Image;
 use ae_shell::clipboard;
 use ae_shell::cpu_trace::{
-    CpuTraceCollector, DamageRect, DamageReport, FallbackReason, FrameRequest, RenderPath,
-    WakeReason, WindowVisibility,
+    CpuTraceCollector, FrameRequest, RenderPath, WakeReason, WindowVisibility,
 };
 use ae_shell::window_chrome::{
     CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, ContextMenuAction, ContextMenuItem,
@@ -455,21 +454,21 @@ impl Session {
             viewport_renderer,
             ..
         } = tab;
-        let (frame, fallback_hint) = browser
-            .with_root_document(|document| {
-                let rendered = viewport_renderer.render_document_view(document, &options)?;
-                let fallback = if viewport_renderer.last_stats().incremental {
-                    FallbackReason::None
-                } else {
-                    classify_fallback_reason(document, had_prior_frame)
-                };
-                Ok::<_, String>((Rc::new(rendered), fallback))
-            })
-            .map_err(|error| error.to_string())??;
+        let frame = Rc::new(
+            browser
+                .with_root_document(|document| {
+                    viewport_renderer.render_document_view(document, &options)
+                })
+                .map_err(|error| error.to_string())??,
+        );
         let render_us = u64::try_from(render_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.last_page_render_ms = render_us / 1000;
-        let stats = self.active().viewport_renderer.last_stats();
-        self.record_page_render_trace(&frame, stats, fallback_hint, render_us);
+        let mut report = self.active().viewport_renderer.last_damage_report().clone();
+        report.render_us = render_us;
+        let is_noop_frame = report.path == RenderPath::NoOp;
+        if let Some(trace) = &mut self.cpu_trace {
+            trace.record_render(&report);
+        }
         let entry = CachedPage {
             frame: Rc::clone(&frame),
             zoom_percent: zoom,
@@ -480,11 +479,7 @@ impl Session {
         };
         let tab_mut = self.active_mut();
         tab_mut.cached_page = Some(entry.clone());
-        let settled = had_prior_frame
-            && stats.incremental
-            && stats.dirty_rects == 0
-            && stats.dirty_pixels == 0
-            && frame.has_active_animations;
+        let settled = had_prior_frame && is_noop_frame && frame.has_active_animations;
         tab_mut.schedule.settled_anim_frames = if settled {
             tab_mut.schedule.settled_anim_frames.saturating_add(1)
         } else {
@@ -505,50 +500,6 @@ impl Session {
             tab_mut.scroll_frames.push(entry);
         }
         Ok(frame)
-    }
-
-    fn record_page_render_trace(
-        &mut self,
-        frame: &ae_shell_headless::render::LiveFrame,
-        stats: ae_shell::FrameRenderStats,
-        fallback_hint: FallbackReason,
-        render_us: u64,
-    ) {
-        let Some(trace) = &mut self.cpu_trace else {
-            return;
-        };
-        let total_px = u64::from(frame.image.width).saturating_mul(u64::from(frame.image.height));
-        let (path, pixels_rasterized) = if stats.incremental {
-            let dirty_px = u64::try_from(stats.dirty_pixels).unwrap_or(u64::MAX);
-            if stats.dirty_rects == 0 && stats.dirty_pixels == 0 {
-                (RenderPath::NoOp, 0)
-            } else {
-                (RenderPath::Incremental, dirty_px)
-            }
-        } else {
-            (RenderPath::FullFallback(fallback_hint), total_px)
-        };
-        let dirty_rects = if pixels_rasterized > 0 && !stats.incremental {
-            vec![DamageRect {
-                x: 0,
-                y: 0,
-                width: frame.image.width,
-                height: frame.image.height,
-            }]
-        } else {
-            Vec::new()
-        };
-        trace.record_render(&DamageReport {
-            path,
-            reused_scene: stats.reused_scene,
-            blitted_previous: stats.blitted_previous,
-            dirty_rects,
-            pixels_rasterized,
-            pixels_uploaded: 0,
-            render_us,
-            present_us: 0,
-            has_active_animations: frame.has_active_animations,
-        });
     }
 
     fn chrome_image(&mut self, state: &ChromeState) -> Result<Rc<Image>, String> {
@@ -945,7 +896,8 @@ impl Session {
             let _ = window.request_close();
             return Ok(());
         }
-        let tab = self.tabs.remove(index);
+        let mut tab = self.tabs.remove(index);
+        tab.viewport_renderer.clear_caches();
         if tab.url != "about:newtab" {
             self.closed_tabs.push(ClosedTab {
                 url: tab.pending_reload_url.unwrap_or(tab.url),
@@ -1233,6 +1185,7 @@ impl Session {
                             tab.base_dir = base_dir_for_url(&tab.url);
                             tab.crashed = false;
                             tab.reset_for_navigation();
+                            tab.viewport_renderer.notify_resource_arrival();
                             tab.invalidate_cache();
                             if idx != self.active {
                                 tab.schedule.dirty_while_hidden = true;
@@ -1334,6 +1287,11 @@ impl Session {
         if bypass_cache {
             self.active().subresource_cache.clear();
             self.active().browser.clear_stylesheet_cache();
+            self.active_mut().viewport_renderer.clear_caches();
+        } else {
+            self.active_mut()
+                .viewport_renderer
+                .notify_resource_arrival();
         }
         let url = self
             .active()
@@ -3676,62 +3634,6 @@ fn map_pacer_visibility(visibility: WindowVisibility) -> PresentationVisibility 
         WindowVisibility::Minimized => PresentationVisibility::Minimized,
         WindowVisibility::Closed => PresentationVisibility::Hidden,
     }
-}
-
-fn classify_fallback_reason(document: &ae_dom::Document, had_prior_frame: bool) -> FallbackReason {
-    if !had_prior_frame {
-        return FallbackReason::FirstFrame;
-    }
-    let mut stack = vec![document.root()];
-    while let Some(slot) = stack.pop() {
-        if let Ok(Some(_)) = document.shadow_root(slot) {
-            return FallbackReason::ShadowDom;
-        }
-        if document.node_type(slot) == Ok(1)
-            && let Ok(tag) = document.element_local_name(slot)
-        {
-            if tag.eq_ignore_ascii_case("img") || tag.eq_ignore_ascii_case("picture") {
-                return FallbackReason::ExternalImage;
-            }
-            if tag.eq_ignore_ascii_case("canvas") {
-                return FallbackReason::Canvas;
-            }
-            if tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("object") {
-                return FallbackReason::IframeOrObject;
-            }
-            if tag.eq_ignore_ascii_case("link")
-                && document
-                    .attribute(slot, "rel")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|rel| rel.to_ascii_lowercase().contains("stylesheet"))
-            {
-                return FallbackReason::ExternalStylesheet;
-            }
-            if tag.eq_ignore_ascii_case("style")
-                && let Ok(Some(first)) = document.first_child(slot)
-                && let Ok(css) = document.character_data(first)
-            {
-                let lower = css.to_ascii_lowercase();
-                if lower.contains("@font-face") {
-                    return FallbackReason::WebFont;
-                }
-                if lower.contains("@import") {
-                    return FallbackReason::ExternalStylesheet;
-                }
-                if lower.contains("url(") {
-                    return FallbackReason::ExternalImage;
-                }
-            }
-        }
-        if let Ok(mut child) = document.last_child(slot) {
-            while let Some(prev) = child {
-                stack.push(prev);
-                child = document.previous_sibling(prev).ok().flatten();
-            }
-        }
-    }
-    FallbackReason::UncertainDependency
 }
 
 fn push_wake(

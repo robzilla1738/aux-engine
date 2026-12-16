@@ -425,7 +425,7 @@ impl ViewportRenderer {
             anim_time_bits: anim_bits,
             has_stale_offscreen_animations: false,
             retained_paint: built.retained_paint,
-            doc_units: built.doc_units,
+            doc_units: Some(built.doc_units),
             image: result.image,
         });
         self.last_stats = FrameRenderStats {
@@ -599,13 +599,14 @@ impl ViewportRenderer {
         {
             return Ok(None);
         }
+        prev.ensure_doc_units();
         let result = composite_scroll_only(
             &prev.image,
             prev.scroll,
             scroll,
             dpr,
             options.background,
-            &prev.doc_units,
+            prev.doc_units.as_deref().unwrap_or(&[]),
         )?;
         let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         prev.scroll = scroll;
@@ -722,7 +723,7 @@ impl ViewportRenderer {
 
         dirty_chunks.sort_unstable();
         dirty_chunks.dedup();
-        let result = composite_fast_chunks(
+        let meta = composite_fast_chunks(
             prev,
             glyph_text,
             &dirty_chunks,
@@ -732,14 +733,14 @@ impl ViewportRenderer {
             options.background,
         )?;
         let content_height = prev.content_height;
-        let out_img = result.image.clone();
+        let out_img = prev.image.clone();
         Ok(Some(self.record_reused_frame(
             out_img,
             content_height,
             scroll,
             surface,
             any_still_active,
-            result,
+            meta,
             started,
         )))
     }
@@ -752,11 +753,11 @@ impl ViewportRenderer {
         scroll: (i32, i32),
         surface: SurfaceKey,
         has_active_animations: bool,
-        result: CompositeResult,
+        meta: CompositeMeta,
         started: Instant,
     ) -> LiveFrame {
         let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let pixels_uploaded = if result.path == RenderPath::NoOp {
+        let pixels_uploaded = if meta.path == RenderPath::NoOp {
             0
         } else {
             u64::from(surface.dev_w).saturating_mul(u64::from(surface.dev_h))
@@ -764,16 +765,16 @@ impl ViewportRenderer {
         self.last_stats = FrameRenderStats {
             incremental: true,
             reused_scene: true,
-            blitted_previous: result.blitted,
-            dirty_rects: result.dirty_rects.len(),
-            dirty_pixels: result.dirty_pixels,
+            blitted_previous: meta.blitted,
+            dirty_rects: meta.dirty_rects.len(),
+            dirty_pixels: meta.dirty_pixels,
         };
         self.last_damage_report = DamageReport {
-            path: result.path,
+            path: meta.path,
             reused_scene: true,
-            blitted_previous: result.blitted,
-            dirty_rects: result.dirty_rects,
-            pixels_rasterized: u64::try_from(result.dirty_pixels).unwrap_or(u64::MAX),
+            blitted_previous: meta.blitted,
+            dirty_rects: meta.dirty_rects,
+            pixels_rasterized: u64::try_from(meta.dirty_pixels).unwrap_or(u64::MAX),
             pixels_uploaded,
             render_us,
             present_us: 0,
@@ -788,7 +789,7 @@ impl ViewportRenderer {
     }
 
     fn composite_or_rasterize_built(
-        &self,
+        &mut self,
         surface: SurfaceKey,
         dpr: f64,
         background: LinearColor,
@@ -796,7 +797,7 @@ impl ViewportRenderer {
         scene_scroll: (i32, i32),
         built: &BuiltDocumentScene,
     ) -> Result<CompositeResult, String> {
-        let Some(prev) = self.last.as_ref() else {
+        let Some(prev) = self.last.as_mut() else {
             return rasterize_full_fallback(
                 &built.doc_units,
                 scene_scroll,
@@ -807,6 +808,7 @@ impl ViewportRenderer {
                 FallbackReason::FirstFrame,
             );
         };
+        prev.ensure_doc_units();
         if prev.nav_key != *nav_key {
             return rasterize_full_fallback(
                 &built.doc_units,
@@ -829,6 +831,7 @@ impl ViewportRenderer {
                 FallbackReason::SurfaceChange,
             );
         }
+        let prev_doc_units = prev.doc_units.as_deref().unwrap_or(&[]);
         if prev.scroll_mode == ScrollMode::DocumentSpace
             && built.scroll_mode == ScrollMode::DocumentSpace
         {
@@ -846,7 +849,7 @@ impl ViewportRenderer {
             return composite_incremental(
                 &prev.image,
                 prev.scroll,
-                &prev.doc_units,
+                prev_doc_units,
                 built.scroll,
                 &built.doc_units,
                 dpr,
@@ -860,7 +863,7 @@ impl ViewportRenderer {
             return composite_incremental(
                 &prev.image,
                 scene_scroll,
-                &prev.doc_units,
+                prev_doc_units,
                 scene_scroll,
                 &built.doc_units,
                 dpr,
@@ -944,6 +947,13 @@ struct CompositeResult {
     path: RenderPath,
 }
 
+struct CompositeMeta {
+    dirty_rects: Vec<DamageRect>,
+    dirty_pixels: usize,
+    blitted: bool,
+    path: RenderPath,
+}
+
 struct LoweredChunk {
     item_start: usize,
     item_end: usize,
@@ -997,11 +1007,22 @@ struct CachedViewport {
     canvas_fingerprint: u64,
     anim_time_bits: u64,
     retained_paint: Option<RetainedPaintScene>,
-    doc_units: Vec<SceneUnit>,
+    /// `None` while `retained_paint.chunks` has newer in-place updates; re-flattened lazily.
+    doc_units: Option<Vec<SceneUnit>>,
     image: Image,
 }
 
 impl CachedViewport {
+    fn ensure_doc_units(&mut self) {
+        if self.doc_units.is_none() {
+            let units = self
+                .retained_paint
+                .as_ref()
+                .map_or_else(Vec::new, |r| flatten_chunk_units(&r.chunks));
+            self.doc_units = Some(units);
+        }
+    }
+
     fn can_fast_update(
         &self,
         document: &Document,
@@ -1814,6 +1835,11 @@ fn apply_fast_canvas_updates(
     true
 }
 
+struct DirtyChunkDiff {
+    chunk_idx: usize,
+    old_units: Vec<SceneUnit>,
+}
+
 fn composite_fast_chunks(
     prev: &mut CachedViewport,
     glyph_text: &mut ShellGlyphText,
@@ -1822,10 +1848,9 @@ fn composite_fast_chunks(
     surface: SurfaceKey,
     dpr: f64,
     background: LinearColor,
-) -> Result<CompositeResult, String> {
+) -> Result<CompositeMeta, String> {
     if dirty_chunks.is_empty() {
-        return Ok(CompositeResult {
-            image: prev.image.clone(),
+        return Ok(CompositeMeta {
             dirty_rects: Vec::new(),
             dirty_pixels: 0,
             blitted: true,
@@ -1836,7 +1861,7 @@ fn composite_fast_chunks(
         .retained_paint
         .as_mut()
         .ok_or_else(|| "retained paint scene missing".to_owned())?;
-    let (old_dirty_units, new_dirty_units) = relower_dirty_chunks(
+    let diffs = relower_dirty_chunks(
         retained,
         dirty_chunks,
         surface.css_w,
@@ -1845,18 +1870,15 @@ fn composite_fast_chunks(
         background,
         glyph_text,
     )?;
-    prev.doc_units = flatten_chunk_units(&retained.chunks);
-    let result = composite_dirty_units_in_place(
-        &prev.image,
+    prev.doc_units = None;
+    composite_dirty_chunks_in_place(
+        &mut prev.image,
         scene_scroll,
         dpr,
         background,
-        &prev.doc_units,
-        &old_dirty_units,
-        &new_dirty_units,
-    )?;
-    prev.image = result.image.clone();
-    Ok(result)
+        &retained.chunks,
+        &diffs,
+    )
 }
 
 fn relower_dirty_chunks(
@@ -1867,9 +1889,8 @@ fn relower_dirty_chunks(
     dpr: f64,
     background: LinearColor,
     glyph_text: &mut ShellGlyphText,
-) -> Result<(Vec<SceneUnit>, Vec<SceneUnit>), String> {
-    let mut old_units = Vec::new();
-    let mut new_units = Vec::new();
+) -> Result<Vec<DirtyChunkDiff>, String> {
+    let mut diffs = Vec::with_capacity(dirty_chunks.len());
     for &chunk_idx in dirty_chunks {
         let Some(chunk) = retained.chunks.get_mut(chunk_idx) else {
             continue;
@@ -1883,11 +1904,13 @@ fn relower_dirty_chunks(
             background,
             glyph_text,
         )?;
-        old_units.extend(chunk.units.iter().cloned());
-        new_units.extend(replacement.iter().cloned());
-        chunk.units = replacement;
+        let old_units = std::mem::replace(&mut chunk.units, replacement);
+        diffs.push(DirtyChunkDiff {
+            chunk_idx,
+            old_units,
+        });
     }
-    Ok((old_units, new_units))
+    Ok(diffs)
 }
 
 fn tree_has_fixed_or_sticky(fragment: &Fragment, styles: &StyleMap) -> bool {
@@ -1927,18 +1950,36 @@ fn rasterize_full_fallback(
     })
 }
 
-/// Collects viewport-space dirty rectangles (expanded by blur padding) for
-/// every `BackdropFilter` unit in `units`. Returns `None` if any backdrop-
-/// filter unit is unbounded (requiring honest `FallbackReason::BackdropFilter`).
-fn collect_backdrop_rects(
-    units: &[SceneUnit],
+/// Viewport-space input/output footprints and paint-order key for one
+/// `BackdropFilter` unit (Spec: Filter Effects Level 2 §2).
+#[derive(Debug, Clone, Copy)]
+struct BackdropRegion {
+    /// Viewport pixels sampled by the backdrop blur (border-box + blur halo).
+    input_rect: PixelRect,
+    /// Viewport pixels written by the backdrop filter (clipped to border-box).
+    output_rect: PixelRect,
+    /// Lexicographical paint-order key `(chunk_idx, local_unit_idx)`.
+    paint_order: (usize, usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirtyEntry {
+    rect: PixelRect,
+    paint_order: (usize, usize),
+}
+
+/// Collects viewport-space `BackdropRegion`s for every `BackdropFilter` unit.
+/// Returns `false` if any backdrop-filter unit is unbounded (requiring honest
+/// `FallbackReason::BackdropFilter`).
+fn collect_backdrop_regions<'a>(
+    units: impl IntoIterator<Item = ((usize, usize), &'a SceneUnit)>,
     origin_x: f32,
     origin_y: f32,
     dev_w: u32,
     dev_h: u32,
-    out: &mut Vec<PixelRect>,
+    out: &mut Vec<BackdropRegion>,
 ) -> bool {
-    for unit in units {
+    for (paint_order, unit) in units {
         if !unit.has_backdrop_filter {
             continue;
         }
@@ -1951,34 +1992,59 @@ fn collect_backdrop_rects(
             x1: b.x1 - origin_x,
             y1: b.y1 - origin_y,
         };
-        if let Some(pr) = PixelRect::from_device_rect(shifted, unit.blur_pad_px, dev_w, dev_h) {
-            out.push(pr);
-        }
+        let Some(output_rect) = PixelRect::from_device_rect(shifted, 0, dev_w, dev_h) else {
+            continue;
+        };
+        let input_rect = PixelRect::from_device_rect(shifted, unit.blur_pad_px, dev_w, dev_h)
+            .unwrap_or(output_rect);
+        out.push(BackdropRegion {
+            input_rect,
+            output_rect,
+            paint_order,
+        });
     }
     true
 }
 
 /// Expands `dirty` to include any `BackdropFilter` region whose input pixels
-/// changed (on scroll, or by fixpoint overlap with an existing dirty rect).
+/// behind it changed (on scroll, or by paint-order-aware fixpoint overlap with
+/// a dirty unit painted at or before the backdrop).
+///
+/// Spec: Filter Effects Level 2 §2 — a `backdrop-filter` reads only content
+/// painted behind the element and writes only inside the element's border box.
+/// Changes strictly painted on top (`dirty.paint_order > backdrop.paint_order`)
+/// do not alter the backdrop's input outside the changed child's own dirty rect.
 fn expand_dirty_for_backdrops(
-    dirty: &mut Vec<PixelRect>,
-    backdrop_rects: &[PixelRect],
+    dirty: &mut Vec<DirtyEntry>,
+    backdrop_regions: &[BackdropRegion],
     scrolled: bool,
 ) {
-    if backdrop_rects.is_empty() {
+    if backdrop_regions.is_empty() {
         return;
     }
     if scrolled {
-        dirty.extend_from_slice(backdrop_rects);
+        for &bf in backdrop_regions {
+            dirty.push(DirtyEntry {
+                rect: bf.output_rect,
+                paint_order: bf.paint_order,
+            });
+        }
         return;
     }
-    let mut included = vec![false; backdrop_rects.len()];
+    let mut included = vec![false; backdrop_regions.len()];
     loop {
         let mut added = false;
-        for (idx, &bf) in backdrop_rects.iter().enumerate() {
-            if !included[idx] && dirty.iter().any(|r| r.touches_or_overlaps(bf)) {
+        for (idx, &bf) in backdrop_regions.iter().enumerate() {
+            if !included[idx]
+                && dirty.iter().any(|d| {
+                    d.paint_order <= bf.paint_order && d.rect.touches_or_overlaps(bf.input_rect)
+                })
+            {
                 included[idx] = true;
-                dirty.push(bf);
+                dirty.push(DirtyEntry {
+                    rect: bf.output_rect,
+                    paint_order: bf.paint_order,
+                });
                 added = true;
             }
         }
@@ -2000,14 +2066,14 @@ fn composite_scroll_only(
     let dev_h = prev_image.height;
     let (delta_x, delta_y) = scroll_delta_px(prev_scroll, new_scroll, dpr);
     let (origin_x, origin_y) = scroll_origin_px(new_scroll, dpr);
-    let mut backdrop_rects = Vec::new();
-    if !collect_backdrop_rects(
-        doc_units,
+    let mut backdrop_regions = Vec::new();
+    if !collect_backdrop_regions(
+        doc_units.iter().enumerate().map(|(i, u)| ((0, i), u)),
         origin_x,
         origin_y,
         dev_w,
         dev_h,
-        &mut backdrop_rects,
+        &mut backdrop_regions,
     ) {
         return rasterize_full_fallback(
             doc_units,
@@ -2031,9 +2097,15 @@ fn composite_scroll_only(
         );
     }
 
-    let mut dirty = exposed_scroll_strips(dev_w, dev_h, delta_x, delta_y);
-    expand_dirty_for_backdrops(&mut dirty, &backdrop_rects, true);
-    let merged = coalesce_dirty_rects(dirty);
+    let mut dirty: Vec<DirtyEntry> = exposed_scroll_strips(dev_w, dev_h, delta_x, delta_y)
+        .into_iter()
+        .map(|rect| DirtyEntry {
+            rect,
+            paint_order: (0, 0),
+        })
+        .collect();
+    expand_dirty_for_backdrops(&mut dirty, &backdrop_regions, true);
+    let merged = coalesce_dirty_rects(dirty.into_iter().map(|d| d.rect).collect());
     let total_dirty_area: usize = merged.iter().map(|r| r.area()).sum();
     let viewport_area = (dev_w as usize).saturating_mul(dev_h as usize).max(1);
     #[allow(clippy::cast_precision_loss)]
@@ -2081,22 +2153,20 @@ fn composite_incremental(
     let dev_h = prev_image.height;
     let (delta_x, delta_y) = scroll_delta_px(prev_scroll, new_scroll, dpr);
     let (origin_x, origin_y) = scroll_origin_px(new_scroll, dpr);
-    let mut backdrop_rects = Vec::new();
-    if !collect_backdrop_rects(
-        prev_units,
-        origin_x,
-        origin_y,
-        dev_w,
-        dev_h,
-        &mut backdrop_rects,
-    ) || !collect_backdrop_rects(
-        new_units,
-        origin_x,
-        origin_y,
-        dev_w,
-        dev_h,
-        &mut backdrop_rects,
-    ) {
+    let prev_has_unbounded_backdrop = prev_units
+        .iter()
+        .any(|u| u.has_backdrop_filter && u.bounds.is_none());
+    let mut backdrop_regions = Vec::new();
+    if prev_has_unbounded_backdrop
+        || !collect_backdrop_regions(
+            new_units.iter().enumerate().map(|(i, u)| ((0, i), u)),
+            origin_x,
+            origin_y,
+            dev_w,
+            dev_h,
+            &mut backdrop_regions,
+        )
+    {
         return rasterize_full_fallback(
             new_units,
             new_scroll,
@@ -2119,12 +2189,18 @@ fn composite_incremental(
         );
     }
 
-    let mut dirty = exposed_scroll_strips(dev_w, dev_h, delta_x, delta_y);
+    let mut dirty: Vec<DirtyEntry> = exposed_scroll_strips(dev_w, dev_h, delta_x, delta_y)
+        .into_iter()
+        .map(|rect| DirtyEntry {
+            rect,
+            paint_order: (0, 0),
+        })
+        .collect();
     append_diff_dirty_rects(
-        prev_units, new_units, origin_x, origin_y, dev_w, dev_h, &mut dirty,
+        prev_units, new_units, 0, origin_x, origin_y, dev_w, dev_h, &mut dirty,
     );
-    expand_dirty_for_backdrops(&mut dirty, &backdrop_rects, delta_x != 0 || delta_y != 0);
-    let merged = coalesce_dirty_rects(dirty);
+    expand_dirty_for_backdrops(&mut dirty, &backdrop_regions, delta_x != 0 || delta_y != 0);
+    let merged = coalesce_dirty_rects(dirty.into_iter().map(|d| d.rect).collect());
     if merged.is_empty() && delta_x == 0 && delta_y == 0 {
         return Ok(CompositeResult {
             image: prev_image.clone(),
@@ -2169,56 +2245,94 @@ fn composite_incremental(
     })
 }
 
-/// Fast in-place dirty patch composition for zero-scroll compositor animation
-/// and `<canvas>` updates where only `old_dirty_units -> new_dirty_units`
-/// changed.
-fn composite_dirty_units_in_place(
-    prev_image: &Image,
+fn rasterize_full_chunks_in_place(
+    prev_image: &mut Image,
+    chunks: &[LoweredChunk],
     scene_scroll: (i32, i32),
     dpr: f64,
     background: LinearColor,
-    full_doc_units: &[SceneUnit],
-    old_dirty_units: &[SceneUnit],
-    new_dirty_units: &[SceneUnit],
-) -> Result<CompositeResult, String> {
+    reason: FallbackReason,
+) -> Result<CompositeMeta, String> {
+    let full = PixelRect::new(0, 0, prev_image.width, prev_image.height);
+    let all_units = chunks.iter().flat_map(|c| c.units.iter());
+    *prev_image = rasterize_viewport_rect_units(
+        all_units,
+        scene_scroll,
+        dpr,
+        prev_image.width,
+        prev_image.height,
+        full,
+        background,
+    )?;
+    Ok(CompositeMeta {
+        dirty_rects: vec![full.to_damage_rect()],
+        dirty_pixels: full.area(),
+        blitted: false,
+        path: RenderPath::FullFallback(reason),
+    })
+}
+
+/// Fast in-place dirty patch composition for zero-scroll compositor animation
+/// and `<canvas>` updates where only `diffs` chunks changed. Patches
+/// `prev_image.pixels` in place without cloning the full framebuffer or
+/// flattening unchanged chunks.
+fn composite_dirty_chunks_in_place(
+    prev_image: &mut Image,
+    scene_scroll: (i32, i32),
+    dpr: f64,
+    background: LinearColor,
+    chunks: &[LoweredChunk],
+    diffs: &[DirtyChunkDiff],
+) -> Result<CompositeMeta, String> {
     let dev_w = prev_image.width;
     let dev_h = prev_image.height;
     let (origin_x, origin_y) = scroll_origin_px(scene_scroll, dpr);
-    let mut backdrop_rects = Vec::new();
-    if !collect_backdrop_rects(
-        full_doc_units,
+    let mut backdrop_regions = Vec::new();
+    let all_units_with_order = chunks.iter().enumerate().flat_map(|(chunk_idx, chunk)| {
+        chunk
+            .units
+            .iter()
+            .enumerate()
+            .map(move |(unit_idx, unit)| ((chunk_idx, unit_idx), unit))
+    });
+    if !collect_backdrop_regions(
+        all_units_with_order,
         origin_x,
         origin_y,
         dev_w,
         dev_h,
-        &mut backdrop_rects,
+        &mut backdrop_regions,
     ) {
-        return rasterize_full_fallback(
-            full_doc_units,
+        return rasterize_full_chunks_in_place(
+            prev_image,
+            chunks,
             scene_scroll,
             dpr,
-            dev_w,
-            dev_h,
             background,
             FallbackReason::BackdropFilter,
         );
     }
 
     let mut dirty = Vec::new();
-    append_diff_dirty_rects(
-        old_dirty_units,
-        new_dirty_units,
-        origin_x,
-        origin_y,
-        dev_w,
-        dev_h,
-        &mut dirty,
-    );
-    expand_dirty_for_backdrops(&mut dirty, &backdrop_rects, false);
-    let merged = coalesce_dirty_rects(dirty);
+    for diff in diffs {
+        let Some(chunk) = chunks.get(diff.chunk_idx) else {
+            continue;
+        };
+        append_diff_dirty_rects(
+            &diff.old_units,
+            &chunk.units,
+            diff.chunk_idx,
+            origin_x,
+            origin_y,
+            dev_w,
+            dev_h,
+            &mut dirty,
+        );
+    }
+    expand_dirty_for_backdrops(&mut dirty, &backdrop_regions, false);
+    let merged = coalesce_dirty_rects(dirty.into_iter().map(|d| d.rect).collect());
     if merged.is_empty() {
-        return Ok(CompositeResult {
-            image: prev_image.clone(),
+        return Ok(CompositeMeta {
             dirty_rects: Vec::new(),
             dirty_pixels: 0,
             blitted: true,
@@ -2230,23 +2344,22 @@ fn composite_dirty_units_in_place(
     let viewport_area = (dev_w as usize).saturating_mul(dev_h as usize).max(1);
     #[allow(clippy::cast_precision_loss)]
     if (total_dirty_area as f64) / (viewport_area as f64) >= FULL_REPAINT_AREA_RATIO {
-        return rasterize_full_fallback(
-            full_doc_units,
+        return rasterize_full_chunks_in_place(
+            prev_image,
+            chunks,
             scene_scroll,
             dpr,
-            dev_w,
-            dev_h,
             background,
             FallbackReason::LargeDirtyArea,
         );
     }
 
-    let mut pixels = prev_image.pixels.clone();
     let mut damage_rects = Vec::with_capacity(merged.len());
     for rect in &merged {
         damage_rects.push(rect.to_damage_rect());
-        let patch = rasterize_viewport_rect(
-            full_doc_units,
+        let all_units = chunks.iter().flat_map(|c| c.units.iter());
+        let patch = rasterize_viewport_rect_units(
+            all_units,
             scene_scroll,
             dpr,
             dev_w,
@@ -2254,11 +2367,9 @@ fn composite_dirty_units_in_place(
             *rect,
             background,
         )?;
-        copy_patch_into(&mut pixels, dev_w, &patch, *rect);
+        copy_patch_into(&mut prev_image.pixels, dev_w, &patch, *rect);
     }
-    let image = Image::new(dev_w, dev_h, pixels).map_err(|err| err.to_string())?;
-    Ok(CompositeResult {
-        image,
+    Ok(CompositeMeta {
         dirty_rects: damage_rects,
         dirty_pixels: total_dirty_area,
         blitted: true,
@@ -2351,15 +2462,17 @@ fn exposed_scroll_strips(dev_w: u32, dev_h: u32, delta_x: i32, delta_y: i32) -> 
 
 /// Diffs two ordered top-level `SceneUnit` slices using common prefix/suffix
 /// matching and projects every changed/added/removed unit's bounds into
-/// viewport device pixels.
+/// viewport device pixels tagged with its paint-order key `(chunk_idx, idx)`.
+#[allow(clippy::too_many_arguments)]
 fn append_diff_dirty_rects(
     old_units: &[SceneUnit],
     new_units: &[SceneUnit],
+    chunk_idx: usize,
     origin_x: f32,
     origin_y: f32,
     dev_w: u32,
     dev_h: u32,
-    out: &mut Vec<PixelRect>,
+    out: &mut Vec<DirtyEntry>,
 ) {
     let min_len = old_units.len().min(new_units.len());
     let mut prefix = 0usize;
@@ -2373,7 +2486,7 @@ fn append_diff_dirty_rects(
         suffix += 1;
     }
 
-    let push_unit = |unit: &SceneUnit, out: &mut Vec<PixelRect>| {
+    let push_unit = |idx: usize, unit: &SceneUnit, out: &mut Vec<DirtyEntry>| {
         if let Some(b) = unit.bounds {
             let shifted = Rect {
                 x0: b.x0 - origin_x,
@@ -2382,16 +2495,26 @@ fn append_diff_dirty_rects(
                 y1: b.y1 - origin_y,
             };
             if let Some(pr) = PixelRect::from_device_rect(shifted, unit.blur_pad_px, dev_w, dev_h) {
-                out.push(pr);
+                out.push(DirtyEntry {
+                    rect: pr,
+                    paint_order: (chunk_idx, idx),
+                });
             }
         }
     };
 
+    // Every removed/replaced old unit sat strictly after `new_units[..prefix]`
+    // and at or before `new_units[prefix..]`, so tag it at `(chunk_idx, prefix)`
+    // in `new_units`'s paint-order coordinate space (preserving soundness even
+    // when 2+ units are removed before a matched suffix containing a backdrop).
     for unit in &old_units[prefix..old_units.len() - suffix] {
-        push_unit(unit, out);
+        push_unit(prefix, unit, out);
     }
-    for unit in &new_units[prefix..new_units.len() - suffix] {
-        push_unit(unit, out);
+    for (offset, unit) in new_units[prefix..new_units.len() - suffix]
+        .iter()
+        .enumerate()
+    {
+        push_unit(prefix + offset, unit, out);
     }
 }
 
@@ -2445,6 +2568,29 @@ fn rasterize_viewport_rect(
     target: PixelRect,
     background: LinearColor,
 ) -> Result<Image, String> {
+    rasterize_viewport_rect_units(
+        doc_units.iter(),
+        scroll,
+        dpr,
+        dev_w,
+        dev_h,
+        target,
+        background,
+    )
+}
+
+fn rasterize_viewport_rect_units<'a, I>(
+    doc_units: I,
+    scroll: (i32, i32),
+    dpr: f64,
+    dev_w: u32,
+    dev_h: u32,
+    target: PixelRect,
+    background: LinearColor,
+) -> Result<Image, String>
+where
+    I: Iterator<Item = &'a SceneUnit> + Clone,
+{
     let (origin_x, origin_y) = scroll_origin_px(scroll, dpr);
     let doc_target = Rect {
         x0: origin_x + f32_from_u32(target.x0),
@@ -2457,7 +2603,7 @@ fn rasterize_viewport_rect(
     // we pad the local raster surface (clamped to the viewport edges so edge
     // sampling matches full-viewport rasterization) and crop back cleanly.
     let mut blur_pad = 0u32;
-    for unit in doc_units {
+    for unit in doc_units.clone() {
         if unit_intersects(unit, doc_target) {
             blur_pad = blur_pad.max(unit.blur_pad_px);
         }
@@ -4594,6 +4740,143 @@ mod tests {
             "canvas-only update dirtied {} px",
             renderer.last_stats().dirty_pixels
         );
+        Ok(())
+    }
+
+    #[test]
+    fn backdrop_filter_child_animation_does_not_expand_header_dirty_rect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. An animated child `.dot` painted ON TOP of a full-width blurred header
+        //    must keep dirty area confined to the dot (not the entire header) while
+        //    matching cold full-frame pixels bit-for-bit.
+        let html_child_above = r#"<!doctype html><html><head><style>
+            body { margin: 0; background: #0b0d10; }
+            .stripes { position: absolute; left: 0; top: 0; width: 480px; height: 140px;
+                       background: linear-gradient(90deg, #ef4444, #3b82f6, #10b981); }
+            header { position: fixed; top: 0; left: 0; right: 0; height: 52px;
+                     background: rgba(11, 13, 16, 0.55); backdrop-filter: blur(14px);
+                     display: flex; align-items: center; padding: 0 20px; }
+            @keyframes pulse { 0% { opacity: 0.3; } 100% { opacity: 1.0; } }
+            .dot { width: 12px; height: 12px; border-radius: 6px; background: #22c55e;
+                   animation: pulse 400ms linear infinite; }
+        </style></head><body>
+            <div class="stripes"></div>
+            <header><div class="dot"></div></header>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html_child_above)?;
+        let mut opts = RenderOptions::new(480.0);
+        opts.viewport_height = 140.0;
+        opts.device_scale = 2.0;
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+
+        let mut renderer = ViewportRenderer::new();
+        doc.set_transition_time_ms(0.0);
+        let f0 = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(f0.image, render_live_document_view(&doc, &opts)?.image);
+
+        doc.set_transition_time_ms(200.0);
+        let f1 = renderer.render_document_view(&doc, &opts)?;
+        let ref1 = render_live_document_view(&doc, &opts)?;
+        assert_eq!(
+            f1.image, ref1.image,
+            "child animated on top of backdrop-filter must match cold reference bit-for-bit"
+        );
+        assert!(renderer.last_stats().reused_scene);
+        assert_eq!(renderer.last_damage_report().path, RenderPath::Incremental);
+        // Header is 960 x 104 = 99,840 dev px; dot is only 24 x 24 = 576 dev px.
+        assert!(
+            renderer.last_stats().dirty_pixels <= 2_500,
+            "child painted above backdrop expanded dirty area to {} px (header is ~99,840 px)",
+            renderer.last_stats().dirty_pixels
+        );
+
+        // 2. Conversely, an animated element painted BEHIND the blurred header
+        //    overlapping its blur halo MUST expand the header output rect and
+        //    match cold full-frame pixels bit-for-bit.
+        let html_behind = r#"<!doctype html><html><head><style>
+            body { margin: 0; background: #0b0d10; }
+            @keyframes drift { 0% { transform: translateX(0px); } 100% { transform: translateX(40px); } }
+            .behind { position: absolute; left: 40px; top: 8px; width: 40px; height: 36px;
+                      background: #f59e0b; animation: drift 400ms linear infinite; }
+            header { position: fixed; top: 0; left: 0; right: 0; height: 52px;
+                     background: rgba(11, 13, 16, 0.45); backdrop-filter: blur(8px); }
+        </style></head><body>
+            <div class="behind"></div>
+            <header></header>
+        </body></html>"#;
+
+        let mut doc2 = Document::new()?;
+        doc2.set_document_html(html_behind)?;
+        let mut renderer2 = ViewportRenderer::new();
+        doc2.set_transition_time_ms(0.0);
+        let g0 = renderer2.render_document_view(&doc2, &opts)?;
+        assert_eq!(g0.image, render_live_document_view(&doc2, &opts)?.image);
+
+        doc2.set_transition_time_ms(200.0);
+        let g1 = renderer2.render_document_view(&doc2, &opts)?;
+        let ref_g1 = render_live_document_view(&doc2, &opts)?;
+        assert_eq!(
+            g1.image, ref_g1.image,
+            "element animated behind backdrop-filter must expand header and match cold reference"
+        );
+        assert_eq!(renderer2.last_damage_report().path, RenderPath::Incremental);
+        assert!(
+            renderer2.last_stats().dirty_pixels >= 960 * 104,
+            "element behind backdrop must dirty header output rect, got {} px",
+            renderer2.last_stats().dirty_pixels
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_multiple_elements_before_backdrop_filter_invalidates_backdrop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Removing 2+ elements before a matched suffix containing a blurred
+        // header (where the second removed element overlaps the backdrop halo)
+        // must still invalidate the header and match cold pixels bit-for-bit.
+        let html_remove = r#"<!doctype html><html><head><style>
+            body { margin: 0; background: #0b0d10; }
+            #a { position: absolute; left: 10px; top: 90px; width: 30px; height: 20px; background: #3b82f6; }
+            #b { position: absolute; left: 80px; top: 10px; width: 60px; height: 32px; background: #f97316; }
+            header { position: fixed; top: 0; left: 0; right: 0; height: 52px;
+                     background: rgba(11, 13, 16, 0.45); backdrop-filter: blur(10px); }
+        </style></head><body id="root">
+            <div id="a"></div>
+            <div id="b"></div>
+            <header></header>
+        </body></html>"#;
+
+        let mut opts = RenderOptions::new(480.0);
+        opts.viewport_height = 140.0;
+        opts.device_scale = 2.0;
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = false;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html_remove)?;
+        let mut renderer = ViewportRenderer::new();
+        let before_remove = renderer.render_document_view(&doc, &opts)?;
+        assert_eq!(
+            before_remove.image,
+            render_live_document_view(&doc, &opts)?.image
+        );
+
+        let body = doc.get_element_by_id("root")?.ok_or("missing #root")?;
+        let el_a = doc.get_element_by_id("a")?.ok_or("missing #a")?;
+        let el_b = doc.get_element_by_id("b")?.ok_or("missing #b")?;
+        doc.remove_child(body, el_a)?;
+        doc.remove_child(body, el_b)?;
+
+        let after_remove = renderer.render_document_view(&doc, &opts)?;
+        let cold_after_remove = render_live_document_view(&doc, &opts)?;
+        assert_eq!(
+            after_remove.image, cold_after_remove.image,
+            "removing 2+ elements before a backdrop-filter header must invalidate the backdrop"
+        );
+        assert_ne!(before_remove.image, after_remove.image);
         Ok(())
     }
 }

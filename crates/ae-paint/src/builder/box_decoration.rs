@@ -4951,6 +4951,13 @@ fn subtract_rect(outer: BoxRect, cutout: BoxRect) -> Vec<BoxRect> {
     bands
 }
 
+#[inline]
+fn ellipse_dist_sq(x: f64, y: f64, cx: f64, cy: f64, r: Radius) -> f64 {
+    let dx = (x - cx) / r.x;
+    let dy = (y - cy) / r.y;
+    dx * dx + dy * dy
+}
+
 /// Subpixel coverage (`[0, 1]`) of pixel `[px, px+1] x [py, py+1]` against `(rect, corners)`.
 fn rounded_rect_pixel_coverage(rect: BoxRect, corners: Corners, px: f64, py: f64) -> f32 {
     if rect.is_empty()
@@ -4975,6 +4982,62 @@ fn rounded_rect_pixel_coverage(rect: BoxRect, corners: Corners, px: f64, py: f64
             return 0.0;
         }
         return (ox * oy).clamp(0.0, 1.0) as f32;
+    }
+    // Bit-exact fast accept/reject for corner pixels wholly inside one normalized quadrant:
+    // because ellipse distance is monotone in both axes per quadrant, checking only the
+    // farthest/closest pixel corners eliminates 16x supersampling away from the 1px arc.
+    if px >= rect.x0 && px + 1.0 <= rect.x1 && py >= rect.y0 && py + 1.0 <= rect.y1 {
+        if px + 1.0 <= rect.x0 + corners.top_left.x && py + 1.0 <= rect.y0 + corners.top_left.y {
+            let r = corners.top_left;
+            if r.x <= EPS || r.y <= EPS {
+                return 1.0;
+            }
+            let (cx, cy) = (rect.x0 + r.x, rect.y0 + r.y);
+            if ellipse_dist_sq(px, py, cx, cy, r) <= 1.0 {
+                return 1.0;
+            }
+            if ellipse_dist_sq(px + 1.0, py + 1.0, cx, cy, r) > 1.0 {
+                return 0.0;
+            }
+        } else if px >= rect.x1 - corners.top_right.x && py + 1.0 <= rect.y0 + corners.top_right.y {
+            let r = corners.top_right;
+            if r.x <= EPS || r.y <= EPS {
+                return 1.0;
+            }
+            let (cx, cy) = (rect.x1 - r.x, rect.y0 + r.y);
+            if ellipse_dist_sq(px + 1.0, py, cx, cy, r) <= 1.0 {
+                return 1.0;
+            }
+            if ellipse_dist_sq(px, py + 1.0, cx, cy, r) > 1.0 {
+                return 0.0;
+            }
+        } else if px >= rect.x1 - corners.bottom_right.x && py >= rect.y1 - corners.bottom_right.y {
+            let r = corners.bottom_right;
+            if r.x <= EPS || r.y <= EPS {
+                return 1.0;
+            }
+            let (cx, cy) = (rect.x1 - r.x, rect.y1 - r.y);
+            if ellipse_dist_sq(px + 1.0, py + 1.0, cx, cy, r) <= 1.0 {
+                return 1.0;
+            }
+            if ellipse_dist_sq(px, py, cx, cy, r) > 1.0 {
+                return 0.0;
+            }
+        } else if px + 1.0 <= rect.x0 + corners.bottom_left.x
+            && py >= rect.y1 - corners.bottom_left.y
+        {
+            let r = corners.bottom_left;
+            if r.x <= EPS || r.y <= EPS {
+                return 1.0;
+            }
+            let (cx, cy) = (rect.x0 + r.x, rect.y1 - r.y);
+            if ellipse_dist_sq(px, py + 1.0, cx, cy, r) <= 1.0 {
+                return 1.0;
+            }
+            if ellipse_dist_sq(px + 1.0, py, cx, cy, r) > 1.0 {
+                return 0.0;
+            }
+        }
     }
     let mut hits = 0u32;
     for sy in 0..4 {
@@ -5189,15 +5252,15 @@ enum ShadowKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct BoxRectKey([u64; 4]);
+struct BoxRectKey([i64; 4]);
 
 impl BoxRectKey {
     fn from_rect(rect: BoxRect) -> Self {
         Self([
-            canonical_f64_bits(rect.x0),
-            canonical_f64_bits(rect.y0),
-            canonical_f64_bits(rect.x1),
-            canonical_f64_bits(rect.y1),
+            quantize_coord(rect.x0),
+            quantize_coord(rect.y0),
+            quantize_coord(rect.x1),
+            quantize_coord(rect.y1),
         ])
     }
 
@@ -5205,19 +5268,19 @@ impl BoxRectKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct CornersKey([u64; 8]);
+struct CornersKey([i64; 8]);
 
 impl CornersKey {
     fn from_corners(c: Corners) -> Self {
         Self([
-            canonical_f64_bits(c.top_left.x),
-            canonical_f64_bits(c.top_left.y),
-            canonical_f64_bits(c.top_right.x),
-            canonical_f64_bits(c.top_right.y),
-            canonical_f64_bits(c.bottom_right.x),
-            canonical_f64_bits(c.bottom_right.y),
-            canonical_f64_bits(c.bottom_left.x),
-            canonical_f64_bits(c.bottom_left.y),
+            quantize_coord(c.top_left.x),
+            quantize_coord(c.top_left.y),
+            quantize_coord(c.top_right.x),
+            quantize_coord(c.top_right.y),
+            quantize_coord(c.bottom_right.x),
+            quantize_coord(c.bottom_right.y),
+            quantize_coord(c.bottom_left.x),
+            quantize_coord(c.bottom_left.y),
         ])
     }
 
@@ -5238,6 +5301,16 @@ struct ShadowCacheKey {
     alpha_bits: u32,
 }
 
+/// Quantizes relative shadow coordinates to `1/65536` CSS pixel (~1.5e-5 px,
+/// far below the 1/4 px supersampling grid) so identical boxes at different
+/// document offsets do not miss the cache due to IEEE-754 subtraction ULP noise.
+fn quantize_coord(value: f64) -> i64 {
+    if !value.is_finite() {
+        return 0;
+    }
+    (value * 65_536.0).round() as i64
+}
+
 fn canonical_f64_bits(value: f64) -> u64 {
     if value == 0.0 { 0 } else { value.to_bits() }
 }
@@ -5255,8 +5328,10 @@ fn relative_box(rect: BoxRect, origin_x: f64, origin_y: f64) -> BoxRect {
     }
 }
 
-const SHADOW_CACHE_MAX_ENTRIES: usize = 256;
-const SHADOW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Bounded LRU shadow cache sized to match `MAX_BOX_SHADOW_PIXELS * 4` (64 MiB)
+/// so a single page's full shadow working set does not self-evict on rebuilds.
+const SHADOW_CACHE_MAX_ENTRIES: usize = 512;
+const SHADOW_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 struct ShadowCacheEntry {
     image: std::sync::Arc<ae_raster::scene::Image>,
@@ -5296,7 +5371,7 @@ impl ShadowImageCache {
 
     fn insert(&mut self, key: ShadowCacheKey, image: std::sync::Arc<ae_raster::scene::Image>) {
         let bytes = image.pixels.len();
-        if self.max_entries == 0 || bytes > self.max_bytes / 4 {
+        if self.max_entries == 0 || bytes > self.max_bytes / 2 {
             return;
         }
         if let Some(prev) = self.entries.remove(&key) {
@@ -5406,11 +5481,16 @@ fn rasterize_outer_box_shadow(
         let w_usize = width as usize;
         let h_usize = height as usize;
         let mut alpha = vec![0.0_f32; px_count];
-        for row in 0..h_usize {
+        let row_start = (local_shadow.y0.floor().max(0.0) as usize).min(h_usize);
+        let row_end = (local_shadow.y1.ceil().max(0.0) as usize).min(h_usize);
+        let col_start = (local_shadow.x0.floor().max(0.0) as usize).min(w_usize);
+        let col_end = (local_shadow.x1.ceil().max(0.0) as usize).min(w_usize);
+        for row in row_start..row_end {
             let py = row as f64;
-            for col in 0..w_usize {
+            let row_off = row * w_usize;
+            for col in col_start..col_end {
                 let px = col as f64;
-                alpha[row * w_usize + col] =
+                alpha[row_off + col] =
                     rounded_rect_pixel_coverage(local_shadow, shadow_corners, px, py);
             }
         }
@@ -5419,10 +5499,25 @@ fn rasterize_outer_box_shadow(
         pixels.try_reserve_exact(byte_len).ok()?;
         for row in 0..h_usize {
             let py = row as f64;
+            let row_off = row * w_usize;
+            let row_hits_border = py + 1.0 > local_border.y0 && py < local_border.y1;
             for col in 0..w_usize {
-                let px = col as f64;
-                let mask = 1.0 - rounded_rect_pixel_coverage(local_border, border_corners, px, py);
-                let a = (alpha[row * w_usize + col] * mask * color.a).clamp(0.0, 1.0);
+                let blurred = alpha[row_off + col];
+                if blurred <= 0.0 {
+                    pixels.extend_from_slice(&[r_u8, g_u8, b_u8, 0]);
+                    continue;
+                }
+                let mask = if row_hits_border {
+                    let px = col as f64;
+                    if px + 1.0 > local_border.x0 && px < local_border.x1 {
+                        1.0 - rounded_rect_pixel_coverage(local_border, border_corners, px, py)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+                let a = (blurred * mask * color.a).clamp(0.0, 1.0);
                 let a_u8 = (a * 255.0).round() as u8;
                 pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
             }
@@ -5507,11 +5602,17 @@ fn rasterize_inset_box_shadow(
     let image = cached_shadow_image(key, || {
         let mut alpha = vec![1.0_f32; mask_pixels];
         if !hole_empty {
-            for row in 0..gh {
-                let py = row as f64 - pad as f64;
-                for col in 0..gw {
-                    let px = col as f64 - pad as f64;
-                    alpha[row * gw + col] =
+            let pad_f = pad as f64;
+            let row_start = ((local_hole.y0 + pad_f).floor().max(0.0) as usize).min(gh);
+            let row_end = ((local_hole.y1 + pad_f).ceil().max(0.0) as usize).min(gh);
+            let col_start = ((local_hole.x0 + pad_f).floor().max(0.0) as usize).min(gw);
+            let col_end = ((local_hole.x1 + pad_f).ceil().max(0.0) as usize).min(gw);
+            for row in row_start..row_end {
+                let py = row as f64 - pad_f;
+                let row_off = row * gw;
+                for col in col_start..col_end {
+                    let px = col as f64 - pad_f;
+                    alpha[row_off + col] =
                         1.0 - rounded_rect_pixel_coverage(local_hole, hole_corners, px, py);
                 }
             }
@@ -5521,11 +5622,16 @@ fn rasterize_inset_box_shadow(
         pixels.try_reserve_exact(byte_len).ok()?;
         for row in 0..h_usize {
             let py = row as f64;
+            let row_off = (row + pad) * gw;
             for col in 0..w_usize {
+                let blurred = alpha[row_off + col + pad];
+                if blurred <= 0.0 {
+                    pixels.extend_from_slice(&[r_u8, g_u8, b_u8, 0]);
+                    continue;
+                }
                 let px = col as f64;
                 let clip_cov = rounded_rect_pixel_coverage(local_padding, padding_corners, px, py);
-                let a =
-                    (alpha[(row + pad) * gw + (col + pad)] * clip_cov * color.a).clamp(0.0, 1.0);
+                let a = (blurred * clip_cov * color.a).clamp(0.0, 1.0);
                 let a_u8 = (a * 255.0).round() as u8;
                 pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
             }
@@ -6124,6 +6230,109 @@ mod tests {
         assert!(cache.get(&k1).is_some());
         assert!(cache.get(&k2).is_none());
         assert!(cache.get(&k3).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_rounded_rect_coverage_is_bit_exact_and_ulp_noise_hits_shadow_cache()
+    -> Result<(), String> {
+        let cases = [
+            (
+                BoxRect {
+                    x0: 0.25,
+                    y0: 0.75,
+                    x1: 40.25,
+                    y1: 20.75,
+                },
+                Corners {
+                    top_left: Radius { x: 10.0, y: 10.0 },
+                    top_right: Radius { x: 10.0, y: 10.0 },
+                    bottom_right: Radius { x: 10.0, y: 10.0 },
+                    bottom_left: Radius { x: 10.0, y: 10.0 },
+                },
+            ),
+            (
+                BoxRect {
+                    x0: 1.0,
+                    y0: 2.0,
+                    x1: 31.0,
+                    y1: 32.0,
+                },
+                Corners {
+                    top_left: Radius { x: 15.0, y: 15.0 },
+                    top_right: Radius { x: 8.0, y: 12.0 },
+                    bottom_right: Radius { x: 0.0, y: 0.0 },
+                    bottom_left: Radius { x: 12.0, y: 6.0 },
+                },
+            ),
+        ];
+        for (rect, corners) in cases {
+            for py in 0..35 {
+                for px in 0..45 {
+                    let got =
+                        rounded_rect_pixel_coverage(rect, corners, f64::from(px), f64::from(py));
+                    let mut hits = 0u32;
+                    for sy in 0..4 {
+                        let y = f64::from(py) + (f64::from(sy) + 0.5) * 0.25;
+                        for sx in 0..4 {
+                            let x = f64::from(px) + (f64::from(sx) + 0.5) * 0.25;
+                            if point_in_rounded_rect(rect, corners, x, y) {
+                                hits += 1;
+                            }
+                        }
+                    }
+                    let brute = hits as f32 / 16.0;
+                    // On straight edges outside corners, analytical coverage matches exact area;
+                    // inside corner quadrants both paths must agree bit-for-bit.
+                    let in_corner = (f64::from(px) < rect.x0 + corners.top_left.x
+                        && f64::from(py) < rect.y0 + corners.top_left.y)
+                        || (f64::from(px) + 1.0 > rect.x1 - corners.top_right.x
+                            && f64::from(py) < rect.y0 + corners.top_right.y)
+                        || (f64::from(px) + 1.0 > rect.x1 - corners.bottom_right.x
+                            && f64::from(py) + 1.0 > rect.y1 - corners.bottom_right.y)
+                        || (f64::from(px) < rect.x0 + corners.bottom_left.x
+                            && f64::from(py) + 1.0 > rect.y1 - corners.bottom_left.y);
+                    if in_corner {
+                        assert_eq!(got.to_bits(), brute.to_bits(), "mismatch at ({px},{py})");
+                    }
+                }
+            }
+        }
+        // Identical boxes separated by fractional-safe integer offsets with IEEE-754
+        // subtraction ULP noise must share the same cached shadow image.
+        let mut diag = BuildDiagnostics::default();
+        let corners = Corners {
+            top_left: Radius { x: 12.0, y: 12.0 },
+            top_right: Radius { x: 12.0, y: 12.0 },
+            bottom_right: Radius { x: 12.0, y: 12.0 },
+            bottom_left: Radius { x: 12.0, y: 12.0 },
+        };
+        let color = Rgba::from_u8(0, 0, 0, 96);
+        let slot = NodeSlot::new(9, 0);
+        let a_box = BoxRect {
+            x0: 100.3,
+            y0: 200.3,
+            x1: 180.3,
+            y1: 240.3,
+        };
+        let b_box = BoxRect {
+            x0: 1100.3,
+            y0: 2200.3,
+            x1: 1180.3,
+            y1: 2240.3,
+        };
+        let a = rasterize_outer_box_shadow(
+            a_box, corners, a_box, corners, 12.0, color, slot, &mut diag,
+        )
+        .ok_or_else(|| "missing a".to_owned())?;
+        let b = rasterize_outer_box_shadow(
+            b_box, corners, b_box, corners, 12.0, color, slot, &mut diag,
+        )
+        .ok_or_else(|| "missing b".to_owned())?;
+        let (DisplayItemKind::Image(ta), DisplayItemKind::Image(tb)) = (&a.kind, &b.kind) else {
+            return Err("expected image tiles".to_owned());
+        };
+        assert!(std::sync::Arc::ptr_eq(&ta.image, &tb.image));
         Ok(())
     }
 }

@@ -5,10 +5,11 @@ mod geometry;
 mod input_edit;
 mod replay;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -19,12 +20,12 @@ use ae_compositor::{
     pixel_offset, present_one_frame,
 };
 use ae_dom::{Document, DomError};
-use ae_embed::EmbedError;
 use ae_embed::sdk::{
     Engine, EngineConfig, HostSurface, NavigationDecision, NavigationEvent, PartitionSpec,
     StoragePartition, ViewDelegate, WebView,
 };
-use ae_js_vm::HostMouseEvent;
+use ae_embed::{DocumentView, EmbedError};
+use ae_js_vm::{DomHostError, HostMouseEvent};
 use ae_kernel::{
     BfcachePolicy, ChildFrame, DocumentSnapshot, FocusTarget, FrameBox, HistoryError, HistoryEvent,
     HistoryOutcome, IsolatedSession, IsolationMode, KernelError, NavigateDisposition,
@@ -34,6 +35,10 @@ use ae_net::Headers;
 use ae_net::NetworkPartitionKey;
 use ae_net::cache::{CacheDecision, CacheEntry};
 use ae_net::cookies::{CookieRequest, parse_set_cookie};
+use ae_shell_headless::net_loader::SharedSubresourceCache;
+use ae_shell_headless::render::{
+    LiveRenderCache, PreparedLiveScene, RenderOptions, prepare_live_document_scene,
+};
 use ae_url::Url;
 
 pub use geometry::{
@@ -407,6 +412,11 @@ pub struct InteractiveBrowser {
     stylesheets: geometry::StylesheetCache,
     /// Per-tab bounded cache for prefetched external scripts and ES modules.
     scripts: ScriptCache,
+    /// Shared progressive subresource cache backing live `DocumentView` CSS
+    /// layout/style queries (`getComputedStyle`, `getBoundingClientRect`, `matchMedia`).
+    subresource_cache: Option<SharedSubresourceCache>,
+    /// Live root viewport dimensions shared with the active `ShellDocumentView`.
+    viewport_cell: Rc<Cell<(f64, f64)>>,
     /// Whether layout queries include host system fonts (matches headed renderer).
     system_fonts: bool,
     /// When `true`, the embedder rasterizes frames directly via
@@ -536,6 +546,14 @@ impl InteractiveBrowser {
                 "initial navigation was cancelled by delegate".to_owned(),
             ));
         }
+        let viewport_cell = Rc::new(Cell::new((f64::from(viewport.0), f64::from(viewport.1))));
+        view.set_document_view(Rc::new(ShellDocumentView::new(
+            Rc::clone(&viewport_cell),
+            initial_url,
+            base_dir.as_deref(),
+            None,
+            system_fonts,
+        )));
         let scripts = ScriptCache::default();
         let script_report =
             run_view_scripts(&mut view, initial_url, base_dir.as_deref(), &scripts)?;
@@ -545,19 +563,7 @@ impl InteractiveBrowser {
         let stop_ids: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
         kernel.set_focusables(root_frame, &stop_ids)?;
 
-        let snapshot = DocumentSnapshot {
-            body: snapshot_html(&view)?,
-            scroll_x: 0,
-            scroll_y: 0,
-        };
-        let history = SessionHistory::start(
-            initial_url,
-            snapshot,
-            BfcachePolicy {
-                unload_listener: false,
-                no_store: false,
-            },
-        )?;
+        let history = start_root_history(initial_url, snapshot_html(&view)?)?;
 
         let mut frames = BTreeMap::new();
         frames.insert(
@@ -595,6 +601,8 @@ impl InteractiveBrowser {
             script_errors: script_report.errors,
             stylesheets: Arc::new(Mutex::new(HashMap::new())),
             scripts,
+            subresource_cache: None,
+            viewport_cell,
             system_fonts,
             external_presenter,
             pointer_down_state: None,
@@ -2709,6 +2717,39 @@ impl InteractiveBrowser {
         Ok(outcome.callbacks_ran)
     }
 
+    /// Attaches the tab's shared progressive [`SharedSubresourceCache`] so
+    /// in-page CSSOM and layout measurements (`getComputedStyle`,
+    /// `getBoundingClientRect`, `offsetWidth`/`offsetHeight`, `matchMedia`)
+    /// read already-prefetched external `<link rel="stylesheet">` CSS without
+    /// blocking on the network thread.
+    pub fn set_subresource_cache(&mut self, cache: SharedSubresourceCache) {
+        self.subresource_cache = Some(cache);
+        self.invalidate_document_view();
+    }
+
+    /// Refreshes the root frame's [`DocumentView`] so cached styles/layout drop
+    /// after viewport resize or progressive stylesheet/font arrival.
+    pub fn invalidate_document_view(&mut self) {
+        let root = self.root_frame();
+        let Some(url) = self.frames.get(&root).map(|frame| frame.url.clone()) else {
+            return;
+        };
+        let doc_view = self.build_document_view(&url);
+        if let Some(frame) = self.frames.get_mut(&root) {
+            frame.view.set_document_view(doc_view);
+        }
+    }
+
+    fn build_document_view(&self, url: &str) -> Rc<dyn DocumentView> {
+        Rc::new(ShellDocumentView::new(
+            Rc::clone(&self.viewport_cell),
+            url,
+            self.base_dir.as_deref(),
+            self.subresource_cache.clone(),
+            self.system_fonts,
+        ))
+    }
+
     /// Resizes the root frame's viewport to `(width, height)` CSS pixels
     /// and re-composites the root frame at the new size.
     ///
@@ -2728,13 +2769,16 @@ impl InteractiveBrowser {
             )));
         }
         let root = self.root_frame();
+        self.viewport = (width, height);
+        self.viewport_cell
+            .set((f64::from(width), f64::from(height)));
         {
             let frame = self.frame_mut(root)?;
             frame.viewport_width = width;
             frame.viewport_height = height;
             frame.cached_layout.borrow_mut().take();
         }
-        self.viewport = (width, height);
+        self.invalidate_document_view();
         let _ = self.composite_frame(root)?;
         Ok(())
     }
@@ -3242,6 +3286,7 @@ impl InteractiveBrowser {
                     )),
                 )?;
                 let _ = view.navigate_html(url, html)?;
+                view.set_document_view(self.build_document_view(url));
                 let script_report = run_view_scripts_with_mode(
                     &mut view,
                     url,
@@ -3511,6 +3556,7 @@ impl InteractiveBrowser {
             )),
         )?;
         let _ = view.navigate_html(url, &snapshot.body)?;
+        view.set_document_view(self.build_document_view(url));
         view.embed_mut().with_document_mut(|document| {
             document.set_scroll_offset(snapshot.scroll_x, snapshot.scroll_y);
             Ok(())
@@ -3955,15 +4001,14 @@ fn collect_document_script_urls(
                 && matches!(resolved.protocol().as_str(), "http:" | "https:")
             {
                 let href = resolved.href();
-                let same_origin = resolved.protocol() == base.protocol()
-                    && resolved.hostname().eq_ignore_ascii_case(&base.hostname())
-                    && resolved.port() == base.port();
-                // Align with `ae-shell-headless::progressive`: same-origin
-                // `<script async>` bundles (e.g. Next.js App Router chunks)
-                // stay eligible for commit, while cross-origin `<script async>`
-                // trackers never block initial progressive paint
-                // (WHATWG HTML §4.12.1.1).
-                if has_async && !same_origin {
+                let same_site = is_same_site_url(&base, &resolved);
+                // Align with `ae-shell-headless::progressive`: same-site
+                // `<script async>` bundles (e.g. Next.js App Router chunks on
+                // origin or first-party `static.<site>` CDN subdomains) stay
+                // eligible for commit, while third-party cross-site
+                // `<script async>` trackers never block initial progressive
+                // paint (WHATWG HTML §4.12.1.1).
+                if has_async && !same_site {
                     async_urls.insert(href);
                 } else if seen_critical.insert(href.clone()) {
                     critical_urls.push(href);
@@ -3983,6 +4028,36 @@ fn collect_document_script_urls(
     }
     async_urls.retain(|url| !seen_critical.contains(url));
     (critical_urls, async_urls)
+}
+
+fn host_tail2(host: &str) -> Option<(&str, &str)> {
+    let mut parts = host.rsplit('.');
+    let tld = parts.next()?;
+    let sld = parts.next()?;
+    Some((sld, tld))
+}
+
+/// Returns `true` when `resolved` shares the same scheme, port, and first-party
+/// site (exact host or shared registrable parent domain, e.g. `linear.app` and
+/// `static.linear.app`) as `base`. Distinct localhost ports remain cross-site.
+fn is_same_site_url(base: &Url, resolved: &Url) -> bool {
+    if resolved.protocol() != base.protocol() || resolved.port() != base.port() {
+        return false;
+    }
+    let a = base.hostname().to_ascii_lowercase();
+    let b = resolved.hostname().to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    let is_ip_or_local = |h: &str| {
+        h == "localhost"
+            || h.parse::<std::net::IpAddr>().is_ok()
+            || (h.starts_with('[') && h.ends_with(']'))
+    };
+    if is_ip_or_local(&a) || is_ip_or_local(&b) {
+        return false;
+    }
+    matches!((host_tail2(&a), host_tail2(&b)), (Some(ta), Some(tb)) if ta == tb)
 }
 
 /// Prefetches uncached external HTTP(S) scripts in parallel with bounded
@@ -4176,6 +4251,113 @@ fn load_script_source_with_budget(
             std::fs::read_to_string(format!("/{decoded}")).ok()
         }
         _ => None,
+    }
+}
+
+fn start_root_history(url: &str, body: String) -> Result<SessionHistory, InteractionError> {
+    let snapshot = DocumentSnapshot {
+        body,
+        scroll_x: 0,
+        scroll_y: 0,
+    };
+    Ok(SessionHistory::start(
+        url,
+        snapshot,
+        BfcachePolicy {
+            unload_listener: false,
+            no_store: false,
+        },
+    )?)
+}
+
+/// Live [`DocumentView`] installed on each headed tab's [`WebView`] so in-page
+/// CSSOM and geometry queries (`getComputedStyle`, `getBoundingClientRect`,
+/// `offsetWidth`/`offsetHeight`, `matchMedia`, `window.innerWidth`/`innerHeight`)
+/// observe the real tab viewport and already-prefetched external stylesheets
+/// from [`SharedSubresourceCache`] without blocking on network I/O.
+///
+/// Spec: CSSOM View §§4–5, WHATWG HTML §4.2.4.11.
+struct ShellDocumentView {
+    viewport: Rc<Cell<(f64, f64)>>,
+    document_url: Option<String>,
+    document_dir: Option<PathBuf>,
+    subresource_cache: Option<SharedSubresourceCache>,
+    system_fonts: bool,
+    cache: RefCell<LiveRenderCache>,
+}
+
+impl ShellDocumentView {
+    fn new(
+        viewport: Rc<Cell<(f64, f64)>>,
+        url: &str,
+        base_dir: Option<&Path>,
+        subresource_cache: Option<SharedSubresourceCache>,
+        system_fonts: bool,
+    ) -> Self {
+        let is_http = url.starts_with("http://") || url.starts_with("https://");
+        let document_url = is_http.then(|| url.to_owned());
+        let document_dir = (!is_http)
+            .then(|| base_dir.map(Path::to_path_buf))
+            .flatten();
+        Self {
+            viewport,
+            document_url,
+            document_dir,
+            subresource_cache,
+            system_fonts,
+            cache: RefCell::new(LiveRenderCache::new()),
+        }
+    }
+
+    fn render_options(&self) -> RenderOptions {
+        let (vw, vh) = self.viewport.get();
+        let mut opts = RenderOptions::new(vw.max(1.0));
+        opts.viewport_height = vh.max(1.0);
+        opts.canvas_covers_viewport = true;
+        opts.system_fonts = self.system_fonts;
+        opts.document_url.clone_from(&self.document_url);
+        opts.document_dir.clone_from(&self.document_dir);
+        if self.document_url.is_some() {
+            opts.subresource_cache.clone_from(&self.subresource_cache);
+            opts.non_blocking_subresources = true;
+        }
+        opts
+    }
+
+    fn prepare(&self, document: &Document) -> Result<PreparedLiveScene, DomHostError> {
+        let opts = self.render_options();
+        let mut cache = self
+            .cache
+            .try_borrow_mut()
+            .map_err(|err| DomHostError::Host(err.to_string()))?;
+        prepare_live_document_scene(document, &opts, &mut cache)
+            .map_err(|err| DomHostError::Host(err.to_string()))
+    }
+}
+
+impl DocumentView for ShellDocumentView {
+    fn viewport(&self) -> (f64, f64) {
+        self.viewport.get()
+    }
+
+    fn samples_live_animation_clock(&self) -> bool {
+        true
+    }
+
+    fn styles(&self, document: &Document) -> Result<ae_render_tree::StyleMap, DomHostError> {
+        let scene = self.prepare(document)?;
+        Arc::try_unwrap(scene.styles)
+            .map_err(|_| DomHostError::Host("prepared styles unexpectedly shared".to_owned()))
+    }
+
+    fn layout(
+        &self,
+        document: &Document,
+    ) -> Result<(ae_render_tree::StyleMap, ae_layout::Fragment), DomHostError> {
+        let scene = self.prepare(document)?;
+        let styles = Arc::try_unwrap(scene.styles)
+            .map_err(|_| DomHostError::Host("prepared styles unexpectedly shared".to_owned()))?;
+        Ok((styles, scene.fragment_tree.root))
     }
 }
 

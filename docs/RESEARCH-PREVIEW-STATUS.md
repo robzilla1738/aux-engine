@@ -7,14 +7,36 @@
 ## Current Baseline Snapshot
 
 - **Branch**: `main`
-- **Verified Commit**: `714cf8c91` (CPU Moonshot Node Q verified; merged Node Q qualification evidence `87a6ac0c4` + Node D report; Wave 8/9 100-site measured on `b4944573e`)
+- **Verified Commit**: `ecb2f496f` (Moonshot 02 Checkpoint 1 measured SHA; evidence merged in `f49cdb992`). Historical: CPU Moonshot Node Q on `714cf8c91`; Wave 8/9 100-site on `b4944573e`.
 - **Remote**: `https://github.com/robzilla1738/aux-engine.git` (`origin/main`)
 - **Host**: macOS arm64 (`rustc 1.99.0`, `cargo-deny`, `node`, `pnpm 11.28.12`, `oxlint 1.95.0`)
 - **GitHub Actions**:
   - `e816e21ad`: `CI` [`49736500033`](https://github.com/robzilla1738/aux-engine/actions/runs/49736500033) **6/6 green** + `Perf Lab` [`49736500112`](https://github.com/robzilla1738/aux-engine/actions/runs/49736500112) **3/3 green**
   - `d234bc14e` (CPU Moonshot Node B baseline): `CI` [`49679725979`](https://github.com/robzilla1738/aux-engine/actions/runs/49679725979) **6/6 green** + `Perf Lab` [`49679726007`](https://github.com/robzilla1738/aux-engine/actions/runs/49679726007) **3/3 green**
   - `b4944573e` (Wave 8/9 measured SHA): `Perf Lab` [`49658511798`](https://github.com/robzilla1738/aux-engine/actions/runs/49658511798) **3/3 green** + `CI` [`49658512001`](https://github.com/robzilla1738/aux-engine/actions/runs/49658512001) **5/5 executed jobs green**
-- **Last Full `cargo xtask verify` on `main`**: **PASS** on `714cf8c91` (`4,487` passed, `0` failed, `12` ignored across `224` suites; `0` unsafe-ledger violations; `0` oxlint warnings/errors across `42` files; `cargo-deny` clean; `compat-scoring.test.ts` `15/15`; `evidence/perf/preview-cpu/test_qualify.py` `9/9`)
+- **Last Full `cargo xtask verify` on `main`**: **PASS** on `ecb2f496f` (`4,563` passed, `0` failed, `12` ignored across `228` suites; `0` unsafe-ledger violations; `0` oxlint warnings/errors; `cargo-deny` clean; `compat-scoring.test.ts` `20/20`; `evidence/perf/preview-cpu/test_qualify.py` `9/9`; `evidence/perf/moonshot02-qual` `5/5`). Previous: `714cf8c91` (`4,487` passed across `224` suites).
+
+---
+
+## Moonshot 02 Checkpoint 1 (`ecb2f496f`, `moonshot02-r1`)
+
+Measured by `@compat-lab` on a quiet Apple Silicon host. Native: packaged `moonshot02-r1` app (sha256 `8ffdb45e38852e7c604861bac3fc2091cf364d0a7df4eb1db5064fe1e81b1051`, UUID `6148482A-5751-3A32-838A-E65C3C3013CE`). Headless oracle: Chrome `160.0.8195.7`.
+
+| Gate | Wave 8 (`b4944573e`) | Node B (`eecc44525`) | Checkpoint 1 (`ecb2f496f`) | Target |
+| --- | ---: | ---: | ---: | ---: |
+| Native `v3-strict` journeys (all 100) | `39/100` | `49/100` | **`71/100`** (`71/92` reachable) | `>= 85/100` |
+| Native priority (20) | — | `9/20` | **`14/20`** | `>= 18/20` |
+| Native crashes / timeouts | `0` / — | `0` / `10` | **`0` / `3`** | `0` |
+| Headless meaningful desktop | `70/100` | — | **`79/100`** | — |
+| Headless recognizable desktop | `62/100` | — | **`65/100`** | — |
+| Headless recognizable both widths | `53/100` | — | **`57/100`** | `>= 85/100` |
+| Headless Strong desktop (`>= 80`) | `40/100` | — | **`46/100`** | — |
+| Headless priority Strong (20) | `6/20` | — | **`8/20`** | `>= 16/20` |
+| Headless engine timeouts | `8` | — | **`1`** (`stripe-com`) | `0` |
+
+Reports: [native-journeys-100-moonshot02-r1-2026-12-16.json](../evidence/compat-lab/native-journeys-100-moonshot02-r1-2026-12-16.json), [moonshot02-r1-100-2026-12-16.json](../evidence/compat-lab/moonshot02-r1-100-2026-12-16.json). Regression vs Node B: `notion-com` (native `no-visible-same-origin-link`). Unmet: all four Moonshot 02 targets above. Remaining native failures (21): same-origin link discovery (6), error/layout/network (5, incl. `linear-app` layout error at `1120×760`), too-few-visible-words (4), timeouts (3, incl. `github-com`), text-input discovery (2), URL unchanged (1).
+
+The Research Preview Metrics table below is the historical Wave 8/9 snapshot and is kept unchanged.
 
 ---
 

@@ -4,25 +4,25 @@
   "repository": "https://github.com/robzilla1738/aux-engine.git",
   "branch": "main",
   "baseline_commit": "ee95990b3bd5c16396e11eca7fcc29ee3316fa96",
-  "updated_utc": "2026-12-16T13:28:00Z",
+  "updated_utc": "2026-12-16T20:50:00Z",
   "gates": {
     "ci_and_safety": {
       "cargo_xtask_verify": {
         "status": "pass",
-        "commit": "714cf8c91d2b994a34e4fe91362358938e259ccd",
-        "workspace_suites": 224,
-        "workspace_passed": 4487,
+        "commit": "ecb2f496f5eaa2733dcce825bb00b642a4790249",
+        "workspace_suites": 228,
+        "workspace_passed": 4563,
         "workspace_failed": 0,
         "workspace_ignored": 12,
         "cargo_deny": "pass",
         "unsafe_ledger_violations": 0,
         "oxlint_warnings": 0,
         "oxlint_errors": 0,
-        "oxlint_files": 42,
         "wpt_exclusions": "pass",
-        "compat_scoring_tests": "15/15",
+        "compat_scoring_tests": "20/20",
         "preview_cpu_qualify_tests": "9/9",
-        "note": "Verified on macOS arm64 main @ 714cf8c91 (4,487 passed, 224 suites); merged Node Q qualification evidence 87a6ac0c4 and Node D report (zero Rust diffs)"
+        "note": "Verified on macOS arm64 main @ ecb2f496f (4,563 passed, 228 suites); Checkpoint 1 evidence f49cdb992 adds no Rust changes (compat-scoring 21/21 on f49cdb992)",
+        "moonshot02_qual_tests": "5/5"
       },
       "github_actions": {
         "ci_run_id": 49736500033,
@@ -77,10 +77,26 @@
         "errors": 0,
         "skipped": 1,
         "suites": {
-          "css-color": { "passed": 318, "total": 321, "pixel_identical": 317 },
-          "css-display": { "passed": 224, "total": 226, "pixel_identical": 224 },
-          "css-nesting": { "passed": 17, "total": 17, "pixel_identical": 17 },
-          "css-shadow": { "passed": 114, "total": 114, "pixel_identical": 114 }
+          "css-color": {
+            "passed": 318,
+            "total": 321,
+            "pixel_identical": 317
+          },
+          "css-display": {
+            "passed": 224,
+            "total": 226,
+            "pixel_identical": 224
+          },
+          "css-nesting": {
+            "passed": 17,
+            "total": 17,
+            "pixel_identical": 17
+          },
+          "css-shadow": {
+            "passed": 114,
+            "total": 114,
+            "pixel_identical": 114
+          }
         }
       },
       "test262_tier0": {
@@ -115,6 +131,40 @@
       }
     },
     "real_world_compatibility": {
+      "moonshot02_checkpoint1": {
+        "status": "measured",
+        "source_branch": "swarm-compat-lab-616f263c",
+        "merged_commit": "f49cdb992ce614a9bef046cc9e1e6336daa0e00c",
+        "measured_engine_sha": "ecb2f496f5eaa2733dcce825bb00b642a4790249",
+        "chrome_version": "160.0.8195.7",
+        "native_report": "evidence/compat-lab/native-journeys-100-moonshot02-r1-2026-12-16.json",
+        "headless_report": "evidence/compat-lab/moonshot02-r1-100-2026-12-16.json",
+        "native_app_binary_sha256": "8ffdb45e38852e7c604861bac3fc2091cf364d0a7df4eb1db5064fe1e81b1051",
+        "native_app_macho_uuid": "6148482A-5751-3A32-838A-E65C3C3013CE",
+        "native_v3_strict_pass": 71,
+        "native_reachable": 92,
+        "native_priority_pass": "14/20",
+        "native_crashes": 0,
+        "native_timeouts": 3,
+        "baseline_node_b_sha": "eecc44525fa97e87ac8515e5b01b7dd6465a149c",
+        "baseline_node_b_native_v3_strict_pass": 49,
+        "baseline_node_b_native_priority_pass": "9/20",
+        "headless_meaningful_desktop": 79,
+        "headless_recognizable_desktop": 65,
+        "headless_recognizable_both_widths": 57,
+        "headless_strong_desktop": 46,
+        "headless_priority_strong": "8/20",
+        "headless_engine_timeouts": 1,
+        "regressions": [
+          "notion-com (native no-visible-same-origin-link vs Node B pass)"
+        ],
+        "unmet_targets": [
+          "native >= 85/100",
+          "native priority >= 18/20",
+          "recognizable both widths >= 85/100",
+          "priority Strong >= 16/20"
+        ]
+      },
       "wave8_100": {
         "status": "measured",
         "source_branch": "swarm-compat-lab-616f263c",
@@ -285,7 +335,10 @@
       "wave6_journey_manifest_and_dual_scoring": {
         "status": "verified",
         "source_branch": "swarm-compat-lab-616f263c",
-        "merged_commits": ["d57b1fcfeef8261536f132a52810083a2e24cdf2", "dcd773cfd9906345cdf006d4a67441ec1b597c60"],
+        "merged_commits": [
+          "d57b1fcfeef8261536f132a52810083a2e24cdf2",
+          "dcd773cfd9906345cdf006d4a67441ec1b597c60"
+        ],
         "manifest": "evidence/compat-lab/journeys-100.json",
         "chrome_validation_report": "evidence/compat-lab/journeys-100-chrome-validation-2026-12-15.json",
         "engine_sha_labeled": "d57b1fcfe",
@@ -297,7 +350,10 @@
         "chrome_matched_reachable": "88/88",
         "chrome_priority_all": "18/20",
         "chrome_priority_reachable": "18/18",
-        "scoring_versions": ["v1-legacy", "v2-task-based"],
+        "scoring_versions": [
+          "v1-legacy",
+          "v2-task-based"
+        ],
         "native_report_schema": "aux-engine/native-journey-report@1",
         "compat_tests_passed": "8/8",
         "note": "Legacy v1 scoring preserved verbatim; v2 task-based series distinguishes functional probes (W4 65/100 -> W5 63/100) from strict zero-error readiness (W4 40/100 -> W5 26/100); Aux Wave 6 engine re-measurement pending Wave 6 runtime/render/shell landings"
@@ -542,13 +598,30 @@
         "source_branch": "swarm-runtime-net-eb4d5a5a",
         "merged_commit": "c61cb46eab359c5303fa1abd2967e5fb68964aa7",
         "test_suite": "crates/ae-runtime/tests/production_frameworks.rs",
-        "frameworks_tested": ["react@19.3.1", "react-dom@19.3.1", "next@15.3.1", "vue@3.5.47", "svelte@5.28.2"],
+        "frameworks_tested": [
+          "react@19.3.1",
+          "react-dom@19.3.1",
+          "next@15.3.1",
+          "vue@3.5.47",
+          "svelte@5.28.2"
+        ],
         "production_frameworks_passed": 4,
         "spa_frameworks_passed": 6,
         "test262_9dir_ci_passed": 1328
       }
     },
     "native_application_and_packaging": {
+      "moonshot02_r1_app": {
+        "status": "built_for_measurement",
+        "engine_sha": "ecb2f496f5eaa2733dcce825bb00b642a4790249",
+        "bundle_id": "dev.auxengine.preview",
+        "signing": "ad-hoc arm64 (not notarized, not distributed)",
+        "main_binary_sha256": "8ffdb45e38852e7c604861bac3fc2091cf364d0a7df4eb1db5064fe1e81b1051",
+        "main_macho_uuid": "6148482A-5751-3A32-838A-E65C3C3013CE",
+        "renderer_sha256": "10d9e7d6c493baaf1c71c4bdecb34fb819bd5db6d85bc0a70973b7a140215f94",
+        "renderer_macho_uuid": "FEF3F220-2AF5-3519-9FBF-E84E2D5E0852",
+        "cargo_lock_sha256": "0b2caff9959cdb075230d6585d2b7e9559e0f8d103616f19ad50895badc5a897"
+      },
       "cpu_moonshot_node_q": {
         "status": "qualified",
         "baseline_sha": "d234bc14e96ea97393f27375b158c25908fd2c9b",

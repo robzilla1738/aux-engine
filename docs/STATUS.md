@@ -8,11 +8,11 @@ node (N00) has passed its acceptance review.
 
 | Area | Latest recorded result | Limits |
 | --- | --- | --- |
-| [Workspace](#checkout-and-verification) | 4,487 tests passed on macOS arm64 (`714cf8c91`, 224 suites, 12 ignored) | Apple Silicon macOS is the active priority; full `cargo xtask verify` green on `714cf8c91`. |
+| [Workspace](#checkout-and-verification) | 4,563 tests passed on macOS arm64 (`ecb2f496f`, 228 suites, 12 ignored) | Apple Silicon macOS is the active priority; full `cargo xtask verify` green on `ecb2f496f`. |
 | [CSS rendering](#measured-rendering) | 673 of 678 reference pairs passed, including 672 exact matches | Four CSS directories from Web Platform Tests (WPT). |
 | [JavaScript interpreter](#full-test262-run) | 52,336 of 52,336 runnable Test262 cases passed | Tier 0 only. Excludes staging and fixtures. |
 | [JavaScript compilers](#javascript-call-optimization) | 1,050 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
-| [Live sites](#live-site-rendering-breadth) | 70/100 meaningful, 62/100 recognizable, 40/100 Strong (`>=80`) on `b4944573e` (`wave8-100`) | Chrome 160.0.8195.7 oracle; 42/100 native pinned journeys PASS (0 crashes). See [RESEARCH-PREVIEW-STATUS.md](RESEARCH-PREVIEW-STATUS.md). |
+| [Live sites](#live-site-rendering-breadth) | 79/100 meaningful, 65/100 recognizable, 46/100 Strong (`>=80`) on `ecb2f496f` (`moonshot02-r1`) | Chrome 160.0.8195.7 oracle; 71/100 native `v3-strict` journeys PASS (14/20 priority, 0 crashes). See [RESEARCH-PREVIEW-STATUS.md](RESEARCH-PREVIEW-STATUS.md). |
 | [Interactive shell & macOS CPU](#interactive-shell-and-multi-surface-replay) | Native macOS Preview app: `withaux.com` **`74.75% -> 0.015%`** CPU (`-99.98%`), reduced trigger `97.60% -> 7.21%`, hidden/minimized `0.016%`, 10-min 276-cycle soak `0` crashes | Alternating 3×60s Node Q qualification (`d234bc14e` vs `714cf8c91`). See [CPU-MOONSHOT-REPORT.md](CPU-MOONSHOT-REPORT.md). |
 
 See the [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue) for next
@@ -28,6 +28,12 @@ Run commands from the repository root. The engine builds independently of
 the Aux browser. See the [setup instructions](../README.md#run-locally)
 for tool versions and a render check. The [pinned corpora](../corpus-pins.toml)
 live in `.corpora/` by default.
+
+### December 16 Moonshot 02 Checkpoint 1 (`ecb2f496f`)
+
+`cargo xtask verify` passed on macOS arm64 (`rustc 1.99.0`) at `ecb2f496f5eaa2733dcce825bb00b642a4790249`, recording **4,563 passed, 0 failed, and 12 ignored across 228 suites**, `0` unsafe-ledger violations, `0` oxlint warnings/errors, `20/20` `compat-scoring.test.ts`, `9/9` `evidence/perf/preview-cpu/test_qualify.py`, and `5/5` `evidence/perf/moonshot02-qual` tests.
+
+The packaged `moonshot02-r1` Preview app built from that commit (`Aux Engine Preview` sha256 `8ffdb45e38852e7c604861bac3fc2091cf364d0a7df4eb1db5064fe1e81b1051`, Mach-O UUID `6148482A-5751-3A32-838A-E65C3C3013CE`) passed **71/100** stricter `v3-strict` native journeys (`71/92` reachable, `14/20` priority, `0` crashes, `3` timeouts), up from `49/100` on the Moonshot 02 Node B baseline (`eecc44525`). The headless 100-site run on the same commit recorded **79/100** meaningful desktop, **65/100** recognizable desktop, **57/100** recognizable at both widths, **46/100** Strong (`>= 80`), and **8/20** priority Strong, with engine timeouts down from `8` to `1`. Reports: [native-journeys-100-moonshot02-r1-2026-12-16.json](../evidence/compat-lab/native-journeys-100-moonshot02-r1-2026-12-16.json) and [moonshot02-r1-100-2026-12-16.json](../evidence/compat-lab/moonshot02-r1-100-2026-12-16.json). Moonshot 02 targets (`>= 85/100` native, `>= 18/20` priority, `>= 85/100` both widths, `>= 16/20` priority Strong) are not yet met.
 
 ### December 16 macOS Preview CPU Moonshot Qualification (`714cf8c91`)
 

@@ -1379,18 +1379,22 @@ fn rasterize_image(
             let Some(pixel) = image.pixel(sx, sy) else {
                 continue;
             };
-            let color = crate::color::Color::srgb(
-                f32::from(pixel[0]) / 255.0,
-                f32::from(pixel[1]) / 255.0,
-                f32::from(pixel[2]) / 255.0,
-                f32::from(pixel[3]) / 255.0 * opacity,
-            )
-            .map_err(|_| RasterError::Validation("image pixel is not representable".into()))?;
-            framebuffer.blend_pixel(
-                x,
-                y,
-                PremulLinearColor::from_straight(color.to_linear_srgb()),
-            );
+            if pixel[3] == 0 {
+                continue;
+            }
+            let alpha = f32::from(pixel[3]) / 255.0 * opacity;
+            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+                return Err(RasterError::Validation(
+                    "image pixel is not representable".into(),
+                ));
+            }
+            let linear = LinearColor {
+                r: crate::color::srgb_decode_u8(pixel[0]),
+                g: crate::color::srgb_decode_u8(pixel[1]),
+                b: crate::color::srgb_decode_u8(pixel[2]),
+                a: alpha,
+            };
+            framebuffer.blend_pixel(x, y, PremulLinearColor::from_straight(linear));
         }
     }
     Ok(())

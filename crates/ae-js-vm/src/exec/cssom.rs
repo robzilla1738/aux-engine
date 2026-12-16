@@ -93,6 +93,7 @@ const PROTO_STYLE_PROP_MAP_RO: &str = "cssom.stylePropMapRoProto";
 const PROTO_CSS_STYLE_VALUE: &str = "cssom.cssStyleValueProto";
 pub(crate) const PROTO_SVG_ELEMENT: &str = "cssom.svgElementProto";
 const ADOPTED_ROOTS_KEY: &str = "cssom.adoptedRoots";
+const KEY_LINK_LOAD_TASK_FN: &str = "dom.linkLoadTask";
 
 const BRAND_MEDIA_LIST: &str = "MediaList";
 const BRAND_MQL: &str = "MediaQueryList";
@@ -168,7 +169,8 @@ const N_ELEMENT_GET_ANIMATIONS: u32 = N_CSSOM_BASE + 63;
 const N_SVG_GET_NUMBER_OF_CHARS: u32 = N_CSSOM_BASE + 64;
 const N_SVG_GET_START_POS_OF_CHAR: u32 = N_CSSOM_BASE + 65;
 const N_SET_POINTER_POSITION: u32 = N_CSSOM_BASE + 66;
-const N_CSSOM_END: u32 = N_MQL_REMOVE_LISTENER;
+const N_DOM_LINK_LOAD_TASK: u32 = N_CSSOM_BASE + 69;
+const N_CSSOM_END: u32 = N_DOM_LINK_LOAD_TASK;
 
 /// Whether `id` belongs to the CSSOM native range.
 pub(crate) fn owns(id: u32) -> bool {
@@ -209,6 +211,19 @@ pub(crate) fn install_globals<'gc>(
         N_HTML_ELEMENT_INNER_TEXT,
         Some(N_HTML_ELEMENT_INNER_TEXT_SET),
         fp,
+    )?;
+
+    // Internal task callback for dynamically connected `<link rel="stylesheet">`
+    // `load` / `error` event delivery (WHATWG HTML §4.2.4.11).
+    let link_load_fn = make_fn(scope, "linkLoadTask", 1, N_DOM_LINK_LOAD_TASK, fp, false)?;
+    def_gc(
+        scope,
+        env.cache,
+        KEY_LINK_LOAD_TASK_FN,
+        link_load_fn,
+        false,
+        false,
+        false,
     )?;
 
     // window.CSS namespace (CSSOM §8.1 & CSS Conditional 3 §7).
@@ -1375,6 +1390,7 @@ pub(crate) fn call<'gc>(
         N_SVG_GET_NUMBER_OF_CHARS => vm.svg_get_number_of_chars(this),
         N_SVG_GET_START_POS_OF_CHAR => vm.svg_get_start_pos_of_char(this, args),
         N_SET_POINTER_POSITION => vm.dom_set_pointer_position(args),
+        N_DOM_LINK_LOAD_TASK => vm.dom_link_load_task_run(arg(0)),
         _ => Err(host(format!("unknown CSSOM native {id}"))),
     }
 }
@@ -4249,6 +4265,64 @@ impl<'gc> Interp<'gc> {
         let event = self.dom_mouse_event_constructor(name, init, Val::undef(), true, 1)?;
         self.dom_dispatch_event(target, event, 1)?;
         Ok(())
+    }
+
+    /// Queues asynchronous event-loop tasks for any `<link rel="stylesheet">`
+    /// elements connected or mutated by the immediately preceding DOM call.
+    ///
+    /// Spec: WHATWG HTML §4.2.4 & §4.2.4.11 — stylesheet `load` / `error`
+    /// events fire on a queued networking task so listeners attached
+    /// synchronously after `appendChild(link)` observe the event.
+    pub(crate) fn queue_pending_stylesheet_links(&mut self) {
+        let handles = match self.dom_host.as_mut() {
+            Some(dom) => dom.take_pending_stylesheet_links(),
+            None => return,
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let Ok(cache) = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map(Val::from_cell)
+        else {
+            return;
+        };
+        let Ok(task_fn) = self.get_str(cache, KEY_LINK_LOAD_TASK_FN) else {
+            return;
+        };
+        if task_fn.cell.is_none() {
+            return;
+        }
+        let _ = self.with_native_roots(|vm| {
+            let task_fn_root = vm.root_native(task_fn);
+            for handle in handles {
+                let handle_arg = vm.new_string(&handle.to_string())?;
+                vm.queue_event_loop_task(task_fn_root.get(vm), &[handle_arg])?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Executes one queued `<link rel="stylesheet">` resource load task and
+    /// dispatches `load` or `error` on the `<link>` element.
+    ///
+    /// Spec: WHATWG HTML §4.2.4.11 ("Link type `stylesheet`").
+    fn dom_link_load_task_run(&mut self, handle_val: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Ok(handle) = self.to_string(handle_val)?.parse::<u64>() else {
+            return Ok(Val::undef());
+        };
+        let outcome = self.dom_host_call_raw(|host| host.load_linked_stylesheet(handle))?;
+        match outcome {
+            crate::LinkedStylesheetOutcome::Skip => {}
+            crate::LinkedStylesheetOutcome::Loaded => {
+                self.fire_element_load(handle)?;
+            }
+            crate::LinkedStylesheetOutcome::Failed => {
+                self.fire_element_error(handle)?;
+            }
+        }
+        Ok(Val::undef())
     }
 }
 

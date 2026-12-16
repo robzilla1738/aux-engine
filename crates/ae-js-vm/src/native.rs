@@ -7785,6 +7785,9 @@ fn object_keys<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fai
     Ok(array)
 }
 
+/// Spec: ECMA-262 §20.1.2.1 (`Object.assign`).
+/// Roots `target`, all `sources`, and each coerced source across getters,
+/// setters, and proxy traps so nursery evacuation cannot invalidate handles.
 fn object_assign<'gc>(
     vm: &mut Interp<'gc>,
     target: Val<'gc>,
@@ -7793,24 +7796,33 @@ fn object_assign<'gc>(
     if vm.is_nullish(target) {
         return Err(vm.type_error("Cannot convert undefined or null to object"));
     }
-    let target = vm.to_object(target)?;
-    for source in sources {
-        if vm.is_nullish(*source) {
-            continue;
-        }
-        let source = vm.to_object(*source)?;
-        for key in vm.own_property_keys(source)? {
-            if !vm
-                .own_property(source, &key)?
-                .is_some_and(|desc| desc.enumerable)
-            {
+    vm.with_native_roots(|vm| {
+        let source_roots: Vec<_> = sources.iter().map(|s| vm.root_native(*s)).collect();
+        let target = vm.to_object(target)?;
+        let target_root = vm.root_native(target);
+        let mut source_slot = vm.native_slot(Val::undef());
+        for src_root in &source_roots {
+            let raw_source = src_root.get(vm);
+            if vm.is_nullish(raw_source) {
                 continue;
             }
-            let value = vm.get(source, key.clone(), source)?;
-            vm.set(target, key, value, target, true)?;
+            let source = vm.to_object(raw_source)?;
+            source_slot.set(vm, source);
+            for key in vm.own_property_keys(source_slot.get(vm))? {
+                if !vm
+                    .own_property(source_slot.get(vm), &key)?
+                    .is_some_and(|desc| desc.enumerable)
+                {
+                    continue;
+                }
+                let src_val = source_slot.get(vm);
+                let value = vm.get(src_val, key.clone(), src_val)?;
+                let dst_val = target_root.get(vm);
+                vm.set(dst_val, key, value, dst_val, true)?;
+            }
         }
-    }
-    Ok(target)
+        Ok(target_root.get(vm))
+    })
 }
 
 fn get_proto_builtin<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

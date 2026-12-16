@@ -2620,19 +2620,25 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn spread_array(&mut self, arr: Val<'gc>, src: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let iter = self.get_iterator(src)?;
-        loop {
-            let next = self.get_str(iter, "next")?;
-            let result = self.call_value(next, iter, &[], CallMode::Call)?;
-            let done_val = self.get_str(result, "done")?;
-            let done = self.to_boolean(done_val)?;
-            if done {
-                self.mark_closed(iter)?;
-                return Ok(());
+        self.with_native_roots(|vm| {
+            let arr_root = vm.root_native(arr);
+            let iter = vm.get_iterator(src)?;
+            let iter_root = vm.root_native(iter);
+            let mut result_slot = vm.native_slot(Val::undef());
+            loop {
+                let next = vm.get_str(iter_root.get(vm), "next")?;
+                let result = vm.call_value(next, iter_root.get(vm), &[], CallMode::Call)?;
+                result_slot.set(vm, result);
+                let done_val = vm.get_str(result_slot.get(vm), "done")?;
+                let done = vm.to_boolean(done_val)?;
+                if done {
+                    vm.mark_closed(iter_root.get(vm))?;
+                    return Ok(());
+                }
+                let value = vm.get_str(result_slot.get(vm), "value")?;
+                vm.create_data_push(arr_root.get(vm), value)?;
             }
-            let value = self.get_str(result, "value")?;
-            self.create_data_push(arr, value)?;
-        }
+        })
     }
 
     pub(crate) fn spread_object(&mut self, obj: Val<'gc>, src: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -2640,18 +2646,23 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn spread_args(&mut self, src: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let iter = self.get_iterator(src)?;
-        loop {
-            let next = self.get_str(iter, "next")?;
-            let result = self.call_value(next, iter, &[], CallMode::Call)?;
-            let done_val = self.get_str(result, "done")?;
-            if self.to_boolean(done_val)? {
-                self.mark_closed(iter)?;
-                return Ok(());
+        self.with_native_roots(|vm| {
+            let iter = vm.get_iterator(src)?;
+            let iter_root = vm.root_native(iter);
+            let mut result_slot = vm.native_slot(Val::undef());
+            loop {
+                let next = vm.get_str(iter_root.get(vm), "next")?;
+                let result = vm.call_value(next, iter_root.get(vm), &[], CallMode::Call)?;
+                result_slot.set(vm, result);
+                let done_val = vm.get_str(result_slot.get(vm), "done")?;
+                if vm.to_boolean(done_val)? {
+                    vm.mark_closed(iter_root.get(vm))?;
+                    return Ok(());
+                }
+                let value = vm.get_str(result_slot.get(vm), "value")?;
+                vm.arg_stack.push(value);
             }
-            let value = self.get_str(result, "value")?;
-            self.arg_stack.push(value);
-        }
+        })
     }
 
     /// Spec: ECMA-262 §10.5.13–14. GetMethod can move the call
@@ -3528,30 +3539,35 @@ impl<'gc> Interp<'gc> {
         src: Val<'gc>,
         keys: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let obj = self.new_object()?;
-        // The exclusion array holds the keys exactly as they were evaluated
-        // during destructuring; each converts to a property key the same way
-        // the original property access did, so computed keys — strings,
-        // numbers, and symbols alike — exclude precisely (ECMA-262 §13.15.5.1).
-        let mut skip = Vec::new();
-        if self.is_object(keys)? {
-            let len_raw = self.get_str(keys, "length")?;
-            let len_num = self.to_number(len_raw)?;
-            let len = if len_num.is_nan() || len_num <= 0.0 {
-                0u32
-            } else {
-                len_num.floor() as u32
-            };
-            for index in 0..len {
-                let element = self.get_str(keys, &index.to_string())?;
-                if self.is_undefined(element) {
-                    continue;
+        self.with_native_roots(|vm| {
+            let src_root = vm.root_native(src);
+            let keys_root = vm.root_native(keys);
+            let obj = vm.new_object()?;
+            let obj_root = vm.root_native(obj);
+            // The exclusion array holds the keys exactly as they were evaluated
+            // during destructuring; each converts to a property key the same way
+            // the original property access did, so computed keys — strings,
+            // numbers, and symbols alike — exclude precisely (ECMA-262 §13.15.5.1).
+            let mut skip = Vec::new();
+            if vm.is_object(keys_root.get(vm))? {
+                let len_raw = vm.get_str(keys_root.get(vm), "length")?;
+                let len_num = vm.to_number(len_raw)?;
+                let len = if len_num.is_nan() || len_num <= 0.0 {
+                    0u32
+                } else {
+                    len_num.floor() as u32
+                };
+                for index in 0..len {
+                    let element = vm.get_str(keys_root.get(vm), &index.to_string())?;
+                    if vm.is_undefined(element) {
+                        continue;
+                    }
+                    skip.push(vm.to_property_key(element)?);
                 }
-                skip.push(self.to_property_key(element)?);
             }
-        }
-        self.copy_data(src, obj, &skip)?;
-        Ok(obj)
+            vm.copy_data(src_root.get(vm), obj_root.get(vm), &skip)?;
+            Ok(obj_root.get(vm))
+        })
     }
 
     pub(crate) fn enter_env(
@@ -11253,34 +11269,43 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
+    /// Spec: ECMA-262 §7.3.24 (`CopyDataProperties`).
+    /// Roots `src` and `dst` across property key enumeration, descriptor lookup,
+    /// getter invocation, and destination property creation so nursery
+    /// evacuation inside user getters or proxies never invalidates handles.
     fn copy_data(&mut self, src: Val<'gc>, dst: Val<'gc>, skip: &[PKey]) -> Result<(), Fail<'gc>> {
         if self.is_nullish(src) {
             return Ok(());
         }
-        let src = if self.is_object(src)? {
-            src
-        } else {
-            self.to_object(src)?
-        };
-        for key in self.own_property_keys(src)? {
-            if skip.iter().any(|skip_key| match (skip_key, &key) {
-                (PKey::Index(a), PKey::Index(b)) => a == b,
-                (PKey::Str(a), PKey::Str(b)) => a == b,
-                (PKey::Sym(a), PKey::Sym(b)) => a == b,
-                _ => false,
-            }) {
-                continue;
+        self.with_native_roots(|vm| {
+            let dst_root = vm.root_native(dst);
+            let src_obj = if vm.is_object(src)? {
+                src
+            } else {
+                vm.to_object(src)?
+            };
+            let src_root = vm.root_native(src_obj);
+            for key in vm.own_property_keys(src_root.get(vm))? {
+                if skip.iter().any(|skip_key| match (skip_key, &key) {
+                    (PKey::Index(a), PKey::Index(b)) => a == b,
+                    (PKey::Str(a), PKey::Str(b)) => a == b,
+                    (PKey::Sym(a), PKey::Sym(b)) => a == b,
+                    _ => false,
+                }) {
+                    continue;
+                }
+                if !vm
+                    .own_property(src_root.get(vm), &key)?
+                    .is_some_and(|desc| desc.enumerable)
+                {
+                    continue;
+                }
+                let src_val = src_root.get(vm);
+                let value = vm.get(src_val, key.clone(), src_val)?;
+                vm.create_data_property_or_throw(dst_root.get(vm), &key, value)?;
             }
-            if !self
-                .own_property(src, &key)?
-                .is_some_and(|desc| desc.enumerable)
-            {
-                continue;
-            }
-            let value = self.get(src, key.clone(), src)?;
-            self.create_data_property_or_throw(dst, &key, value)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// `CreateDynamicFunction` for `%Function%` and `%AsyncFunction%`

@@ -606,13 +606,80 @@ pub(super) fn is_sheet_owner(document: &Document, node: NodeSlot) -> Result<bool
         }))
 }
 
+/// Returns whether `node` is an HTML `<link>` element whose attributes describe
+/// an active, fetchable external stylesheet (`rel` includes `stylesheet` and not
+/// `alternate`, `disabled` is absent, `type` is absent or CSS, `href` is non-empty).
+///
+/// Spec: WHATWG HTML §4.2.4 & §4.2.4.11 ("Link type `stylesheet`").
+pub(crate) fn is_active_stylesheet_link(
+    document: &Document,
+    node: NodeSlot,
+) -> Result<bool, DomError> {
+    if document.node_type(node)? != 1
+        || document.element_namespace_uri(node)? != Some(HTML_NAMESPACE_URI)
+        || document.element_local_name(node)? != "link"
+    {
+        return Ok(false);
+    }
+    if document.attribute(node, "disabled")?.is_some()
+        || !document.attribute(node, "type")?.is_none_or(is_css_type)
+    {
+        return Ok(false);
+    }
+    let Some(href) = document.attribute(node, "href")? else {
+        return Ok(false);
+    };
+    if href.trim().is_empty() {
+        return Ok(false);
+    }
+    let Some(rel) = document.attribute(node, "rel")? else {
+        return Ok(false);
+    };
+    let mut has_stylesheet = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("alternate") {
+            return Ok(false);
+        }
+        if token.eq_ignore_ascii_case("stylesheet") {
+            has_stylesheet = true;
+        }
+    }
+    Ok(has_stylesheet)
+}
+
+/// Builds a [`LinkRequest`] for an HTML `<link>` element with a non-empty `href`.
+///
+/// # Errors
+/// Returns [`DomError`] if the element attributes cannot be inspected.
+pub fn link_request_for_element(
+    document: &Document,
+    owner: NodeSlot,
+) -> Result<Option<LinkRequest>, DomError> {
+    let Some(href) = document.attribute(owner, "href")? else {
+        return Ok(None);
+    };
+    if href.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(LinkRequest {
+        element: owner,
+        href: href.to_owned(),
+        type_hint: document.attribute(owner, "type")?.map(str::to_owned),
+        media: media_attribute(document, owner)?,
+        title: document.attribute(owner, "title")?.map(str::to_owned),
+    }))
+}
+
 /// Effective CSS source text for a connected `<style>` or `<link rel=stylesheet>` owner,
 /// honoring any active CSSOM rule override (`insertRule`, `deleteRule`, `style` edits).
-pub(crate) fn effective_sheet_text(
+///
+/// # Errors
+/// Returns [`DomError`] if the element cannot be inspected.
+pub fn effective_sheet_text<S: std::hash::BuildHasher>(
     document: &Document,
     owner: NodeSlot,
     loader: &mut dyn StylesheetLoader,
-    overrides: &std::collections::HashMap<NodeSlot, String>,
+    overrides: &std::collections::HashMap<NodeSlot, String, S>,
 ) -> Result<Option<String>, DomError> {
     if !document.is_connected(owner)? || !is_sheet_owner(document, owner)? {
         return Ok(None);

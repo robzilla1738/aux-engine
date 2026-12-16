@@ -480,3 +480,67 @@ fn stylesheet_relative_urls_resolve_against_stylesheet_base_over_http() -> Resul
     assert_eq!(decode(&page.png)?.pixel(4, 4), [0, 0, 255, 255]);
     Ok(())
 }
+
+/// Spec: WHATWG HTML §4.2.4.11 ("Link type `stylesheet`").
+/// Over HTTP, a dynamically appended `<link rel="stylesheet">` fetches the
+/// stylesheet, fires `load` on HTTP 200 (exposing `link.sheet.cssRules` and
+/// painting its rules into the page), and fires `error` on HTTP 404.
+#[test]
+fn dynamic_stylesheet_link_fires_load_and_error_over_http_and_exposes_cssom_rules()
+-> Result<(), TestError> {
+    let mut files = HashMap::new();
+    files.insert(
+        "/index.html".to_owned(),
+        reply(
+            200,
+            "text/html",
+            br#"<!doctype html>
+            <html><head>
+            <script type="module">
+              function preloadCss(href) {
+                const link = document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = href;
+                document.head.appendChild(link);
+                return new Promise((resolve, reject) => {
+                  link.addEventListener('load', () => resolve(link));
+                  link.addEventListener('error', () => reject(new Error('css-error:' + href)));
+                });
+              }
+              const okLink = await preloadCss('/chunk.css');
+              const ruleCount = okLink.sheet ? okLink.sheet.cssRules.length : -1;
+              let missingResult = 'unexpected-load';
+              try {
+                await preloadCss('/missing.css');
+              } catch (err) {
+                missingResult = err.message;
+              }
+              const box = document.createElement('div');
+              box.id = (ruleCount === 2 && missingResult === 'css-error:/missing.css')
+                ? 'hydrated'
+                : 'failed';
+              box.textContent = ruleCount + '|' + missingResult;
+              document.body.appendChild(box);
+            </script>
+            </head><body></body></html>"#,
+        ),
+    );
+    files.insert(
+        "/chunk.css".to_owned(),
+        reply(
+            200,
+            "text/css",
+            b"html,body{margin:0;padding:0}#hydrated{width:32px;height:32px;background:#00ff00;color:#00ff00}",
+        ),
+    );
+    let site = Site::start(files)?;
+    let page = render_url(&site.url("/index.html"), &RenderOptions::new(32.0))?;
+    assert_eq!(
+        page.diagnostics.script_errors, 0,
+        "unexpected script errors: {:?}",
+        page.script_error_messages
+    );
+    // The hydrated div painted green via the dynamically loaded stylesheet.
+    assert_eq!(decode(&page.png)?.pixel(4, 4), [0, 255, 0, 255]);
+    Ok(())
+}

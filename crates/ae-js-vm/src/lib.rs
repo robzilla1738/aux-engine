@@ -106,6 +106,20 @@ pub fn resolve_module_specifier(base: &str, spec: &str) -> Result<String, String
     crate::module_rec::resolve_specifier(base, spec).map_err(|err| err.message)
 }
 
+/// Outcome of loading a dynamically connected `<link rel="stylesheet">`
+/// element.
+///
+/// Spec: WHATWG HTML §4.2.4.11 ("Link type `stylesheet`").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedStylesheetOutcome {
+    /// The element is no longer a connected active stylesheet link; fire no event.
+    Skip,
+    /// The stylesheet loaded (or no external resource loader is attached); fire `load`.
+    Loaded,
+    /// The stylesheet failed to load (network error or HTTP failure); fire `error`.
+    Failed,
+}
+
 /// Which storage area family a web-facing `Storage` object uses.
 ///
 /// Spec: WHATWG HTML §12.2.1 (`Storage.type`).
@@ -2371,6 +2385,29 @@ pub trait DomHost {
         _sheets: Vec<String>,
     ) -> Result<(), DomHostError> {
         Ok(())
+    }
+
+    /// Drains connected HTML `<link rel="stylesheet">` handles whose linked
+    /// resource fetch was triggered by a DOM insertion or attribute mutation
+    /// and must be queued as an asynchronous event-loop task.
+    ///
+    /// Spec: WHATWG HTML §4.2.4 & §4.2.4.11.
+    fn take_pending_stylesheet_links(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Fetches and validates a dynamically connected `<link rel="stylesheet">`
+    /// element when its queued networking task runs.
+    ///
+    /// Spec: WHATWG HTML §4.2.4.11 ("Link type `stylesheet`").
+    ///
+    /// # Errors
+    /// Returns a host error if the DOM cannot be inspected.
+    fn load_linked_stylesheet(
+        &mut self,
+        _handle: u64,
+    ) -> Result<LinkedStylesheetOutcome, DomHostError> {
+        Ok(LinkedStylesheetOutcome::Skip)
     }
 }
 
@@ -15480,6 +15517,59 @@ mod gc_native_root_tests {
             ),
         )?;
         assert_eq!(value, "outer-ok|15|alive|42|string");
+        Ok(())
+    }
+
+    /// Object spread (`{ ...src }`), object rest (`const { a, ...rest } = src`),
+    /// `Object.assign`, array spread (`[...iter]`), and call-argument spread
+    /// (`fn(...iter)`) invoke user getters, setters, or iterator `.next()` hooks
+    /// between property reads and writes. When those hooks scavenge/compact the
+    /// nursery, every source, target, iterator, and result handle must stay
+    /// rooted (ECMA-262 §7.3.24, §13.15.5.1, §20.1.2.1).
+    #[test]
+    fn spread_rest_and_object_assign_keep_roots_across_collecting_getters_and_iterators()
+    -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            &format!(
+                "function makeSource(tag) {{
+                   return {{
+                     get a() {{ {ALLOCATE} return tag + '-a'; }},
+                     get b() {{ {ALLOCATE} return tag + '-b'; }},
+                     get c() {{ {ALLOCATE} return tag + '-c'; }}
+                   }};
+                 }}
+                 function makeIter(prefix) {{
+                   let idx = 0;
+                   return {{
+                     [Symbol.iterator]() {{ return this; }},
+                     next() {{
+                       {ALLOCATE}
+                       if (idx < 3) {{ return {{ done: false, value: prefix + (idx++) }}; }}
+                       return {{ done: true, value: undefined }};
+                     }}
+                   }};
+                 }}
+                 const spread = {{ ...makeSource('s') }};
+                 const {{ a: omitted, ...rest }} = makeSource('r');
+                 const assigned = Object.assign({{ base: 'ok' }}, makeSource('x'), makeSource('y'));
+                 const arr = [...makeIter('m')];
+                 const joinArgs = (...xs) => xs.join(',');
+                 const called = joinArgs(...makeIter('n'));
+                 [
+                   spread.a + ':' + spread.b + ':' + spread.c,
+                   omitted + ':' + ('a' in rest) + ':' + rest.b + ':' + rest.c,
+                   assigned.base + ':' + assigned.a + ':' + assigned.c,
+                   arr.join(','),
+                   called
+                 ].join('|')"
+            ),
+        )?;
+        assert_eq!(
+            value,
+            "s-a:s-b:s-c|r-a:false:r-b:r-c|ok:y-a:y-c|m0,m1,m2|n0,n1,n2"
+        );
         Ok(())
     }
 

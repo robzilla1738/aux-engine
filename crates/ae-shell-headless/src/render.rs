@@ -1623,6 +1623,56 @@ impl DocumentView for PageView {
         self.layout_with_cssom(document, &HashMap::new(), &HashMap::new())
     }
 
+    fn sheet_css_text(
+        &self,
+        document: &Document,
+        owner: NodeSlot,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+    ) -> Result<Option<String>, DomHostError> {
+        let mut opened = self
+            .opened
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        if let Some(loader) = opened.as_page() {
+            ae_runtime::dom::stylesheets::effective_sheet_text(
+                document,
+                owner,
+                loader,
+                sheet_overrides,
+            )
+            .map_err(|error| DomHostError::Host(error.to_string()))
+        } else {
+            let mut loader = ae_runtime::dom::stylesheets::NoLoader;
+            ae_runtime::dom::stylesheets::effective_sheet_text(
+                document,
+                owner,
+                &mut loader,
+                sheet_overrides,
+            )
+            .map_err(|error| DomHostError::Host(error.to_string()))
+        }
+    }
+
+    fn load_linked_stylesheet(
+        &self,
+        document: &Document,
+        owner: NodeSlot,
+    ) -> Result<Option<bool>, DomHostError> {
+        let mut opened = self
+            .opened
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let Some(loader) = opened.as_page() else {
+            return Ok(None);
+        };
+        let Some(request) = ae_runtime::dom::stylesheets::link_request_for_element(document, owner)
+            .map_err(|error| DomHostError::Host(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(loader.load(&request).is_some()))
+    }
+
     fn layout_with_cssom(
         &self,
         document: &Document,

@@ -4444,6 +4444,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<T, Fail<'gc>> {
         let value = self.dom_host_call_raw(call)?;
         self.dom_note_activity();
+        self.queue_pending_stylesheet_links();
         Ok(value)
     }
 

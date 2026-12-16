@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use skrifa::raw::model::Blob;
 
 use crate::error::TextError;
-use crate::face::{Face, FontQuery, GenericFamily, weight_rank};
+use crate::face::{Face, FontQuery, GenericFamily, generic_default_rank, weight_rank};
 
 /// A face Core Text (or another enumerator) can load from a file.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,12 +91,92 @@ impl SystemFont {
 pub fn discover_system_fonts() -> Result<Vec<SystemFont>, TextError> {
     #[cfg(target_vendor = "apple")]
     {
-        crate::coretext::enumerate().map(normalize_fonts)
+        let mut fonts = crate::coretext::enumerate()?;
+        fonts.extend(apple_system_ui_fonts());
+        Ok(normalize_fonts(fonts))
     }
     #[cfg(not(target_vendor = "apple"))]
     {
         Err(TextError::DiscoveryUnavailable)
     }
+}
+
+/// Apple's hidden system UI variable fonts in `/System/Library/Fonts/`.
+///
+/// Core Text's `CTFontCollectionCreateFromAvailableFonts(NULL)` intentionally
+/// omits dot-prefixed platform UI faces (`.AppleSystemUIFont`, `.SF NS Mono`,
+/// `.SF NS Rounded`, `.New York`), which prevents `system-ui`, `-apple-system`,
+/// `BlinkMacSystemFont`, and `ui-*` generic families from resolving to native
+/// San Francisco / New York faces on macOS.
+///
+/// Spec: CSS Fonts 4 §2.1.5 (`system-ui`, `ui-sans-serif`, `ui-serif`,
+/// `ui-monospace`, `ui-rounded`).
+#[cfg(target_vendor = "apple")]
+fn apple_system_ui_fonts() -> Vec<SystemFont> {
+    const UI_FONTS: [(&str, &str, &str, &str, bool); 7] = [
+        (
+            ".AppleSystemUIFont",
+            ".SFNS-Regular",
+            "Regular",
+            "/System/Library/Fonts/SFNS.ttf",
+            false,
+        ),
+        (
+            ".AppleSystemUIFont",
+            ".SFNS-RegularItalic",
+            "Regular Italic",
+            "/System/Library/Fonts/SFNSItalic.ttf",
+            true,
+        ),
+        (
+            ".SF NS Mono",
+            ".SFNSMono-Light",
+            "Regular",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            false,
+        ),
+        (
+            ".SF NS Mono",
+            ".SFNSMono-LightItalic",
+            "Italic",
+            "/System/Library/Fonts/SFNSMonoItalic.ttf",
+            true,
+        ),
+        (
+            ".SF NS Rounded",
+            ".SFNSRounded-Regular",
+            "Regular",
+            "/System/Library/Fonts/SFNSRounded.ttf",
+            false,
+        ),
+        (
+            ".New York",
+            ".NewYork-Regular",
+            "Regular",
+            "/System/Library/Fonts/NewYork.ttf",
+            false,
+        ),
+        (
+            ".New York",
+            ".NewYork-RegularItalic",
+            "Regular Italic",
+            "/System/Library/Fonts/NewYorkItalic.ttf",
+            true,
+        ),
+    ];
+    UI_FONTS
+        .into_iter()
+        .filter(|(_, _, _, path, _)| std::path::Path::new(path).is_file())
+        .map(|(family, postscript, style, path, italic)| SystemFont {
+            family: family.to_owned(),
+            postscript: postscript.to_owned(),
+            style: style.to_owned(),
+            path: path.to_owned(),
+            weight: 400,
+            stretch: 100.0,
+            italic,
+        })
+        .collect()
 }
 
 /// Sorts enumerator output into a stable order and drops duplicate descriptors.
@@ -215,6 +295,10 @@ pub fn load_standard_system_faces(fonts: &[SystemFont]) -> Vec<Face> {
         "sans-serif",
         "monospace",
         "system-ui",
+        "ui-sans-serif",
+        "ui-serif",
+        "ui-monospace",
+        "ui-rounded",
         "Helvetica Neue",
         "Arial",
         "Verdana",
@@ -434,43 +518,6 @@ fn matches_family(font: &SystemFont, family: &str) -> bool {
             .is_some_and(|generic| font.generic_families().contains(&generic))
 }
 
-fn generic_default_rank(font: &SystemFont, generic: Option<GenericFamily>) -> u8 {
-    let Some(generic) = generic else {
-        return 0;
-    };
-    let name = font.family.to_ascii_lowercase();
-    match generic {
-        GenericFamily::SansSerif => match name.as_str() {
-            "helvetica" => 0,
-            "arial" => 1,
-            "liberation sans" | "dejavu sans" | "noto sans" => 2,
-            _ => 3,
-        },
-        GenericFamily::UiSansSerif | GenericFamily::SystemUi => match name.as_str() {
-            ".applesystemuifont" | "sf pro" | "sf pro text" => 0,
-            "helvetica" => 1,
-            _ => 2,
-        },
-        GenericFamily::Serif | GenericFamily::UiSerif => match name.as_str() {
-            "times" => 0,
-            "times new roman" => 1,
-            "liberation serif" | "dejavu serif" | "noto serif" => 2,
-            _ => 3,
-        },
-        GenericFamily::Monospace => match name.as_str() {
-            "courier" => 0,
-            "menlo" | "courier new" | "liberation mono" | "dejavu sans mono" => 1,
-            _ => 2,
-        },
-        GenericFamily::UiMonospace => match name.as_str() {
-            "sf mono" | "menlo" => 0,
-            "courier" => 1,
-            _ => 2,
-        },
-        _ => 0,
-    }
-}
-
 fn sort_group(
     fonts: &[SystemFont],
     group: &mut [usize],
@@ -483,8 +530,8 @@ fn sort_group(
     // happens to define an intermediate static weight.
     group.sort_by(|left, right| {
         let (left, right) = (&fonts[*left], &fonts[*right]);
-        generic_default_rank(left, generic)
-            .cmp(&generic_default_rank(right, generic))
+        generic_default_rank(&left.family, generic)
+            .cmp(&generic_default_rank(&right.family, generic))
             .then_with(|| (left.italic != query.italic).cmp(&(right.italic != query.italic)))
             .then_with(|| {
                 weight_rank(query.weight, left.weight).cmp(&weight_rank(query.weight, right.weight))
@@ -816,5 +863,47 @@ mod tests {
         let mut q = query(&["sans-serif"]);
         q.weight = 500;
         assert_eq!(candidate_order(&fonts, &q)[0], 0);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn macos_standard_faces_resolve_system_ui_and_aliases_to_sfns() {
+        let Ok(system) = super::discover_system_fonts() else {
+            return;
+        };
+        let faces = super::load_standard_system_faces(&system);
+        let set = crate::face::FontSet::new(faces);
+        for alias in [
+            "-apple-system",
+            "BlinkMacSystemFont",
+            "system-ui",
+            "ui-sans-serif",
+        ] {
+            let mut bold = query(&[alias, "Helvetica", "sans-serif"]);
+            bold.weight = 700;
+            let idx = set.match_family(&bold);
+            let face = idx.and_then(|i| set.get(i));
+            assert!(
+                face.is_some_and(|f| {
+                    f.family().eq_ignore_ascii_case(".AppleSystemUIFont")
+                        && f.is_variable()
+                        && f.weight_range().0 <= 400
+                        && f.weight_range().1 >= 700
+                }),
+                "{alias} bold should match variable .AppleSystemUIFont, got {:?}",
+                face.map(|f| (f.family(), f.weight_range(), f.is_variable()))
+            );
+
+            let mut italic = query(&[alias]);
+            italic.italic = true;
+            let italic_face = set.match_family(&italic).and_then(|i| set.get(i));
+            assert!(
+                italic_face.is_some_and(|f| {
+                    f.family().eq_ignore_ascii_case(".AppleSystemUIFont") && f.italic()
+                }),
+                "{alias} italic should match italic .AppleSystemUIFont, got {:?}",
+                italic_face.map(|f| (f.family(), f.italic()))
+            );
+        }
     }
 }

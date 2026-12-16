@@ -14,7 +14,7 @@ use skrifa::font::name::NameId;
 use skrifa::outline::OutlinePen;
 use skrifa::raw::model::Blob;
 use skrifa::raw::model::glyph::outline::{DrawMemory, DrawOptions};
-use skrifa::{Font, GlyphId};
+use skrifa::{Font, GlyphId, Tag};
 
 use crate::bidi::{BaseDirection, UnicodeBidi};
 use crate::builtin::{builtin_mono_font, builtin_sans_font};
@@ -328,7 +328,9 @@ impl GenericFamily {
             "monospace" => Some(Self::Monospace),
             "cursive" => Some(Self::Cursive),
             "fantasy" => Some(Self::Fantasy),
-            "system-ui" => Some(Self::SystemUi),
+            // Spec: CSS Fonts 4 §2.1.5 (`system-ui`) plus the WebKit/Blink
+            // legacy system-UI aliases `-apple-system` and `BlinkMacSystemFont`.
+            "system-ui" | "-apple-system" | "blinkmacsystemfont" => Some(Self::SystemUi),
             "ui-serif" => Some(Self::UiSerif),
             "ui-sans-serif" => Some(Self::UiSansSerif),
             "ui-monospace" => Some(Self::UiMonospace),
@@ -414,34 +416,39 @@ impl GenericFamily {
     }
 
     fn matches_names(self, names: &str) -> bool {
+        let is_serif = (names.contains("serif") && !names.contains("sans"))
+            || names == "times"
+            || names.starts_with("times ")
+            || names.starts_with("times-")
+            || names.contains("times new roman")
+            || names.contains("georgia")
+            || names.contains("palatino")
+            || names.contains("baskerville")
+            || names.contains("garamond")
+            || names.contains("charter")
+            || names.contains("cambria");
+        let is_sans = (names.contains("sans") && !names.contains("comic"))
+            || names == "helvetica"
+            || names.starts_with("helvetica ")
+            || names.starts_with("helvetica-")
+            || names == "arial"
+            || names.starts_with("arial ")
+            || names.starts_with("arial-")
+            || names.contains("verdana")
+            || names.contains("tahoma")
+            || names.contains("trebuchet")
+            || names.contains("avenir")
+            || names.contains("futura");
         match self {
-            Self::Serif | Self::UiSerif => {
-                (names.contains("serif") && !names.contains("sans"))
-                    || names == "times"
-                    || names.starts_with("times ")
-                    || names.starts_with("times-")
-                    || names.contains("times new roman")
-                    || names.contains("georgia")
-                    || names.contains("palatino")
-                    || names.contains("baskerville")
-                    || names.contains("garamond")
-                    || names.contains("charter")
-                    || names.contains("cambria")
+            Self::Serif => is_serif,
+            Self::UiSerif => {
+                is_serif
+                    || names == ".new york"
+                    || names == "new york"
+                    || names.contains(".newyork")
             }
-            Self::SansSerif | Self::UiSansSerif => {
-                (names.contains("sans") && !names.contains("comic"))
-                    || names == "helvetica"
-                    || names.starts_with("helvetica ")
-                    || names.starts_with("helvetica-")
-                    || names == "arial"
-                    || names.starts_with("arial ")
-                    || names.starts_with("arial-")
-                    || names.contains("verdana")
-                    || names.contains("tahoma")
-                    || names.contains("trebuchet")
-                    || names.contains("avenir")
-                    || names.contains("futura")
-            }
+            Self::SansSerif => is_sans,
+            Self::UiSansSerif => is_sans || names == ".applesystemuifont" || names == "system font",
             Self::Monospace | Self::UiMonospace => {
                 names.contains("mono")
                     || names.contains("courier")
@@ -465,11 +472,15 @@ impl GenericFamily {
                     || names.contains("blackletter")
             }
             Self::SystemUi => {
-                names.starts_with('.')
-                    || names.contains("system")
-                    || names.contains("sfpro")
-                    || names.contains("sf pro")
-                    || names.contains("sfmono")
+                let is_other_ui = names.contains("mono")
+                    || names.contains("rounded")
+                    || names.contains("new york")
+                    || names.contains("newyork");
+                !is_other_ui
+                    && (names.starts_with('.')
+                        || names.contains("system")
+                        || names.contains("sfpro")
+                        || names.contains("sf pro"))
             }
             Self::UiRounded => names.contains("rounded"),
             Self::Math => names.contains("math"),
@@ -561,6 +572,10 @@ pub struct Face {
     postscript: String,
     generics: Vec<GenericFamily>,
     weight: u16,
+    /// Inclusive CSS weight range `[min, max]` supported by this face. Static
+    /// faces store `(weight, weight)`; variable faces with a `wght` axis store
+    /// its clamped `[min, max]` range (CSS Fonts 4 §5.2).
+    weight_range: (u16, u16),
     stretch: f64,
     italic: bool,
     upem: u16,
@@ -633,12 +648,22 @@ impl Face {
         let upem = font.units_per_em();
         let generics = GenericFamily::classify(&family, &postscript);
         let ascii_mask = ascii_coverage_mask(&font, &[]);
+        let weight = css_weight(attrs.weight.value());
+        let weight_range =
+            font.axes()
+                .get_by_tag(Tag::new(b"wght"))
+                .map_or((weight, weight), |axis| {
+                    let lo = css_weight(axis.min_value());
+                    let hi = css_weight(axis.max_value());
+                    (lo.min(hi), lo.max(hi))
+                });
         Ok(Self {
             font,
             family,
             postscript,
             generics,
-            weight: css_weight(attrs.weight.value()),
+            weight,
+            weight_range,
             stretch: f64::from(attrs.width.percentage()),
             italic: matches!(attrs.style, Style::Italic | Style::Oblique(_)),
             upem,
@@ -694,6 +719,12 @@ impl Face {
     #[must_use]
     pub fn weight(&self) -> u16 {
         self.weight
+    }
+
+    /// Inclusive CSS weight range `[min, max]` supported by this face (CSS Fonts 4 §5.2).
+    #[must_use]
+    pub fn weight_range(&self) -> (u16, u16) {
+        self.weight_range
     }
 
     #[must_use]
@@ -1086,7 +1117,7 @@ impl FontSet {
         let default_family = self.faces[0].family.to_ascii_lowercase();
         if let Some(matches) = self.by_family.get(&default_family)
             && !matches.is_empty()
-            && let Some(index) = best_match(&self.faces, matches, query)
+            && let Some(index) = best_match(&self.faces, matches, query, None)
         {
             return Some(index);
         }
@@ -1140,10 +1171,15 @@ impl FontSet {
         if let Some(matches) = self.by_family.get(&literal)
             && !matches.is_empty()
         {
-            return best_match(&self.faces, matches, query);
+            return best_match(&self.faces, matches, query, None);
         }
         let generic = GenericFamily::parse(family)?;
-        best_match(&self.faces, &self.by_generic[generic.index()], query)
+        best_match(
+            &self.faces,
+            &self.by_generic[generic.index()],
+            query,
+            Some(generic),
+        )
     }
 
     /// Best covering face from the first listed family that has one.
@@ -1157,18 +1193,24 @@ impl FontSet {
             let trimmed = family.trim();
             let literal = family_name(trimmed).to_ascii_lowercase();
             let named = self.by_family.get(&literal).map_or(&[][..], Vec::as_slice);
-            let generic = GenericFamily::parse(trimmed)
-                .map_or(&[][..], |g| self.by_generic[g.index()].as_slice());
-            if named.is_empty() && generic.is_empty() {
-                continue;
+            if !named.is_empty() {
+                let covering = named
+                    .iter()
+                    .copied()
+                    .filter(|&index| self.faces[index].covers(grapheme));
+                if let Some(index) = best_match_iter(&self.faces, covering, query, None) {
+                    return Some(index);
+                }
             }
-            let candidates = named
-                .iter()
-                .copied()
-                .chain(generic.iter().copied())
-                .filter(|&index| self.faces[index].covers(grapheme));
-            if let Some(index) = best_match_iter(&self.faces, candidates, query) {
-                return Some(index);
+            if let Some(generic) = GenericFamily::parse(trimmed) {
+                let candidates = self.by_generic[generic.index()]
+                    .iter()
+                    .copied()
+                    .filter(|&index| self.faces[index].covers(grapheme));
+                if let Some(index) = best_match_iter(&self.faces, candidates, query, Some(generic))
+                {
+                    return Some(index);
+                }
             }
         }
         None
@@ -1185,7 +1227,7 @@ impl FontSet {
             (!families.iter().any(|family| family_matches(face, family)) && face.covers(grapheme))
                 .then_some(index)
         });
-        best_match_iter(&self.faces, candidates, query)
+        best_match_iter(&self.faces, candidates, query, None)
     }
 }
 
@@ -1214,42 +1256,116 @@ fn has_token(names: &str, token: &str) -> bool {
         .any(|word| word == token)
 }
 
-fn best_match(faces: &[Face], indexes: &[usize], query: &FontQuery) -> Option<usize> {
-    best_match_iter(faces, indexes.iter().copied(), query)
+/// Preferred family rank for CSS Fonts 4 §2.1.5 generic family keywords.
+/// Lower values win so platform UI generics (`system-ui`, `ui-sans-serif`,
+/// `ui-serif`, `ui-monospace`, `ui-rounded`) resolve to the native platform
+/// UI faces while `serif`/`sans-serif`/`monospace` keep their standard defaults.
+pub(crate) fn generic_default_rank(family: &str, generic: Option<GenericFamily>) -> u8 {
+    let Some(generic) = generic else {
+        return 0;
+    };
+    let name = family.to_ascii_lowercase();
+    match generic {
+        GenericFamily::SansSerif => match name.as_str() {
+            "helvetica" => 0,
+            "arial" => 1,
+            "liberation sans" | "dejavu sans" | "noto sans" => 2,
+            _ => 3,
+        },
+        GenericFamily::UiSansSerif | GenericFamily::SystemUi => match name.as_str() {
+            ".applesystemuifont" | "system font" | "sf pro" | "sf pro text" => 0,
+            "helvetica" => 1,
+            _ => 2,
+        },
+        GenericFamily::Serif => match name.as_str() {
+            "times" => 0,
+            "times new roman" => 1,
+            "liberation serif" | "dejavu serif" | "noto serif" => 2,
+            _ => 3,
+        },
+        GenericFamily::UiSerif => match name.as_str() {
+            ".new york" | "new york" => 0,
+            "times" => 1,
+            "times new roman" => 2,
+            "liberation serif" | "dejavu serif" | "noto serif" => 3,
+            _ => 4,
+        },
+        GenericFamily::Monospace => match name.as_str() {
+            "courier" => 0,
+            "menlo" | "courier new" | "liberation mono" | "dejavu sans mono" => 1,
+            _ => 2,
+        },
+        GenericFamily::UiMonospace => match name.as_str() {
+            ".sf ns mono" | "sf mono" => 0,
+            "menlo" => 1,
+            "courier" => 2,
+            _ => 3,
+        },
+        GenericFamily::UiRounded => match name.as_str() {
+            ".sf ns rounded" | "sf pro rounded" | "sf rounded" => 0,
+            _ => 1,
+        },
+        _ => 0,
+    }
+}
+
+fn best_match(
+    faces: &[Face],
+    indexes: &[usize],
+    query: &FontQuery,
+    generic: Option<GenericFamily>,
+) -> Option<usize> {
+    best_match_iter(faces, indexes.iter().copied(), query, generic)
+}
+
+#[derive(Clone, Copy)]
+struct MatchCandidate {
+    index: usize,
+    rank: (u8, u8, (u8, u16)),
+    stretch: f64,
 }
 
 fn best_match_iter(
     faces: &[Face],
-    indexes: impl Iterator<Item = usize> + Clone,
+    indexes: impl Iterator<Item = usize>,
     query: &FontQuery,
+    generic: Option<GenericFamily>,
 ) -> Option<usize> {
     let want_italic = query.italic;
-    let italic_exists = indexes
-        .clone()
-        .any(|index| faces[index].italic == want_italic);
-    let mut best: Option<(usize, (u8, u16), f64)> = None;
+    let mut best: Option<MatchCandidate> = None;
     for index in indexes {
         let face = &faces[index];
-        if italic_exists && face.italic != want_italic {
-            continue;
-        }
-        let rank = weight_rank(query.weight, face.weight);
+        let default_rank = generic_default_rank(&face.family, generic);
+        let italic_mismatch = u8::from(face.italic != want_italic);
+        // Spec: CSS Fonts 4 §5.2 — variable fonts whose `wght` axis spans the
+        // requested weight match at distance 0; outside the range, clamp to the
+        // nearest endpoint.
+        let effective_weight = query.weight.clamp(face.weight_range.0, face.weight_range.1);
+        let rank = (
+            default_rank,
+            italic_mismatch,
+            weight_rank(query.weight, effective_weight),
+        );
         let replace = match best {
             None => true,
-            Some((_, best_rank, best_stretch)) => {
-                rank < best_rank
-                    || (rank == best_rank
-                        && stretch_prefer(query.stretch, face.stretch, best_stretch))
-                    || (rank == best_rank
-                        && (face.stretch - best_stretch).abs() <= 0.01
-                        && index < best.map_or(usize::MAX, |(i, _, _)| i))
+            Some(prev) => {
+                rank < prev.rank
+                    || (rank == prev.rank
+                        && stretch_prefer(query.stretch, face.stretch, prev.stretch))
+                    || (rank == prev.rank
+                        && (face.stretch - prev.stretch).abs() <= 0.01
+                        && index < prev.index)
             }
         };
         if replace {
-            best = Some((index, rank, face.stretch));
+            best = Some(MatchCandidate {
+                index,
+                rank,
+                stretch: face.stretch,
+            });
         }
     }
-    best.map(|(index, _, _)| index)
+    best.map(|candidate| candidate.index)
 }
 
 /// Spec: CSS Fonts 4 §5.2 (`font-weight` matching). Lower rank wins.
@@ -1567,6 +1683,7 @@ mod tests {
         let mut face = Face::from_bytes_named(&bytes, 0, Some(family.to_owned()))
             .map_err(|err| err.to_string())?;
         face.weight = weight;
+        face.weight_range = (weight, weight);
         face.stretch = stretch;
         face.italic = italic;
         Ok(face)
@@ -1808,11 +1925,11 @@ mod tests {
         let mut italic = query(&["Aux Mono"]);
         italic.italic = true;
         italic.weight = 400;
-        assert_eq!(best_match(&faces, &indexes, &italic), Some(2));
+        assert_eq!(best_match(&faces, &indexes, &italic, None), Some(2));
         italic.weight = 700;
-        assert_eq!(best_match(&faces, &indexes, &italic), Some(1));
+        assert_eq!(best_match(&faces, &indexes, &italic, None), Some(1));
         let upright = query(&["Aux Mono"]);
-        assert_eq!(best_match(&faces, &indexes, &upright), Some(0));
+        assert_eq!(best_match(&faces, &indexes, &upright, None), Some(0));
         Ok(())
     }
 
@@ -1825,9 +1942,9 @@ mod tests {
         let indexes = [0, 1];
         let mut target = query(&["Aux Mono"]);
         target.stretch = 75.0;
-        assert_eq!(best_match(&faces, &indexes, &target), Some(1));
+        assert_eq!(best_match(&faces, &indexes, &target, None), Some(1));
         target.stretch = 100.0;
-        assert_eq!(best_match(&faces, &indexes, &target), Some(0));
+        assert_eq!(best_match(&faces, &indexes, &target, None), Some(0));
         // Equidistant stretch prefers the face at or above the target.
         assert!(stretch_prefer(100.0, 110.0, 90.0));
         assert!(!stretch_prefer(100.0, 90.0, 110.0));
@@ -2171,6 +2288,66 @@ mod tests {
         };
         assert_eq!(set.face_for_cluster(&query, "A"), Some((0, false)));
         assert_eq!(set.face_for_cluster(&query, "a"), Some((1, false)));
+        Ok(())
+    }
+
+    #[test]
+    fn apple_and_blink_system_ui_aliases_resolve_to_system_ui_face() -> Result<(), String> {
+        // Spec: CSS Fonts 4 §2.1.5 — `system-ui` and legacy WebKit/Blink aliases
+        // `-apple-system` and `BlinkMacSystemFont` map to `GenericFamily::SystemUi`.
+        assert_eq!(
+            GenericFamily::parse("-apple-system"),
+            Some(GenericFamily::SystemUi)
+        );
+        assert_eq!(
+            GenericFamily::parse("BlinkMacSystemFont"),
+            Some(GenericFamily::SystemUi)
+        );
+        assert_eq!(GenericFamily::parse("\"-apple-system\""), None);
+        assert_eq!(GenericFamily::parse("\"BlinkMacSystemFont\""), None);
+
+        // Dot-prefixed mono/rounded/serif UI faces must not hijack `system-ui`.
+        assert!(
+            !GenericFamily::classify(".SF NS Mono", ".SFNSMono-Light")
+                .contains(&GenericFamily::SystemUi)
+        );
+        assert!(
+            !GenericFamily::classify(".SF NS Rounded", ".SFNSRounded-Regular")
+                .contains(&GenericFamily::SystemUi)
+        );
+        assert!(
+            !GenericFamily::classify(".New York", ".NewYork-Regular")
+                .contains(&GenericFamily::SystemUi)
+        );
+        assert!(
+            GenericFamily::classify(".New York", ".NewYork-Regular")
+                .contains(&GenericFamily::UiSerif)
+        );
+        assert!(
+            GenericFamily::classify(".AppleSystemUIFont", ".SFNS-Regular")
+                .contains(&GenericFamily::UiSansSerif)
+        );
+
+        // Even when `Helvetica` appears earlier in the FontSet, `system-ui`,
+        // `-apple-system`, `BlinkMacSystemFont`, and `ui-sans-serif` prefer
+        // `.AppleSystemUIFont`.
+        let helvetica = face("Helvetica", 400, 100.0, false, ASCII_END)?;
+        let helvetica_bold = face("Helvetica", 700, 100.0, false, ASCII_END)?;
+        let sys_ui = face(".AppleSystemUIFont", 400, 100.0, false, ASCII_END)?;
+        let set = FontSet::new(vec![helvetica, helvetica_bold, sys_ui]);
+        for alias in [
+            "-apple-system",
+            "BlinkMacSystemFont",
+            "system-ui",
+            "ui-sans-serif",
+        ] {
+            assert_eq!(
+                set.match_family(&query(&[alias, "Helvetica", "sans-serif"])),
+                Some(2),
+                "{alias} should select .AppleSystemUIFont"
+            );
+        }
+        assert_eq!(set.match_family(&query(&["sans-serif"])), Some(0));
         Ok(())
     }
 }

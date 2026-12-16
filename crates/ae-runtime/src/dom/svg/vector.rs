@@ -201,6 +201,74 @@ fn build_layer<'a>(
     }
 }
 
+/// Natural dimensions and aspect ratio of a standalone `.svg` image.
+///
+/// Spec: SVG 2 §8.12 & CSS Images 3 §4.3.1 — an `<svg>` with omitted or
+/// percentage `width`/`height` has no natural length on that axis, and derives
+/// its natural aspect ratio from `viewBox` (or from both positive definite
+/// natural lengths).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgIntrinsicSize {
+    /// Definite natural width in CSS pixels (`None` when omitted or percentage).
+    pub width: Option<f64>,
+    /// Definite natural height in CSS pixels (`None` when omitted or percentage).
+    pub height: Option<f64>,
+    /// Natural `width / height` aspect ratio from `viewBox` or definite lengths.
+    pub aspect_ratio: Option<f64>,
+}
+
+/// Extracts the natural dimensions and aspect ratio of a standalone `.svg`
+/// image without rasterizing its geometry.
+///
+/// Spec: SVG 2 §8.12 & CSS Images 3 §4.3.1.
+#[must_use]
+pub fn svg_intrinsic_size(bytes: &[u8]) -> Option<SvgIntrinsicSize> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let doc = XmlParser::parse_document(text).ok()?;
+    let root_id = doc.root_element()?;
+    let root_el = doc.element(root_id)?;
+    if root_el.name.local != "svg" {
+        return None;
+    }
+    if let Some(ns) = root_el.name.namespace.as_deref()
+        && ns != SVG_NAMESPACE_URI
+    {
+        return None;
+    }
+    let stylesheets = collect_xml_stylesheets(&doc, root_id);
+    let mut arena = SvgArena::new();
+    let root_idx = push_xml_subtree(&doc, root_id, root_id, &stylesheets, &mut arena, 0)?;
+    let attr_pairs: Vec<(&str, &str)> = arena.nodes[root_idx]
+        .attrs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let view_box = attr_pairs
+        .iter()
+        .find(|(k, _)| *k == "viewBox")
+        .and_then(|(_, v)| ViewBox::parse(v));
+    let sizing = SvgSizing::from_attributes(&attr_pairs).unwrap_or(SvgSizing::AUTO);
+    let natural_len = |length: ae_layout::SvgLength| match length {
+        ae_layout::SvgLength::Absolute(px) if px.is_finite() && px > 0.0 => Some(px),
+        _ => None,
+    };
+    let width = natural_len(sizing.width);
+    let height = natural_len(sizing.height);
+    let aspect_ratio = view_box.and_then(ViewBox::ratio).or_else(|| {
+        let (w, h) = (width?, height?);
+        (w > 0.0 && h > 0.0).then_some(w / h)
+    });
+    Some(SvgIntrinsicSize {
+        width,
+        height,
+        aspect_ratio,
+    })
+}
+
 /// Decodes and converts standalone `.svg` image bytes into target pixel dimensions and [`SvgDraw`]s.
 ///
 /// Spec: SVG 2 §8.6, §8.12 and CSS Images 3 §4.3.1.
@@ -816,5 +884,59 @@ impl Viewport<'_> {
             return Ok(false);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SvgIntrinsicSize, svg_intrinsic_size};
+
+    #[test]
+    fn svg_intrinsic_size_distinguishes_ratio_only_from_fixed_dimensions() {
+        // Spec: SVG 2 §8.12 & CSS Images 3 §4.3.1 — `viewBox` without `width`/`height`
+        // (or with percentage dimensions) produces a ratio-only natural size.
+        let ratio_only =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300"><rect width="300" height="300"/></svg>"#;
+        assert_eq!(
+            svg_intrinsic_size(ratio_only),
+            Some(SvgIntrinsicSize {
+                width: None,
+                height: None,
+                aspect_ratio: Some(1.0),
+            })
+        );
+
+        let percent_sized =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 300 150"></svg>"#;
+        assert_eq!(
+            svg_intrinsic_size(percent_sized),
+            Some(SvgIntrinsicSize {
+                width: None,
+                height: None,
+                aspect_ratio: Some(2.0),
+            })
+        );
+
+        let fixed =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12" viewBox="0 0 300 150"></svg>"#;
+        assert_eq!(
+            svg_intrinsic_size(fixed),
+            Some(SvgIntrinsicSize {
+                width: Some(24.0),
+                height: Some(12.0),
+                aspect_ratio: Some(2.0),
+            })
+        );
+
+        let width_only =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" viewBox="0 0 300 150"></svg>"#;
+        assert_eq!(
+            svg_intrinsic_size(width_only),
+            Some(SvgIntrinsicSize {
+                width: Some(48.0),
+                height: None,
+                aspect_ratio: Some(2.0),
+            })
+        );
     }
 }

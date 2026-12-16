@@ -384,6 +384,32 @@ impl WebView {
         self.embed.tick(now_ms)
     }
 
+    /// Runs due timers and animation-frame callbacks at `now_ms`, returning a
+    /// detailed [`crate::TickReport`] separating callback execution from real
+    /// DOM/style/scroll/canvas mutations.
+    ///
+    /// # Errors
+    /// Returns the realm error when the interpreter fails.
+    pub fn tick_detailed(&mut self, now_ms: i64) -> Result<crate::TickReport, EmbedError> {
+        self.embed.tick_detailed(now_ms)
+    }
+
+    /// Earliest host timestamp (in milliseconds) at which this view next needs
+    /// a wakeup for animations, `requestAnimationFrame`, or timers, or `None`
+    /// when completely idle.
+    pub fn next_wake_deadline_ms(&mut self, now_ms: i64) -> Option<i64> {
+        self.embed.next_wake_deadline_ms(now_ms)
+    }
+
+    /// Updates the document's CSS animation/transition clock without rebuilding
+    /// the accessibility snapshot.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when no document is attached or it is busy.
+    pub fn set_transition_time_ms(&self, now_ms: f64) -> Result<(), EmbedError> {
+        self.embed.set_transition_time_ms(now_ms)
+    }
+
     /// Evaluates `expression` in the view's realm and returns the value.
     ///
     /// # Errors

@@ -1111,6 +1111,269 @@ pub struct LiveFrame {
     pub has_active_animations: bool,
 }
 
+/// Document-space live layout and resolved resources prepared with a retained
+/// [`LiveRenderCache`], ready for incremental dirty-rect or compositor
+/// rendering without falling back to cold full-page reloads.
+pub struct PreparedLiveScene {
+    /// Resolved computed styles for the document.
+    pub styles: Arc<StyleMap>,
+    /// Assembled font set (including any authored `@font-face` faces).
+    pub fonts: Arc<FontSet>,
+    /// Un-scrolled document-space fragment tree.
+    pub fragment_tree: ae_layout::FragmentTree,
+    /// Decoded `<img>`, inline `<svg>`, `<canvas>`, and nested frame bitmaps.
+    pub paint_images: ae_paint::ImagePaintStore,
+    /// Clamped viewport scroll offset in CSS pixels.
+    pub scroll: (i32, i32),
+    /// Scrollable overflow height in CSS pixels (CSS Overflow 3 §2.2).
+    pub scrollable_height: f64,
+    /// Whether any element carries a running CSS animation at this sample.
+    pub has_active_animations: bool,
+    /// Whether the document used external stylesheets, images, fonts, or frames.
+    pub used_external_resources: bool,
+    /// Whether this pass ran the second `@container` cascade/layout pass.
+    pub container_second_pass: bool,
+    /// Monotonic revision incremented whenever stylesheets, decoded images,
+    /// authored fonts, canvas bitmaps, or nested frames change.
+    pub resource_revision: u64,
+}
+
+impl fmt::Debug for PreparedLiveScene {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedLiveScene")
+            .field("scroll", &self.scroll)
+            .field("scrollable_height", &self.scrollable_height)
+            .field("has_active_animations", &self.has_active_animations)
+            .field("used_external_resources", &self.used_external_resources)
+            .field("container_second_pass", &self.container_second_pass)
+            .field("resource_revision", &self.resource_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveLoaderKey {
+    document_url: Option<String>,
+    document_dir: Option<std::path::PathBuf>,
+    server_root: Option<std::path::PathBuf>,
+}
+
+impl LiveLoaderKey {
+    fn from_options(base: &RenderOptions) -> Self {
+        Self {
+            document_url: base.document_url.clone(),
+            document_dir: base.document_dir.clone(),
+            server_root: base.server_root.clone(),
+        }
+    }
+}
+
+/// Persistent per-tab live-document render cache retaining the opened
+/// subresource loader, parsed stylesheets, decoded images, assembled font set,
+/// `@container` box measurements, and glyph atlas across frames.
+///
+/// Automatically clears when the document URL/dir/server-root changes
+/// (navigation) and supports bounded byte eviction via
+/// [`LiveRenderCache::evict_if_over`].
+#[derive(Default)]
+pub struct LiveRenderCache {
+    loader_key: Option<LiveLoaderKey>,
+    opened: Option<OpenedLoader>,
+    caches: PageRenderCaches,
+    glyph_text: Option<GlyphText>,
+    resource_revision: u64,
+    last_resource_signature: Option<u64>,
+}
+
+impl fmt::Debug for LiveRenderCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveRenderCache")
+            .field("loader_key", &self.loader_key)
+            .field("decoded_images", &self.caches.decoded_images.len())
+            .field("container_boxes", &self.caches.container_boxes.len())
+            .field("resource_revision", &self.resource_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveRenderCache {
+    /// Creates an empty live-document render cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops all retained loader, image, font, container-query, and glyph
+    /// caches and advances [`Self::resource_revision`].
+    pub fn clear(&mut self) {
+        self.loader_key = None;
+        self.opened = None;
+        self.caches = PageRenderCaches::default();
+        self.glyph_text = None;
+        self.last_resource_signature = None;
+        self.resource_revision = self.resource_revision.wrapping_add(1);
+    }
+
+    /// Approximate heap bytes currently held by cached decoded images and the
+    /// glyph mask atlas.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let image_bytes: usize = self
+            .caches
+            .decoded_images
+            .values()
+            .map(|img| img.pixels.len())
+            .sum();
+        let glyph_bytes = self
+            .glyph_text
+            .as_ref()
+            .map_or(0, |gt| gt.atlas.len().saturating_mul(256));
+        image_bytes.saturating_add(glyph_bytes)
+    }
+
+    /// Evicts decoded image and glyph caches when [`Self::approx_bytes`]
+    /// exceeds `max_bytes`, returning whether eviction occurred.
+    pub fn evict_if_over(&mut self, max_bytes: usize) -> bool {
+        if self.approx_bytes() <= max_bytes {
+            return false;
+        }
+        self.caches.decoded_images.clear();
+        self.glyph_text = None;
+        self.last_resource_signature = None;
+        self.resource_revision = self.resource_revision.wrapping_add(1);
+        true
+    }
+
+    /// Current monotonic resource revision.
+    #[must_use]
+    pub const fn resource_revision(&self) -> u64 {
+        self.resource_revision
+    }
+
+    fn sync_loader(&mut self, base: &RenderOptions) -> Result<(), RenderError> {
+        let key = LiveLoaderKey::from_options(base);
+        if self.loader_key.as_ref() != Some(&key) || self.opened.is_none() {
+            self.clear();
+            self.opened = Some(open_loader(base)?);
+            self.loader_key = Some(key);
+        }
+        Ok(())
+    }
+
+    fn update_resource_revision(&mut self, signature: u64) -> u64 {
+        if self.last_resource_signature != Some(signature) {
+            self.last_resource_signature = Some(signature);
+            self.resource_revision = self.resource_revision.wrapping_add(1);
+        }
+        self.resource_revision
+    }
+}
+
+/// Rasterizes a live [`Document`] using a persistent [`LiveRenderCache`] so
+/// external stylesheets, decoded images, `@font-face` faces, `@container` box
+/// sizes, and glyph masks are retained across frames.
+///
+/// # Errors
+/// Returns the same errors as [`render_live_document_view`].
+pub fn render_live_document_view_cached(
+    document: &Document,
+    base: &RenderOptions,
+    cache: &mut LiveRenderCache,
+) -> Result<LiveFrame, RenderError> {
+    cache.sync_loader(base)?;
+    let frames = HashMap::new();
+    let mut options = base.clone();
+    options.scroll = Some(document.scroll_offset());
+    let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
+    let (image, layout_root, scrollable_height, diagnostics, resource_sig) =
+        rasterize_document_image_with_glyph_cache(
+            document,
+            &options,
+            loader,
+            &frames,
+            &mut cache.caches,
+            Some(&mut cache.glyph_text),
+        )?;
+    let _ = cache.update_resource_revision(resource_sig);
+    #[allow(clippy::cast_possible_truncation)]
+    let scroll = (
+        (-layout_root.x).round() as i32,
+        (-layout_root.y).round() as i32,
+    );
+    Ok(LiveFrame {
+        image,
+        content_height: scrollable_height,
+        scroll,
+        has_active_animations: diagnostics.active_animations > 0,
+    })
+}
+
+/// Prepares document-space styles, layout, and paint images using a persistent
+/// [`LiveRenderCache`], enabling interactive renderers to run incremental
+/// dirty-rect diffing and scroll-blitting on external-resource pages.
+///
+/// # Errors
+/// Returns [`RenderError`] if subresource loading, style resolution, or layout
+/// fails.
+pub fn prepare_live_document_scene(
+    document: &Document,
+    base: &RenderOptions,
+    cache: &mut LiveRenderCache,
+) -> Result<PreparedLiveScene, RenderError> {
+    cache.sync_loader(base)?;
+    let frames = HashMap::new();
+    let mut options = base.clone();
+    options.scroll = Some(document.scroll_offset());
+    let loader = cache.opened.as_mut().and_then(OpenedLoader::as_page);
+    let (layout, scroll) =
+        layout_with_clamped_scroll(document, &options, loader, &frames, &mut cache.caches)?;
+    let PageLayout {
+        cascade,
+        fonts,
+        font_faces_installed,
+        font_faces_skipped,
+        mut image_store,
+        laid,
+        container_second_pass,
+    } = layout;
+    let scrollable_height = laid.fragment_tree.scrollable_overflow_height();
+    let has_active_animations = cascade.styles.has_active_animations();
+    let used_external_resources = font_faces_installed > 0
+        || !image_store.paint.by_url.is_empty()
+        || !image_store.paint.frames.is_empty()
+        || cascade.sheet_count > cascade.inline_styles;
+    let svg = ae_runtime::dom::svg::layout_viewports(
+        document,
+        &cascade.styles,
+        &laid.fragment_tree,
+        &fonts,
+    )
+    .map_err(RenderError::Layout)?;
+    image_store.paint.svg = svg.fills;
+    image_store.paint.frames =
+        rasterize_nested_frames(&laid.fragment_tree.root, &cascade.styles, &options, &frames)?;
+    let resource_sig = compute_resource_signature(
+        &cascade,
+        &fonts,
+        font_faces_installed,
+        font_faces_skipped,
+        &image_store.paint,
+    );
+    let resource_revision = cache.update_resource_revision(resource_sig);
+    Ok(PreparedLiveScene {
+        styles: Arc::new(cascade.styles),
+        fonts,
+        fragment_tree: laid.fragment_tree,
+        paint_images: image_store.paint,
+        scroll: scroll.unwrap_or((0, 0)),
+        scrollable_height,
+        has_active_animations,
+        used_external_resources,
+        container_second_pass,
+        resource_revision,
+    })
+}
+
 /// Rasterizes a live [`Document`] and reports its scrollable extent.
 ///
 /// The image is the scrolled viewport (`RenderOptions::scroll` is set from the
@@ -1251,6 +1514,10 @@ struct PageRenderCaches {
     font_set: Option<CachedFontSet>,
     cssom_overrides: HashMap<NodeSlot, String>,
     adopted_sheets: AdoptedSheetMap,
+    /// Last measured `@container` size boxes (CSS Conditional Rules 5 §5),
+    /// seeded into the first cascade pass so unchanged container sizes skip
+    /// the second full style + layout pass.
+    container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
 }
 
 /// CSSOM and paint share one loader. A classic script releases the loader
@@ -1298,6 +1565,7 @@ impl DocumentView for PageView {
             opened.as_page(),
             sheet_overrides,
             adopted_sheets,
+            &HashMap::new(),
         )
         .map(|page| page.styles)
         .map_err(|error| DomHostError::Host(error.to_string()))
@@ -2700,6 +2968,7 @@ fn resolve_styles(
     loader: Option<&mut dyn PageLoader>,
     cssom_overrides: &HashMap<NodeSlot, String>,
     adopted_sheets: &AdoptedSheetMap,
+    seeded_container_boxes: &HashMap<NodeSlot, ae_style::ContainerBox>,
 ) -> Result<Cascade, RenderError> {
     // External stylesheets resolve against the file roots or the document URL
     // when the host supplied one; otherwise every `<link>` stays inert.
@@ -2729,6 +2998,7 @@ fn resolve_styles(
     // the offline snapshot then paints the state a browser shows after its
     // frames instead of freezing every animation at the first keyframe.
     let options = ScopedBuildOptions {
+        container_boxes: seeded_container_boxes.clone(),
         animation_time_ms: document.transition_time_ms(),
         ..ScopedBuildOptions::default()
     };
@@ -2848,6 +3118,49 @@ struct PageLayout {
     font_faces_skipped: usize,
     image_store: PageImages,
     laid: ae_layout::LayoutResult,
+    container_second_pass: bool,
+}
+
+fn container_boxes_equal(
+    left: &HashMap<NodeSlot, ae_style::ContainerBox>,
+    right: &HashMap<NodeSlot, ae_style::ContainerBox>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(slot, a)| {
+            right.get(slot).is_some_and(|b| {
+                a.names == b.names
+                    && a.inline_size.to_bits() == b.inline_size.to_bits()
+                    && a.block_size.map(f64::to_bits) == b.block_size.map(f64::to_bits)
+            })
+        })
+}
+
+fn insert_connected_frame_intrinsics(
+    document: &Document,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
+    intrinsic: &mut HashMap<NodeSlot, (u32, u32)>,
+) {
+    for &slot in frames.keys() {
+        if document.is_connected(slot).unwrap_or(false) {
+            intrinsic
+                .entry(slot)
+                .or_insert((FRAME_INTRINSIC_WIDTH, FRAME_INTRINSIC_HEIGHT));
+        }
+    }
+}
+
+fn measure_query_containers(
+    arena: &LayoutArena,
+    laid: &ae_layout::LayoutResult,
+) -> HashMap<NodeSlot, ae_style::ContainerBox> {
+    let root = arena.root();
+    let mut measured_boxes = HashMap::with_capacity(laid.query_containers.len());
+    for qc in &laid.query_containers {
+        if let Some(slot) = resolve_container_slot(&root, &qc.path) {
+            measured_boxes.insert(slot, qc.size.clone());
+        }
+    }
+    measured_boxes
 }
 
 fn layout_page_with_frames(
@@ -2867,9 +3180,17 @@ fn layout_page_with_frames(
 
     let empty_overrides = HashMap::new();
     let empty_adopted = HashMap::new();
-    let (cssom_overrides, adopted_sheets) = match caches.as_deref() {
-        Some(caches) => (&caches.cssom_overrides, &caches.adopted_sheets),
-        None => (&empty_overrides, &empty_adopted),
+    let (cssom_overrides, adopted_sheets, seeded_snapshot) = match caches.as_deref() {
+        Some(caches) => (
+            &caches.cssom_overrides,
+            &caches.adopted_sheets,
+            if evaluate_container_queries {
+                caches.container_boxes.clone()
+            } else {
+                HashMap::new()
+            },
+        ),
+        None => (&empty_overrides, &empty_adopted, HashMap::new()),
     };
     let mut cascade = resolve_styles(
         document,
@@ -2879,11 +3200,16 @@ fn layout_page_with_frames(
             .map(|loader| &mut **loader as &mut dyn PageLoader),
         cssom_overrides,
         adopted_sheets,
+        &seeded_snapshot,
     )?;
     let page_loader = loader.as_deref();
-    let (font_cache, image_cache) = match caches {
-        Some(caches) => (Some(&mut caches.font_set), Some(&mut caches.decoded_images)),
-        None => (None, None),
+    let (font_cache, image_cache, container_cache) = match caches {
+        Some(caches) => (
+            Some(&mut caches.font_set),
+            Some(&mut caches.decoded_images),
+            Some(&mut caches.container_boxes),
+        ),
+        None => (None, None, None),
     };
     let charset = DocumentCharset::collect(document, &cascade.sheets, &cascade.shadow_sheets);
     let (fonts, font_faces_installed, font_faces_skipped) = assemble_fonts(
@@ -2901,15 +3227,7 @@ fn layout_page_with_frames(
         image_cache,
     )
     .map_err(RenderError::Html)?;
-    for &slot in frames.keys() {
-        if document.is_connected(slot).unwrap_or(false)
-            && !image_store.intrinsic.contains_key(&slot)
-        {
-            image_store
-                .intrinsic
-                .insert(slot, (FRAME_INTRINSIC_WIDTH, FRAME_INTRINSIC_HEIGHT));
-        }
-    }
+    insert_connected_frame_intrinsics(document, frames, &mut image_store.intrinsic);
     let arena = LayoutArena::build_with_images(
         document,
         &cascade.styles,
@@ -2922,24 +3240,29 @@ fn layout_page_with_frames(
     constraint.scroll_inline = f64::from(scroll_x);
     constraint.scroll_block = f64::from(scroll_y);
     let mut laid = arena.layout(&constraint).map_err(RenderError::Layout)?;
-    // Spec: CSS Conditional Rules 5 §5 — when layout established query
-    // containers and the document carries `@container` rules, re-cascade with
-    // the measured container sizes and re-run layout once.
-    if evaluate_container_queries
-        && !laid.query_containers.is_empty()
+    let container_second_pass = if evaluate_container_queries
         && has_container_queries(&cascade.sheets, &cascade.shadow_sheets)
-        && let Some(updated) = re_layout_for_container_queries(
-            document,
-            &mut cascade,
-            &arena,
-            &laid,
-            &fonts,
-            &image_store.intrinsic,
-            &constraint,
-        )?
     {
-        laid = updated;
-    }
+        let measured = measure_query_containers(&arena, &laid);
+        if container_boxes_equal(&measured, &seeded_snapshot) {
+            false
+        } else {
+            laid = re_layout_for_container_queries(
+                document,
+                &mut cascade,
+                measured.clone(),
+                &fonts,
+                &image_store.intrinsic,
+                &constraint,
+            )?;
+            if let Some(container_cache) = container_cache {
+                *container_cache = measured;
+            }
+            true
+        }
+    } else {
+        false
+    };
 
     Ok(PageLayout {
         cascade,
@@ -2948,28 +3271,18 @@ fn layout_page_with_frames(
         font_faces_skipped,
         image_store,
         laid,
+        container_second_pass,
     })
 }
 
 fn re_layout_for_container_queries(
     document: &Document,
     cascade: &mut Cascade,
-    arena: &LayoutArena,
-    laid: &ae_layout::LayoutResult,
+    container_boxes: HashMap<NodeSlot, ae_style::ContainerBox>,
     fonts: &Arc<FontSet>,
     intrinsic: &HashMap<NodeSlot, (u32, u32)>,
     constraint: &ConstraintSpace,
-) -> Result<Option<ae_layout::LayoutResult>, RenderError> {
-    let root = arena.root();
-    let mut container_boxes = HashMap::with_capacity(laid.query_containers.len());
-    for qc in &laid.query_containers {
-        if let Some(slot) = resolve_container_slot(&root, &qc.path) {
-            container_boxes.insert(slot, qc.size.clone());
-        }
-    }
-    if container_boxes.is_empty() {
-        return Ok(None);
-    }
+) -> Result<ae_layout::LayoutResult, RenderError> {
     let options = ScopedBuildOptions {
         container_boxes,
         animation_time_ms: document.transition_time_ms(),
@@ -2988,10 +3301,7 @@ fn re_layout_for_container_queries(
     let second_arena =
         LayoutArena::build_with_images(document, &cascade.styles, Arc::clone(fonts), intrinsic)
             .map_err(RenderError::Layout)?;
-    second_arena
-        .layout(constraint)
-        .map(Some)
-        .map_err(RenderError::Layout)
+    second_arena.layout(constraint).map_err(RenderError::Layout)
 }
 
 /// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the
@@ -3095,6 +3405,103 @@ fn rasterize_nested_frames(
     Ok(out)
 }
 
+fn mix_fnv64(mut hash: u64, word: u64) -> u64 {
+    hash ^= word;
+    hash.wrapping_mul(0x0100_0000_01b3)
+}
+
+fn hash_bytes_fnv64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn slot_hash_word(slot: NodeSlot) -> u64 {
+    (u64::from(slot.generation()) << 32) | (slot.index() as u64)
+}
+
+fn compute_resource_signature(
+    cascade: &Cascade,
+    fonts: &FontSet,
+    font_faces_installed: usize,
+    font_faces_skipped: usize,
+    paint: &ae_paint::ImagePaintStore,
+) -> u64 {
+    let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+    sig = mix_fnv64(sig, cascade.sheet_count as u64);
+    for sheet in &cascade.sheets {
+        sig = mix_fnv64(sig, sheet.style_rules.len() as u64);
+        sig = mix_fnv64(sig, sheet.font_faces.len() as u64);
+        sig = mix_fnv64(sig, sheet.keyframes.len() as u64);
+    }
+    let mut shadow_xor: u64 = 0;
+    for (host, list) in &cascade.shadow_sheets {
+        let mut h = mix_fnv64(slot_hash_word(*host), list.len() as u64);
+        for sheet in list {
+            h = mix_fnv64(h, sheet.style_rules.len() as u64);
+        }
+        shadow_xor ^= h;
+    }
+    sig = mix_fnv64(sig, shadow_xor);
+    sig = mix_fnv64(sig, fonts.len() as u64);
+    sig = mix_fnv64(sig, font_faces_installed as u64);
+    sig = mix_fnv64(sig, font_faces_skipped as u64);
+
+    // Order-independent XOR mixes for HashMap collections.
+    sig = mix_fnv64(sig, paint.by_url.len() as u64);
+    let mut url_xor: u64 = 0;
+    for (url, img) in &paint.by_url {
+        let mut h = hash_bytes_fnv64(url.as_bytes());
+        h = mix_fnv64(h, u64::from(img.width));
+        h = mix_fnv64(h, u64::from(img.height));
+        h = mix_fnv64(h, img.pixels.len() as u64);
+        url_xor ^= h;
+    }
+    sig = mix_fnv64(sig, url_xor);
+
+    sig = mix_fnv64(sig, paint.by_slot.len() as u64);
+    let mut slot_xor: u64 = 0;
+    for (slot, key) in &paint.by_slot {
+        let h = mix_fnv64(slot_hash_word(*slot), hash_bytes_fnv64(key.as_bytes()));
+        slot_xor ^= h;
+    }
+    sig = mix_fnv64(sig, slot_xor);
+
+    sig = mix_fnv64(sig, paint.svg.len() as u64);
+    let mut svg_xor: u64 = 0;
+    for (slot, draws) in &paint.svg {
+        let h = mix_fnv64(slot_hash_word(*slot), draws.len() as u64);
+        svg_xor ^= h;
+    }
+    sig = mix_fnv64(sig, svg_xor);
+
+    sig = mix_fnv64(sig, paint.canvas.len() as u64);
+    let mut canvas_xor: u64 = 0;
+    for (slot, img) in &paint.canvas {
+        let mut h = mix_fnv64(
+            slot_hash_word(*slot),
+            (u64::from(img.width) << 32) | u64::from(img.height),
+        );
+        h = mix_fnv64(h, hash_bytes_fnv64(&img.pixels));
+        canvas_xor ^= h;
+    }
+    sig = mix_fnv64(sig, canvas_xor);
+
+    sig = mix_fnv64(sig, paint.frames.len() as u64);
+    let mut frame_xor: u64 = 0;
+    for (slot, img) in &paint.frames {
+        let h = mix_fnv64(
+            slot_hash_word(*slot),
+            (u64::from(img.width) << 32) | u64::from(img.height),
+        );
+        frame_xor ^= h;
+    }
+    mix_fnv64(sig, frame_xor)
+}
+
 fn rasterize_document_image(
     document: &Document,
     base: &RenderOptions,
@@ -3102,6 +3509,20 @@ fn rasterize_document_image(
     frames: &HashMap<NodeSlot, LoadedFrame>,
     caches: &mut PageRenderCaches,
 ) -> Result<(ae_raster::Image, PhysicalRect, f64, RenderDiagnostics), RenderError> {
+    let (image, layout_root, scrollable_height, diagnostics, _) =
+        rasterize_document_image_with_glyph_cache(document, base, loader, frames, caches, None)?;
+    Ok((image, layout_root, scrollable_height, diagnostics))
+}
+
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+fn rasterize_document_image_with_glyph_cache(
+    document: &Document,
+    base: &RenderOptions,
+    loader: Option<&mut dyn PageLoader>,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
+    caches: &mut PageRenderCaches,
+    glyph_cache: Option<&mut Option<GlyphText>>,
+) -> Result<(ae_raster::Image, PhysicalRect, f64, RenderDiagnostics, u64), RenderError> {
     let (layout, scroll) = layout_with_clamped_scroll(document, base, loader, frames, caches)?;
     let PageLayout {
         cascade,
@@ -3110,15 +3531,9 @@ fn rasterize_document_image(
         font_faces_skipped,
         mut image_store,
         mut laid,
+        container_second_pass: _,
     } = layout;
     let scrollable_height = laid.fragment_tree.scrollable_overflow_height();
-    let Cascade {
-        styles,
-        sheet_count,
-        inert_stylesheets,
-        inline_styles,
-        ..
-    } = cascade;
     // Paint in viewport coordinates: the whole tree moves by the negative
     // scroll offset. Sticky fragments were already resolved against the scroll
     // by layout, so this one shift puts them at their viewport position; fixed
@@ -3127,14 +3542,37 @@ fn rasterize_document_image(
     if let Some((scroll_x, scroll_y)) = scroll {
         let (scroll_x, scroll_y) = (f64::from(scroll_x), f64::from(scroll_y));
         laid.fragment_tree.translate(-scroll_x, -scroll_y);
-        restore_fixed_fragments(&mut laid.fragment_tree.root, &styles, scroll_x, scroll_y);
+        restore_fixed_fragments(
+            &mut laid.fragment_tree.root,
+            &cascade.styles,
+            scroll_x,
+            scroll_y,
+        );
     }
-    let svg =
-        ae_runtime::dom::svg::layout_viewports(document, &styles, &laid.fragment_tree, &fonts)
-            .map_err(RenderError::Layout)?;
+    let svg = ae_runtime::dom::svg::layout_viewports(
+        document,
+        &cascade.styles,
+        &laid.fragment_tree,
+        &fonts,
+    )
+    .map_err(RenderError::Layout)?;
     image_store.paint.svg = svg.fills;
     image_store.paint.frames =
-        rasterize_nested_frames(&laid.fragment_tree.root, &styles, base, frames)?;
+        rasterize_nested_frames(&laid.fragment_tree.root, &cascade.styles, base, frames)?;
+    let resource_sig = compute_resource_signature(
+        &cascade,
+        &fonts,
+        font_faces_installed,
+        font_faces_skipped,
+        &image_store.paint,
+    );
+    let Cascade {
+        styles,
+        sheet_count,
+        inert_stylesheets,
+        inline_styles,
+        ..
+    } = cascade;
     let layout_root = laid.fragment_tree.root.rect;
     let (width, height) = canvas_size(layout_root, base, scroll)?;
 
@@ -3154,7 +3592,20 @@ fn rasterize_document_image(
     );
     builder.set_tree_order(document_tree_order(document, &styles).map_err(RenderError::Html)?);
     let display_list = builder.build();
-    let mut text = GlyphText::new(Arc::clone(&fonts));
+    let mut local_text;
+    let text = if let Some(slot) = glyph_cache {
+        let reuse = slot
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(&existing.fonts, &fonts));
+        if !reuse {
+            *slot = Some(GlyphText::new(Arc::clone(&fonts)));
+        }
+        slot.as_mut()
+            .ok_or_else(|| RenderError::Encode("glyph text cache missing".to_owned()))?
+    } else {
+        local_text = GlyphText::new(Arc::clone(&fonts));
+        &mut local_text
+    };
     let scene = ae_paint::lower_display_list_with_text_scaled(
         width,
         height,
@@ -3162,7 +3613,7 @@ fn rasterize_document_image(
         base.background,
         &display_list,
         builder.properties(),
-        &mut text,
+        text,
     )
     .map_err(RenderError::Paint)?;
 
@@ -3201,7 +3652,13 @@ fn rasterize_document_image(
         resource_failures: 0,
         resource_timeouts: 0,
     };
-    Ok((image, layout_root, scrollable_height, diagnostics))
+    Ok((
+        image,
+        layout_root,
+        scrollable_height,
+        diagnostics,
+        resource_sig,
+    ))
 }
 
 fn render_document_with_caches(
@@ -6183,6 +6640,73 @@ document.getElementById('t').style.backgroundColor = 'green';
             (215..=245).contains(&r),
             "expected translucent 10% black over white (~230), got {r}"
         );
+        Ok(())
+    }
+
+    /// Spec: CSS Conditional Rules 5 §5 — `LiveRenderCache` seeds previously
+    /// measured `@container` boxes so repeat frames with unchanged container
+    /// dimensions skip the redundant second cascade+layout pass while keeping
+    /// pixel output byte-for-byte identical to a cold render, and re-runs the
+    /// second pass immediately when viewport/container size changes.
+    #[test]
+    fn live_render_cache_skips_second_container_pass_and_matches_cold_pixels() -> TestResult {
+        use super::{
+            Document, LiveRenderCache, prepare_live_document_scene, render_live_document_view,
+            render_live_document_view_cached,
+        };
+        let mut doc = Document::new()?;
+        doc.set_document_html(
+            r#"<!doctype html>
+            <style>
+              body { margin: 0; background: white; }
+              .wrap { container-type: inline-size; width: 100%; }
+              .card { height: 40px; background: rgb(200, 20, 20); }
+              @container (min-width: 200px) {
+                .card { background: rgb(20, 180, 40); }
+              }
+            </style>
+            <div class="wrap"><div class="card">Hello</div></div>"#,
+        )?;
+        let mut cache = LiveRenderCache::new();
+        let wide = options(300.0);
+
+        let scene1 = prepare_live_document_scene(&doc, &wide, &mut cache)?;
+        assert!(
+            scene1.container_second_pass,
+            "first frame must run container second pass to populate box measurements"
+        );
+        let rev1 = scene1.resource_revision;
+
+        let scene2 = prepare_live_document_scene(&doc, &wide, &mut cache)?;
+        assert!(
+            !scene2.container_second_pass,
+            "second frame with identical container sizes must skip second pass"
+        );
+        assert_eq!(scene2.resource_revision, rev1);
+
+        let cold = render_live_document_view(&doc, &wide)?;
+        let cached = render_live_document_view_cached(&doc, &wide, &mut cache)?;
+        assert_eq!(cached.image.width, cold.image.width);
+        assert_eq!(cached.image.height, cold.image.height);
+        assert_eq!(cached.image.pixels, cold.image.pixels);
+
+        // Shrinking viewport below 200px changes the container box -> triggers 2nd pass.
+        let narrow = options(150.0);
+        let scene3 = prepare_live_document_scene(&doc, &narrow, &mut cache)?;
+        assert!(
+            scene3.container_second_pass,
+            "resized container must re-run container second pass"
+        );
+        let cold_narrow = render_live_document_view(&doc, &narrow)?;
+        let cached_narrow = render_live_document_view_cached(&doc, &narrow, &mut cache)?;
+        assert_eq!(cached_narrow.image.pixels, cold_narrow.image.pixels);
+
+        // Eviction drops cached glyph/image buffers and advances resource_revision.
+        let before_evict = cache.resource_revision();
+        assert!(cache.approx_bytes() > 0);
+        assert!(cache.evict_if_over(0));
+        assert_eq!(cache.approx_bytes(), 0);
+        assert_ne!(cache.resource_revision(), before_evict);
         Ok(())
     }
 }

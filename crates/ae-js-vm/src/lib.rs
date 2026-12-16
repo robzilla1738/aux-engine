@@ -2193,6 +2193,22 @@ pub trait DomHost {
         Err(DomHostError::NotSupported("no style resolver".to_owned()))
     }
 
+    /// Monotonic revision bumped whenever script or host mutates the DOM tree,
+    /// CSSOM/inline styles, scroll offset, or canvas bitmaps (excluding idle
+    /// animation-clock advances). Used by embedders to avoid repainting after
+    /// no-op `requestAnimationFrame` or `setInterval` callbacks.
+    fn dom_mutation_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Fast revision stamp covering everything that can affect `ResizeObserver`
+    /// and `IntersectionObserver` geometry (DOM tree, CSSOM/styles, scroll,
+    /// viewport size, and active CSS transitions/animations). Returning `None`
+    /// disables revision-based skipping and always evaluates observers.
+    fn layout_revision(&self) -> Option<u64> {
+        None
+    }
+
     /// Computed CSS Typed OM property value for `Element.prototype.computedStyleMap()`
     /// (CSS Typed OM Level 1 §3).
     ///
@@ -8522,6 +8538,8 @@ mod dom_tests {
     struct TestDom {
         nodes: Vec<TestNode>,
         ranges: Vec<TestRangeSlot>,
+        layout_rev: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        metrics_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     }
 
     /// One live range in the test host: two boundary points, `(node, offset)`.
@@ -8555,6 +8573,8 @@ mod dom_tests {
                     children: Vec::new(),
                 }],
                 ranges: Vec::new(),
+                layout_rev: None,
+                metrics_calls: None,
             }
         }
 
@@ -10959,6 +10979,22 @@ mod dom_tests {
             // Spec: WHATWG DOM §5.6 — `detach` does nothing, so the handle stays
             // live; the lookup only reports a stale receiver.
             self.range(range).map(|_| ())
+        }
+
+        fn layout_box_metrics(
+            &mut self,
+            _element: u64,
+        ) -> Result<crate::LayoutBoxMetrics, DomHostError> {
+            if let Some(calls) = &self.metrics_calls {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(crate::LayoutBoxMetrics::EMPTY)
+        }
+
+        fn layout_revision(&self) -> Option<u64> {
+            self.layout_rev
+                .as_ref()
+                .map(|rev| rev.load(std::sync::atomic::Ordering::Relaxed))
         }
     }
 
@@ -15160,6 +15196,54 @@ mod dom_tests {
         )?;
         Ok(())
     }
+
+    /// Spec: Resize Observer 1 §3.4 — once initial observations have been
+    /// delivered, subsequent rendering updates with an unchanged
+    /// `DomHost::layout_revision()` skip observer sampling completely until
+    /// layout revision advances or a new target is observed.
+    #[test]
+    fn layout_observers_skip_idle_ticks_when_layout_revision_is_unchanged() -> Result<(), VmError> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        };
+
+        let rev = Arc::new(AtomicU64::new(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut dom = TestDom::new();
+        dom.layout_rev = Some(Arc::clone(&rev));
+        dom.metrics_calls = Some(Arc::clone(&calls));
+        let mut realm = Realm::with_config(crate::test_config())?;
+        realm.install_dom(Box::new(dom))?;
+        realm.eval(
+            "var html = document.createElement('html');
+             var body = document.createElement('body');
+             var el = document.createElement('div');
+             html.appendChild(body);
+             body.appendChild(el);
+             document.appendChild(html);
+             window.__hits = 0;
+             var ro = new ResizeObserver(function () { window.__hits++; });
+             ro.observe(el);",
+        )?;
+        let after_initial = calls.load(Ordering::Relaxed);
+        assert!(after_initial >= 1, "initial observe must sample layout");
+        for step in 1..=10 {
+            realm.run_rendering_update(f64::from(step) * 16.0)?;
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            after_initial,
+            "idle ticks with unchanged layout_revision must not re-sample observers"
+        );
+        rev.store(2, Ordering::Relaxed);
+        realm.run_rendering_update(200.0)?;
+        assert!(
+            calls.load(Ordering::Relaxed) > after_initial,
+            "advancing layout_revision must re-sample observers"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -15416,6 +15500,26 @@ mod gc_native_root_tests {
         );
         realm.set_eval_deadline(None);
         assert_eq!(eval(&mut realm, "1 + 2")?, "3");
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §8.1.7.2 & §8.6 — `next_wake_deadline_ms` returns
+    /// `None` when idle, the earliest pending timer deadline, or `Some(now)`
+    /// immediately when `requestAnimationFrame` is queued.
+    #[test]
+    fn next_wake_deadline_ms_tracks_timers_and_animation_frames() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        assert_eq!(realm.next_wake_deadline_ms(10.0), None);
+        realm.eval("setTimeout(() => {}, 50);")?;
+        assert_eq!(realm.next_wake_deadline_ms(10.0), Some(50.0));
+        realm.eval("requestAnimationFrame(() => {});")?;
+        assert_eq!(realm.next_wake_deadline_ms(10.0), Some(10.0));
+        let (frames, _) = realm.run_rendering_update(10.0)?;
+        assert_eq!(frames, 1);
+        assert_eq!(realm.next_wake_deadline_ms(10.0), Some(50.0));
+        let outcome = realm.run_due_timers(50)?;
+        assert_eq!(outcome.fired, 1);
+        assert_eq!(realm.next_wake_deadline_ms(50.0), None);
         Ok(())
     }
 }

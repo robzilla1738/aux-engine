@@ -628,6 +628,7 @@ impl<'gc> Interp<'gc> {
             fuel: u64::MAX,
             task_deadline: None,
             eval_deadline: None,
+            last_observer_layout_rev: None,
             timer_nesting: 0,
             prefix_stop: None,
             jit: jit::JitState::default(),

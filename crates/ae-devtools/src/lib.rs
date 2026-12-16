@@ -164,6 +164,25 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// Detailed outcome of one [`Session::tick_detailed`] turn, separating callback
+/// invocation from observable DOM/CSSOM/canvas/scroll mutations so interactive
+/// shells do not repaint after no-op `requestAnimationFrame` or timer callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TickReport {
+    /// Whether at least one timer callback, animation frame callback, or timer
+    /// exception occurred during this turn.
+    pub ran_callbacks: bool,
+    /// Whether any DOM tree, CSSOM/style, scroll offset, or `<canvas>` bitmap
+    /// mutation occurred during this turn.
+    pub dom_or_style_mutated: bool,
+    /// Number of timer callbacks fired.
+    pub timers_fired: usize,
+    /// Number of `requestAnimationFrame` callbacks fired.
+    pub animation_frames_fired: usize,
+    /// Number of uncaught timer callback exceptions recorded.
+    pub timer_errors: usize,
+}
+
 impl Session {
     /// Session bound to `snapshot` with the VM's production heap (SPEC §9).
     ///
@@ -354,6 +373,20 @@ impl Session {
     /// # Errors
     /// Returns [`SessionError`] when the interpreter fails.
     pub fn tick(&mut self, now_ms: i64) -> Result<bool, SessionError> {
+        let report = self.tick_detailed(now_ms)?;
+        Ok(report.ran_callbacks || report.dom_or_style_mutated)
+    }
+
+    /// Runs due timers and animation-frame callbacks at `now_ms`, reporting
+    /// both callback activity and whether DOM/CSSOM/scroll/canvas state mutated.
+    ///
+    /// Spec: WHATWG HTML §8.6 (timers) and "update the rendering" (animation
+    /// frame callbacks & layout observers).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the interpreter fails.
+    pub fn tick_detailed(&mut self, now_ms: i64) -> Result<TickReport, SessionError> {
+        let before_epoch = self.realm.dom_mutation_epoch();
         let timers = self
             .realm
             .run_due_timers(now_ms)
@@ -364,7 +397,24 @@ impl Session {
             .realm
             .run_rendering_update(now)
             .map_err(SessionError::Realm)?;
-        Ok(timers.fired > 0 || frames > 0 || !timers.errors.is_empty())
+        let after_epoch = self.realm.dom_mutation_epoch();
+        Ok(TickReport {
+            ran_callbacks: timers.fired > 0 || frames > 0 || !timers.errors.is_empty(),
+            dom_or_style_mutated: after_epoch != before_epoch,
+            timers_fired: timers.fired,
+            animation_frames_fired: frames,
+            timer_errors: timers.errors.len(),
+        })
+    }
+
+    /// Earliest host timestamp (in milliseconds) at which this session next
+    /// needs a wakeup for pending `requestAnimationFrame` callbacks or timers,
+    /// or `None` when completely idle.
+    pub fn next_wake_deadline_ms(&mut self, now_ms: i64) -> Option<i64> {
+        if self.realm.has_pending_animation_frames() {
+            return Some(now_ms);
+        }
+        self.realm.next_timer_deadline().ok().flatten()
     }
 
     /// Fires one host-generated mouse event at the DOM node identified by

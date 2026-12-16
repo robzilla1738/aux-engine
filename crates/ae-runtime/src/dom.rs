@@ -149,6 +149,9 @@ pub(crate) struct SharedDocuments {
     pending_scripts: Vec<NodeSlot>,
     /// Monotonic revision bumped whenever primary-document tree/CSSOM state changes.
     doc_epoch: u64,
+    /// Monotonic revision bumped on paint-only mutations (e.g. `<canvas>` 2D
+    /// draws) that require repaint without invalidating DOM layout caches.
+    paint_epoch: u64,
     cached_layout: Option<(
         LayoutCacheKey,
         Arc<(ae_render_tree::StyleMap, ae_layout::Fragment)>,
@@ -336,6 +339,7 @@ impl RuntimeDomHost {
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
             doc_epoch: 0,
+            paint_epoch: 0,
             cached_layout: None,
             cached_styles: None,
             cached_cssom_styles: None,
@@ -425,6 +429,7 @@ impl RuntimeDomHost {
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
             doc_epoch: 0,
+            paint_epoch: 0,
             cached_layout: None,
             cached_styles: None,
             cached_cssom_styles: None,
@@ -527,6 +532,16 @@ fn node_insertion_invalidates_style(
 
 pub(crate) fn pack_primary(slot: NodeSlot) -> u64 {
     pack(slot)
+}
+
+/// Deterministic 64-bit FNV-1a mixer for combining epoch/geometry revision fields.
+fn mix_revision(words: &[u64]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &word in words {
+        hash ^= word;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 impl SharedDocuments {
@@ -856,7 +871,14 @@ impl RuntimeDomHost {
         index: usize,
         call: impl FnOnce(&mut Document) -> Result<T, DomError>,
     ) -> Result<T, DomHostError> {
-        self.with_at_no_layout(index, call)
+        let out = self.with_at_no_layout(index, call);
+        if out.is_ok()
+            && index == 0
+            && let Ok(mut shared) = self.shared.try_borrow_mut()
+        {
+            shared.paint_epoch = shared.paint_epoch.wrapping_add(1);
+        }
+        out
     }
 
     fn read_at<T>(
@@ -3645,6 +3667,46 @@ impl DomHost for RuntimeDomHost {
             };
             Ok(style.cssom_property_names())
         })
+    }
+
+    fn dom_mutation_epoch(&self) -> u64 {
+        let Ok(shared) = self.shared.try_borrow() else {
+            return 0;
+        };
+        let scroll = shared
+            .documents
+            .first()
+            .and_then(|doc| doc.try_borrow().ok())
+            .map_or((0, 0), |doc| doc.scroll_offset());
+        mix_revision(&[
+            shared.doc_epoch,
+            shared.paint_epoch,
+            self.style.epoch(),
+            (u64::from(scroll.0.cast_unsigned()) << 32) | u64::from(scroll.1.cast_unsigned()),
+        ])
+    }
+
+    fn layout_revision(&self) -> Option<u64> {
+        let shared = self.shared.try_borrow().ok()?;
+        let doc = shared.documents.first()?.try_borrow().ok()?;
+        let (vw, vh) = self.view.viewport();
+        let scroll = doc.scroll_offset();
+        let has_active_anims = doc.has_active_transitions() || doc.has_active_css_animations();
+        let transition_clock = if has_active_anims {
+            doc.transition_time_ms().to_bits()
+        } else {
+            0
+        };
+        let active_flag = u64::from(has_active_anims);
+        Some(mix_revision(&[
+            shared.doc_epoch,
+            self.style.epoch(),
+            vw.to_bits(),
+            vh.to_bits(),
+            (u64::from(scroll.0.cast_unsigned()) << 32) | u64::from(scroll.1.cast_unsigned()),
+            active_flag,
+            transition_clock,
+        ]))
     }
 
     fn typed_om_property_value(

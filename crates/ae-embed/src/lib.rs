@@ -25,7 +25,7 @@ use ae_a11y::{
 };
 use ae_base::NodeSlot;
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
-pub use ae_devtools::{GcConfig, GcHeapStats};
+pub use ae_devtools::{GcConfig, GcHeapStats, TickReport};
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError, HostMouseEvent};
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
@@ -164,6 +164,25 @@ impl Embed {
     #[must_use]
     pub fn document(&self) -> Option<Ref<'_, Document>> {
         self.document.as_ref().map(|document| document.borrow())
+    }
+
+    /// Updates the document's CSS transition/animation timeline clock without
+    /// rebuilding the accessibility snapshot.
+    ///
+    /// Spec: CSS Transitions 2 §2.3 / CSS Animations 1 §4.9.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the session has no document or it is
+    /// mutably borrowed elsewhere.
+    pub fn set_transition_time_ms(&self, now_ms: f64) -> Result<(), EmbedError> {
+        let Some(document) = self.document.as_ref() else {
+            return Err(EmbedError::Response("embed has no document".to_owned()));
+        };
+        let borrowed = document
+            .try_borrow()
+            .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+        borrowed.set_transition_time_ms(now_ms);
+        Ok(())
     }
 
     /// Applies an embedder interaction (focus, form input, editing, or
@@ -428,6 +447,38 @@ impl Embed {
     /// Returns [`EmbedError`] when the interpreter fails.
     pub fn tick(&mut self, now_ms: i64) -> Result<bool, EmbedError> {
         self.session.tick(now_ms).map_err(EmbedError::Session)
+    }
+
+    /// Runs due timers and animation-frame callbacks at `now_ms`, returning a
+    /// [`TickReport`] distinguishing callback invocation from real DOM/style/
+    /// canvas/scroll mutations.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the interpreter fails.
+    pub fn tick_detailed(&mut self, now_ms: i64) -> Result<TickReport, EmbedError> {
+        self.session
+            .tick_detailed(now_ms)
+            .map_err(EmbedError::Session)
+    }
+
+    /// Earliest host timestamp (in milliseconds) at which this embed next
+    /// needs a wakeup for pending `requestAnimationFrame` callbacks, live CSS
+    /// transitions/animations, pending lifecycle events, or queued timers;
+    /// returns `None` when completely idle.
+    pub fn next_wake_deadline_ms(&mut self, now_ms: i64) -> Option<i64> {
+        let has_live_document_animations = self
+            .document
+            .as_ref()
+            .and_then(|document| document.try_borrow().ok())
+            .is_some_and(|document| {
+                document.has_active_transitions()
+                    || document.has_active_css_animations()
+                    || document.has_pending_transition_or_animation_events()
+            });
+        if has_live_document_animations {
+            return Some(now_ms);
+        }
+        self.session.next_wake_deadline_ms(now_ms)
     }
 
     /// Fires one host-generated mouse event at `slot` and reports whether the
@@ -1426,6 +1477,58 @@ mod tests {
             .eval_js("window.__seq.join(',')")
             .map_err(|e| e.to_string())?;
         assert_eq!(seq, "cur:s1,dyn-exec,dyn-load,dcl,load");
+        Ok(())
+    }
+
+    #[test]
+    fn tick_detailed_separates_noop_callbacks_from_dom_mutations_and_tracks_deadlines()
+    -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html("<!doctype html><html><body><div id=\"out\">init</div></body></html>")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(embed.next_wake_deadline_ms(0), None);
+        let idle = embed.tick_detailed(16).map_err(|e| e.to_string())?;
+        assert!(!idle.ran_callbacks);
+        assert!(!idle.dom_or_style_mutated);
+
+        // No-op rAF and no-op interval run callbacks without marking DOM dirty.
+        embed
+            .eval_js(
+                "window.__ticks = 0;
+                 requestAnimationFrame(function () { window.__ticks += 1; });
+                 setInterval(function () { window.__ticks += 10; }, 50);",
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(embed.next_wake_deadline_ms(16), Some(16));
+        let noop_raf = embed.tick_detailed(16).map_err(|e| e.to_string())?;
+        assert!(noop_raf.ran_callbacks);
+        assert_eq!(noop_raf.animation_frames_fired, 1);
+        assert!(!noop_raf.dom_or_style_mutated);
+
+        assert_eq!(embed.next_wake_deadline_ms(16), Some(66));
+        let noop_interval = embed.tick_detailed(66).map_err(|e| e.to_string())?;
+        assert!(noop_interval.ran_callbacks);
+        assert_eq!(noop_interval.timers_fired, 1);
+        assert!(!noop_interval.dom_or_style_mutated);
+
+        // Updating transition clock without mutating DOM succeeds cleanly.
+        embed
+            .set_transition_time_ms(100.0)
+            .map_err(|e| e.to_string())?;
+
+        // A timer that mutates DOM sets both `ran_callbacks` and `dom_or_style_mutated`.
+        embed
+            .eval_js(
+                "setTimeout(function () {
+                   document.getElementById('out').textContent = 'updated';
+                 }, 10);",
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(embed.next_wake_deadline_ms(66), Some(76));
+        let mutated = embed.tick_detailed(76).map_err(|e| e.to_string())?;
+        assert!(mutated.ran_callbacks);
+        assert!(mutated.dom_or_style_mutated);
         Ok(())
     }
 }

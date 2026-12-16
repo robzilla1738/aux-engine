@@ -678,3 +678,47 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
     drop(tracker_server);
     Ok(())
 }
+
+#[test]
+fn progressive_shell_document_view_exposes_real_viewport_and_prefetched_external_css() -> TestResult
+{
+    let html = br#"<!doctype html><html><head>
+  <link rel="stylesheet" href="/layout.css">
+</head><body>
+  <div id="stage"></div>
+</body></html>"#;
+    let css = b"html, body { margin: 0; padding: 0; } #stage { width: 100%; height: 240px; }";
+    let server = ScriptedServer::start(move |path| match path {
+        "/app.html" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        "/layout.css" => (Duration::ZERO, http_reply(200, "text/css", css)),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let cache = SharedSubresourceCache::new();
+    browser.set_subresource_cache(cache.clone());
+    let mut coord = NavigationCoordinator::new(1);
+    let url = server.url("/app.html");
+    let _ = commit_get(&mut browser, &mut coord, &cache, &url)?;
+
+    let root = browser.root_frame();
+    let dims = browser.evaluate_in_frame(
+        root,
+        "window.innerWidth + 'x' + window.innerHeight + ':' + Math.round(document.getElementById('stage').getBoundingClientRect().height)",
+    )?;
+    assert_eq!(
+        dims, "640x480:240",
+        "DocumentView must expose live surface viewport and prefetched external CSS"
+    );
+
+    browser.resize_root_frame(900, 600)?;
+    let resized =
+        browser.evaluate_in_frame(root, "window.innerWidth + 'x' + window.innerHeight")?;
+    assert_eq!(resized, "900x600");
+
+    browser.shutdown()?;
+    Ok(())
+}

@@ -283,12 +283,14 @@ struct Tab {
 impl Tab {
     fn new(
         id: u64,
-        browser: InteractiveBrowser,
+        mut browser: InteractiveBrowser,
         url: String,
         base_dir: Option<PathBuf>,
         initial_failure: Option<NavigationFailure>,
     ) -> Self {
         let mut nav = NavigationCoordinator::new(id);
+        let subresource_cache = SharedSubresourceCache::new();
+        browser.set_subresource_cache(subresource_cache.clone());
         let mut last_request_id = None;
         let pending_reload_url = if let Some(failure) = initial_failure {
             if let Ok(token) = nav.begin(&url, NavigationMethod::Get) {
@@ -318,15 +320,16 @@ impl Tab {
             zoom_percent: 100,
             cached_page: None,
             nav_started: Instant::now(),
-            subresource_cache: SharedSubresourceCache::new(),
+            subresource_cache,
             viewport_renderer: ViewportRenderer::new(),
             schedule: TabScheduleState::new(),
         }
     }
 
-    fn new_progressive_http(id: u64, browser: InteractiveBrowser, url: String) -> Self {
+    fn new_progressive_http(id: u64, mut browser: InteractiveBrowser, url: String) -> Self {
         let mut nav = NavigationCoordinator::new(id);
         let subresource_cache = SharedSubresourceCache::new();
+        browser.set_subresource_cache(subresource_cache.clone());
         let (progressive, last_request_id, loading, loading_progress) =
             if let Ok(token) = nav.begin(&url, NavigationMethod::Get) {
                 let handle = ProgressiveNavigation::start_with_wake(
@@ -1818,6 +1821,13 @@ impl Session {
         prog.note_urls_ready(&update.resolved_urls);
         tab.viewport_renderer
             .notify_progressive_resource_arrival(update.invalidation, &update.resolved_urls);
+        if matches!(
+            update.invalidation,
+            ae_shell_headless::progressive::ResourceInvalidation::StylesAndLayout
+                | ae_shell_headless::progressive::ResourceInvalidation::FontsAndLayout
+        ) {
+            tab.browser.invalidate_document_view();
+        }
         tab.invalidate_cache();
         if idx == self.active {
             true

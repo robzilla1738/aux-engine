@@ -1056,7 +1056,7 @@ impl Recorder<'_> {
                 self.property_diagnostics.suppressed_backgrounds += 1;
             } else {
                 let start = self.items.len();
-                let (clips, outline_start) = box_decoration::emit_box(
+                let (clips, transforms, outline_start) = box_decoration::emit_box(
                     fragment,
                     grid.filter(|_| own.transform == TransformNodeId::ROOT),
                     slot,
@@ -1074,6 +1074,13 @@ impl Recorder<'_> {
                     item.clip = own.clip;
                     item.effect = own.effect;
                     item.scroll = own.scroll;
+                }
+                for tx in transforms {
+                    if let Ok(tx_id) = self.properties.transforms.insert(own.transform, tx.local) {
+                        for item in &mut self.items[tx.items] {
+                            item.transform = tx_id;
+                        }
+                    }
                 }
                 for clip in clips {
                     self.clip_items(clip, own);

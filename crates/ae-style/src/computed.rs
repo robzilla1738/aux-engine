@@ -1391,6 +1391,64 @@ fn clamp_opacity_value(value: f64) -> f64 {
     if clamped == 0.0 { 0.0 } else { clamped }
 }
 
+/// Evaluates CSS Values 4 §10 math functions for integer, opacity, and
+/// `<number>` properties, applying spec rounding or range clamping at
+/// computed-value time.
+fn compute_math_numeric_value(name: &str, trimmed: &[ComponentValue]) -> Option<PropertyValue> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        // Spec: CSS Values 4 §10.7 & CSS Display 4 §3.2 — round half toward +∞.
+        "reading-order" | "z-index" | "order" | "orphans" | "widows" => match trimmed {
+            [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
+                Some(PropertyValue::Number((*value + 0.5).floor()))
+            }
+            [ComponentValue::Function { name: fname, value }]
+                if matches!(
+                    fname.to_ascii_lowercase().as_str(),
+                    "calc" | "min" | "max" | "clamp" | "abs" | "sign" | "round"
+                ) =>
+            {
+                let number = ae_css::values::CalcExpr::parse_function(fname, value)
+                    .ok()
+                    .and_then(|expr| expr.resolve_number())?;
+                Some(PropertyValue::Number((number + 0.5).floor()))
+            }
+            _ => None,
+        },
+        // Spec: CSS Color 3 §3.2, CSS Color 4 §15, SVG 2 §13.3 — evaluate and clamp `[0, 1]`.
+        "opacity" | "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity" => {
+            match trimmed {
+                [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
+                    return Some(PropertyValue::Number(clamp_opacity_value(*value)));
+                }
+                [ComponentValue::PreservedToken(Token::Percentage { value, .. })] => {
+                    return Some(PropertyValue::Number(clamp_opacity_value(*value / 100.0)));
+                }
+                _ => {}
+            }
+            let (value, is_percentage) = resolve_math_number_or_percentage(trimmed)?;
+            let scalar = if is_percentage { value / 100.0 } else { value };
+            Some(PropertyValue::Number(clamp_opacity_value(scalar)))
+        }
+        // Spec: CSS Values 4 §10.7 & §10.9 — `<number>` math functions (such as
+        // Tailwind v4 `line-height: calc(2.5 / 2.25)`, `flex-grow`, `flex-shrink`,
+        // `font-weight`) evaluate to a scalar number and clamp to valid range.
+        "line-height" | "flex-grow" | "flex-shrink" | "font-weight" => {
+            let (value, is_percentage) = resolve_math_number_or_percentage(trimmed)?;
+            if !is_percentage {
+                let clamped = if lower == "font-weight" {
+                    value.clamp(1.0, 1000.0)
+                } else {
+                    value.max(0.0)
+                };
+                return Some(PropertyValue::Number(clamped));
+            }
+            (lower == "line-height").then(|| PropertyValue::Percentage(value.max(0.0)))
+        }
+        _ => None,
+    }
+}
+
 /// Resolves a single post-substitution token stream into a typed computed value.
 ///
 /// Spec: CSS Cascade Level 4 §5 and individual property grammars.
@@ -1407,53 +1465,8 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     {
         return PropertyValue::Keyword(crate::marker_counter::canonical_name(ident));
     }
-    // Spec: CSS Values 4 §10.7 & CSS Display 4 §3.2 — integer properties
-    // (`z-index`, `order`, `orphans`, `widows`, `reading-order`) accept math
-    // functions resolving to `<number>` and round to the nearest integer
-    // (halfway values toward +∞) at computed-value time.
-    if matches!(
-        name.to_ascii_lowercase().as_str(),
-        "reading-order" | "z-index" | "order" | "orphans" | "widows"
-    ) {
-        match trimmed {
-            [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
-                return PropertyValue::Number((*value + 0.5).floor());
-            }
-            [ComponentValue::Function { name: fname, value }]
-                if matches!(
-                    fname.to_ascii_lowercase().as_str(),
-                    "calc" | "min" | "max" | "clamp" | "abs" | "sign" | "round"
-                ) =>
-            {
-                if let Some(number) = ae_css::values::CalcExpr::parse_function(fname, value)
-                    .ok()
-                    .and_then(|expr| expr.resolve_number())
-                {
-                    return PropertyValue::Number((number + 0.5).floor());
-                }
-            }
-            _ => {}
-        }
-    }
-    // Spec: CSS Color 3 §3.2 and CSS Color 4 §15 — `opacity` accepts any
-    // `<number> | <percentage>` at specified-value time (see `is_opacity_value`
-    // in `properties.rs`, which keeps e.g. `-100%` as `-1`), but the computed
-    // value is the evaluated scalar clamped to `[0, 1]`. Percentages and math
-    // functions evaluate first (`300%` → `3`), then clamp (`3` → `1`).
-    if name.eq_ignore_ascii_case("opacity") {
-        match trimmed {
-            [ComponentValue::PreservedToken(Token::Number { value, .. })] => {
-                return PropertyValue::Number(clamp_opacity_value(*value));
-            }
-            [ComponentValue::PreservedToken(Token::Percentage { value, .. })] => {
-                return PropertyValue::Number(clamp_opacity_value(*value / 100.0));
-            }
-            _ => {}
-        }
-        if let Some((value, is_percentage)) = resolve_math_number_or_percentage(trimmed) {
-            let scalar = if is_percentage { value / 100.0 } else { value };
-            return PropertyValue::Number(clamp_opacity_value(scalar));
-        }
+    if let Some(value) = compute_math_numeric_value(name, trimmed) {
+        return value;
     }
     // Spec: CSS Display 3 §2 and MathML Core §2.2. Multi-keyword display values
     // (`block math`, `inline flow-root`) compute to one canonical keyword string
@@ -2169,6 +2182,62 @@ mod tests {
         assert_eq!(
             compute_value("order", &parse_component_values_str("calc(1.5)")),
             PropertyValue::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn number_math_functions_validate_and_compute_for_line_height_flex_and_weight() {
+        // Spec: CSS Values 4 §10.7 & §10.9 — `<number>` math functions (such as
+        // Tailwind v4 `line-height: calc(2.5 / 2.25)`) validate and clamp to the
+        // property's valid range at computed-value time.
+        for (prop, raw) in [
+            ("line-height", "calc(2.5 / 2.25)"),
+            ("line-height", "calc(-1)"),
+            ("flex-grow", "calc(1 + 2)"),
+            ("flex-shrink", "calc(3 / 2)"),
+            ("font-weight", "calc(300 + 400)"),
+            ("fill-opacity", "calc(1 / 4)"),
+            ("stop-opacity", "calc(50% / 2)"),
+        ] {
+            assert!(
+                crate::properties::validate_declaration_value(
+                    prop,
+                    &parse_component_values_str(raw)
+                ),
+                "{prop}: {raw} must be valid"
+            );
+        }
+        assert!(!crate::properties::validate_declaration_value(
+            "line-height",
+            &parse_component_values_str("calc(10px + 2)")
+        ));
+
+        assert!(matches!(
+            compute_value(
+                "line-height",
+                &parse_component_values_str("calc(2.5 / 2.25)"),
+            ),
+            PropertyValue::Number(lh) if (lh - (2.5 / 2.25)).abs() < 1e-9
+        ));
+        assert_eq!(
+            compute_value("line-height", &parse_component_values_str("calc(-1)")),
+            PropertyValue::Number(0.0)
+        );
+        assert_eq!(
+            compute_value("flex-grow", &parse_component_values_str("calc(1 + 2)")),
+            PropertyValue::Number(3.0)
+        );
+        assert_eq!(
+            compute_value("font-weight", &parse_component_values_str("calc(2000)")),
+            PropertyValue::Number(1000.0)
+        );
+        assert_eq!(
+            compute_value("fill-opacity", &parse_component_values_str("calc(1 / 4)")),
+            PropertyValue::Number(0.25)
+        );
+        assert_eq!(
+            compute_value("stop-opacity", &parse_component_values_str("calc(50% / 2)")),
+            PropertyValue::Number(0.25)
         );
     }
 }

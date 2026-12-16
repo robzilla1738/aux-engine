@@ -84,13 +84,13 @@ ol ul, ul ul, ol ol, ul ol { margin-block: 0px; }
 dd { display: block; margin-inline-start: 40px; }
 dl { display: block; margin-block: 1em; }
 
-/* WHATWG HTML §15.3.6: tables */
+/* WHATWG HTML §15.3.6 & §15.3.9: tables */
 table { display: table; border-collapse: separate; border-spacing: 2px; }
-thead { display: table-header-group; }
-tbody { display: table-row-group; }
-tfoot { display: table-footer-group; }
-tr { display: table-row; }
-td, th { display: table-cell; padding: 1px; }
+thead { display: table-header-group; vertical-align: middle; }
+tbody { display: table-row-group; vertical-align: middle; }
+tfoot { display: table-footer-group; vertical-align: middle; }
+tr { display: table-row; vertical-align: middle; }
+td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
 th { font-weight: bold; text-align: center; }
 caption { display: table-caption; }
 colgroup { display: table-column-group; }

@@ -16786,3 +16786,62 @@ fn transform_on_non_replaced_inline_does_not_drop_absolute_descendant() -> Resul
     near("abs y", abs_frag.rect.y, 7.0)?;
     Ok(())
 }
+
+#[test]
+fn table_cell_vertical_align_top_middle_bottom_shifts_content() -> Result<(), String> {
+    // Spec: CSS 2.2 §17.5.3 — every cell in a row stretches to the row height
+    // and `vertical-align` positions its inner content within the extra space.
+    let table_style = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let row_style = styles(&[("display", "table-row")]);
+    let tall_cell = styles(&[("display", "table-cell"), ("width", "40px")]);
+    let tall_child = styles(&[("display", "block"), ("height", "60px")]);
+    let top_cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("vertical-align", "top"),
+    ]);
+    let mid_cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("vertical-align", "middle"),
+    ]);
+    let bot_cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("vertical-align", "bottom"),
+    ]);
+    let short_child = styles(&[("display", "block"), ("height", "20px")]);
+    let row = element(
+        &row_style,
+        vec![
+            Node::Element(element(
+                &tall_cell,
+                vec![Node::Element(element(&tall_child, Vec::new()))],
+            )),
+            Node::Element(element(
+                &top_cell,
+                vec![Node::Element(element(&short_child, Vec::new()))],
+            )),
+            Node::Element(element(
+                &mid_cell,
+                vec![Node::Element(element(&short_child, Vec::new()))],
+            )),
+            Node::Element(element(
+                &bot_cell,
+                vec![Node::Element(element(&short_child, Vec::new()))],
+            )),
+        ],
+    );
+    let root = element(&table_style, vec![Node::Element(row)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    assert_eq!(cells.len(), 4);
+    for (idx, cell) in cells.iter().enumerate() {
+        near(&format!("cell[{idx}] height"), cell.rect.height, 60.0)?;
+    }
+    near("top child y", cells[1].children[0].rect.y, 0.0)?;
+    near("middle child y", cells[2].children[0].rect.y, 20.0)?;
+    near("bottom child y", cells[3].children[0].rect.y, 40.0)?;
+    Ok(())
+}

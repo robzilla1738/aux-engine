@@ -167,6 +167,7 @@ const PNG_BIT_DEPTH_8: u8 = 8;
 const RENDER_ANIMATION_STEPS: usize = 32;
 
 /// Inputs for one offline render.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderOptions {
     /// Layout viewport width in CSS pixels (the containing block and `@media` width).
@@ -234,6 +235,11 @@ pub struct RenderOptions {
     pub animation_pump_budget: Option<std::time::Duration>,
     /// Optional cross-repaint subresource cache for HTTP/HTTPS renders.
     pub subresource_cache: Option<SharedSubresourceCache>,
+    /// When `true`, HTTP/HTTPS subresource cache misses never block the render
+    /// thread on network I/O; misses are queued in `subresource_cache` for a
+    /// background [`crate::progressive::ProgressiveNavigation`] worker while
+    /// the frame paints immediately with available resources. Default `false`.
+    pub non_blocking_subresources: bool,
     /// Device scale factor for `HiDPI` scene lowering (`1.0` by default).
     pub device_scale: f64,
     /// Run a non-destructive interaction probe (scroll, focus, click, links, forms) after layout/render.
@@ -257,6 +263,7 @@ impl RenderOptions {
             network: NetworkPolicy::default(),
             animation_pump_budget: None,
             subresource_cache: None,
+            non_blocking_subresources: false,
             device_scale: 1.0,
             probe_interactions: false,
         }
@@ -282,6 +289,7 @@ impl RenderOptions {
             network: NetworkPolicy::default(),
             animation_pump_budget: None,
             subresource_cache: None,
+            non_blocking_subresources: false,
             device_scale: 1.0,
             probe_interactions: false,
         }
@@ -574,6 +582,11 @@ fn load_page_images(
         if !pixels.contains_key(&key) {
             if let Some(image) = cache.as_deref().and_then(|c| c.get(&key)).cloned() {
                 pixels.insert(key.clone(), image);
+            } else if let Some(image) = loader.read_decoded_image(&key) {
+                if let Some(cached) = cache.as_deref_mut() {
+                    cached.insert(key.clone(), std::sync::Arc::clone(&image));
+                }
+                pixels.insert(key.clone(), image);
             } else {
                 let bytes = loader.read_bytes(raw)?;
                 let (width, height, rgba) = decode_image_bytes(&bytes)?;
@@ -669,7 +682,7 @@ fn collect_canvas_bitmaps(
 }
 
 /// Decodes one raster image or standalone `.svg` asset to straight RGBA8.
-fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if let Ok(image) = ae_codec::decode_image(bytes) {
         let mut rgba = image.rgba().to_vec();
         if let Ok(Some(profile)) = ae_codec::extract_icc_profile(bytes)
@@ -1156,6 +1169,7 @@ struct LiveLoaderKey {
     document_url: Option<String>,
     document_dir: Option<std::path::PathBuf>,
     server_root: Option<std::path::PathBuf>,
+    non_blocking_subresources: bool,
 }
 
 impl LiveLoaderKey {
@@ -1164,6 +1178,7 @@ impl LiveLoaderKey {
             document_url: base.document_url.clone(),
             document_dir: base.document_dir.clone(),
             server_root: base.server_root.clone(),
+            non_blocking_subresources: base.non_blocking_subresources,
         }
     }
 }
@@ -1248,6 +1263,33 @@ impl LiveRenderCache {
     #[must_use]
     pub const fn resource_revision(&self) -> u64 {
         self.resource_revision
+    }
+
+    /// Invalidates ONLY the cached render state affected by a background
+    /// progressive resource arrival so unaffected images, fonts, or sheets stay
+    /// warm.
+    pub fn invalidate_for_resource_arrival(
+        &mut self,
+        invalidation: crate::progressive::ResourceInvalidation,
+        resolved_urls: &[String],
+    ) {
+        match invalidation {
+            crate::progressive::ResourceInvalidation::ImagesOnly => {
+                for url in resolved_urls {
+                    self.caches.decoded_images.remove(url);
+                }
+            }
+            crate::progressive::ResourceInvalidation::FontsAndLayout => {
+                self.caches.font_set = None;
+                self.glyph_text = None;
+            }
+            crate::progressive::ResourceInvalidation::StylesAndLayout => {
+                self.caches.font_set = None;
+                self.caches.container_boxes.clear();
+            }
+        }
+        self.last_resource_signature = None;
+        self.resource_revision = self.resource_revision.wrapping_add(1);
     }
 
     fn sync_loader(&mut self, base: &RenderOptions) -> Result<(), RenderError> {
@@ -1472,12 +1514,14 @@ fn open_loader_with_client(
     initial_client: Option<ae_net::client::HttpClient>,
 ) -> Result<OpenedLoader, RenderError> {
     if let Some(url) = &base.document_url {
-        return Ok(OpenedLoader::Net(Box::new(NetLoader::open_with_client(
+        let mut loader = NetLoader::open_with_client(
             url,
             base.network,
             base.subresource_cache.clone(),
             initial_client,
-        )?)));
+        )?;
+        loader.set_non_blocking(base.non_blocking_subresources);
+        return Ok(OpenedLoader::Net(Box::new(loader)));
     }
     if base.document_dir.is_some() || base.server_root.is_some() {
         return Ok(OpenedLoader::File(FilePageLoader::new(

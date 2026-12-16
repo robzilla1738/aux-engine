@@ -8,6 +8,7 @@
 
 pub mod net_loader;
 mod page_loader;
+pub mod progressive;
 
 pub mod render;
 

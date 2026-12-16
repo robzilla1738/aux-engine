@@ -89,6 +89,11 @@ pub(crate) trait PageLoader: StylesheetLoader {
     fn read_script(&self, href: &str) -> Option<String>;
     /// Image, font, or profile bytes, or `None` when they cannot be supplied.
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>>;
+    /// Pre-decoded raster image cached off the window thread by a progressive
+    /// loader, keyed by canonical resolved URL (`resolve_key`).
+    fn read_decoded_image(&self, _key: &str) -> Option<Arc<ae_raster::scene::Image>> {
+        None
+    }
     /// HTML subdocument for a nested browsing context (`iframe` / `object`), or `None`.
     fn read_subdocument(&self, href: &str) -> Option<SubdocumentLoad>;
     /// Fetches independent references ahead of the ordered read loop.

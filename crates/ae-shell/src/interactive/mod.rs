@@ -3955,7 +3955,15 @@ fn collect_document_script_urls(
                 && matches!(resolved.protocol().as_str(), "http:" | "https:")
             {
                 let href = resolved.href();
-                if has_async {
+                let same_origin = resolved.protocol() == base.protocol()
+                    && resolved.hostname().eq_ignore_ascii_case(&base.hostname())
+                    && resolved.port() == base.port();
+                // Align with `ae-shell-headless::progressive`: same-origin
+                // `<script async>` bundles (e.g. Next.js App Router chunks)
+                // stay eligible for commit, while cross-origin `<script async>`
+                // trackers never block initial progressive paint
+                // (WHATWG HTML §4.12.1.1).
+                if has_async && !same_origin {
                     async_urls.insert(href);
                 } else if seen_critical.insert(href.clone()) {
                     critical_urls.push(href);

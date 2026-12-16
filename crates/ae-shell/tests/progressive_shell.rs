@@ -242,35 +242,43 @@ fn commit_get(
     Ok(token)
 }
 
-fn start_delayed_media_server() -> Result<ScriptedServer, Box<dyn std::error::Error>> {
-    let html = br#"<!doctype html><html><head>
+fn start_delayed_media_server()
+-> Result<(ScriptedServer, ScriptedServer), Box<dyn std::error::Error>> {
+    let tracker = ScriptedServer::start(move |path| match path {
+        "/slow-tracker.js" => (
+            Duration::from_millis(2500),
+            http_reply(200, "application/javascript", b"window.__tracker = 1;"),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+    let tracker_url = tracker.url("/slow-tracker.js");
+    let html = format!(
+        r#"<!doctype html><html><head>
   <link rel="stylesheet" href="/base.css">
   <script src="/app.js"></script>
-  <script async src="/slow-tracker.js"></script>
+  <script async src="{tracker_url}"></script>
 </head><body>
   <div id="banner">Waiting</div>
   <img id="hero" src="/hero.png" width="80" height="80" style="display:block;width:80px;height:80px;">
   <input id="search" type="text" value="">
   <div style="height:1400px;">Long content</div>
-</body></html>"#;
+</body></html>"#
+    )
+    .into_bytes();
     let css = br#"@font-face { font-family: "DelayedFace"; src: url("/delayed.ttf"); font-display: swap; }
 html, body { margin: 0; padding: 0; background: #ffffff; font-family: "DelayedFace", sans-serif; }
 #banner { height: 24px; }"#;
     let app_js = br#"window.__appReady = "yes";"#;
 
-    ScriptedServer::start(move |path| match path {
+    let app = ScriptedServer::start(move |path| match path {
         "/app.html" => (
             Duration::ZERO,
-            http_reply(200, "text/html; charset=utf-8", html),
+            http_reply(200, "text/html; charset=utf-8", &html),
         ),
         "/base.css" => (Duration::ZERO, http_reply(200, "text/css", css)),
         "/app.js" => (
             Duration::ZERO,
             http_reply(200, "application/javascript", app_js),
-        ),
-        "/slow-tracker.js" => (
-            Duration::from_millis(2500),
-            http_reply(200, "application/javascript", b"window.__tracker = 1;"),
         ),
         "/hero.png" => (
             Duration::from_millis(380),
@@ -281,13 +289,14 @@ html, body { margin: 0; padding: 0; background: #ffffff; font-family: "DelayedFa
             http_reply(200, "font/ttf", b"not-a-real-ttf"),
         ),
         _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
-    })
+    })?;
+    Ok((app, tracker))
 }
 
 #[test]
 fn progressive_shell_paints_early_stays_interactive_and_swaps_delayed_image_and_font() -> TestResult
 {
-    let server = start_delayed_media_server()?;
+    let (server, _tracker) = start_delayed_media_server()?;
     let mut browser = open_test_browser()?;
     let mut renderer = ViewportRenderer::new();
     let cache = SharedSubresourceCache::new();
@@ -558,11 +567,26 @@ history.pushState({ route: "versions" }, "", "/versions");
 #[test]
 fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping_async()
 -> TestResult {
-    let html = br#"<!doctype html><html><head>
+    // Serve the slow `<script async>` tracker on a distinct port (cross-origin)
+    // while keeping a same-origin `<script async>` app chunk on the main origin,
+    // matching Next.js App Router + third-party tracker behavior.
+    let tracker_server = ScriptedServer::start(move |path| match path {
+        "/slow-async.js" => (
+            Duration::from_millis(2500),
+            http_reply(200, "application/javascript", b"window.__slowAsync = 1;"),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+    let slow_async_url = tracker_server.url("/slow-async.js");
+    let html = format!(
+        r#"<!doctype html><html><head>
   <script type="module" src="/assets/entry.js"></script>
   <script src="/loader.js"></script>
-  <script async src="/slow-async.js"></script>
-</head><body><div id="out">Pending</div></body></html>"#;
+  <script async src="/same-origin-chunk.js"></script>
+  <script async src="{slow_async_url}"></script>
+</head><body><div id="out">Pending</div></body></html>"#
+    )
+    .into_bytes();
     // Minified single-line ES module import (no spaces around `from`) that the
     // Phase 1 heuristic preloader does not pre-collect.
     let entry_js = br#"import{tag}from"./dep.js";window.__modVal=tag;document.getElementById("out").textContent=tag;"#;
@@ -570,11 +594,12 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
     // Dynamically activated script during DOMContentLoaded (Rocket Loader pattern).
     let loader_js = br#"document.addEventListener("DOMContentLoaded",function(){var s=document.createElement("script");s.src="/dyn.js";document.head.appendChild(s);});"#;
     let dyn_js = br#"window.__dynVal="from-dcl-dynamic";"#;
+    let same_origin_async_js = br#"window.__sameOriginAsync="loaded";"#;
 
     let server = ScriptedServer::start(move |path| match path {
         "/app.html" => (
             Duration::ZERO,
-            http_reply(200, "text/html; charset=utf-8", html),
+            http_reply(200, "text/html; charset=utf-8", &html),
         ),
         "/assets/entry.js" => (
             Duration::ZERO,
@@ -592,9 +617,9 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
             Duration::ZERO,
             http_reply(200, "application/javascript", dyn_js),
         ),
-        "/slow-async.js" => (
-            Duration::from_millis(2500),
-            http_reply(200, "application/javascript", b"window.__slowAsync = 1;"),
+        "/same-origin-chunk.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", same_origin_async_js),
         ),
         _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
     })?;
@@ -618,7 +643,7 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
         browser.navigate_root_preloaded(&ready.final_url, &ready.html, &ready.preloaded_scripts)?;
     assert!(
         started.elapsed() < Duration::from_millis(1200),
-        "slow <script async> must never block CriticalReady or preloaded commit (elapsed={:?})",
+        "slow cross-origin <script async> must never block CriticalReady or preloaded commit (elapsed={:?})",
         started.elapsed()
     );
     assert!(
@@ -640,11 +665,16 @@ fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping
         "from-dcl-dynamic"
     );
     assert_eq!(
+        browser.evaluate_in_frame(root, "window.__sameOriginAsync")?,
+        "loaded"
+    );
+    assert_eq!(
         browser.evaluate_in_frame(root, "typeof window.__slowAsync")?,
         "undefined",
-        "slow <script async> must remain skipped during initial progressive commit"
+        "slow cross-origin <script async> must remain skipped during initial progressive commit"
     );
 
     browser.shutdown()?;
+    drop(tracker_server);
     Ok(())
 }

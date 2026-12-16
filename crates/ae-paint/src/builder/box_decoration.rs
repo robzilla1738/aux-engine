@@ -5182,6 +5182,181 @@ fn box_blur_vertical_alpha(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ShadowKind {
+    Outer,
+    Inset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BoxRectKey([u64; 4]);
+
+impl BoxRectKey {
+    fn from_rect(rect: BoxRect) -> Self {
+        Self([
+            canonical_f64_bits(rect.x0),
+            canonical_f64_bits(rect.y0),
+            canonical_f64_bits(rect.x1),
+            canonical_f64_bits(rect.y1),
+        ])
+    }
+
+    const ZERO: Self = Self([0; 4]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CornersKey([u64; 8]);
+
+impl CornersKey {
+    fn from_corners(c: Corners) -> Self {
+        Self([
+            canonical_f64_bits(c.top_left.x),
+            canonical_f64_bits(c.top_left.y),
+            canonical_f64_bits(c.top_right.x),
+            canonical_f64_bits(c.top_right.y),
+            canonical_f64_bits(c.bottom_right.x),
+            canonical_f64_bits(c.bottom_right.y),
+            canonical_f64_bits(c.bottom_left.x),
+            canonical_f64_bits(c.bottom_left.y),
+        ])
+    }
+
+    const ZERO: Self = Self([0; 8]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ShadowCacheKey {
+    kind: ShadowKind,
+    width: u32,
+    height: u32,
+    primary_rect: BoxRectKey,
+    primary_corners: CornersKey,
+    secondary_rect: BoxRectKey,
+    secondary_corners: CornersKey,
+    blur_bits: u64,
+    rgb: [u8; 3],
+    alpha_bits: u32,
+}
+
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn relative_box(rect: BoxRect, origin_x: f64, origin_y: f64) -> BoxRect {
+    BoxRect {
+        x0: rect.x0 - origin_x,
+        y0: rect.y0 - origin_y,
+        x1: rect.x1 - origin_x,
+        y1: rect.y1 - origin_y,
+    }
+}
+
+const SHADOW_CACHE_MAX_ENTRIES: usize = 256;
+const SHADOW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+struct ShadowCacheEntry {
+    image: std::sync::Arc<ae_raster::scene::Image>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of translation-invariant rasterized box-shadow bitmaps.
+///
+/// Spec: CSS Backgrounds 3 §7.2 (blurred outer and inset shadows depend only
+/// on relative box geometry, corner radii, blur sigma, and color).
+struct ShadowImageCache {
+    entries: std::collections::HashMap<ShadowCacheKey, ShadowCacheEntry>,
+    total_bytes: usize,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ShadowImageCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &ShadowCacheKey) -> Option<std::sync::Arc<ae_raster::scene::Image>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(std::sync::Arc::clone(&entry.image))
+    }
+
+    fn insert(&mut self, key: ShadowCacheKey, image: std::sync::Arc<ae_raster::scene::Image>) {
+        let bytes = image.pixels.len();
+        if self.max_entries == 0 || bytes > self.max_bytes / 4 {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            ShadowCacheEntry {
+                image,
+                bytes,
+                last_used: self.clock,
+            },
+        );
+    }
+}
+
+fn shadow_image_cache() -> &'static std::sync::Mutex<ShadowImageCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ShadowImageCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ShadowImageCache::new(
+            SHADOW_CACHE_MAX_ENTRIES,
+            SHADOW_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+fn cached_shadow_image(
+    key: ShadowCacheKey,
+    build: impl FnOnce() -> Option<std::sync::Arc<ae_raster::scene::Image>>,
+) -> Option<std::sync::Arc<ae_raster::scene::Image>> {
+    if let Ok(mut cache) = shadow_image_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return Some(hit);
+    }
+    let rendered = build()?;
+    if let Ok(mut cache) = shadow_image_cache().lock() {
+        cache.insert(key, std::sync::Arc::clone(&rendered));
+    }
+    Some(rendered)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_outer_box_shadow(
     border_box: BoxRect,
@@ -5211,33 +5386,51 @@ fn rasterize_outer_box_shadow(
     if total > MAX_BOX_SHADOW_PIXELS {
         return None;
     }
-    let w_usize = width as usize;
-    let h_usize = height as usize;
-    let mut alpha = vec![0.0_f32; px_count];
-    for row in 0..h_usize {
-        let py = bounds.y0 + row as f64;
-        for col in 0..w_usize {
-            let px = bounds.x0 + col as f64;
-            alpha[row * w_usize + col] =
-                rounded_rect_pixel_coverage(shadow_rect, shadow_corners, px, py);
-        }
-    }
-    gaussian_blur_alpha(&mut alpha, w_usize, h_usize, blur);
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(byte_len).ok()?;
-    let [r_u8, g_u8, b_u8, _] = color.to_u8_rgba();
-    for row in 0..h_usize {
-        let py = bounds.y0 + row as f64;
-        for col in 0..w_usize {
-            let px = bounds.x0 + col as f64;
-            let mask = 1.0 - rounded_rect_pixel_coverage(border_box, border_corners, px, py);
-            let a = (alpha[row * w_usize + col] * mask * color.a).clamp(0.0, 1.0);
-            let a_u8 = (a * 255.0).round() as u8;
-            pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
-        }
-    }
     let dest = bounds.raster()?;
-    let image = std::sync::Arc::new(ae_raster::scene::Image::new(width, height, pixels).ok()?);
+    let local_shadow = relative_box(shadow_rect, bounds.x0, bounds.y0);
+    let local_border = relative_box(border_box, bounds.x0, bounds.y0);
+    let [r_u8, g_u8, b_u8, _] = color.to_u8_rgba();
+    let key = ShadowCacheKey {
+        kind: ShadowKind::Outer,
+        width,
+        height,
+        primary_rect: BoxRectKey::from_rect(local_shadow),
+        primary_corners: CornersKey::from_corners(shadow_corners),
+        secondary_rect: BoxRectKey::from_rect(local_border),
+        secondary_corners: CornersKey::from_corners(border_corners),
+        blur_bits: canonical_f64_bits(blur),
+        rgb: [r_u8, g_u8, b_u8],
+        alpha_bits: canonical_f32_bits(color.a),
+    };
+    let image = cached_shadow_image(key, || {
+        let w_usize = width as usize;
+        let h_usize = height as usize;
+        let mut alpha = vec![0.0_f32; px_count];
+        for row in 0..h_usize {
+            let py = row as f64;
+            for col in 0..w_usize {
+                let px = col as f64;
+                alpha[row * w_usize + col] =
+                    rounded_rect_pixel_coverage(local_shadow, shadow_corners, px, py);
+            }
+        }
+        gaussian_blur_alpha(&mut alpha, w_usize, h_usize, blur);
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(byte_len).ok()?;
+        for row in 0..h_usize {
+            let py = row as f64;
+            for col in 0..w_usize {
+                let px = col as f64;
+                let mask = 1.0 - rounded_rect_pixel_coverage(local_border, border_corners, px, py);
+                let a = (alpha[row * w_usize + col] * mask * color.a).clamp(0.0, 1.0);
+                let a_u8 = (a * 255.0).round() as u8;
+                pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
+            }
+        }
+        Some(std::sync::Arc::new(
+            ae_raster::scene::Image::new(width, height, pixels).ok()?,
+        ))
+    })?;
     diagnostics.svg_surface_pixels = total;
     Some(DisplayItem {
         node,
@@ -5286,33 +5479,61 @@ fn rasterize_inset_box_shadow(
     if mask_pixels > MAX_BOX_SHADOW_PIXELS {
         return None;
     }
-    let mut alpha = vec![1.0_f32; mask_pixels];
-    if !hole_rect.is_empty() {
-        for row in 0..gh {
-            let py = bounds.y0 - pad as f64 + row as f64;
-            for col in 0..gw {
-                let px = bounds.x0 - pad as f64 + col as f64;
-                alpha[row * gw + col] =
-                    1.0 - rounded_rect_pixel_coverage(hole_rect, hole_corners, px, py);
+    let dest = bounds.raster()?;
+    let local_padding = relative_box(padding_box, bounds.x0, bounds.y0);
+    let local_hole = relative_box(hole_rect, bounds.x0, bounds.y0);
+    let hole_empty = hole_rect.is_empty();
+    let [r_u8, g_u8, b_u8, _] = color.to_u8_rgba();
+    let key = ShadowCacheKey {
+        kind: ShadowKind::Inset,
+        width,
+        height,
+        primary_rect: BoxRectKey::from_rect(local_padding),
+        primary_corners: CornersKey::from_corners(padding_corners),
+        secondary_rect: if hole_empty {
+            BoxRectKey::ZERO
+        } else {
+            BoxRectKey::from_rect(local_hole)
+        },
+        secondary_corners: if hole_empty {
+            CornersKey::ZERO
+        } else {
+            CornersKey::from_corners(hole_corners)
+        },
+        blur_bits: canonical_f64_bits(blur),
+        rgb: [r_u8, g_u8, b_u8],
+        alpha_bits: canonical_f32_bits(color.a),
+    };
+    let image = cached_shadow_image(key, || {
+        let mut alpha = vec![1.0_f32; mask_pixels];
+        if !hole_empty {
+            for row in 0..gh {
+                let py = row as f64 - pad as f64;
+                for col in 0..gw {
+                    let px = col as f64 - pad as f64;
+                    alpha[row * gw + col] =
+                        1.0 - rounded_rect_pixel_coverage(local_hole, hole_corners, px, py);
+                }
+            }
+            gaussian_blur_alpha(&mut alpha, gw, gh, blur);
+        }
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(byte_len).ok()?;
+        for row in 0..h_usize {
+            let py = row as f64;
+            for col in 0..w_usize {
+                let px = col as f64;
+                let clip_cov = rounded_rect_pixel_coverage(local_padding, padding_corners, px, py);
+                let a =
+                    (alpha[(row + pad) * gw + (col + pad)] * clip_cov * color.a).clamp(0.0, 1.0);
+                let a_u8 = (a * 255.0).round() as u8;
+                pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
             }
         }
-        gaussian_blur_alpha(&mut alpha, gw, gh, blur);
-    }
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(byte_len).ok()?;
-    let [r_u8, g_u8, b_u8, _] = color.to_u8_rgba();
-    for row in 0..h_usize {
-        let py = bounds.y0 + row as f64;
-        for col in 0..w_usize {
-            let px = bounds.x0 + col as f64;
-            let clip_cov = rounded_rect_pixel_coverage(padding_box, padding_corners, px, py);
-            let a = (alpha[(row + pad) * gw + (col + pad)] * clip_cov * color.a).clamp(0.0, 1.0);
-            let a_u8 = (a * 255.0).round() as u8;
-            pixels.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
-        }
-    }
-    let dest = bounds.raster()?;
-    let image = std::sync::Arc::new(ae_raster::scene::Image::new(width, height, pixels).ok()?);
+        Some(std::sync::Arc::new(
+            ae_raster::scene::Image::new(width, height, pixels).ok()?,
+        ))
+    })?;
     diagnostics.svg_surface_pixels = total;
     Some(DisplayItem {
         node,
@@ -5754,6 +5975,155 @@ mod tests {
         assert!((tile.rect.y0 - 0.0).abs() < 1e-3);
         assert!((tile.rect.y1 - 40.0).abs() < 1e-3);
         assert!(clips.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn outer_and_inset_box_shadows_reuse_cached_image_across_translations() -> Result<(), String> {
+        let mut diag = BuildDiagnostics::default();
+        let corners = Corners {
+            top_left: Radius { x: 8.0, y: 8.0 },
+            top_right: Radius { x: 8.0, y: 8.0 },
+            bottom_right: Radius { x: 8.0, y: 8.0 },
+            bottom_left: Radius { x: 8.0, y: 8.0 },
+        };
+        let color = Rgba::from_u8(12, 24, 48, 128);
+        let slot = NodeSlot::new(1, 0);
+
+        let outer_a = rasterize_outer_box_shadow(
+            BoxRect {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 70.0,
+                y1: 50.0,
+            },
+            corners,
+            BoxRect {
+                x0: 12.0,
+                y0: 24.0,
+                x1: 72.0,
+                y1: 54.0,
+            },
+            corners,
+            6.0,
+            color,
+            slot,
+            &mut diag,
+        )
+        .ok_or_else(|| "missing outer_a".to_owned())?;
+        let outer_b = rasterize_outer_box_shadow(
+            BoxRect {
+                x0: 110.0,
+                y0: 220.0,
+                x1: 170.0,
+                y1: 250.0,
+            },
+            corners,
+            BoxRect {
+                x0: 112.0,
+                y0: 224.0,
+                x1: 172.0,
+                y1: 254.0,
+            },
+            corners,
+            6.0,
+            color,
+            slot,
+            &mut diag,
+        )
+        .ok_or_else(|| "missing outer_b".to_owned())?;
+        let (DisplayItemKind::Image(tile_a), DisplayItemKind::Image(tile_b)) =
+            (&outer_a.kind, &outer_b.kind)
+        else {
+            return Err("expected outer shadow images".to_owned());
+        };
+        assert!(std::sync::Arc::ptr_eq(&tile_a.image, &tile_b.image));
+        assert!((tile_b.rect.x0 - tile_a.rect.x0 - 100.0).abs() < 1e-3);
+        assert!((tile_b.rect.y0 - tile_a.rect.y0 - 200.0).abs() < 1e-3);
+
+        let inset_a = rasterize_inset_box_shadow(
+            BoxRect {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 70.0,
+                y1: 50.0,
+            },
+            corners,
+            BoxRect {
+                x0: 14.0,
+                y0: 24.0,
+                x1: 66.0,
+                y1: 46.0,
+            },
+            corners,
+            4.0,
+            color,
+            slot,
+            &mut diag,
+        )
+        .ok_or_else(|| "missing inset_a".to_owned())?;
+        let inset_b = rasterize_inset_box_shadow(
+            BoxRect {
+                x0: 310.0,
+                y0: 420.0,
+                x1: 370.0,
+                y1: 450.0,
+            },
+            corners,
+            BoxRect {
+                x0: 314.0,
+                y0: 424.0,
+                x1: 366.0,
+                y1: 446.0,
+            },
+            corners,
+            4.0,
+            color,
+            slot,
+            &mut diag,
+        )
+        .ok_or_else(|| "missing inset_b".to_owned())?;
+        let (DisplayItemKind::Image(in_a), DisplayItemKind::Image(in_b)) =
+            (&inset_a.kind, &inset_b.kind)
+        else {
+            return Err("expected inset shadow images".to_owned());
+        };
+        assert!(std::sync::Arc::ptr_eq(&in_a.image, &in_b.image));
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_image_cache_enforces_lru_entry_and_byte_bounds() -> Result<(), String> {
+        let mut cache = ShadowImageCache::new(2, 64);
+        let mk_img = |val: u8| -> Result<std::sync::Arc<ae_raster::scene::Image>, String> {
+            Ok(std::sync::Arc::new(
+                ae_raster::scene::Image::new(2, 2, vec![val; 16]).map_err(|e| e.to_string())?,
+            ))
+        };
+        let mk_key = |id: u32| ShadowCacheKey {
+            kind: ShadowKind::Outer,
+            width: 2,
+            height: 2,
+            primary_rect: BoxRectKey::ZERO,
+            primary_corners: CornersKey::ZERO,
+            secondary_rect: BoxRectKey::ZERO,
+            secondary_corners: CornersKey::ZERO,
+            blur_bits: u64::from(id),
+            rgb: [0, 0, 0],
+            alpha_bits: 0,
+        };
+        let k1 = mk_key(1);
+        let k2 = mk_key(2);
+        let k3 = mk_key(3);
+        cache.insert(k1, mk_img(1)?);
+        cache.insert(k2, mk_img(2)?);
+        assert!(cache.get(&k1).is_some()); // k1 is now MRU; k2 is LRU
+        cache.insert(k3, mk_img(3)?);
+        assert!(cache.entries.len() <= 2);
+        assert!(cache.total_bytes <= 64);
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
         Ok(())
     }
 }

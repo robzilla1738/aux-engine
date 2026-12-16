@@ -833,10 +833,17 @@ pub(crate) fn sample<'a>(
 
 /// Evaluates all tree-scoped `@keyframes` animations matching `style` at
 /// `time_ms` (milliseconds since the document timeline origin), returning
-/// `(resolved_animation_names, sampled_declarations)`.
+/// `(active_time_animation_names, sampled_declarations)`.
 ///
-/// An animation that is not active at `time_ms` and has no fill for that phase
-/// contributes no declarations, so the element keeps its own style.
+/// Only animations actively driven by the document wall clock (`animation-timeline:
+/// auto`, running, positive finite duration, positive iteration count, and not
+/// yet past their finite active end) are reported in `active_time_animation_names`
+/// so idle hosts do not keep ticking for finished, paused, zero-duration, or
+/// scroll-driven animations. Declarations are still sampled for every attached
+/// animation so `forwards`/`both` fills, paused samples, and scroll-timeline
+/// initial samples render accurately.
+///
+/// Spec: Web Animations 1 §§4.8–4.10; CSS Scroll-Driven Animations 1 §2.2.
 #[must_use]
 pub(crate) fn evaluate_active<'a>(
     style: &ComputedStyle,
@@ -862,10 +869,39 @@ pub(crate) fn evaluate_active<'a>(
         let Some(anim) = find(name.as_str()) else {
             continue;
         };
-        names.push(name.as_str().to_owned());
+        if is_time_active(&timing, timeline, time_ms) {
+            names.push(name.as_str().to_owned());
+        }
         decls.extend(anim.declarations_at_time(style, &timing, timeline, time_ms));
     }
     (names, decls)
+}
+
+/// Returns whether an animation needs ongoing wall-clock ticks at `time_ms`.
+///
+/// Spec: Web Animations 1 §§4.8–4.10 (active duration and play state);
+/// CSS Scroll-Driven Animations 1 §2.2 (scroll/view timelines advance on scroll,
+/// not on document wall-clock ticks).
+fn is_time_active(timing: &AnimationTiming, timeline: &AnimationTimeline, time_ms: f64) -> bool {
+    if !matches!(timeline, AnimationTimeline::Auto) {
+        return false;
+    }
+    if timing.play_state == AnimationPlayState::Paused {
+        return false;
+    }
+    let duration = timing.duration.to_millis();
+    if !duration.is_finite() || duration <= 0.0 {
+        return false;
+    }
+    let count = timing.iteration_count.finite().unwrap_or(f64::INFINITY);
+    if count <= 0.0 {
+        return false;
+    }
+    if count.is_infinite() {
+        return true;
+    }
+    let elapsed = time_ms - timing.delay.to_millis();
+    elapsed < duration * count
 }
 
 fn animation_timelines(style: &ComputedStyle) -> Vec<AnimationTimeline> {
@@ -1300,9 +1336,13 @@ mod tests {
             "animation-timeline".to_owned(),
             PropertyValue::Tokens(ae_css::parser::parse_component_values_str("scroll(root)")),
         );
-        let (_, decls) = evaluate_active(&scroll_style, 0.0, |name| {
+        let (scroll_names, decls) = evaluate_active(&scroll_style, 0.0, |name| {
             (name == "settle").then_some(&anim)
         });
+        assert!(
+            scroll_names.is_empty(),
+            "scroll-driven timeline must not stay time-active: {scroll_names:?}"
+        );
         let opacity = decls
             .iter()
             .rev()
@@ -1316,9 +1356,71 @@ mod tests {
             "animation-timeline".to_owned(),
             PropertyValue::Keyword("none".to_owned()),
         );
-        let (_, none_decls) =
+        let (none_names, none_decls) =
             evaluate_active(&none_style, 0.0, |name| (name == "settle").then_some(&anim));
+        assert_eq!(none_names, Vec::<String>::new());
         assert_eq!(none_decls, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn active_names_exclude_finished_paused_zero_duration_and_scroll_timelines()
+    -> Result<(), String> {
+        let sheet =
+            Stylesheet::parse("@keyframes fade { 0% { opacity: 0.1; } 100% { opacity: 0.9; } }");
+        let rule = sheet
+            .keyframes
+            .values()
+            .next()
+            .ok_or_else(|| "missing keyframes rule".to_owned())?;
+        let (_, anim) =
+            MarkerAnimation::parse(rule).ok_or_else(|| "failed to parse animation".to_owned())?;
+
+        let eval = |animation: &str, timeline: Option<&str>, time_ms: f64| {
+            let mut style = ComputedStyle::default();
+            style.properties.insert(
+                "animation".to_owned(),
+                PropertyValue::Tokens(ae_css::parser::parse_component_values_str(animation)),
+            );
+            if let Some(tl) = timeline {
+                style.properties.insert(
+                    "animation-timeline".to_owned(),
+                    PropertyValue::Tokens(ae_css::parser::parse_component_values_str(tl)),
+                );
+            }
+            evaluate_active(&style, time_ms, |name| (name == "fade").then_some(&anim))
+        };
+
+        // Running finite animation is active during delay and active phase, inactive once finished,
+        // while still preserving `forwards` fill declarations.
+        let (delayed_names, _) = eval("fade 1s 200ms linear forwards", None, 100.0);
+        assert_eq!(delayed_names, vec!["fade".to_owned()]);
+        let (running_names, _) = eval("fade 1s linear forwards", None, 500.0);
+        assert_eq!(running_names, vec!["fade".to_owned()]);
+        let (done_names, done_decls) = eval("fade 1s linear forwards", None, 1000.0);
+        assert_eq!(done_names, Vec::<String>::new());
+        let done_opacity = done_decls
+            .iter()
+            .rev()
+            .find(|d| d.name.eq_ignore_ascii_case("opacity"))
+            .and_then(|d| single_number(&d.value))
+            .ok_or_else(|| "missing forwards opacity".to_owned())?;
+        assert!((done_opacity - 0.9).abs() < 1e-6);
+
+        // Infinite running animation stays active; paused/0s/0-iterations/scroll/view do not.
+        let (inf_names, _) = eval("fade 1s linear infinite", None, 60_000.0);
+        assert_eq!(inf_names, vec!["fade".to_owned()]);
+        let (paused_names, paused_decls) = eval("fade 1s linear infinite paused", None, 500.0);
+        assert_eq!(paused_names, Vec::<String>::new());
+        assert_ne!(paused_decls, Vec::new());
+        let (zero_dur_names, _) = eval("fade 0s linear forwards", None, 0.0);
+        assert_eq!(zero_dur_names, Vec::<String>::new());
+        let (zero_iter_names, _) = eval("fade 1s linear 0 forwards", None, 0.0);
+        assert_eq!(zero_iter_names, Vec::<String>::new());
+        let (view_names, _) = eval("fade linear both", Some("view()"), 0.0);
+        assert_eq!(view_names, Vec::<String>::new());
+        let (named_names, _) = eval("fade linear both", Some("--hero"), 0.0);
+        assert_eq!(named_names, Vec::<String>::new());
         Ok(())
     }
 }

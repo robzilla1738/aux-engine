@@ -7,7 +7,6 @@ mod replay;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1514,9 +1513,25 @@ impl InteractiveBrowser {
         })
     }
 
+    /// Earliest host timestamp (in milliseconds relative to navigation start)
+    /// at which any frame needs a wakeup for due timers, queued
+    /// `requestAnimationFrame` callbacks, or active CSS transitions/animations,
+    /// or `None` when completely idle.
+    #[must_use]
+    pub fn next_wake_deadline_ms(&mut self, now_ms: i64) -> Option<i64> {
+        if !self.has_script_activity() && !self.has_active_dom_animations() {
+            return None;
+        }
+        self.frames
+            .values_mut()
+            .filter_map(|frame| frame.view.next_wake_deadline_ms(now_ms))
+            .min()
+    }
+
     /// Advances every frame's timers and animation-frame callbacks to `now_ms`,
-    /// separating callback execution from observable DOM mutation and avoiding
-    /// accessibility snapshot rebuilds on idle ticks.
+    /// separating callback execution from observable DOM/style/canvas mutation
+    /// via `WebView::tick_detailed` and avoiding accessibility snapshot rebuilds
+    /// on idle ticks via `WebView::set_transition_time_ms`.
     ///
     /// # Errors
     /// Returns [`InteractionError`] when a frame has no live document or the
@@ -1533,38 +1548,25 @@ impl InteractiveBrowser {
         let now = now_ms as f64;
         for frame_id in frame_ids {
             let frame = self.frame_mut(frame_id)?;
-            if let Some(document) = frame.view.embed().document() {
-                let dom_anim = document.has_active_transitions()
+            let dom_anim = frame.view.embed().document().is_some_and(|document| {
+                document.has_active_transitions()
                     || document.has_active_css_animations()
-                    || document.has_pending_transition_or_animation_events();
-                outcome.has_active_dom_animations |= dom_anim;
-                if advance_animation_clock || dom_anim {
-                    document.set_transition_time_ms(now);
-                }
+                    || document.has_pending_transition_or_animation_events()
+            });
+            outcome.has_active_dom_animations |= dom_anim;
+            if advance_animation_clock || dom_anim {
+                frame.view.set_transition_time_ms(now)?;
             }
             if !script_active {
                 continue;
             }
-            let before = frame
-                .view
-                .embed()
-                .document()
-                .and_then(|document| document_mutation_fingerprint(&document).ok());
-            if frame.view.embed_mut().tick(now_ms)? {
+            let report = frame.view.tick_detailed(now_ms)?;
+            if report.ran_callbacks || report.timer_errors > 0 {
                 outcome.callbacks_ran = true;
-                let after = frame
-                    .view
-                    .embed()
-                    .document()
-                    .and_then(|document| document_mutation_fingerprint(&document).ok());
-                let mutated = match (before, after) {
-                    (Some((bh, bc)), Some((ah, ac))) => bh != ah || bc || ac,
-                    _ => true,
-                };
-                if mutated {
-                    frame.cached_layout.borrow_mut().take();
-                    outcome.dom_mutated = true;
-                }
+            }
+            if report.dom_or_style_mutated {
+                frame.cached_layout.borrow_mut().take();
+                outcome.dom_mutated = true;
             }
         }
         Ok(outcome)
@@ -2995,58 +2997,6 @@ fn collect_element_text(document: &Document, root: NodeSlot) -> Result<String, D
         }
     }
     Ok(text)
-}
-
-fn document_mutation_fingerprint(document: &Document) -> Result<(u64, bool), DomError> {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut has_canvas = false;
-    document.focused_element().hash(&mut hasher);
-    document.hovered_element().hash(&mut hasher);
-    document.scroll_offset().hash(&mut hasher);
-    if let Some(range) = document.selection().range() {
-        1u8.hash(&mut hasher);
-        range.start().node.hash(&mut hasher);
-        range.start().offset.hash(&mut hasher);
-        range.end().node.hash(&mut hasher);
-        range.end().offset.hash(&mut hasher);
-    } else {
-        0u8.hash(&mut hasher);
-    }
-    let mut stack = vec![document.root()];
-    while let Some(slot) = stack.pop() {
-        slot.hash(&mut hasher);
-        let ntype = document.node_type(slot)?;
-        ntype.hash(&mut hasher);
-        match ntype {
-            1 => {
-                let tag = document.element_local_name(slot)?;
-                if tag.eq_ignore_ascii_case("canvas") {
-                    has_canvas = true;
-                }
-                tag.hash(&mut hasher);
-                for name in document.attribute_names(slot)? {
-                    name.hash(&mut hasher);
-                    document.attribute(slot, &name)?.hash(&mut hasher);
-                }
-                if let Some(display) = document.control_display(slot)? {
-                    format!("{display:?}").hash(&mut hasher);
-                }
-                if let Some(shadow) = document.shadow_root(slot)? {
-                    stack.push(shadow);
-                }
-            }
-            3 | 4 => {
-                document.character_data(slot)?.hash(&mut hasher);
-            }
-            _ => {}
-        }
-        let mut child = document.last_child(slot)?;
-        while let Some(prev) = child {
-            stack.push(prev);
-            child = document.previous_sibling(prev)?;
-        }
-    }
-    Ok((hasher.finish(), has_canvas))
 }
 
 fn elapsed_us(started: Instant) -> u64 {

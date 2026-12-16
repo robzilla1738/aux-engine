@@ -20,6 +20,9 @@ pub(crate) struct SemiSpace {
     capacity: usize,
     cursor: usize,
     committed_end: usize,
+    /// Addresses handed out in this semi-space since its last reset.
+    /// Minor scavenge walks this slice in O(young) instead of scanning all live cells in the heap.
+    cells: Vec<CompressedPtr>,
 }
 
 impl SemiSpace {
@@ -29,6 +32,7 @@ impl SemiSpace {
             capacity,
             cursor: base_offset,
             committed_end: base_offset,
+            cells: Vec::new(),
         }
     }
 
@@ -79,6 +83,7 @@ impl SemiSpace {
 
         self.cursor = next_cursor;
         let ptr = CompressedPtr::from_offset(aligned)?;
+        self.cells.push(ptr);
         Ok(Some(ptr))
     }
 
@@ -88,6 +93,7 @@ impl SemiSpace {
         release_excess_pages: bool,
     ) -> Result<(), GcError> {
         self.cursor = self.base_offset;
+        self.cells.clear();
         if release_excess_pages && self.committed_end > self.base_offset + CAGE_CHUNK_SIZE {
             // Keep one hot chunk warm for immediate bump allocation; release the rest via madvise.
             let release_start = self.base_offset + CAGE_CHUNK_SIZE;
@@ -219,6 +225,11 @@ impl NurserySpace {
         })
     }
 
+    /// Returns all cell addresses allocated or restored in the currently active From-Space.
+    pub(crate) fn active_from_space_ptrs(&self) -> &[CompressedPtr] {
+        &self.from_space.cells
+    }
+
     /// Attempts fast bump allocation inside From-Space. Returns `Ok(None)` when full or too large.
     pub(crate) fn try_alloc(
         &mut self,
@@ -304,6 +315,7 @@ impl NurserySpace {
                 .unwrap_or(self.from_space.end_offset())
                 .min(self.from_space.end_offset());
         }
+        self.from_space.cells.push(ptr);
         Ok(())
     }
 
@@ -313,6 +325,7 @@ impl NurserySpace {
     /// sufficient; committed pages remain hot for the next allocation or scavenge.
     pub(crate) fn reset_to_space_after_aborted_scavenge(&mut self) {
         self.to_space.cursor = self.to_space.base_offset;
+        self.to_space.cells.clear();
     }
 
     pub(crate) const fn remembered(&self) -> &RememberedSet {

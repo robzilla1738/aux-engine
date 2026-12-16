@@ -1041,13 +1041,15 @@ struct NamedArea {
 
 /// Parses `grid-template-areas` into named rectangles.
 ///
-/// Spec: CSS Grid 1 §7.3. Every string is one row of cell tokens; all rows have
+/// Spec: CSS Grid 2 §7.3. Every string is one row of cell tokens; all rows have
 /// the same cell count, and a name's cells must form a filled rectangle.
 fn named_areas(style: &ComputedStyle) -> Result<Vec<NamedArea>, LayoutError> {
     const NAME: &str = "grid-template-areas";
     match style.get(NAME) {
         None => Ok(Vec::new()),
-        Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Ok(Vec::new()),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("none") => {
+            Ok(Vec::new())
+        }
         Some(PropertyValue::Tokens(tokens)) => parse_area_templates(tokens),
         Some(other) => Err(LayoutError::unsupported(NAME, &other.serialize())),
     }
@@ -1068,6 +1070,11 @@ fn parse_area_templates(tokens: &[ComponentValue]) -> Result<Vec<NamedArea>, Lay
             other => return Err(bad(NAME, std::slice::from_ref(other))),
         }
     }
+    parse_area_rows(&rows)
+}
+
+fn parse_area_rows(rows: &[Vec<Option<String>>]) -> Result<Vec<NamedArea>, LayoutError> {
+    const NAME: &str = "grid-template-areas";
     if rows.is_empty() {
         return Err(LayoutError::unsupported(NAME, "cell-count"));
     }
@@ -1115,14 +1122,35 @@ fn parse_area_templates(tokens: &[ComponentValue]) -> Result<Vec<NamedArea>, Lay
     Ok(areas)
 }
 
+/// Tokenizes one `grid-template-areas` row string using longest-match rules.
+///
+/// Spec: CSS Grid 2 §7.3 — whitespace separates tokens, one or more `.` form a
+/// null cell token, one or more name code points form a named cell token (even
+/// when adjacent to `.` without whitespace, e.g. `".media"`), and any other
+/// character is a trash token.
 fn area_cells(text: &str) -> Result<Vec<Option<String>>, LayoutError> {
     const NAME: &str = "grid-template-areas";
     let mut cells = Vec::new();
-    for token in text.split_whitespace() {
-        if token.chars().all(|character| character == '.') {
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            let _ = chars.next();
+        } else if ch == '.' {
+            while chars.peek() == Some(&'.') {
+                let _ = chars.next();
+            }
             cells.push(None);
-        } else if token.chars().all(is_ident_code_point) {
-            cells.push(Some(token.to_ascii_lowercase()));
+        } else if is_ident_code_point(ch) {
+            let mut ident = String::new();
+            while let Some(&c) = chars.peek() {
+                if is_ident_code_point(c) {
+                    ident.push(c.to_ascii_lowercase());
+                    let _ = chars.next();
+                } else {
+                    break;
+                }
+            }
+            cells.push(Some(ident));
         } else {
             return Err(LayoutError::unsupported(NAME, "trash"));
         }

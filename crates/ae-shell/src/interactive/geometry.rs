@@ -483,22 +483,21 @@ pub(super) fn hit_test_element(
 }
 
 /// Hit-tests document-space CSS coordinate `(doc_x, doc_y)` against a shared
-/// paint-order [`HitTestScene`] and [`PaintPropertyTrees`], retargeting shadow
-/// DOM hits to the document root.
+/// paint-order [`HitTestScene`] and [`PaintPropertyTrees`], returning the
+/// actual flat-tree hit element (including elements inside Shadow DOM so user
+/// clicks focus/activate shadow controls while DOM event dispatch handles
+/// listener retargeting per WHATWG DOM §2.9).
 pub(super) fn hit_test_element_with_scene(
     scene: &HitTestScene,
     properties: &PaintPropertyTrees,
-    document: &Document,
+    _document: &Document,
     doc_x: f32,
     doc_y: f32,
 ) -> Result<Option<NodeSlot>, InteractionError> {
-    let hit = scene
+    Ok(scene
         .hit_test_point_with(Point { x: doc_x, y: doc_y }, properties)
         .map_err(|err| InteractionError::Render(err.to_string()))?
-        .map(|region| region.dom_node);
-    hit.map(|slot| document.retarget(slot, document.root()))
-        .transpose()
-        .map_err(InteractionError::Dom)
+        .map(|region| region.dom_node))
 }
 
 /// Computes transformed, clip-intersected document-space bounds for `slot`
@@ -585,6 +584,11 @@ pub(super) fn node_bounds_in_frame(
     Ok(union_rects(&rects))
 }
 
+/// Returns `true` when `ancestor` is `candidate` or an inclusive flat-tree
+/// ancestor of `candidate` (climbing across `ShadowRoot` boundaries via
+/// `shadow_host`).
+///
+/// Spec: WHATWG DOM §4.2.2 (shadow-including / flat tree).
 fn is_ancestor_or_self(
     document: &Document,
     ancestor: NodeSlot,
@@ -594,10 +598,13 @@ fn is_ancestor_or_self(
         if candidate == ancestor {
             return Ok(true);
         }
-        let Some(parent) = document.parent(candidate)? else {
+        if let Some(parent) = document.parent(candidate)? {
+            candidate = parent;
+        } else if let Some(host) = document.shadow_host(candidate)? {
+            candidate = host;
+        } else {
             return Ok(false);
-        };
-        candidate = parent;
+        }
     }
     Ok(false)
 }
@@ -963,15 +970,7 @@ pub(super) fn collect_visible_text(
             }
             continue;
         }
-        let mut child = document.first_child(slot)?;
-        let mut children = Vec::new();
-        while let Some(node) = child {
-            children.push(node);
-            child = document.next_sibling(node)?;
-        }
-        for node in children.into_iter().rev() {
-            stack.push(node);
-        }
+        push_children_reversed(document, slot, &mut stack)?;
     }
     Ok(out)
 }
@@ -1008,6 +1007,16 @@ fn is_unsafe_journey_href(href_lower: &str) -> bool {
         "/onboarding",
         "/checkout",
         "/auth",
+        "/account/",
+        "/accounts/",
+        "createaccount",
+        "create-account",
+        "create_account",
+        "userlogin",
+        "userlogout",
+        "action=edit",
+        "action=submit",
+        "returnto=",
         ".dmg",
         ".pkg",
         ".zip",
@@ -1273,6 +1282,8 @@ fn clickable_slot_point_with_scene(
             (left + vis_w * 0.5, top + vis_h * 0.5),
             (left + vis_w * 0.25, top + vis_h * 0.5),
             (left + vis_w * 0.75, top + vis_h * 0.5),
+            (left + vis_w * 0.5, top + vis_h * 0.25),
+            (left + vis_w * 0.5, top + vis_h * 0.75),
             (
                 left + 4.0_f64.min(vis_w * 0.5),
                 top + 4.0_f64.min(vis_h * 0.5),
@@ -1292,11 +1303,31 @@ fn clickable_slot_point_with_scene(
     Ok(None)
 }
 
+/// Pushes the flat-tree children of `slot` onto `stack` in reverse order so
+/// DFS visits them in rendered document order (including attached Shadow DOM
+/// subtrees and `<slot>` projections).
+///
+/// Spec: WHATWG DOM §4.2.2 (flat tree / slot assignment).
 fn push_children_reversed(
     document: &Document,
     slot: NodeSlot,
     stack: &mut Vec<NodeSlot>,
 ) -> Result<(), DomError> {
+    if document.node_type(slot)? == 1 {
+        if let Some(shadow) = document.shadow_root_for_rendering(slot)? {
+            stack.push(shadow);
+            return Ok(());
+        }
+        if document.element_local_name(slot)? == "slot" {
+            let assigned = document.slot_assigned_nodes(slot, false)?;
+            if !assigned.is_empty() {
+                for node in assigned.into_iter().rev() {
+                    stack.push(node);
+                }
+                return Ok(());
+            }
+        }
+    }
     let mut child = document.first_child(slot)?;
     let mut children = Vec::new();
     while let Some(node) = child {
@@ -1464,6 +1495,103 @@ mod tests {
             (120.0..=200.0).contains(&vx) && (70.0..=94.0).contains(&vy),
             "expected transformed click point in [120,200]x[70,94], got ({vx}, {vy})"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_dom_text_input_link_and_visible_text_are_discoverable_and_clickable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            #host { display: block; width: 320px; }
+        </style></head><body>
+            <div id="host">
+                <template shadowrootmode="open">
+                    <style>
+                        input { display: block; width: 200px; height: 28px; }
+                        a { display: block; width: 180px; height: 24px; }
+                    </style>
+                    <input id="shadow-search" type="search" placeholder="Search">
+                    <a id="shadow-link" href="/watch?v=1">Watch Video</a>
+                    <slot></slot>
+                </template>
+                <p>Slotted Light Text</p>
+            </div>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let ctx = LayoutContext {
+            document_url: Some("https://example.test/"),
+            base_dir: None,
+            stylesheets: None,
+            system_fonts: false,
+        };
+        let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;
+
+        let visible = collect_visible_text(&doc, Some(&laid.styles))?;
+        assert!(
+            visible.contains("Watch Video") && visible.contains("Slotted Light Text"),
+            "flat-tree visible text missing shadow/slotted content: {visible:?}"
+        );
+
+        let (ix, iy, label) = find_visible_text_input_point(&laid, &doc, (360, 240), (0, 0))?
+            .ok_or("shadow DOM <input> not found")?;
+        assert_eq!(label, "shadow-search");
+        let hit_input = hit_test_element(&laid, &doc, f64::from(ix), f64::from(iy))?
+            .ok_or("hit-test missed shadow DOM <input>")?;
+        assert_eq!(doc.element_local_name(hit_input)?, "input");
+
+        let (lx, ly, href, link_text) = find_visible_same_origin_link_point(
+            &laid,
+            &doc,
+            "https://example.test/",
+            (360, 240),
+            (0, 0),
+            &[],
+        )?
+        .ok_or("shadow DOM <a> not found")?;
+        assert_eq!(href, "https://example.test/watch?v=1");
+        assert_eq!(link_text, "Watch Video");
+        let hit_link = hit_test_element(&laid, &doc, f64::from(lx), f64::from(ly))?
+            .ok_or("hit-test missed shadow DOM <a>")?;
+        assert_eq!(doc.element_local_name(hit_link)?, "a");
+        Ok(())
+    }
+
+    #[test]
+    fn same_origin_link_skips_account_login_and_edit_utility_urls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            a { display: block; width: 200px; height: 24px; }
+        </style></head><body>
+            <a href="/w/index.php?title=Special:CreateAccount&amp;returnto=Web_browser">Create account</a>
+            <a href="/w/index.php?title=Special:UserLogin&amp;returnto=Web_browser">Log in</a>
+            <a href="/w/index.php?title=Web_browser&amp;action=edit">Edit</a>
+            <a href="/wiki/World_Wide_Web">World Wide Web</a>
+        </body></html>"#;
+
+        let mut doc = Document::new()?;
+        doc.set_document_html(html)?;
+        let ctx = LayoutContext {
+            document_url: Some("https://en.example.test/wiki/Web_browser"),
+            base_dir: None,
+            stylesheets: None,
+            system_fonts: false,
+        };
+        let laid = layout_live_document(&doc, 360.0, 240.0, &ctx)?;
+        let (_, _, href, label) = find_visible_same_origin_link_point(
+            &laid,
+            &doc,
+            "https://en.example.test/wiki/Web_browser",
+            (360, 240),
+            (0, 0),
+            &[],
+        )?
+        .ok_or("content link not found")?;
+        assert_eq!(href, "https://en.example.test/wiki/World_Wide_Web");
+        assert_eq!(label, "World Wide Web");
         Ok(())
     }
 }

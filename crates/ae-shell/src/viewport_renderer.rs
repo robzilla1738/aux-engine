@@ -4813,6 +4813,12 @@ fn document_tree_order(
             node,
             u32::try_from(order.len()).map_err(|_| DomError::Capacity)?,
         );
+        if document.node_type(node)? == 1
+            && let Some(shadow) = document.shadow_root_for_rendering(node)?
+        {
+            pending.push(shadow);
+            continue;
+        }
         let assigned = styles.assigned_nodes(node);
         if !assigned.is_empty() {
             pending.extend(assigned.iter().rev());

@@ -50,7 +50,6 @@ const BUILD_COMMIT: &str = match option_env!("AE_BUILD_COMMIT") {
     None => "preview",
 };
 const MAX_CLOSED_TABS: usize = 16;
-const MAX_SCROLL_CACHED_FRAMES: usize = 4;
 
 /// Initial tab target passed on the CLI or from app launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,14 +76,15 @@ struct ClosedTab {
     base_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
-struct CachedPage {
-    frame: Rc<ae_shell_headless::render::LiveFrame>,
+#[derive(Debug, Clone, Copy)]
+struct CachedPageMeta {
     zoom_percent: u32,
     width: u32,
     page_height: u32,
     dpr_bits: u64,
     scroll: (i32, i32),
+    content_height: f64,
+    has_active_animations: bool,
 }
 
 struct PendingNavigation {
@@ -174,10 +174,7 @@ struct Tab {
     loading: bool,
     crashed: bool,
     zoom_percent: u32,
-    cached_page: Option<CachedPage>,
-    /// Bounded LRU of recent scroll-position frames for the current DOM state,
-    /// cleared on any DOM/navigation/animation/resize/zoom invalidation.
-    scroll_frames: Vec<CachedPage>,
+    cached_page: Option<CachedPageMeta>,
     /// Per-document time origin (`0 ms` when the current document committed),
     /// matching WHATWG HTML §8.1.4.2 so `tick(now_ms)` never fires long
     /// `setTimeout` timers prematurely based on total window uptime.
@@ -234,12 +231,10 @@ impl Tab {
 
     fn invalidate_cache(&mut self) {
         self.cached_page = None;
-        self.scroll_frames.clear();
     }
 
-    /// Invalidates only the active frame pointer after a pure viewport scroll
-    /// so recently rendered scroll positions for the unchanged DOM can be
-    /// reused without full CPU re-rasterization.
+    /// Invalidates the active page metadata after a viewport scroll so
+    /// `ViewportRenderer` re-blits or re-renders at the new scroll offset.
     fn invalidate_for_scroll(&mut self) {
         self.cached_page = None;
     }
@@ -450,101 +445,104 @@ impl Session {
         }
     }
 
-    fn ensure_active_page(&mut self) -> Result<Rc<ae_shell_headless::render::LiveFrame>, String> {
+    fn render_and_update_present(
+        &mut self,
+        page_h_pts: u32,
+        chrome: &Image,
+        chrome_gen: u64,
+        context_overlay: Option<&(u32, u32, Image)>,
+    ) -> Result<(PresentOutcome, CachedPageMeta), String> {
         let width = self.width;
-        let page_h = self.page_height_pts();
-        let zoom = self.active().zoom_percent;
+        let zoom_percent = self.active().zoom_percent;
+        let zoom = f64::from(zoom_percent) / 100.0;
         let dpr = self.dpr;
         let dpr_bits = dpr.to_bits();
-        if let Some(cached) = &self.active().cached_page
-            && cached.width == width
-            && cached.page_height == page_h
-            && cached.zoom_percent == zoom
-            && cached.dpr_bits == dpr_bits
-        {
-            return Ok(Rc::clone(&cached.frame));
-        }
-        let root = self.active().browser.root_frame();
-        let requested_scroll = self.active().browser.frame_scroll(root).unwrap_or((0, 0));
-        if let Some(pos) = self.active().scroll_frames.iter().position(|entry| {
-            entry.width == width
-                && entry.page_height == page_h
-                && entry.zoom_percent == zoom
-                && entry.dpr_bits == dpr_bits
-                && entry.scroll == requested_scroll
-        }) {
-            let hit = self.active().scroll_frames[pos].clone();
-            let frame = Rc::clone(&hit.frame);
-            self.active_mut().cached_page = Some(hit);
-            return Ok(frame);
-        }
-        let (logical_w, logical_h, device_scale) = page_render_dimensions(width, page_h, dpr, zoom);
-        let tab = self.active_mut();
-        let mut options = ae_shell_headless::render::RenderOptions::new(logical_w);
-        options.viewport_height = logical_h;
-        options.device_scale = device_scale;
-        options.canvas_covers_viewport = true;
-        options.system_fonts = true;
-        options.subresource_cache = Some(tab.subresource_cache.clone());
-        if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
-            options.document_url = Some(tab.url.clone());
-        } else {
-            options.document_dir.clone_from(&tab.base_dir);
-        }
-        let render_started = Instant::now();
+        let theme = self.theme;
+        let active_tab = self.active;
+        let target_w = scale_u32(width, dpr);
+        let target_page_h = scale_u32(page_h_pts, dpr);
+
+        let Session {
+            tabs,
+            present_buffer,
+            cpu_trace,
+            last_page_render_ms,
+            ..
+        } = self;
+        let tab = &mut tabs[active_tab];
+        let page_was_valid = tab.cached_page.is_some_and(|cached| {
+            cached.width == width
+                && cached.page_height == page_h_pts
+                && cached.zoom_percent == zoom_percent
+                && cached.dpr_bits == dpr_bits
+        });
+        let options = build_page_render_options(tab, width, page_h_pts, dpr);
         let had_prior_frame = tab.schedule.had_rendered_frame;
+        let force_upload = tab.schedule.dirty_while_hidden;
         let Tab {
             browser,
             viewport_renderer,
+            schedule,
             ..
         } = tab;
-        let frame = Rc::new(
-            browser
-                .with_root_document(|document| {
-                    viewport_renderer.render_document_view(document, &options)
-                })
-                .map_err(|error| error.to_string())??,
-        );
-        let render_us = u64::try_from(render_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.last_page_render_ms = render_us / 1000;
-        let mut report = self.active().viewport_renderer.last_damage_report().clone();
-        report.render_us = render_us;
-        let is_noop_frame = report.path == RenderPath::NoOp;
-        if let Some(trace) = &mut self.cpu_trace {
-            trace.record_render(&report);
-        }
-        let entry = CachedPage {
-            frame: Rc::clone(&frame),
-            zoom_percent: zoom,
-            width,
-            page_height: page_h,
-            dpr_bits,
-            scroll: frame.scroll,
-        };
-        let tab_mut = self.active_mut();
-        tab_mut.cached_page = Some(entry.clone());
-        let settled = had_prior_frame && is_noop_frame && frame.has_active_animations;
-        tab_mut.schedule.settled_anim_frames = if settled {
-            tab_mut.schedule.settled_anim_frames.saturating_add(1)
-        } else {
-            0
-        };
-        tab_mut.schedule.had_rendered_frame = true;
-        tab_mut.schedule.page_generation = tab_mut.schedule.page_generation.wrapping_add(1);
-        if !frame.has_active_animations {
-            tab_mut.scroll_frames.retain(|e| {
-                !(e.width == width
-                    && e.page_height == page_h
-                    && e.zoom_percent == zoom
-                    && e.dpr_bits == dpr_bits
-                    && e.scroll == entry.scroll)
-            });
-            if tab_mut.scroll_frames.len() >= MAX_SCROLL_CACHED_FRAMES {
-                tab_mut.scroll_frames.remove(0);
-            }
-            tab_mut.scroll_frames.push(entry);
-        }
-        Ok(frame)
+
+        let (outcome, meta) = browser
+            .with_root_document(
+                |document| -> Result<(PresentOutcome, CachedPageMeta), String> {
+                    let borrowed =
+                        viewport_renderer.render_document_view_borrowed(document, &options)?;
+                    let report = borrowed.damage_report;
+                    if !page_was_valid {
+                        *last_page_render_ms = report.render_us / 1000;
+                        if let Some(trace) = cpu_trace.as_mut() {
+                            trace.record_render(report);
+                        }
+                        let is_noop = report.path == RenderPath::NoOp;
+                        let settled = had_prior_frame && is_noop && borrowed.has_active_animations;
+                        schedule.settled_anim_frames = if settled {
+                            schedule.settled_anim_frames.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        schedule.had_rendered_frame = true;
+                        schedule.page_generation = schedule.page_generation.wrapping_add(1);
+                    }
+                    let outcome = present_buffer.update(
+                        PresentFrameInput {
+                            active_tab,
+                            chrome_gen,
+                            page_gen: schedule.page_generation,
+                            chrome,
+                            page: borrowed.image,
+                            target_w,
+                            target_page_h,
+                            page_h_pts,
+                            content_height_pts: borrowed.content_height * zoom,
+                            scroll_px: borrowed.scroll,
+                            scroll_y_pts: f64::from(borrowed.scroll.1) * zoom,
+                            dpr,
+                            theme,
+                            damage_path: report.path,
+                            dirty_rects: &report.dirty_rects,
+                            context_overlay,
+                        },
+                        force_upload,
+                    )?;
+                    let meta = CachedPageMeta {
+                        zoom_percent,
+                        width,
+                        page_height: page_h_pts,
+                        dpr_bits,
+                        scroll: borrowed.scroll,
+                        content_height: borrowed.content_height,
+                        has_active_animations: borrowed.has_active_animations,
+                    };
+                    Ok((outcome, meta))
+                },
+            )
+            .map_err(|error| error.to_string())??;
+        tab.cached_page = Some(meta);
+        Ok((outcome, meta))
     }
 
     fn chrome_image(&mut self, state: &ChromeState) -> Result<(Rc<Image>, u64), String> {
@@ -585,57 +583,44 @@ impl Session {
         };
         self.sync_window_title(window);
         let page_h_pts = self.page_height_pts();
-        let page = match self.ensure_active_page() {
-            Ok(frame) => frame,
+        let state = self.chrome_state();
+        let (chrome, chrome_gen) = self.chrome_image(&state)?;
+        let context_overlay = self.render_context_menu_overlay();
+        let (outcome, meta) = match self.render_and_update_present(
+            page_h_pts,
+            &chrome,
+            chrome_gen,
+            context_overlay.as_ref(),
+        ) {
+            Ok(result) => result,
             Err(err) if self.active().pending_reload_url.is_none() => {
                 let failed_url = self.active().url.clone();
                 self.show_error_page(&failed_url, &err);
                 self.sync_window_title(window);
-                self.ensure_active_page()?
+                let err_state = self.chrome_state();
+                let (err_chrome, err_chrome_gen) = self.chrome_image(&err_state)?;
+                self.render_and_update_present(
+                    page_h_pts,
+                    &err_chrome,
+                    err_chrome_gen,
+                    context_overlay.as_ref(),
+                )?
             }
             Err(err) => return Err(err),
         };
         let root = self.active().browser.root_frame();
         if let Ok(cur_scroll) = self.active().browser.frame_scroll(root)
-            && cur_scroll != page.scroll
+            && cur_scroll != meta.scroll
         {
             let _ = self
                 .active_mut()
                 .browser
-                .sync_root_scroll(page.scroll.0, page.scroll.1);
+                .sync_root_scroll(meta.scroll.0, meta.scroll.1);
         }
-        let zoom = f64::from(self.active().zoom_percent) / 100.0;
-        self.content_height.set(page.content_height * zoom);
-        self.animated.set(page.has_active_animations);
+        let zoom = f64::from(meta.zoom_percent) / 100.0;
+        self.content_height.set(meta.content_height * zoom);
+        self.animated.set(meta.has_active_animations);
 
-        let state = self.chrome_state();
-        let (chrome, chrome_gen) = self.chrome_image(&state)?;
-        let target_w = scale_u32(self.width, self.dpr);
-        let target_page_h = scale_u32(page_h_pts, self.dpr);
-        let damage_report = self.active().viewport_renderer.last_damage_report().clone();
-        let context_overlay = self.render_context_menu_overlay();
-        let force_upload = self.active().schedule.dirty_while_hidden;
-        let outcome = self.present_buffer.update(
-            PresentFrameInput {
-                active_tab: self.active,
-                chrome_gen,
-                page_gen: self.active().schedule.page_generation,
-                chrome: &chrome,
-                page: &page.image,
-                target_w,
-                target_page_h,
-                page_h_pts,
-                content_height_pts: page.content_height * zoom,
-                scroll_px: page.scroll,
-                scroll_y_pts: f64::from(page.scroll.1) * zoom,
-                dpr: self.dpr,
-                theme: self.theme,
-                damage_path: damage_report.path,
-                dirty_rects: &damage_report.dirty_rects,
-                context_overlay: context_overlay.as_ref(),
-            },
-            force_upload,
-        )?;
         let present_started = Instant::now();
         let present_res = self.upload_present_outcome(window, outcome);
         if pacer_submitted && let Some(pacer) = self.active_mut().schedule.pacer.as_mut() {
@@ -652,7 +637,7 @@ impl Session {
         let tab_mut = self.active_mut();
         tab_mut.schedule.dirty_while_hidden = false;
         tab_mut.schedule.pending_damage = None;
-        let active_anim = page.has_active_animations && tab_mut.schedule.settled_anim_frames < 2;
+        let active_anim = meta.has_active_animations && tab_mut.schedule.settled_anim_frames < 2;
         if let Some(pacer) = tab_mut.schedule.pacer.as_mut() {
             pacer.set_active_animation(active_anim, None);
         }
@@ -776,8 +761,7 @@ impl Session {
             self.status.clear();
             let active_animated = self.tabs[index]
                 .cached_page
-                .as_ref()
-                .is_some_and(|cached| cached.frame.has_active_animations);
+                .is_some_and(|cached| cached.has_active_animations);
             self.animated.set(active_animated);
             self.tabs[index].schedule.note_activity();
             self.ensure_active_tab_visible();
@@ -932,7 +916,6 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
-            scroll_frames: Vec::new(),
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
             viewport_renderer: ViewportRenderer::new(),
@@ -968,7 +951,6 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
-            scroll_frames: Vec::new(),
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
             viewport_renderer: ViewportRenderer::new(),
@@ -1032,7 +1014,6 @@ impl Session {
             crashed: false,
             zoom_percent: 100,
             cached_page: None,
-            scroll_frames: Vec::new(),
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
             viewport_renderer: ViewportRenderer::new(),
@@ -2303,6 +2284,28 @@ fn page_render_dimensions(width: u32, page_h: u32, dpr: f64, zoom_percent: u32) 
     (logical_w, logical_h, device_scale)
 }
 
+fn build_page_render_options(
+    tab: &Tab,
+    width: u32,
+    page_h_pts: u32,
+    dpr: f64,
+) -> ae_shell_headless::render::RenderOptions {
+    let (logical_w, logical_h, device_scale) =
+        page_render_dimensions(width, page_h_pts, dpr, tab.zoom_percent);
+    let mut options = ae_shell_headless::render::RenderOptions::new(logical_w);
+    options.viewport_height = logical_h;
+    options.device_scale = device_scale;
+    options.canvas_covers_viewport = true;
+    options.system_fonts = true;
+    options.subresource_cache = Some(tab.subresource_cache.clone());
+    if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
+        options.document_url = Some(tab.url.clone());
+    } else {
+        options.document_dir.clone_from(&tab.base_dir);
+    }
+    options
+}
+
 /// Resizes/upscales `page` (`1x` or `zoom`-sized) into `(target_w, target_h)` and
 /// stacks it directly below `chrome`.
 #[derive(Clone, Copy)]
@@ -3160,7 +3163,6 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
-                    scroll_frames: Vec::new(),
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                     viewport_renderer: ViewportRenderer::new(),
@@ -3190,7 +3192,6 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
-                    scroll_frames: Vec::new(),
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                     viewport_renderer: ViewportRenderer::new(),
@@ -3213,7 +3214,6 @@ fn open_initial_tabs(
                     crashed: false,
                     zoom_percent: 100,
                     cached_page: None,
-                    scroll_frames: Vec::new(),
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                     viewport_renderer: ViewportRenderer::new(),

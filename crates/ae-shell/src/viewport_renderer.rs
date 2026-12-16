@@ -115,6 +115,10 @@ pub struct BorrowedLiveFrame<'a> {
     pub scroll: (i32, i32),
     /// Whether any element carried a running CSS animation at this sample.
     pub has_active_animations: bool,
+    /// Detailed [`DamageReport`] for this render, borrowed concurrently with
+    /// [`Self::image`] so callers can patch presentation buffers without
+    /// cloning the viewport surface.
+    pub damage_report: &'a DamageReport,
 }
 
 /// Statistics for the most recent incremental viewport render.
@@ -345,6 +349,8 @@ impl ViewportRenderer {
     ) -> Result<BorrowedLiveFrame<'_>, String> {
         let started = Instant::now();
         self.render_document_view_into_cache(document, options, started)?;
+        self.last_damage_report.render_us =
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let last = self
             .last
             .as_ref()
@@ -354,6 +360,7 @@ impl ViewportRenderer {
             content_height: last.content_height,
             scroll: last.scroll,
             has_active_animations: last.has_active_animations,
+            damage_report: &self.last_damage_report,
         })
     }
 

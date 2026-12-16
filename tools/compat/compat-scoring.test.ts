@@ -1478,3 +1478,44 @@ test("Moonshot 02 Node B v3-strict 100-site native baseline preserves dual-scori
   assert.equal(overlap.nativePassedOnRecognizableDesktop, 39);
   assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 7);
 });
+
+test("Moonshot 02 Checkpoint 1 (moonshot02-r1 at ecb2f496f) preserves strict native, headless dual-series, and binary provenance integrity", () => {
+  const r1Sha = "ecb2f496f5eaa2733dcce825bb00b642a4790249";
+  const r1Headless = readJsonObject(join(evidenceDir, "moonshot02-r1-100-2026-12-16.json"));
+  assert.equal(asString(r1Headless.engineSha, "r1.engineSha"), r1Sha);
+  assert.equal(asString(r1Headless.chromeVersion, "r1.chromeVersion"), "160.0.8195.7");
+  const r1Dual = rescoreCompactEvidence(r1Headless);
+  assert.equal(r1Dual.legacyRecomputedMatchesStored, true);
+  assert.equal(r1Dual.taskBasedMetrics.allSites.denominator, 100);
+  assert.equal(r1Dual.taskBasedMetrics.allSites.meaningfulDesktop, 79);
+  assert.equal(r1Dual.taskBasedMetrics.allSites.recognizableDesktop, 65);
+  assert.equal(r1Dual.taskBasedMetrics.allSites.strongFidelityDesktop, 46);
+  assert.equal(r1Dual.taskBasedMetrics.priority.strongFidelityDesktop, 8);
+
+  const r1Native = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-100-moonshot02-r1-2026-12-16.json"),
+  );
+  assert.equal(r1Native.schema, NATIVE_JOURNEY_REPORT_SCHEMA_V3);
+  assert.equal(r1Native.engineSha, r1Sha);
+  assert.equal(r1Native.chromeVersion, "160.0.8195.7");
+  assert.equal(
+    r1Native.binaryIdentity?.binarySha256,
+    "8ffdb45e38852e7c604861bac3fc2091cf364d0a7df4eb1db5064fe1e81b1051",
+  );
+  assert.equal(r1Native.binaryIdentity?.machoUuid, "6148482A-5751-3A32-838A-E65C3C3013CE");
+
+  const dual = summarizeNativeJourneyDual(r1Native.journeys);
+  assert.equal(dual.strict.allDenominator, 100);
+  assert.equal(dual.strict.allPassed, 71);
+  assert.equal(dual.strict.allFailed, 21);
+  assert.equal(dual.strict.allBlockedExternal, 8);
+  assert.equal(dual.strict.matchedReachableDenominator, 92);
+  assert.equal(dual.strict.crashes, 0);
+  assert.equal(dual.legacy.allPassed, 71);
+  assert.equal(dual.harnessCorrections.legacyPassedStrictFailed, 0);
+
+  const overlap = computeNativeHeadlessOverlap(r1Native, r1Headless);
+  assert.equal(overlap.nativePassed, 71);
+  assert.equal(overlap.nativePassedOnRecognizableDesktop, 55);
+  assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 11);
+});

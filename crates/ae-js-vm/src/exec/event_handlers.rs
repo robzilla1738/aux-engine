@@ -543,6 +543,9 @@ impl<'gc> Interp<'gc> {
         type_name: &str,
         callback: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
+        if super::dom_event::is_animation_event_type(type_name) {
+            self.has_animation_event_listeners = true;
+        }
         if let Some(existing) = self.dom_find_active_idl_handler(target_key, type_name)? {
             self.set_str(existing, "2", callback, true)?;
             return Ok(());

@@ -629,6 +629,7 @@ impl<'gc> Interp<'gc> {
             task_deadline: None,
             eval_deadline: None,
             last_observer_layout_rev: None,
+            has_animation_event_listeners: false,
             timer_nesting: 0,
             prefix_stop: None,
             jit: jit::JitState::default(),

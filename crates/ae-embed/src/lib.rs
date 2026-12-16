@@ -449,36 +449,147 @@ impl Embed {
         self.session.tick(now_ms).map_err(EmbedError::Session)
     }
 
-    /// Runs due timers and animation-frame callbacks at `now_ms`, returning a
+    /// Runs due timers, animation-frame callbacks, and due CSS transition /
+    /// `@keyframes` animation lifecycle events at `now_ms`, returning a
     /// [`TickReport`] distinguishing callback invocation from real DOM/style/
     /// canvas/scroll mutations.
+    ///
+    /// Spec: WHATWG HTML §8.6, "update the rendering", CSS Animations 1 §4.2,
+    /// and CSS Transitions 2 §4.
     ///
     /// # Errors
     /// Returns [`EmbedError`] when the interpreter fails.
     pub fn tick_detailed(&mut self, now_ms: i64) -> Result<TickReport, EmbedError> {
-        self.session
+        let before_epoch = self.session.dom_mutation_epoch();
+        #[allow(clippy::cast_precision_loss)]
+        let now_f64 = now_ms as f64;
+        if let Some(doc_ref) = &self.document
+            && let Ok(doc) = doc_ref.try_borrow()
+        {
+            doc.advance_transition_time_ms(now_f64);
+        }
+        let mut report = self
+            .session
             .tick_detailed(now_ms)
-            .map_err(EmbedError::Session)
+            .map_err(EmbedError::Session)?;
+        let fired_lifecycle = self.dispatch_document_animation_and_transition_events()?;
+        if fired_lifecycle {
+            report.ran_callbacks = true;
+            if self.session.dom_mutation_epoch() != before_epoch {
+                report.dom_or_style_mutated = true;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Samples and dispatches due CSS `@keyframes` animation lifecycle events
+    /// and queued CSS transition events when listeners or pending events exist.
+    ///
+    /// Spec: CSS Animations 1 §4.2 and CSS Transitions 2 §4.
+    fn dispatch_document_animation_and_transition_events(&mut self) -> Result<bool, EmbedError> {
+        let Some(doc_ref) = &self.document else {
+            return Ok(false);
+        };
+        let has_anim_listeners = self.session.has_animation_event_listeners();
+        let (pending_lifecycle, pending_ends, pending_anims) = {
+            let Ok(doc) = doc_ref.try_borrow() else {
+                return Ok(false);
+            };
+            let pending_any = doc.has_pending_transition_or_animation_events();
+            let sample_anims =
+                pending_any || has_anim_listeners || doc.has_inline_animation_event_handlers();
+            let mut lifecycle = if pending_any {
+                doc.drain_pending_transition_lifecycle_events()
+            } else {
+                Vec::new()
+            };
+            lifecycle.retain(|(slot, _)| doc.is_connected(*slot).unwrap_or(false));
+            let mut ends = if pending_any {
+                doc.drain_pending_transition_events()
+            } else {
+                Vec::new()
+            };
+            ends.retain(|(slot, _)| doc.is_connected(*slot).unwrap_or(false));
+            let mut anims = if sample_anims {
+                doc.drain_pending_animation_events()
+            } else {
+                Vec::new()
+            };
+            anims.retain(|(slot, _)| doc.is_connected(*slot).unwrap_or(false));
+            (lifecycle, ends, anims)
+        };
+        let mut dispatched = false;
+        for (slot, event) in pending_lifecycle {
+            self.session
+                .fire_transition_event(
+                    node_handle(slot),
+                    event.kind.type_name(),
+                    &event.property,
+                    event.elapsed_seconds,
+                    &event.pseudo_element,
+                )
+                .map_err(EmbedError::Session)?;
+            dispatched = true;
+        }
+        for (slot, event) in pending_ends {
+            self.session
+                .fire_transition_end(
+                    node_handle(slot),
+                    &event.property,
+                    event.elapsed_seconds,
+                    &event.pseudo_element,
+                )
+                .map_err(EmbedError::Session)?;
+            dispatched = true;
+        }
+        if !pending_anims.is_empty() {
+            let batch: Vec<(u64, &str, &str, f64, &str)> = pending_anims
+                .iter()
+                .map(|(slot, event)| {
+                    (
+                        node_handle(*slot),
+                        event.kind.type_name(),
+                        event.animation_name.as_str(),
+                        event.elapsed_seconds,
+                        event.pseudo_element.as_str(),
+                    )
+                })
+                .collect();
+            self.session
+                .fire_animation_events_batch(&batch)
+                .map_err(EmbedError::Session)?;
+            dispatched = true;
+        }
+        Ok(dispatched)
     }
 
     /// Earliest host timestamp (in milliseconds) at which this embed next
-    /// needs a wakeup for pending `requestAnimationFrame` callbacks, live CSS
-    /// transitions/animations, pending lifecycle events, or queued timers;
-    /// returns `None` when completely idle.
+    /// needs a wakeup for pending `requestAnimationFrame` callbacks, active
+    /// CSS transitions, pending lifecycle events, exact CSS `@keyframes`
+    /// lifecycle event boundaries (when `animation*` listeners exist), or
+    /// queued timers; returns `None` when completely idle.
+    ///
+    /// Visual CSS `@keyframes` painting is driven separately by the shell's
+    /// animation pacer, so pages with infinite CSS animations and no
+    /// `animation*` event listeners never wake the timer loop.
     pub fn next_wake_deadline_ms(&mut self, now_ms: i64) -> Option<i64> {
-        let has_live_document_animations = self
-            .document
-            .as_ref()
-            .and_then(|document| document.try_borrow().ok())
-            .is_some_and(|document| {
-                document.has_active_transitions()
-                    || document.has_active_css_animations()
-                    || document.has_pending_transition_or_animation_events()
-            });
-        if has_live_document_animations {
-            return Some(now_ms);
+        let mut earliest = self.session.next_wake_deadline_ms(now_ms);
+        let has_anim_listeners = self.session.has_animation_event_listeners();
+        if let Some(doc_ref) = &self.document
+            && let Ok(document) = doc_ref.try_borrow()
+        {
+            if document.has_active_transitions()
+                || document.has_pending_transition_or_animation_events()
+            {
+                earliest = Some(earliest.map_or(now_ms, |d| d.min(now_ms)));
+            } else if (has_anim_listeners || document.has_inline_animation_event_handlers())
+                && let Some(anim_deadline) = document.next_animation_event_deadline_ms()
+            {
+                let clamped = anim_deadline.max(now_ms);
+                earliest = Some(earliest.map_or(clamped, |d| d.min(clamped)));
+            }
         }
-        self.session.next_wake_deadline_ms(now_ms)
+        earliest
     }
 
     /// Fires one host-generated mouse event at `slot` and reports whether the
@@ -1529,6 +1640,116 @@ mod tests {
         let mutated = embed.tick_detailed(76).map_err(|e| e.to_string())?;
         assert!(mutated.ran_callbacks);
         assert!(mutated.dom_or_style_mutated);
+        Ok(())
+    }
+
+    /// Spec: CSS Animations 1 §4.2. A finite CSS `@keyframes` animation with an
+    /// `animationend` listener wakes only at its exact lifecycle boundaries
+    /// (start -> end), dispatches `animationend` via `tick_detailed`, marks DOM
+    /// mutation, and settles to `None`.
+    #[test]
+    fn finite_css_animation_wakes_only_at_lifecycle_boundaries_and_fires_animationend()
+    -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html(
+                "<!doctype html><html><body>\
+                 <div id=\"target\"></div><p id=\"done\">running</p>\
+                 </body></html>",
+            )
+            .map_err(|e| e.to_string())?;
+        embed
+            .eval_js(
+                "document.getElementById('target').addEventListener('animationend', function() {
+                   document.getElementById('done').textContent = 'finished';
+                 });",
+            )
+            .map_err(|e| e.to_string())?;
+        {
+            let doc = embed.document().ok_or("missing document")?;
+            let target = doc
+                .get_element_by_id("target")
+                .map_err(|e| e.to_string())?
+                .ok_or("missing #target")?;
+            doc.set_transition_time_ms(0.0);
+            doc.with_transitions_mut(target, |state| {
+                state.active_animations.insert(
+                    "slideIn".to_owned(),
+                    ae_dom::ActiveCssAnimation {
+                        start_ms: 0.0,
+                        paused_at_ms: None,
+                        duration_ms: 600.0,
+                        delay_ms: 0.0,
+                        iterations: 1.0,
+                        started: false,
+                        last_iteration: 0,
+                        finished: false,
+                    },
+                );
+            })
+            .map_err(|e| e.to_string())?;
+        }
+
+        // First wake is animationstart at t=0; then next wake jumps straight to t=600.
+        assert_eq!(embed.next_wake_deadline_ms(0), Some(0));
+        let start_tick = embed.tick_detailed(0).map_err(|e| e.to_string())?;
+        assert!(start_tick.ran_callbacks);
+        assert!(!start_tick.dom_or_style_mutated);
+        assert_eq!(embed.next_wake_deadline_ms(16), Some(600));
+        assert_eq!(embed.next_wake_deadline_ms(300), Some(600));
+
+        // At t=600, animationend fires, updates #done, and settles permanently to None.
+        let end_tick = embed.tick_detailed(600).map_err(|e| e.to_string())?;
+        assert!(end_tick.ran_callbacks);
+        assert!(end_tick.dom_or_style_mutated);
+        let done_text = embed
+            .eval_js("document.getElementById('done').textContent")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(done_text, "finished");
+        assert_eq!(embed.next_wake_deadline_ms(600), None);
+        assert_eq!(embed.next_wake_deadline_ms(5000), None);
+        Ok(())
+    }
+
+    /// Spec: CSS Animations 1 §4.2. An infinite CSS `@keyframes` animation on a
+    /// scripted page without `animation*` listeners must never wake the timer
+    /// event loop (visual frames are paced separately by the compositor).
+    #[test]
+    fn infinite_css_animation_without_listeners_never_wakes_timer_loop() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .load_html("<!doctype html><html><body><div id=\"spinner\"></div></body></html>")
+            .map_err(|e| e.to_string())?;
+        embed
+            .eval_js("window.__loaded = true;")
+            .map_err(|e| e.to_string())?;
+        {
+            let doc = embed.document().ok_or("missing document")?;
+            let spinner = doc
+                .get_element_by_id("spinner")
+                .map_err(|e| e.to_string())?
+                .ok_or("missing #spinner")?;
+            doc.set_transition_time_ms(0.0);
+            doc.with_transitions_mut(spinner, |state| {
+                state.active_animations.insert(
+                    "pulse".to_owned(),
+                    ae_dom::ActiveCssAnimation {
+                        start_ms: 0.0,
+                        paused_at_ms: None,
+                        duration_ms: 1200.0,
+                        delay_ms: 0.0,
+                        iterations: f64::INFINITY,
+                        started: false,
+                        last_iteration: 0,
+                        finished: false,
+                    },
+                );
+            })
+            .map_err(|e| e.to_string())?;
+        }
+
+        assert_eq!(embed.next_wake_deadline_ms(0), None);
+        assert_eq!(embed.next_wake_deadline_ms(5000), None);
         Ok(())
     }
 }

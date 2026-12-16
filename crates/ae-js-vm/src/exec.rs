@@ -175,6 +175,7 @@ pub struct Realm {
     /// Last `DomHost::layout_revision()` at which layout observers were
     /// evaluated, so idle ticks skip redundant observer & layout walks.
     last_observer_layout_rev: Option<u64>,
+    has_animation_event_listeners: bool,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
@@ -232,14 +233,75 @@ impl Realm {
     ///
     /// Spec: WHATWG HTML §8.1.7.2 (event loop) & §8.6 (timers).
     pub fn next_wake_deadline_ms(&mut self, now_ms: f64) -> Option<f64> {
-        if self.has_pending_animation_frames() {
-            return Some(now_ms);
-        }
-        #[allow(clippy::cast_precision_loss)]
-        self.next_timer_deadline()
-            .ok()
-            .flatten()
-            .map(|deadline| deadline as f64)
+        #[allow(clippy::cast_possible_truncation)]
+        let now_i64 = if now_ms.is_finite() {
+            now_ms.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+        } else {
+            0
+        };
+        self.next_wake_deadline_i64(now_i64).map(|d| {
+            if d == now_i64 {
+                now_ms
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    d as f64
+                }
+            }
+        })
+    }
+
+    /// Earliest integer host timestamp (in milliseconds) at which the realm
+    /// next needs a wakeup for queued `requestAnimationFrame` callbacks or
+    /// pending timers, checked in a single interpreter epoch.
+    ///
+    /// Spec: WHATWG HTML §8.1.7.2 (event loop) & §8.6 (timers).
+    pub fn next_wake_deadline_i64(&mut self, now_ms: i64) -> Option<i64> {
+        self.with_interp(|vm| -> Result<Option<i64>, VmError> {
+            if vm.has_pending_animation_frames_inner() {
+                return Ok(Some(now_ms));
+            }
+            vm.timers_next_deadline()
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Runs due timers and one rendering update (`requestAnimationFrame`,
+    /// layout observers, and pending document fonts) in a single interpreter
+    /// epoch.
+    ///
+    /// Spec: WHATWG HTML §8.6 (timers) & "update the rendering".
+    ///
+    /// # Errors
+    /// Returns [`VmError`] when the interpreter fails.
+    pub fn tick_and_update_rendering(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<(timers::TimerOutcome, usize, bool), VmError> {
+        self.with_interp(|vm| {
+            let timers = vm.timer_pump(now_ms).map_err(|fail| vm.fail_to_vm(fail))?;
+            #[allow(clippy::cast_precision_loss)]
+            let now = now_ms as f64;
+            let frames = vm
+                .run_animation_frame_callbacks(now)
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            vm.deliver_layout_observers()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            let ready = vm
+                .settle_document_fonts()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            Ok((timers, frames, ready))
+        })
+    }
+
+    /// Whether any CSS animation lifecycle event listener (`animationstart`,
+    /// `animationiteration`, `animationend`, `animationcancel`, or legacy
+    /// `webkitAnimation*`) has been registered in this realm.
+    #[must_use]
+    pub const fn has_animation_event_listeners(&self) -> bool {
+        self.has_animation_event_listeners
     }
 
     /// Installs the loop-OSR body compiler used by later evaluations.
@@ -359,6 +421,7 @@ impl Realm {
             task_deadline: None,
             eval_deadline: None,
             last_observer_layout_rev: None,
+            has_animation_event_listeners: false,
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
@@ -1064,6 +1127,7 @@ impl Realm {
         let task_deadline = self.task_deadline;
         let eval_deadline = self.eval_deadline;
         let last_observer_layout_rev = self.last_observer_layout_rev;
+        let has_animation_event_listeners = self.has_animation_event_listeners;
         let performance = self.performance.clone();
         let mut canvas2d = Some(std::mem::take(&mut self.canvas2d));
         let mut jit = Some(std::mem::take(&mut self.jit));
@@ -1091,6 +1155,7 @@ impl Realm {
             vm.task_deadline = task_deadline;
             vm.eval_deadline = eval_deadline;
             vm.last_observer_layout_rev = last_observer_layout_rev;
+            vm.has_animation_event_listeners = has_animation_event_listeners;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
             vm.jit = jit.take().unwrap_or_default();
@@ -1231,6 +1296,7 @@ impl Realm {
                 vm.canvas2d,
                 vm.jit,
                 vm.last_observer_layout_rev,
+                vm.has_animation_event_listeners,
                 saved_out,
             ))
         });
@@ -1253,6 +1319,7 @@ impl Realm {
                 canvas2d_out,
                 jit,
                 last_observer_layout_rev_out,
+                has_animation_event_listeners_out,
                 saved_out,
             )) => {
                 self.program = program;
@@ -1271,6 +1338,7 @@ impl Realm {
                 self.canvas2d = canvas2d_out;
                 self.jit = jit;
                 self.last_observer_layout_rev = last_observer_layout_rev_out;
+                self.has_animation_event_listeners = has_animation_event_listeners_out;
                 if let Some(saved) = saved_out {
                     self.page_modules = saved;
                 } else if let Some(saved) = page_modules {
@@ -2362,6 +2430,7 @@ pub(crate) struct Interp<'gc> {
     /// Last `DomHost::layout_revision()` at which layout observers were
     /// evaluated.
     pub(crate) last_observer_layout_rev: Option<u64>,
+    pub(crate) has_animation_event_listeners: bool,
     /// Current timer nesting level (WHATWG HTML §8.6.1 step 10). Zero outside
     /// timer callbacks; incremented for timers scheduled inside a callback so
     /// nesting > 5 clamps delays < 4 ms to 4 ms (step 11).

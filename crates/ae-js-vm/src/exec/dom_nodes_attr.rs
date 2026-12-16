@@ -121,6 +121,23 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(false))
     }
 
+    /// `Attr.baseURI`, WHATWG DOM §4.4: returns the attribute's node document's
+    /// serialized document base URL.
+    pub(crate) fn dom_attr_base_uri(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let parts = self.attr_node_parts(this)?;
+        let document = if self.dom_attr_present(&parts)?
+            && let Some(element) = self.dom_attr_element(&parts)
+        {
+            self.dom_host_call(|host| host.owner_document(element))?
+        } else {
+            parts
+                .document
+                .ok_or_else(|| host("attribute wrapper carries no creating document"))?
+        };
+        let base = self.dom_document_base_url(document, false)?;
+        self.new_string(&base.href())
+    }
+
     /// `Attr.childNodes`, WHATWG DOM §4.9: the empty list.
     pub(crate) fn dom_attr_child_nodes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.attr_node_parts(this)?;

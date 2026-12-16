@@ -31,9 +31,22 @@
 //! branch requires.
 
 use super::exec_run::fail_gc;
-use super::{CallMode, Fail, Interp, Val};
-use crate::cell::JsCell;
+use super::{CallMode, Fail, Interp, PKey, Val, host};
+use crate::cell::{JsCell, KIND_ORDINARY};
 use crate::native::TIMER_REGISTRY_ROOT;
+use crate::value;
+
+/// Property on the hidden timer registry holding the `requestIdleCallback` queue.
+pub(crate) const IDLE_QUEUE_KEY: &str = "idle";
+/// Property on the hidden timer registry holding `IdleDeadline.prototype`.
+pub(crate) const IDLE_PROTO_KEY: &str = "idleProto";
+/// Hidden internal slot on `IdleDeadline` instances (`didTimeout`).
+const IDLE_DEADLINE_DID_TIMEOUT: &str = "\0idle.didTimeout";
+/// Hidden internal slot on `IdleDeadline` instances (monotonic end time in ms).
+const IDLE_DEADLINE_END_MS: &str = "\0idle.endMs";
+/// Spec: W3C Cooperative Scheduling of Background Tasks §5.2 — cap idle period
+/// `timeRemaining()` at 50 ms so background work stays responsive.
+const IDLE_PERIOD_MAX_MS: f64 = 50.0;
 
 /// Timer callbacks one clock pump may run before it stops. A chain of
 /// zero-delay timers that keeps scheduling more is a test bug; the bound makes
@@ -290,6 +303,217 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// `Window.requestIdleCallback(callback, options?)`.
+    ///
+    /// Spec: W3C Cooperative Scheduling of Background Tasks §4.1.
+    /// Queues `callback` to run when the event loop finishes due timers for the
+    /// current turn (or when `options.timeout` expires), returning a positive
+    /// monotonic `unsigned long` handle.
+    pub(crate) fn idle_request(
+        &mut self,
+        callback: Val<'gc>,
+        options: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("parameter 1 is not of type 'IdleRequestCallback'"));
+        }
+        self.with_native_roots(|vm| {
+            let callback = vm.root_native(callback);
+            let options = vm.root_native(options);
+            let mut timeout_ms: Option<u32> = None;
+            if arg_count >= 2 && !vm.is_undefined(options.get(vm)) && !vm.is_null(options.get(vm)) {
+                if !vm.is_object(options.get(vm))? {
+                    return Err(vm.type_error("parameter 2 is not of type 'IdleRequestOptions'"));
+                }
+                let raw_timeout = vm.get_str(options.get(vm), "timeout")?;
+                if !vm.is_undefined(raw_timeout) {
+                    let converted = value::to_uint32(vm.to_number(raw_timeout)?);
+                    if converted > 0 {
+                        timeout_ms = Some(converted);
+                    }
+                }
+            }
+            let registry = vm.timer_registry()?;
+            let registry = vm.root_native(registry);
+            let idle_queue = vm.get_str(registry.get(vm), IDLE_QUEUE_KEY)?;
+            let idle_queue = vm.root_native(idle_queue);
+            let now = ms(vm.timer_number(registry.get(vm), "now")?);
+            let next = vm.timer_number(idle_queue.get(vm), "next")?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let id = if next.is_finite() && next >= 1.0 {
+                next as u64
+            } else {
+                1
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let timeout_deadline = match timeout_ms {
+                Some(t) => now.saturating_add(i64::from(t)) as f64,
+                None => -1.0,
+            };
+            let record = vm.new_object()?;
+            let record = vm.root_native(record);
+            #[allow(clippy::cast_precision_loss)]
+            vm.timer_set_number(record.get(vm), "id", id as f64)?;
+            vm.set_str(record.get(vm), "callback", callback.get(vm), true)?;
+            vm.timer_set_number(record.get(vm), "timeout", timeout_deadline)?;
+            let length = vm.timer_len(idle_queue.get(vm))?;
+            let mut target_index = length;
+            for slot in 0..length {
+                let existing = vm.get_str(idle_queue.get(vm), &slot.to_string())?;
+                if existing.cell.is_none() {
+                    target_index = slot;
+                    break;
+                }
+            }
+            vm.set_str(
+                idle_queue.get(vm),
+                &target_index.to_string(),
+                record.get(vm),
+                true,
+            )?;
+            #[allow(clippy::cast_precision_loss)]
+            vm.timer_set_number(idle_queue.get(vm), "next", (id + 1) as f64)?;
+            #[allow(clippy::cast_precision_loss)]
+            Ok(Val::number(id as f64))
+        })
+    }
+
+    /// `Window.cancelIdleCallback(handle)`.
+    ///
+    /// Spec: W3C Cooperative Scheduling of Background Tasks §4.2.
+    pub(crate) fn idle_cancel(
+        &mut self,
+        handle: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let wanted = f64::from(value::to_uint32(self.to_number(handle)?));
+        let registry = self.timer_registry()?;
+        let idle_queue = self.get_str(registry, IDLE_QUEUE_KEY)?;
+        if idle_queue.cell.is_none() {
+            return Ok(Val::undef());
+        }
+        let length = self.timer_len(idle_queue)?;
+        for index in 0..length {
+            let record = self.get_str(idle_queue, &index.to_string())?;
+            if record.cell.is_none() {
+                continue;
+            }
+            if self.timer_number(record, "id")? == wanted {
+                self.set_str(idle_queue, &index.to_string(), Val::undef(), true)?;
+                break;
+            }
+        }
+        Ok(Val::undef())
+    }
+
+    /// `IdleDeadline.prototype.didTimeout` getter.
+    ///
+    /// Spec: W3C Cooperative Scheduling of Background Tasks §5.1.
+    pub(crate) fn idle_deadline_did_timeout(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let flag = self.get_str(this, IDLE_DEADLINE_DID_TIMEOUT)?;
+        if self.is_undefined(flag) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(Val::bool(self.to_boolean(flag)?))
+    }
+
+    /// `IdleDeadline.prototype.timeRemaining()`.
+    ///
+    /// Spec: W3C Cooperative Scheduling of Background Tasks §5.2.
+    /// Returns `0` when `didTimeout` is true or the idle period deadline has
+    /// passed; otherwise returns the remaining milliseconds clamped to `50`.
+    pub(crate) fn idle_deadline_time_remaining(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let flag = self.get_str(this, IDLE_DEADLINE_DID_TIMEOUT)?;
+        if self.is_undefined(flag) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        if self.to_boolean(flag)? {
+            return Ok(Val::number(0.0));
+        }
+        let end_ms = self.timer_number(this, IDLE_DEADLINE_END_MS)?;
+        let remaining = (end_ms - self.performance.now_ms()).clamp(0.0, IDLE_PERIOD_MAX_MS);
+        Ok(Val::number(remaining))
+    }
+
+    /// Allocates an `IdleDeadline` instance for one idle callback invocation.
+    fn new_idle_deadline(
+        &mut self,
+        registry: Val<'gc>,
+        did_timeout: bool,
+        end_ms: f64,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.get_str(registry, IDLE_PROTO_KEY)?;
+        let proto_cell = proto
+            .cell
+            .ok_or_else(|| host("IdleDeadline.prototype is not installed"))?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_ORDINARY);
+            object.proto = token.field(proto_cell);
+            object
+        })?;
+        self.def_val(
+            cell,
+            &PKey::Str(IDLE_DEADLINE_DID_TIMEOUT.to_owned()),
+            Val::bool(did_timeout),
+            false,
+            false,
+            false,
+        )?;
+        self.def_val(
+            cell,
+            &PKey::Str(IDLE_DEADLINE_END_MS.to_owned()),
+            Val::number(if did_timeout { 0.0 } else { end_ms }),
+            false,
+            false,
+            false,
+        )?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Index of the pending idle callback with the smallest `id <= max_id`.
+    fn idle_next_index(
+        &mut self,
+        idle_queue: Val<'gc>,
+        max_id: f64,
+    ) -> Result<Option<usize>, Fail<'gc>> {
+        let length = self.timer_len(idle_queue)?;
+        let mut best: Option<(usize, f64)> = None;
+        for index in 0..length {
+            let record = self.get_str(idle_queue, &index.to_string())?;
+            if record.cell.is_none() {
+                continue;
+            }
+            let id = self.timer_number(record, "id")?;
+            if id > max_id {
+                continue;
+            }
+            match best {
+                Some((_, best_id)) if id >= best_id => {}
+                _ => best = Some((index, id)),
+            }
+        }
+        Ok(best.map(|(index, _)| index))
+    }
+
     /// The earliest pending deadline, if any.
     pub(crate) fn timers_next_deadline(&mut self) -> Result<Option<i64>, Fail<'gc>> {
         let registry = self.timer_registry()?;
@@ -305,6 +529,22 @@ impl<'gc> Interp<'gc> {
                 Some(current) => current.min(deadline),
                 None => deadline,
             });
+        }
+        let idle_queue = self.get_str(registry, IDLE_QUEUE_KEY)?;
+        if idle_queue.cell.is_some() {
+            let now = ms(self.timer_number(registry, "now")?);
+            let idle_len = self.timer_len(idle_queue)?;
+            for index in 0..idle_len {
+                let record = self.get_str(idle_queue, &index.to_string())?;
+                if record.cell.is_none() {
+                    continue;
+                }
+                earliest = Some(match earliest {
+                    Some(current) => current.min(now),
+                    None => now,
+                });
+                break;
+            }
         }
         Ok(earliest)
     }
@@ -422,6 +662,66 @@ impl<'gc> Interp<'gc> {
                 if task_fuel != u64::MAX {
                     let spent = step_budget.saturating_sub(vm.fuel);
                     pump_fuel_remaining = pump_fuel_remaining.saturating_sub(spent);
+                }
+            }
+            // Spec: W3C Cooperative Scheduling of Background Tasks §6 — invoke
+            // idle callbacks queued before this idle period once higher-priority
+            // timer/MessageChannel tasks for `now` have drained. Callbacks
+            // scheduled during this idle period have `id > max_idle_id` and run
+            // on a subsequent pump.
+            let idle_queue = vm.get_str(registry.get(vm), IDLE_QUEUE_KEY)?;
+            if idle_queue.cell.is_some() {
+                let idle_queue = vm.root_native(idle_queue);
+                let max_idle_id = vm.timer_number(idle_queue.get(vm), "next")? - 1.0;
+                let idle_end_ms = vm.performance.now_ms() + IDLE_PERIOD_MAX_MS;
+                let mut deadline_slot = vm.native_slot(Val::undef());
+                while outcome.fired < TIMER_PUMP_LIMIT {
+                    if outcome.fired > 0
+                        && (vm
+                            .task_deadline
+                            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                            || (task_fuel != u64::MAX && pump_fuel_remaining < task_fuel))
+                    {
+                        break;
+                    }
+                    let Some(index) = vm.idle_next_index(idle_queue.get(vm), max_idle_id)? else {
+                        break;
+                    };
+                    let current = vm.get_str(idle_queue.get(vm), &index.to_string())?;
+                    if current.cell.is_none() {
+                        continue;
+                    }
+                    record.set(vm, current);
+                    vm.set_str(idle_queue.get(vm), &index.to_string(), Val::undef(), true)?;
+                    let timeout_deadline = vm.timer_number(record.get(vm), "timeout")?;
+                    #[allow(clippy::cast_precision_loss)]
+                    let did_timeout = timeout_deadline >= 0.0 && (now as f64) >= timeout_deadline;
+                    let deadline_val =
+                        vm.new_idle_deadline(registry.get(vm), did_timeout, idle_end_ms)?;
+                    deadline_slot.set(vm, deadline_val);
+                    let callback = vm.get_str(record.get(vm), "callback")?;
+                    let step_budget = task_fuel.min(pump_fuel_remaining);
+                    vm.fuel = step_budget;
+                    let call_outcome = vm.call_value(
+                        callback,
+                        Val::undef(),
+                        &[deadline_slot.get(vm)],
+                        CallMode::Call,
+                    );
+                    match call_outcome {
+                        Ok(_) => {}
+                        Err(Fail::Throw(reason)) => {
+                            let reported = vm.fail_to_vm(Fail::Throw(reason));
+                            outcome.errors.push(reported.to_string());
+                        }
+                        Err(fail @ Fail::Host(_)) => return Err(fail),
+                    }
+                    outcome.fired += 1;
+                    vm.drain_microtasks()?;
+                    if task_fuel != u64::MAX {
+                        let spent = step_budget.saturating_sub(vm.fuel);
+                        pump_fuel_remaining = pump_fuel_remaining.saturating_sub(spent);
+                    }
                 }
             }
             if outcome.fired >= TIMER_PUMP_LIMIT {

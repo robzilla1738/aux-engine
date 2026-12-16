@@ -316,44 +316,54 @@ impl<'gc> Interp<'gc> {
     /// does, and the class prototype becomes the wrapper's prototype so
     /// `instanceof` and the author's methods work after the upgrade.
     fn ce_wrapper_for(&mut self, handle: u64, new_target: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let cache_cell = self
-            .scope
-            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
-            .map_err(fail_gc)?;
-        let cache = Val::from_cell(cache_cell);
-        let key = format!("n{handle}");
-        let cached = self.get_str(cache, &key)?;
-        let wrapper = if self.is_undefined(cached) {
-            let prototype = self.get_str(new_target, "prototype")?;
-            let proto = if self.is_object(prototype)? {
-                prototype.cell
-            } else {
-                None
-            };
-            let proto = match proto {
-                Some(proto) => proto,
-                None => self
+        self.with_native_roots(|vm| {
+            let new_target = vm.root_native(new_target);
+            let cache_cell = vm
+                .scope
+                .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+                .map_err(fail_gc)?;
+            let cache = Val::from_cell(cache_cell);
+            let key = format!("n{handle}");
+            let cached = vm.get_str(cache, &key)?;
+            let wrapper_val = if vm.is_undefined(cached) {
+                let prototype = vm.get_str(new_target.get(vm), "prototype")?;
+                let proto = if vm.is_object(prototype)? {
+                    prototype.cell
+                } else {
+                    None
+                };
+                let proto = match proto {
+                    Some(proto) => proto,
+                    None => vm
+                        .scope
+                        .handle_from_named_root::<JsCell>(
+                            crate::native::DOM_HTML_ELEMENT_PROTO_ROOT,
+                        )
+                        .map_err(fail_gc)?,
+                };
+                let cell = vm.alloc_with(|token| {
+                    let mut cell = JsCell::blank(KIND_DOM_NODE);
+                    cell.proto = token.field(proto);
+                    cell.text = handle.to_string();
+                    cell
+                })?;
+                let wrapper = Val::from_cell(cell);
+                let cache_cell = vm
                     .scope
-                    .handle_from_named_root::<JsCell>(crate::native::DOM_HTML_ELEMENT_PROTO_ROOT)
-                    .map_err(fail_gc)?,
+                    .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+                    .map_err(fail_gc)?;
+                vm.def_val(cache_cell, &PKey::Str(key), wrapper, true, false, false)?;
+                wrapper
+            } else {
+                cached
             };
-            let cell = self.alloc_with(|token| {
-                let mut cell = JsCell::blank(KIND_DOM_NODE);
-                cell.proto = token.field(proto);
-                cell.text = handle.to_string();
-                cell
-            })?;
-            let wrapper = Val::from_cell(cell);
-            self.def_val(cache_cell, &PKey::Str(key), wrapper, true, false, false)?;
-            wrapper
-        } else {
-            cached
-        };
-        let prototype = self.get_str(new_target, "prototype")?;
-        if self.is_object(prototype)? {
-            self.set_prototype(wrapper, prototype, true)?;
-        }
-        Ok(wrapper)
+            let wrapper = vm.root_native(wrapper_val);
+            let prototype = vm.get_str(new_target.get(vm), "prototype")?;
+            if vm.is_object(prototype)? {
+                vm.set_prototype(wrapper.get(vm), prototype, true)?;
+            }
+            Ok(wrapper.get(vm))
+        })
     }
 
     /// Whether `handle` is in the host's document tree (WHATWG DOM §4.4
@@ -366,7 +376,10 @@ impl<'gc> Interp<'gc> {
     fn ce_is_connected(&mut self, handle: u64) -> Result<bool, Fail<'gc>> {
         match self.dom_host_call(|host| {
             let document = host.handle_of_document();
-            host.contains(document, handle)
+            if host.owner_document(handle)? != document {
+                return Ok(false);
+            }
+            host.is_connected(handle)
         }) {
             Ok(connected) => Ok(connected),
             Err(Fail::Throw(_)) => Ok(false),
@@ -396,15 +409,20 @@ impl<'gc> Interp<'gc> {
         callback: &str,
         args: &[Val<'gc>],
     ) -> Result<(), Fail<'gc>> {
-        let method = self.get_str(target, callback)?;
-        if !self.is_callable(method)? {
-            return Ok(());
-        }
-        match self.call_value(method, target, args, CallMode::Call) {
-            Ok(_) => Ok(()),
-            Err(Fail::Throw(value)) => self.ce_report_exception(value),
-            Err(failure) => Err(failure),
-        }
+        self.with_native_roots(|vm| {
+            let target = vm.root_native(target);
+            let rooted_args: Vec<_> = args.iter().map(|v| vm.root_native(*v)).collect();
+            let method = vm.get_str(target.get(vm), callback)?;
+            if !vm.is_callable(method)? {
+                return Ok(());
+            }
+            let call_args: Vec<Val<'gc>> = rooted_args.iter().map(|r| r.get(vm)).collect();
+            match vm.call_value(method, target.get(vm), &call_args, CallMode::Call) {
+                Ok(_) => Ok(()),
+                Err(Fail::Throw(value)) => vm.ce_report_exception(value),
+                Err(failure) => Err(failure),
+            }
+        })
     }
 
     /// Fires `attributeChangedCallback` for an observed attribute change.
@@ -481,31 +499,34 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let document = self.dom_handle(this)?;
-        if self.dom_host_call(|host| host.node_type(document))? != NODE_TYPE_DOCUMENT {
-            return Err(self.type_error("Illegal invocation"));
-        }
-        let name = self.to_string(name)?;
-        let store = self.ce_store()?;
-        let local_name = name.to_ascii_lowercase();
-        if let Some(definition) = self.ce_definition_by_name(&store, &local_name)? {
-            let constructor = self.get_str(definition, DEF_CTOR)?;
-            let constructed =
-                self.construct_with_new_target(constructor, Vec::new(), constructor)?;
-            let Some(cell) = constructed.cell else {
-                return Err(
-                    self.type_error("The custom element constructor did not produce an element")
-                );
-            };
-            if self.kind(cell)? != KIND_DOM_NODE {
-                return Err(
-                    self.type_error("The custom element constructor did not produce an element")
-                );
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let document = vm.dom_handle(this.get(vm))?;
+            if vm.dom_host_call(|host| host.node_type(document))? != NODE_TYPE_DOCUMENT {
+                return Err(vm.type_error("Illegal invocation"));
             }
-            return Ok(constructed);
-        }
-        let name_value = self.new_string(&name)?;
-        self.dom_create_element(this, name_value)
+            let name = vm.to_string(name)?;
+            let store = vm.ce_store()?;
+            let local_name = name.to_ascii_lowercase();
+            if let Some(definition) = vm.ce_definition_by_name(&store, &local_name)? {
+                let constructor = vm.get_str(definition, DEF_CTOR)?;
+                let constructed =
+                    vm.construct_with_new_target(constructor, Vec::new(), constructor)?;
+                let Some(cell) = constructed.cell else {
+                    return Err(
+                        vm.type_error("The custom element constructor did not produce an element")
+                    );
+                };
+                if vm.kind(cell)? != KIND_DOM_NODE {
+                    return Err(
+                        vm.type_error("The custom element constructor did not produce an element")
+                    );
+                }
+                return Ok(constructed);
+            }
+            let name_value = vm.new_string(&name)?;
+            vm.dom_create_element(this.get(vm), name_value)
+        })
     }
 
     /// `Element.setAttribute(name, value)`, WHATWG DOM §4.6, plus the observed
@@ -516,15 +537,20 @@ impl<'gc> Interp<'gc> {
         name: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let handle = self.dom_handle(this)?;
-        let name = self.to_string(name)?;
-        let value = self.to_string(value)?;
-        let old = self.dom_host_call(|host| host.get_attribute(handle, &name))?;
-        let name_value = self.new_string(&name)?;
-        let value_value = self.new_string(&value)?;
-        self.dom_set_attribute(this, name_value, value_value)?;
-        self.ce_attribute_mutation(handle, &name, old.as_deref(), Some(&value))?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let value_arg = vm.root_native(value);
+            let handle = vm.dom_handle(this.get(vm))?;
+            let name = vm.to_string(name)?;
+            let value = vm.to_string(value_arg.get(vm))?;
+            let old = vm.dom_host_call(|host| host.get_attribute(handle, &name))?;
+            let name_raw = vm.new_string(&name)?;
+            let name_value = vm.root_native(name_raw);
+            let value_value = vm.new_string(&value)?;
+            vm.dom_set_attribute(this.get(vm), name_value.get(vm), value_value)?;
+            vm.ce_attribute_mutation(handle, &name, old.as_deref(), Some(&value))?;
+            Ok(Val::undef())
+        })
     }
 
     /// `Element.setAttributeNS(namespace, qualifiedName, value)`, §4.6.
@@ -535,26 +561,38 @@ impl<'gc> Interp<'gc> {
         qualified_name: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle_checked(this)?;
-        let namespace = self.ce_namespace_argument(namespace)?;
-        let name = self.to_string(qualified_name)?;
-        let value = self.to_string(value)?;
-        let local_name = name
-            .rsplit_once(':')
-            .map_or(name.as_str(), |(_, local)| local)
-            .to_owned();
-        let old = self.dom_host_call(|host| {
-            host.get_attribute_ns(element, namespace.as_deref(), &local_name)
-        })?;
-        let namespace_value = match namespace.as_deref() {
-            Some(text) => self.new_string(text)?,
-            None => Val::null(),
-        };
-        let name_value = self.new_string(&name)?;
-        let value_value = self.new_string(&value)?;
-        self.dom_set_attribute_ns(this, namespace_value, name_value, value_value)?;
-        self.ce_attribute_mutation(element, &local_name, old.as_deref(), Some(&value))?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let qualified_name_arg = vm.root_native(qualified_name);
+            let value_arg = vm.root_native(value);
+            let element = vm.dom_element_handle_checked(this.get(vm))?;
+            let namespace = vm.ce_namespace_argument(namespace)?;
+            let name = vm.to_string(qualified_name_arg.get(vm))?;
+            let value = vm.to_string(value_arg.get(vm))?;
+            let local_name = name
+                .rsplit_once(':')
+                .map_or(name.as_str(), |(_, local)| local)
+                .to_owned();
+            let old = vm.dom_host_call(|host| {
+                host.get_attribute_ns(element, namespace.as_deref(), &local_name)
+            })?;
+            let ns_raw = match namespace.as_deref() {
+                Some(text) => vm.new_string(text)?,
+                None => Val::null(),
+            };
+            let namespace_value = vm.root_native(ns_raw);
+            let name_raw = vm.new_string(&name)?;
+            let name_value = vm.root_native(name_raw);
+            let value_value = vm.new_string(&value)?;
+            vm.dom_set_attribute_ns(
+                this.get(vm),
+                namespace_value.get(vm),
+                name_value.get(vm),
+                value_value,
+            )?;
+            vm.ce_attribute_mutation(element, &local_name, old.as_deref(), Some(&value))?;
+            Ok(Val::undef())
+        })
     }
 
     /// `Element.removeAttribute(name)`, §4.6.
@@ -563,13 +601,16 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle_checked(this)?;
-        let name = self.to_string(name)?;
-        let old = self.dom_host_call(|host| host.get_attribute(element, &name))?;
-        let name_value = self.new_string(&name)?;
-        self.dom_remove_attribute(this, name_value)?;
-        self.ce_attribute_mutation(element, &name, old.as_deref(), None)?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let element = vm.dom_element_handle_checked(this.get(vm))?;
+            let name = vm.to_string(name)?;
+            let old = vm.dom_host_call(|host| host.get_attribute(element, &name))?;
+            let name_value = vm.new_string(&name)?;
+            vm.dom_remove_attribute(this.get(vm), name_value)?;
+            vm.ce_attribute_mutation(element, &name, old.as_deref(), None)?;
+            Ok(Val::undef())
+        })
     }
 
     /// `Element.removeAttributeNS(namespace, localName)`, §4.6.
@@ -579,20 +620,25 @@ impl<'gc> Interp<'gc> {
         namespace: Val<'gc>,
         local_name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle_checked(this)?;
-        let namespace = self.ce_namespace_argument(namespace)?;
-        let local_name = self.to_string(local_name)?;
-        let old = self.dom_host_call(|host| {
-            host.get_attribute_ns(element, namespace.as_deref(), &local_name)
-        })?;
-        let namespace_value = match namespace.as_deref() {
-            Some(text) => self.new_string(text)?,
-            None => Val::null(),
-        };
-        let local_name_value = self.new_string(&local_name)?;
-        self.dom_remove_attribute_ns(this, namespace_value, local_name_value)?;
-        self.ce_attribute_mutation(element, &local_name, old.as_deref(), None)?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let local_name_arg = vm.root_native(local_name);
+            let element = vm.dom_element_handle_checked(this.get(vm))?;
+            let namespace = vm.ce_namespace_argument(namespace)?;
+            let local_name = vm.to_string(local_name_arg.get(vm))?;
+            let old = vm.dom_host_call(|host| {
+                host.get_attribute_ns(element, namespace.as_deref(), &local_name)
+            })?;
+            let ns_raw = match namespace.as_deref() {
+                Some(text) => vm.new_string(text)?,
+                None => Val::null(),
+            };
+            let namespace_value = vm.root_native(ns_raw);
+            let local_name_value = vm.new_string(&local_name)?;
+            vm.dom_remove_attribute_ns(this.get(vm), namespace_value.get(vm), local_name_value)?;
+            vm.ce_attribute_mutation(element, &local_name, old.as_deref(), None)?;
+            Ok(Val::undef())
+        })
     }
 
     /// `Element.toggleAttribute(name, force)`, §4.6.
@@ -602,20 +648,25 @@ impl<'gc> Interp<'gc> {
         name: Val<'gc>,
         force: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle_checked(this)?;
-        let name = self.to_string(name)?;
-        let force = if self.is_undefined(force) {
-            Val::undef()
-        } else {
-            Val::bool(self.to_boolean(force)?)
-        };
-        let old = self.dom_host_call(|host| host.get_attribute(element, &name))?;
-        let name_value = self.new_string(&name)?;
-        let toggled = self.dom_toggle_attribute(this, name_value, force)?;
-        let present = self.to_boolean(toggled)?;
-        let new = if present { Some("") } else { None };
-        self.ce_attribute_mutation(element, &name, old.as_deref(), new)?;
-        Ok(Val::bool(present))
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let force_arg = vm.root_native(force);
+            let element = vm.dom_element_handle_checked(this.get(vm))?;
+            let name = vm.to_string(name)?;
+            let force_val = force_arg.get(vm);
+            let force = if vm.is_undefined(force_val) {
+                Val::undef()
+            } else {
+                Val::bool(vm.to_boolean(force_val)?)
+            };
+            let old = vm.dom_host_call(|host| host.get_attribute(element, &name))?;
+            let name_value = vm.new_string(&name)?;
+            let toggled = vm.dom_toggle_attribute(this.get(vm), name_value, force)?;
+            let present = vm.to_boolean(toggled)?;
+            let new = if present { Some("") } else { None };
+            vm.ce_attribute_mutation(element, &name, old.as_deref(), new)?;
+            Ok(Val::bool(present))
+        })
     }
 
     /// `Element.className` setter, §4.6 (the `class` attribute).
@@ -624,13 +675,16 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle_checked(this)?;
-        let name = self.to_string(value)?;
-        let old = self.dom_host_call(|host| host.get_attribute(element, "class"))?;
-        let value = self.new_string(&name)?;
-        self.dom_set_class_name(this, value)?;
-        self.ce_attribute_mutation(element, "class", old.as_deref(), Some(&name))?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let element = vm.dom_element_handle_checked(this.get(vm))?;
+            let name = vm.to_string(value)?;
+            let old = vm.dom_host_call(|host| host.get_attribute(element, "class"))?;
+            let value = vm.new_string(&name)?;
+            vm.dom_set_class_name(this.get(vm), value)?;
+            vm.ce_attribute_mutation(element, "class", old.as_deref(), Some(&name))?;
+            Ok(Val::undef())
+        })
     }
 
     /// `Element.id` setter, §4.6 (the `id` attribute).
@@ -639,13 +693,16 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle_checked(this)?;
-        let text = self.to_string(value)?;
-        let old = self.dom_host_call(|host| host.get_attribute(element, "id"))?;
-        let value = self.new_string(&text)?;
-        self.dom_set_id(this, value)?;
-        self.ce_attribute_mutation(element, "id", old.as_deref(), Some(&text))?;
-        Ok(Val::undef())
+        self.with_native_roots(|vm| {
+            let this = vm.root_native(this);
+            let element = vm.dom_element_handle_checked(this.get(vm))?;
+            let text = vm.to_string(value)?;
+            let old = vm.dom_host_call(|host| host.get_attribute(element, "id"))?;
+            let value = vm.new_string(&text)?;
+            vm.dom_set_id(this.get(vm), value)?;
+            vm.ce_attribute_mutation(element, "id", old.as_deref(), Some(&text))?;
+            Ok(Val::undef())
+        })
     }
 
     /// The element brand check used by the reflection setters.
@@ -668,9 +725,16 @@ impl<'gc> Interp<'gc> {
 
     /// Delivers the reactions a tree mutation may have caused, then returns the
     /// mutation's result unchanged.
+    ///
+    /// Moving-GC safety: `result` must be rooted across `ce_process()`, because
+    /// lifecycle callbacks (`connectedCallback`/`disconnectedCallback`/upgrades)
+    /// can allocate and relocate the nursery before `result` is returned.
     pub(crate) fn ce_after_mutation(&mut self, result: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.ce_process()?;
-        Ok(result)
+        self.with_native_roots(|vm| {
+            let result = vm.root_native(result);
+            vm.ce_process()?;
+            Ok(result.get(vm))
+        })
     }
 
     /// Whether a definition exists, so the common no-custom-elements document
@@ -937,32 +1001,36 @@ impl<'gc> Interp<'gc> {
         if !construct {
             return Err(self.type_error("Illegal constructor"));
         }
-        let store = self.ce_store()?;
-        let Some(definition) = self.ce_definition_by_constructor(&store, new_target)? else {
-            return Err(self.type_error("Illegal constructor"));
-        };
-        let local_name = self.get_str(definition, DEF_NAME)?;
-        let local_name = self.to_string(local_name)?;
-        let stack = self.get_str(definition, DEF_STACK)?;
-        if let Some(entry) = self.ce_stack_last(stack)? {
-            let handle = self.to_string(entry)?;
-            if handle.is_empty() {
-                return Err(self.dom_exception(
-                    "InvalidStateError",
-                    "the custom element is already constructed",
-                ));
-            }
-            let handle = handle
-                .parse::<u64>()
-                .map_err(|_| host("custom element construction stack entry is corrupt"))?;
-            // Mark the entry: the upgrade algorithm removes it after the
-            // constructor returns (§4.13.5).
-            self.ce_stack_mark(stack)?;
-            return self.ce_wrapper_for(handle, new_target);
-        }
-        let handle = self.dom_host_call(|host| host.create_element(&local_name))?;
         self.with_native_roots(|vm| {
-            let wrapper_val = vm.ce_wrapper_for(handle, new_target)?;
+            let new_target = vm.root_native(new_target);
+            let store = vm.ce_store()?;
+            let Some(definition) = vm.ce_definition_by_constructor(&store, new_target.get(vm))?
+            else {
+                return Err(vm.type_error("Illegal constructor"));
+            };
+            let def_root = vm.root_native(definition);
+            let local_name = vm.get_str(def_root.get(vm), DEF_NAME)?;
+            let local_name = vm.to_string(local_name)?;
+            let stack = vm.get_str(def_root.get(vm), DEF_STACK)?;
+            let stack_root = vm.root_native(stack);
+            if let Some(entry) = vm.ce_stack_last(stack_root.get(vm))? {
+                let handle = vm.to_string(entry)?;
+                if handle.is_empty() {
+                    return Err(vm.dom_exception(
+                        "InvalidStateError",
+                        "the custom element is already constructed",
+                    ));
+                }
+                let handle = handle
+                    .parse::<u64>()
+                    .map_err(|_| host("custom element construction stack entry is corrupt"))?;
+                // Mark the entry: the upgrade algorithm removes it after the
+                // constructor returns (§4.13.5).
+                vm.ce_stack_mark(stack_root.get(vm))?;
+                return vm.ce_wrapper_for(handle, new_target.get(vm));
+            }
+            let handle = vm.dom_host_call(|host| host.create_element(&local_name))?;
+            let wrapper_val = vm.ce_wrapper_for(handle, new_target.get(vm))?;
             let wrapper = vm.root_native(wrapper_val);
             // A synchronously created element is "custom" immediately, so
             // attributes the constructor sets already notify (§4.13.5).
@@ -981,45 +1049,47 @@ impl<'gc> Interp<'gc> {
         argc: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.ce_registry_this(this)?;
-        let name = self.to_string(name)?;
-        if !is_valid_custom_element_name(&name) {
-            return Err(
-                self.dom_exception("SyntaxError", "the name is not a valid custom element name")
-            );
-        }
-        if !self.is_constructor(constructor)? {
-            return Err(self.type_error("The custom element constructor is not a constructor"));
-        }
-        if argc >= 3 && !self.is_undefined(options) && !self.is_null(options) {
-            let extends = self.get_str(options, "extends")?;
-            if !self.is_undefined(extends) {
-                let local = self.to_string(extends)?;
-                if !local.is_empty() {
-                    return Err(self.dom_exception(
-                        "NotSupportedError",
-                        "customized built-in elements are not supported by this tier",
-                    ));
-                }
-            }
-        }
-        let store = self.ce_store()?;
-        if self.ce_definition_by_name(&store, &name)?.is_some() {
-            return Err(self.dom_exception(
-                "NotSupportedError",
-                "the name has already been used with this registry",
-            ));
-        }
-        if self
-            .ce_definition_by_constructor(&store, constructor)?
-            .is_some()
-        {
-            return Err(self.dom_exception(
-                "NotSupportedError",
-                "the constructor has already been used with this registry",
-            ));
-        }
         self.with_native_roots(|vm| {
             let ctor_root = vm.root_native(constructor);
+            let options_root = vm.root_native(options);
+            let name = vm.to_string(name)?;
+            if !is_valid_custom_element_name(&name) {
+                return Err(
+                    vm.dom_exception("SyntaxError", "the name is not a valid custom element name")
+                );
+            }
+            if !vm.is_constructor(ctor_root.get(vm))? {
+                return Err(vm.type_error("The custom element constructor is not a constructor"));
+            }
+            let opts = options_root.get(vm);
+            if argc >= 3 && !vm.is_undefined(opts) && !vm.is_null(opts) {
+                let extends = vm.get_str(opts, "extends")?;
+                if !vm.is_undefined(extends) {
+                    let local = vm.to_string(extends)?;
+                    if !local.is_empty() {
+                        return Err(vm.dom_exception(
+                            "NotSupportedError",
+                            "customized built-in elements are not supported by this tier",
+                        ));
+                    }
+                }
+            }
+            let store = vm.ce_store()?;
+            if vm.ce_definition_by_name(&store, &name)?.is_some() {
+                return Err(vm.dom_exception(
+                    "NotSupportedError",
+                    "the name has already been used with this registry",
+                ));
+            }
+            if vm
+                .ce_definition_by_constructor(&store, ctor_root.get(vm))?
+                .is_some()
+            {
+                return Err(vm.dom_exception(
+                    "NotSupportedError",
+                    "the constructor has already been used with this registry",
+                ));
+            }
             let observed_val = vm.ce_observed_attributes(ctor_root.get(vm))?;
             let observed = vm.root_native(observed_val);
             let def_val = vm.new_object()?;
@@ -1032,6 +1102,7 @@ impl<'gc> Interp<'gc> {
             vm.ce_set_record(definition.get(vm), DEF_STACK, stack)?;
             let store = vm.ce_store()?;
             vm.array_push_val(store.defs, definition.get(vm))?;
+            let store = vm.ce_store()?;
             vm.ce_resolve_when_defined(&store, &name, ctor_root.get(vm))?;
             // §4.13.4: upgrade all elements in the document. The regular reaction
             // pass is exactly that algorithm, and it also applies the reentrancy
@@ -1148,22 +1219,25 @@ impl<'gc> Interp<'gc> {
     /// Creates a realm `%Promise%` plus the record its executor stores the
     /// resolving functions in.
     fn ce_new_promise(&mut self) -> Result<(Val<'gc>, Val<'gc>), Fail<'gc>> {
-        let state = self.new_object()?;
-        let Some(state_cell) = state.cell else {
-            return Err(host("promise state is not an object"));
-        };
-        let proto = self.function_proto;
-        let executor = self.alloc_with(|token| {
-            let mut cell = JsCell::blank(KIND_FUNCTION);
-            cell.proto = token.field(proto);
-            cell.native_id = crate::native::N_CE_WHEN_DEFINED_EXECUTOR;
-            cell.length = 2.0;
-            cell.target = token.field(state_cell);
-            cell
-        })?;
-        let constructor = Val::from_cell(self.promise_ctor);
-        let promise = self.construct(constructor, vec![Val::from_cell(executor)])?;
-        Ok((promise, state))
+        self.with_native_roots(|vm| {
+            let state_val = vm.new_object()?;
+            let state = vm.root_native(state_val);
+            let Some(state_cell) = state.get(vm).cell else {
+                return Err(host("promise state is not an object"));
+            };
+            let proto = vm.function_proto;
+            let executor = vm.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_FUNCTION);
+                cell.proto = token.field(proto);
+                cell.native_id = crate::native::N_CE_WHEN_DEFINED_EXECUTOR;
+                cell.length = 2.0;
+                cell.target = token.field(state_cell);
+                cell
+            })?;
+            let constructor = Val::from_cell(vm.promise_ctor);
+            let promise = vm.construct(constructor, vec![Val::from_cell(executor)])?;
+            Ok((promise, state.get(vm)))
+        })
     }
 
     /// The executor `whenDefined` hands to `new Promise`: its resolve and reject
@@ -1199,12 +1273,15 @@ impl<'gc> Interp<'gc> {
         method: &str,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let function = self.get_str(state, method)?;
-        if !self.is_callable(function)? {
-            return Ok(());
-        }
-        self.call_value(function, Val::undef(), &[value], CallMode::Call)?;
-        Ok(())
+        self.with_native_roots(|vm| {
+            let value = vm.root_native(value);
+            let function = vm.get_str(state, method)?;
+            if !vm.is_callable(function)? {
+                return Ok(());
+            }
+            vm.call_value(function, Val::undef(), &[value.get(vm)], CallMode::Call)?;
+            Ok(())
+        })
     }
 
     /// Resolves a pending `whenDefined(name)` promise with the new definition.
@@ -1214,22 +1291,27 @@ impl<'gc> Interp<'gc> {
         name: &str,
         constructor: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let state = self.get_str(store.when, name)?;
-        if self.is_undefined(state) {
-            return Ok(());
-        }
-        let Some(when) = store.when.cell else {
-            return Ok(());
-        };
-        self.def_val(
-            when,
-            &PKey::Str(name.to_owned()),
-            Val::undef(),
-            true,
-            false,
-            true,
-        )?;
-        self.ce_settle(state, "resolve", constructor)
+        self.with_native_roots(|vm| {
+            let constructor = vm.root_native(constructor);
+            let state = vm.get_str(store.when, name)?;
+            if vm.is_undefined(state) {
+                return Ok(());
+            }
+            let state = vm.root_native(state);
+            let store = vm.ce_store()?;
+            let Some(when) = store.when.cell else {
+                return Ok(());
+            };
+            vm.def_val(
+                when,
+                &PKey::Str(name.to_owned()),
+                Val::undef(),
+                true,
+                false,
+                true,
+            )?;
+            vm.ce_settle(state.get(vm), "resolve", constructor.get(vm))
+        })
     }
 
     /// `CustomElementRegistry.upgrade(root)`, §4.13.4: upgrade every inclusive

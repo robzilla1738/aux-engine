@@ -2084,6 +2084,13 @@ impl DomHost for RuntimeDomHost {
         .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
 
+    fn is_connected(&mut self, node: u64) -> Result<bool, DomHostError> {
+        let (index, slot) = unpack(node);
+        self.read_host_at(index, |document| {
+            document.is_connected(slot).map_err(dom_host_error)
+        })
+    }
+
     fn shadow_including_elements(&mut self, scope: u64) -> Result<Vec<u64>, DomHostError> {
         let (index, scope) = unpack(scope);
         self.read_host_at(index, |document| {

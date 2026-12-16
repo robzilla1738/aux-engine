@@ -3428,3 +3428,81 @@ fn dom_dispatch_fast_path_preserves_capture_at_target_dynamic_bubble_and_content
     );
     Ok(())
 }
+
+/// Spec: WHATWG DOM §4.2.2 (`connected`), §4.4 (`Node.prototype.isConnected`,
+/// `Node.prototype.baseURI`), and WHATWG HTML §4.13.4–§4.13.7 (nested custom
+/// element lifecycle reactions inside `ShadowRoot` trees and `[CEReactions]` on
+/// `ShadowRoot.innerHTML`, `before`, `after`, `replaceWith`).
+#[test]
+fn shadow_dom_is_connected_and_nested_custom_element_reactions() -> TestResult {
+    let mut loop_host = EventLoop::for_document()?;
+    loop_host.window().install_dom()?;
+    loop_host
+        .window()
+        .set_url_base("https://archive.example/home")?;
+    loop_host.window().set_document_html(
+        "<!doctype html><html><head></head><body><app-shell></app-shell></body></html>",
+    )?;
+    let out = loop_host
+        .window()
+        .eval(
+            r"(function () {
+              var log = [];
+              class InnerWidget extends HTMLElement {
+                connectedCallback() {
+                  log.push('inner:conn:' + this.isConnected + ':' + document.contains(this));
+                  if (!this.shadowRoot) {
+                    var sr = this.attachShadow({ mode: 'open' });
+                    sr.innerHTML = '<leaf-badge></leaf-badge>';
+                  }
+                }
+                disconnectedCallback() {
+                  log.push('inner:disc:' + this.isConnected);
+                }
+              }
+              class LeafBadge extends HTMLElement {
+                connectedCallback() {
+                  log.push('leaf:conn:' + this.isConnected + ':' + this.baseURI);
+                }
+                disconnectedCallback() {
+                  log.push('leaf:disc:' + this.isConnected);
+                }
+              }
+              class AppShell extends HTMLElement {
+                connectedCallback() {
+                  log.push('shell:conn:' + this.isConnected);
+                  var sr = this.attachShadow({ mode: 'open' });
+                  sr.innerHTML = '<inner-widget></inner-widget>';
+                }
+                disconnectedCallback() {
+                  log.push('shell:disc:' + this.isConnected);
+                }
+              }
+              customElements.define('leaf-badge', LeafBadge);
+              customElements.define('inner-widget', InnerWidget);
+              customElements.define('app-shell', AppShell);
+
+              var shell = document.querySelector('app-shell');
+              var inner = shell.shadowRoot.querySelector('inner-widget');
+              var leaf = inner.shadowRoot.querySelector('leaf-badge');
+              var connectedBefore = [shell.isConnected, inner.isConnected, leaf.isConnected, document.contains(inner)].join(',');
+
+              // Test [CEReactions] on ChildNode.after / replaceWith.
+              var sibling = document.createElement('leaf-badge');
+              inner.after(sibling);
+              var replacement = document.createElement('leaf-badge');
+              sibling.replaceWith(replacement);
+
+              // Disconnecting the shadow host disconnects nested shadow descendants.
+              shell.remove();
+              var connectedAfter = [shell.isConnected, inner.isConnected, leaf.isConnected].join(',');
+              return connectedBefore + '|' + connectedAfter + '|' + log.join(';');
+            })()",
+        )?
+        .value;
+    assert_eq!(
+        out,
+        "true,true,true,false|false,false,false|shell:conn:true;inner:conn:true:false;leaf:conn:true:https://archive.example/home;leaf:conn:true:https://archive.example/home;leaf:disc:false;leaf:conn:true:https://archive.example/home;shell:disc:false;inner:disc:false;leaf:disc:false;leaf:disc:false"
+    );
+    Ok(())
+}

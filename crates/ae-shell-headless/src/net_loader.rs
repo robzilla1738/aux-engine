@@ -48,6 +48,8 @@ pub struct FetchedDocument {
     pub status: u16,
     /// Final `Content-Type` field value.
     pub content_type: String,
+    /// Ordered redirect hop target URLs followed before reaching `final_url`.
+    pub redirect_chain: Vec<String>,
 }
 
 /// Why the main document could not be fetched or decoded.
@@ -55,10 +57,46 @@ pub struct FetchedDocument {
 pub enum NetworkError {
     /// The URL did not parse.
     InvalidUrl(String),
-    /// The scheme was not `http` or `https`.
+    /// The scheme was not `http` or `https` (initial target or redirect target).
     UnsupportedScheme(String),
-    /// DNS, TCP, TLS, protocol, or redirect failure.
+    /// DNS, TCP, or connectivity failure.
     Transport(String),
+    /// TLS certificate validation or handshake failure (never relaxed).
+    Tls {
+        /// URL whose TLS handshake failed.
+        url: String,
+        /// TLS error detail.
+        detail: String,
+    },
+    /// Redirect count exceeded the WHATWG Fetch §4.4 limit (20).
+    RedirectLimit {
+        /// Initial URL that entered a redirect loop/chain.
+        url: String,
+    },
+    /// Redirect refused because `RedirectMode::Error` was active.
+    RedirectBlocked {
+        /// URL whose redirect was blocked.
+        url: String,
+    },
+    /// Blocked by URL reputation verdict.
+    BlockedByReputation {
+        /// Blocked URL.
+        url: String,
+    },
+    /// Malformed HTTP/1.1 or HTTP/2 wire framing.
+    Protocol {
+        /// URL whose response violated HTTP framing.
+        url: String,
+        /// Protocol error detail.
+        detail: String,
+    },
+    /// Response `Content-Encoding` (`gzip`/`deflate`/`br`/unknown) failed to decode.
+    ContentDecoding {
+        /// URL whose response body could not be decoded.
+        url: String,
+        /// Decoding error detail.
+        detail: String,
+    },
     /// The final status was outside 200–299.
     Status {
         /// Final URL.
@@ -84,6 +122,93 @@ pub enum NetworkError {
     },
 }
 
+impl NetworkError {
+    /// Converts this network-layer error into a typed
+    /// [`ae_embed::navigation::NavigationFailure`] without string-sniffing.
+    #[must_use]
+    pub fn to_navigation_failure(&self) -> ae_embed::navigation::NavigationFailure {
+        use ae_embed::navigation::{
+            ContentFailureKind, NavigationFailure, NetworkFailureKind, TimeoutStageKind,
+        };
+        match self {
+            Self::InvalidUrl(detail) => NavigationFailure::Network {
+                kind: NetworkFailureKind::InvalidUrl,
+                url: String::new(),
+                detail: detail.clone(),
+            },
+            Self::UnsupportedScheme(scheme) => NavigationFailure::Network {
+                kind: NetworkFailureKind::UnsupportedScheme,
+                url: String::new(),
+                detail: format!("unsupported scheme {scheme}"),
+            },
+            Self::Transport(detail) => NavigationFailure::Network {
+                kind: NetworkFailureKind::OfflineOrUnreachable,
+                url: String::new(),
+                detail: detail.clone(),
+            },
+            Self::Tls { url, detail } => NavigationFailure::Network {
+                kind: NetworkFailureKind::Tls,
+                url: url.clone(),
+                detail: detail.clone(),
+            },
+            Self::RedirectLimit { url } => NavigationFailure::Network {
+                kind: NetworkFailureKind::RedirectLoop,
+                url: url.clone(),
+                detail: "redirect limit exceeded".to_owned(),
+            },
+            Self::RedirectBlocked { url } => NavigationFailure::Network {
+                kind: NetworkFailureKind::RedirectBlocked,
+                url: url.clone(),
+                detail: "redirect blocked".to_owned(),
+            },
+            Self::BlockedByReputation { url } => NavigationFailure::Network {
+                kind: NetworkFailureKind::BlockedByReputation,
+                url: url.clone(),
+                detail: "blocked by URL reputation verdict".to_owned(),
+            },
+            Self::Protocol { url, detail } => NavigationFailure::Network {
+                kind: NetworkFailureKind::Protocol,
+                url: url.clone(),
+                detail: detail.clone(),
+            },
+            Self::ContentDecoding { url, detail } => NavigationFailure::Content {
+                kind: ContentFailureKind::ContentDecoding,
+                url: url.clone(),
+                detail: detail.clone(),
+            },
+            Self::Status { url, status } => NavigationFailure::HttpErrorStatus {
+                url: url.clone(),
+                status: *status,
+                content_type: None,
+                error_body_html: None,
+            },
+            Self::ContentType { url, content_type } => NavigationFailure::Content {
+                kind: ContentFailureKind::UnsupportedMediaType,
+                url: url.clone(),
+                detail: format!("content type {content_type:?} is not HTML"),
+            },
+            Self::Partition(url) => NavigationFailure::Network {
+                kind: NetworkFailureKind::InvalidUrl,
+                url: url.clone(),
+                detail: "URL has no network partition".to_owned(),
+            },
+            Self::Timeout { url, stage } => {
+                let stage_kind = match stage {
+                    TimeoutStage::Connect => TimeoutStageKind::Connect,
+                    TimeoutStage::Read => TimeoutStageKind::Read,
+                    TimeoutStage::Write => TimeoutStageKind::Write,
+                    TimeoutStage::Total => TimeoutStageKind::Total,
+                };
+                NavigationFailure::Network {
+                    kind: NetworkFailureKind::Timeout(stage_kind),
+                    url: url.clone(),
+                    detail: format!("fetch timed out during {stage}"),
+                }
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for NetworkError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -92,6 +217,18 @@ impl std::fmt::Display for NetworkError {
                 write!(formatter, "unsupported document scheme {scheme}")
             }
             Self::Transport(message) => write!(formatter, "document fetch failed: {message}"),
+            Self::Tls { url, detail } => write!(formatter, "TLS error for {url}: {detail}"),
+            Self::RedirectLimit { url } => write!(formatter, "too many redirects for {url}"),
+            Self::RedirectBlocked { url } => write!(formatter, "redirect blocked for {url}"),
+            Self::BlockedByReputation { url } => {
+                write!(formatter, "navigation blocked for {url}")
+            }
+            Self::Protocol { url, detail } => {
+                write!(formatter, "HTTP protocol error for {url}: {detail}")
+            }
+            Self::ContentDecoding { url, detail } => {
+                write!(formatter, "content decoding failed for {url}: {detail}")
+            }
             Self::Status { url, status } => {
                 write!(formatter, "document {url} returned HTTP {status}")
             }
@@ -1011,9 +1148,146 @@ pub(crate) fn fetch_document_with_client(
             final_url: response.url,
             status: response.status,
             content_type,
+            redirect_chain: response.redirect_chain,
         },
         client,
     ))
+}
+
+/// Fetches a document for top-level navigation and returns a typed
+/// [`ae_embed::navigation::NavigationFailure`] on error (including any decoded
+/// HTML error page body on non-2xx HTTP statuses).
+///
+/// # Errors
+/// Returns a typed [`ae_embed::navigation::NavigationFailure`] constructed at
+/// the source (network, HTTP error status, or content decoding / MIME error).
+pub fn fetch_document_navigation(
+    url: &str,
+    budget: Duration,
+) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+    let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    let (mut client, partition) =
+        session_for(&parsed, budget).map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    let response = client
+        .fetch(&FetchRequest::get(&parsed.serialize(true), partition))
+        .map_err(|error| {
+            with_url(
+                map_client(&parsed.href(), error).to_navigation_failure(),
+                url,
+            )
+        })?;
+    if !(200..300).contains(&response.status) {
+        let content_type = content_type_of(&response);
+        let error_body_html = content_type
+            .as_deref()
+            .and_then(MimeType::parse)
+            .filter(is_html_document)
+            .map(|_| decode_document(&response.body, content_type.as_deref().unwrap_or("")));
+        return Err(ae_embed::navigation::NavigationFailure::HttpErrorStatus {
+            url: response.url,
+            status: response.status,
+            content_type,
+            error_body_html,
+        });
+    }
+    let content_type = require_html(&response)
+        .map_err(|err| with_url(err.to_navigation_failure(), &response.url))?;
+    let html = decode_document(&response.body, &content_type);
+    Ok(FetchedDocument {
+        html,
+        final_url: response.url,
+        status: response.status,
+        content_type,
+        redirect_chain: response.redirect_chain,
+    })
+}
+
+/// Fetches a form `POST` document and returns a typed
+/// [`ae_embed::navigation::NavigationFailure`] on error.
+///
+/// Spec: WHATWG HTML §4.10.22.3 step 26 & RFC 9110 §9.2.2 — non-idempotent
+/// `POST` requests are never retried implicitly on transport or timeout errors.
+///
+/// # Errors
+/// Returns a typed [`ae_embed::navigation::NavigationFailure`] on transport,
+/// HTTP error status, or content decoding / MIME failure.
+pub fn fetch_document_post_navigation(
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+    budget: Duration,
+) -> Result<FetchedDocument, ae_embed::navigation::NavigationFailure> {
+    use ae_net::headers::{HeaderName, HeaderValue};
+    let parsed = parse_http_url(url).map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    let (mut client, partition) =
+        session_for(&parsed, budget).map_err(|err| with_url(err.to_navigation_failure(), url))?;
+    let mut request = FetchRequest::get(&parsed.serialize(true), partition);
+    "POST".clone_into(&mut request.method);
+    request.body = body.to_vec();
+    let name = HeaderName::new("content-type").map_err(|error| {
+        ae_embed::navigation::NavigationFailure::Network {
+            kind: ae_embed::navigation::NetworkFailureKind::Protocol,
+            url: url.to_owned(),
+            detail: error.to_string(),
+        }
+    })?;
+    let value = HeaderValue::from_str_value(content_type).map_err(|error| {
+        ae_embed::navigation::NavigationFailure::Network {
+            kind: ae_embed::navigation::NetworkFailureKind::Protocol,
+            url: url.to_owned(),
+            detail: error.to_string(),
+        }
+    })?;
+    request.headers.set(name, value);
+    let response = client.fetch(&request).map_err(|error| {
+        with_url(
+            map_client(&parsed.href(), error).to_navigation_failure(),
+            url,
+        )
+    })?;
+    if !(200..300).contains(&response.status) {
+        let resp_ct = content_type_of(&response);
+        let error_body_html = resp_ct
+            .as_deref()
+            .and_then(MimeType::parse)
+            .filter(is_html_document)
+            .map(|_| decode_document(&response.body, resp_ct.as_deref().unwrap_or("")));
+        return Err(ae_embed::navigation::NavigationFailure::HttpErrorStatus {
+            url: response.url,
+            status: response.status,
+            content_type: resp_ct,
+            error_body_html,
+        });
+    }
+    let response_type = require_html(&response)
+        .map_err(|err| with_url(err.to_navigation_failure(), &response.url))?;
+    let html = decode_document(&response.body, &response_type);
+    Ok(FetchedDocument {
+        html,
+        final_url: response.url,
+        status: response.status,
+        content_type: response_type,
+        redirect_chain: response.redirect_chain,
+    })
+}
+
+fn with_url(
+    mut failure: ae_embed::navigation::NavigationFailure,
+    fallback_url: &str,
+) -> ae_embed::navigation::NavigationFailure {
+    match &mut failure {
+        ae_embed::navigation::NavigationFailure::Network { url, .. }
+        | ae_embed::navigation::NavigationFailure::Content { url, .. }
+        | ae_embed::navigation::NavigationFailure::PageScript { url, .. }
+        | ae_embed::navigation::NavigationFailure::Paint { url, .. }
+        | ae_embed::navigation::NavigationFailure::RendererLoss { url, .. }
+            if url.is_empty() =>
+        {
+            fallback_url.clone_into(url);
+        }
+        _ => {}
+    }
+    failure
 }
 
 /// Fetches a document with a form `POST` body.
@@ -1059,6 +1333,7 @@ pub fn fetch_document_post(
         final_url: response.url,
         status: response.status,
         content_type: response_type,
+        redirect_chain: response.redirect_chain,
     })
 }
 
@@ -1205,9 +1480,7 @@ fn fetch_body(
 fn transport_failure(url: &str, error: ClientError) -> ResourceFailure {
     let reason = match error {
         ClientError::Timeout(_) => ResourceFailureReason::Deadline,
-        ClientError::InvalidUrl(message) if message.contains("unsupported") => {
-            ResourceFailureReason::UnsupportedScheme(message)
-        }
+        ClientError::UnsupportedScheme(scheme) => ResourceFailureReason::UnsupportedScheme(scheme),
         ClientError::InvalidUrl(message) => ResourceFailureReason::Unresolvable(message),
         other => ResourceFailureReason::Transport(other.to_string()),
     };
@@ -1233,11 +1506,34 @@ fn map_client(url: &str, error: ClientError) -> NetworkError {
             url: url.to_owned(),
             stage,
         },
-        ClientError::InvalidUrl(message) if message.contains("unsupported") => {
-            NetworkError::UnsupportedScheme(message)
-        }
+        ClientError::UnsupportedScheme(scheme) => NetworkError::UnsupportedScheme(scheme),
         ClientError::InvalidUrl(message) => NetworkError::InvalidUrl(message),
-        other => NetworkError::Transport(format!("{url}: {other}")),
+        ClientError::RedirectLimit => NetworkError::RedirectLimit {
+            url: url.to_owned(),
+        },
+        ClientError::RedirectBlocked => NetworkError::RedirectBlocked {
+            url: url.to_owned(),
+        },
+        ClientError::BlockedByReputation => NetworkError::BlockedByReputation {
+            url: url.to_owned(),
+        },
+        ClientError::Tls(err) => NetworkError::Tls {
+            url: url.to_owned(),
+            detail: err.to_string(),
+        },
+        ClientError::ContentDecoding(detail) => NetworkError::ContentDecoding {
+            url: url.to_owned(),
+            detail,
+        },
+        ClientError::Http1(err) => NetworkError::Protocol {
+            url: url.to_owned(),
+            detail: err.to_string(),
+        },
+        ClientError::Http2(err) => NetworkError::Protocol {
+            url: url.to_owned(),
+            detail: err.to_string(),
+        },
+        ClientError::Transport(detail) => NetworkError::Transport(format!("{url}: {detail}")),
     }
 }
 

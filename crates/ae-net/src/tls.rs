@@ -26,6 +26,8 @@ pub const ALPN_H3: &[u8] = b"h3";
 pub enum AuxTlsError {
     /// rustls setup or verification failure.
     Rustls(TlsError),
+    /// TLS handshake failed on the peer connection.
+    Handshake(String),
     /// Verifier construction failure (e.g., empty root store).
     VerifierBuild(String),
     /// The server name was not valid DNS/IP syntax for SNI.
@@ -36,6 +38,7 @@ impl core::fmt::Display for AuxTlsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Rustls(err) => write!(f, "TLS error: {err}"),
+            Self::Handshake(msg) => write!(f, "TLS handshake error: {msg}"),
             Self::VerifierBuild(msg) => write!(f, "TLS verifier build error: {msg}"),
             Self::InvalidServerName => f.write_str("invalid TLS server name"),
         }

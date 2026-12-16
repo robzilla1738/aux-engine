@@ -23,7 +23,7 @@ pub mod path;
 pub mod scene;
 
 pub use color::{Color, ColorSpace, LinearColor};
-pub use cpu::CpuRasterizer;
+pub use cpu::{CpuRasterizer, SrgbSpriteSurface, composite_srgb_sprite_over_bg};
 pub use geometry::{AffineTransform, Point, Rect, Size};
 pub use glyph::{FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, rasterize_outline};
 pub use gpu::HybridRasterizer;

@@ -1068,6 +1068,16 @@ fn reconcile_script_drain<T>(
     }
 }
 
+/// Builds a [`WebStorageHost`] adapter over an origin-scoped [`StorageContext`]
+/// for embedders wiring `localStorage`/`sessionStorage` directly onto a realm
+/// (WHATWG HTML §12.2).
+#[must_use]
+pub fn web_storage_host(context: &StorageContext) -> Box<dyn WebStorageHost> {
+    Box::new(RuntimeStorageHost {
+        context: context.clone(),
+    })
+}
+
 struct RuntimeStorageHost {
     context: StorageContext,
 }

@@ -28,6 +28,7 @@ use std::fmt;
 use ae_a11y::{Snapshot, SnapshotNode};
 pub use ae_gc::{GcConfig, GcHeapStats};
 use ae_js_vm::{DomHost, DomHostError, EvalOutcome, HostMouseEvent, Realm, VmError};
+pub use ae_js_vm::{FetchHost, HostFetchRequest, HostFetchResponse, WebStorageHost};
 
 use json::Json;
 
@@ -288,6 +289,43 @@ impl Session {
     /// and dynamic `import()` (WHATWG HTML §8.1.6.7).
     pub fn set_module_loader(&mut self, loader: impl Fn(&str) -> Result<String, String> + 'static) {
         self.realm.set_module_loader(loader);
+    }
+
+    /// Installs the embedder transport backing `fetch()` and `XMLHttpRequest`
+    /// (WHATWG Fetch §5.6 & WHATWG XHR §4).
+    pub fn install_fetch_host(&mut self, host: Box<dyn FetchHost>) {
+        self.realm.install_fetch_host(host);
+    }
+
+    /// Installs a closure-backed `FetchHost` on this session's realm.
+    pub fn set_fetch_handler<F>(&mut self, handler: F)
+    where
+        F: FnMut(&HostFetchRequest) -> Result<HostFetchResponse, String> + 'static,
+    {
+        struct ClosureFetchHost<F>(F);
+        impl<F> FetchHost for ClosureFetchHost<F>
+        where
+            F: FnMut(&HostFetchRequest) -> Result<HostFetchResponse, String> + 'static,
+        {
+            fn fetch(&mut self, request: &HostFetchRequest) -> Result<HostFetchResponse, String> {
+                (self.0)(request)
+            }
+        }
+        self.install_fetch_host(Box::new(ClosureFetchHost(handler)));
+    }
+
+    /// Installs the origin-scoped Web Storage host backing `localStorage` and
+    /// `sessionStorage` (WHATWG HTML §12.2).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when the realm rejects the storage installation.
+    pub fn install_web_storage(
+        &mut self,
+        host: Box<dyn WebStorageHost>,
+    ) -> Result<(), SessionError> {
+        self.realm
+            .install_web_storage(host)
+            .map_err(SessionError::Realm)
     }
 
     /// Evaluates one page `<script type="module">` entry (WHATWG HTML §8.1.6.4).

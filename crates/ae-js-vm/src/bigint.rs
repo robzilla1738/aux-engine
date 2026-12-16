@@ -49,6 +49,20 @@ impl BigInt {
         }
     }
 
+    /// Stable FNV-1a hash of the normalized `(sign, magnitude)` representation.
+    #[must_use]
+    pub(crate) fn fnv_hash(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut h = (FNV_OFFSET ^ u64::from(self.negative)).wrapping_mul(FNV_PRIME);
+        for limb in &self.mag {
+            for byte in limb.to_le_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+            }
+        }
+        h
+    }
+
     fn from_mag(negative: bool, mut mag: Vec<u64>) -> Self {
         while mag.last() == Some(&0) {
             mag.pop();

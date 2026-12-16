@@ -2626,6 +2626,64 @@ fn cooperative_message_channel_tasks_get_per_task_fuel_while_runaway_stops()
     Ok(())
 }
 
+/// Spec: WHATWG HTML §8.1.7.2 & §9.3 — when a long cooperative `MessageChannel`
+/// chain exceeds one pump's 4× cumulative fuel slice, `timer_pump` yields
+/// cleanly between tasks instead of starving the next task to 0 fuel.
+#[test]
+fn cooperative_message_channel_chain_yields_across_pumps_instead_of_starving()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    event_loop.window().install_dom()?;
+    event_loop.window().set_instruction_fuel(5_000);
+    event_loop.window().eval(
+        "(function () { \
+           var ch = new MessageChannel(); \
+           window.slices = 0; \
+           ch.port1.onmessage = function () { \
+             var sum = 0; \
+             for (var i = 0; i < 200; i++) { sum += i; } \
+             window.slices += 1; \
+             if (window.slices < 25) { ch.port2.postMessage(sum); } \
+           }; \
+           ch.port2.postMessage(0); \
+         })()",
+    )?;
+    event_loop.pump(16)?;
+    assert_eq!(event_loop.window().eval("window.slices")?.value, "25");
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §2.5.1.2 — `document_base_href` caches the document's
+/// first HTML `<base href>` per `doc_epoch` and invalidates immediately when
+/// a `<base>` element is inserted, mutated, or removed.
+#[test]
+fn cached_document_base_href_updates_on_base_element_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.set_url_base("https://origin.example/docs/index.html")?;
+    let result = window.eval(
+        "var a = document.createElement('a');\
+         a.setAttribute('href', 'guide.html');\
+         document.body.appendChild(a);\
+         var r0 = a.href;\
+         var base = document.createElement('base');\
+         base.setAttribute('href', 'https://cdn.example/v1/');\
+         document.documentElement.insertBefore(base, document.body);\
+         var r1 = a.href;\
+         base.setAttribute('href', 'https://cdn.example/v2/');\
+         var r2 = a.href;\
+         base.remove();\
+         var r3 = a.href;\
+         [r0, r1, r2, r3].join('|')",
+    )?;
+    assert_eq!(
+        result.value,
+        "https://origin.example/docs/guide.html|https://cdn.example/v1/guide.html|https://cdn.example/v2/guide.html|https://origin.example/docs/guide.html"
+    );
+    Ok(())
+}
+
 /// Spec: ECMA-262 §12 (`InputElementRegExp`) — `/` immediately following a
 /// template interpolation opener (`TemplateHead`/`TemplateMiddle`, `${`) starts
 /// a regular expression literal, while `/` after a closing template tail stays

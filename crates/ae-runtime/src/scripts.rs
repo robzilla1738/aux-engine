@@ -83,10 +83,10 @@ use crate::{RuntimeError, WindowProxy};
 /// Bytecode instructions available to one classic script and to each later
 /// animation-frame pump on the same realm.
 ///
-/// A runaway script becomes a host error instead of hanging the renderer. The
-/// budget is reset at the start of every script evaluation from the realm's
-/// fuel.
-const CLASSIC_SCRIPT_INSTRUCTION_FUEL: u64 = 10_000_000;
+/// Sized to match `INTERACTION_PROBE_INSTRUCTION_FUEL` so production React/Next
+/// synchronous hydration (e.g. 2,500+ DOM nodes with Flight RSC payloads)
+/// completes without false fuel exhaustion while runaway loops still unwind.
+const CLASSIC_SCRIPT_INSTRUCTION_FUEL: u64 = 40_000_000;
 
 /// Highest number of dynamic-script drain rounds before the chain is reported
 /// and stopped. A script that appends another script forever would otherwise

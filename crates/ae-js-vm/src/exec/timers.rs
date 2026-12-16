@@ -343,9 +343,10 @@ impl<'gc> Interp<'gc> {
             let mut pump_fuel_remaining = task_fuel.saturating_mul(4);
             while outcome.fired < TIMER_PUMP_LIMIT {
                 if outcome.fired > 0
-                    && vm
+                    && (vm
                         .task_deadline
                         .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                        || (task_fuel != u64::MAX && pump_fuel_remaining < task_fuel))
                 {
                     break;
                 }

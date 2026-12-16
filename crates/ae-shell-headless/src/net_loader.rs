@@ -1506,6 +1506,25 @@ pub fn fetch_script(url: &str) -> Result<String, NetworkError> {
     Ok(decode_subresource(&response.body, Some(&content_type)))
 }
 
+/// Executes one script-initiated `fetch()` / `XMLHttpRequest` against
+/// `document_url`'s origin policy (WHATWG Fetch §§4.1, 4.4, 4.6).
+///
+/// Reuses [`NetLoader::fetch_for_script`] so embedders (such as `ae-shell`)
+/// share identical redirect, credential, header-filtering, and Set-Cookie
+/// stripping semantics with headless renders.
+///
+/// # Errors
+/// Returns a string error for invalid URLs, disallowed schemes, or transport
+/// failures (HTTP error statuses are returned as normal responses).
+pub fn fetch_for_script_url(
+    document_url: &str,
+    input: &ae_runtime::HostFetchRequest,
+) -> Result<ae_runtime::HostFetchResponse, String> {
+    let loader =
+        NetLoader::open(document_url, NetworkPolicy::default()).map_err(|err| err.to_string())?;
+    loader.fetch_for_script(input)
+}
+
 /// Resolves `href` against `base` to an `http` or `https` URL without a fragment.
 pub(crate) fn resolve_reference(base: &Url, href: &str) -> Result<String, ResourceFailure> {
     let reference = href.trim();

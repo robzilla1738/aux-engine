@@ -768,6 +768,40 @@ pub fn validate_rgba(pixels: &[u8], width: u32, height: u32) -> Result<(), AppKi
     Ok(())
 }
 
+/// Validates a dirty-rect sublayer patch `(x, y, width, height)` in device
+/// pixels against the full backing surface `(full_width, full_height)` and
+/// tightly packed BGRA8 pixel buffer length.
+///
+/// # Errors
+/// [`AppKitError::InvalidDimensions`] when dimensions are zero, overflow, or
+/// fall outside the full surface, or [`AppKitError::InvalidPixelLength`] when
+/// `pixels.len() != width * height * 4`.
+pub fn validate_patch_rect(
+    pixels: &[u8],
+    rect_px: (u32, u32, u32, u32),
+    full_width: u32,
+    full_height: u32,
+) -> Result<(), AppKitError> {
+    validate_dimensions(full_width, full_height)?;
+    let (rx, ry, rw, rh) = rect_px;
+    validate_dimensions(rw, rh)?;
+    let end_x = rx.checked_add(rw).ok_or(AppKitError::InvalidDimensions {
+        width: rw,
+        height: rh,
+    })?;
+    let end_y = ry.checked_add(rh).ok_or(AppKitError::InvalidDimensions {
+        width: rw,
+        height: rh,
+    })?;
+    if end_x > full_width || end_y > full_height {
+        return Err(AppKitError::InvalidDimensions {
+            width: rw,
+            height: rh,
+        });
+    }
+    validate_rgba(pixels, rw, rh)
+}
+
 /// A native window (macOS `NSWindow` with a layer-backed content view).
 ///
 /// Construct only via [`Window::open`] on the main thread. Dropping the
@@ -857,6 +891,42 @@ impl Window {
                 .try_borrow_mut()
                 .map_err(|_| AppKitError::WindowBusy)?;
             platform::present_platform_bgra_opaque(&mut platform, pixels, width, height)?;
+        }
+        self.frames_presented
+            .set(self.frames_presented.get().saturating_add(1));
+        Ok(())
+    }
+
+    /// Presents a tightly packed opaque BGRA8 dirty-rect patch onto a native
+    /// `CALayer` sublayer covering `rect_px = (x, y, width, height)` inside the
+    /// `(full_width, full_height)` window backing surface, avoiding full-window
+    /// `CFDataCreate` + Core Animation texture uploads on localized updates.
+    ///
+    /// # Errors
+    /// [`AppKitError::InvalidDimensions`] or [`AppKitError::InvalidPixelLength`]
+    /// for out-of-bounds rects or wrong pixel buffer lengths,
+    /// [`AppKitError::WindowBusy`] if called re-entrantly, or a typed framework
+    /// failure.
+    pub fn present_bgra_opaque_patch(
+        &mut self,
+        pixels: &[u8],
+        rect_px: (u32, u32, u32, u32),
+        full_width: u32,
+        full_height: u32,
+    ) -> Result<(), AppKitError> {
+        validate_patch_rect(pixels, rect_px, full_width, full_height)?;
+        {
+            let mut platform = self
+                .platform
+                .try_borrow_mut()
+                .map_err(|_| AppKitError::WindowBusy)?;
+            platform::present_platform_bgra_opaque_patch(
+                &mut platform,
+                pixels,
+                rect_px,
+                full_width,
+                full_height,
+            )?;
         }
         self.frames_presented
             .set(self.frames_presented.get().saturating_add(1));
@@ -1173,6 +1243,30 @@ mod tests {
         assert!(matches!(
             validate_rgba(&[0_u8; 4], 0, 1),
             Err(AppKitError::InvalidDimensions { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_patch_rect_rejects_out_of_bounds_and_bad_lengths() {
+        use super::validate_patch_rect;
+        assert_eq!(
+            validate_patch_rect(&[0_u8; 16], (2, 2, 2, 2), 10, 10),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_patch_rect(&[0_u8; 16], (9, 2, 2, 2), 10, 10),
+            Err(AppKitError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            validate_patch_rect(&[0_u8; 16], (u32::MAX, 0, 2, 2), 10, 10),
+            Err(AppKitError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            validate_patch_rect(&[0_u8; 12], (0, 0, 2, 2), 10, 10),
+            Err(AppKitError::InvalidPixelLength {
+                expected: 16,
+                actual: 12
+            })
         ));
     }
 

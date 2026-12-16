@@ -69,11 +69,18 @@ mod platform_impl {
         window: Id,
         layer: Id,
         current_image: Id,
+        patch_layer: Id,
+        current_patch_image: Id,
         last_seen_size: (f64, f64),
     }
 
     impl Drop for PlatformWindow {
         fn drop(&mut self) {
+            if !self.current_patch_image.is_null() {
+                let image: *const c_void = self.current_patch_image;
+                ffi::cf_release(image);
+                self.current_patch_image = ptr::null_mut();
+            }
             if !self.current_image.is_null() {
                 let image: *const c_void = self.current_image;
                 ffi::cf_release(image);
@@ -503,8 +510,97 @@ mod platform_impl {
             window,
             layer,
             current_image: ptr::null_mut(),
+            patch_layer: ptr::null_mut(),
+            current_patch_image: ptr::null_mut(),
             last_seen_size: content_size(window)?,
         })
+    }
+
+    fn with_disabled_ca_actions(
+        body: impl FnOnce() -> Result<(), AppKitError>,
+    ) -> Result<(), AppKitError> {
+        let tx = ffi::class(c"CATransaction");
+        let begin_sel = ffi::selector(c"begin");
+        let disable_sel = ffi::selector(c"setDisableActions:");
+        let commit_sel = ffi::selector(c"commit");
+        let use_tx =
+            tx.is_some() && begin_sel.is_some() && disable_sel.is_some() && commit_sel.is_some();
+        if let (true, Some(cls), Some(begin), Some(disable)) = (use_tx, tx, begin_sel, disable_sel)
+        {
+            ffi::send_void0(cls, begin);
+            ffi::send_void1_bool(cls, disable, true);
+        }
+        let result = body();
+        if let (true, Some(cls), Some(commit)) = (use_tx, tx, commit_sel) {
+            ffi::send_void0(cls, commit);
+        }
+        result
+    }
+
+    fn create_window_cg_image(
+        window: Id,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        bitmap_info: u32,
+        use_window_color_space: bool,
+    ) -> Result<Id, AppKitError> {
+        let width_usize =
+            usize::try_from(width).map_err(|_| AppKitError::InvalidDimensions { width, height })?;
+        let height_usize = usize::try_from(height)
+            .map_err(|_| AppKitError::InvalidDimensions { width, height })?;
+        let bytes_per_row = width_usize
+            .checked_mul(4)
+            .ok_or(AppKitError::InvalidDimensions { width, height })?;
+
+        let cg_cs_sel = required_selector(c"CGColorSpace", "CGColorSpace")?;
+        let mut color_space = if use_window_color_space {
+            let ns_cs = ffi::send_id0(window, required_selector(c"colorSpace", "colorSpace")?);
+            if ns_cs.is_null() {
+                ptr::null_mut()
+            } else {
+                ffi::send_id0(ns_cs, cg_cs_sel)
+            }
+        } else {
+            ptr::null_mut()
+        };
+        if color_space.is_null() {
+            let ns_cs_cls = required_class(c"NSColorSpace")?;
+            let device_ns_cs = ffi::send_id0(
+                ns_cs_cls,
+                required_selector(c"deviceRGBColorSpace", "deviceRGBColorSpace")?,
+            );
+            if !device_ns_cs.is_null() {
+                color_space = ffi::send_id0(device_ns_cs, cg_cs_sel);
+            }
+            if color_space.is_null() {
+                return Err(AppKitError::NullReturn("NSColorSpace deviceRGBColorSpace"));
+            }
+        }
+        let data = ffi::cf_data_create(pixels);
+        if data.is_null() {
+            return Err(AppKitError::NullReturn("CFDataCreate"));
+        }
+        let provider = ffi::cg_data_provider_create_with_cf_data(data);
+        if provider.is_null() {
+            ffi::cf_release(data);
+            return Err(AppKitError::NullReturn("CGDataProviderCreateWithCFData"));
+        }
+        let image = ffi::cg_image_create(
+            width_usize,
+            height_usize,
+            bytes_per_row,
+            color_space,
+            bitmap_info,
+            provider,
+        );
+        // The CGImage retains the provider and color space; drop our owned refs.
+        ffi::cf_release(provider);
+        ffi::cf_release(data);
+        if image.is_null() {
+            return Err(AppKitError::NullReturn("CGImageCreate"));
+        }
+        Ok(image)
     }
 
     pub(crate) fn present_platform(
@@ -532,6 +628,78 @@ mod platform_impl {
         )
     }
 
+    pub(crate) fn present_platform_bgra_opaque_patch(
+        platform: &mut PlatformWindow,
+        pixels: &[u8],
+        rect_px: (u32, u32, u32, u32),
+        full_width: u32,
+        full_height: u32,
+    ) -> Result<(), AppKitError> {
+        let (rx, ry, rw, rh) = rect_px;
+        let image = create_window_cg_image(
+            platform.window,
+            pixels,
+            rw,
+            rh,
+            BGRA_OPAQUE_BITMAP_INFO,
+            true,
+        )?;
+        let patch_layer = if platform.patch_layer.is_null() {
+            let cls = required_class(c"CALayer")?;
+            let sub = ffi::send_id0(cls, required_selector(c"layer", "layer")?);
+            if sub.is_null() {
+                ffi::cf_release(image);
+                return Err(AppKitError::NullReturn("CALayer layer"));
+            }
+            ffi::send_void1_bool(sub, required_selector(c"setOpaque:", "setOpaque:")?, true);
+            ffi::send_void1_id(
+                platform.layer,
+                required_selector(c"addSublayer:", "addSublayer:")?,
+                sub,
+            );
+            platform.patch_layer = sub;
+            sub
+        } else {
+            platform.patch_layer
+        };
+        let bounds = ffi::send_rect0(platform.layer, required_selector(c"bounds", "bounds")?);
+        let is_flipped = ffi::send_bool0(
+            platform.layer,
+            required_selector(c"isGeometryFlipped", "isGeometryFlipped")?,
+        );
+        let sx = bounds.width / f64::from(full_width);
+        let sy = bounds.height / f64::from(full_height);
+        let frame = NsRect {
+            x: f64::from(rx) * sx,
+            y: if is_flipped {
+                f64::from(ry) * sy
+            } else {
+                bounds.height - f64::from(ry.saturating_add(rh)) * sy
+            },
+            width: f64::from(rw) * sx,
+            height: f64::from(rh) * sy,
+        };
+        let set_frame_sel = required_selector(c"setFrame:", "setFrame:")?;
+        let set_contents_sel = required_selector(c"setContents:", "setContents:")?;
+        let set_hidden_sel = required_selector(c"setHidden:", "setHidden:")?;
+        let commit_res = with_disabled_ca_actions(|| {
+            ffi::send_void1_rect(patch_layer, set_frame_sel, frame);
+            ffi::send_void1_id(patch_layer, set_contents_sel, image);
+            ffi::send_void1_bool(patch_layer, set_hidden_sel, false);
+            Ok(())
+        });
+        if commit_res.is_err() {
+            ffi::cf_release(image);
+            return commit_res;
+        }
+        if !platform.current_patch_image.is_null() {
+            let previous: *const c_void = platform.current_patch_image;
+            ffi::cf_release(previous);
+        }
+        platform.current_patch_image = image;
+        Ok(())
+    }
+
     fn present_platform_with_bitmap_info(
         platform: &mut PlatformWindow,
         pixels: &[u8],
@@ -540,72 +708,34 @@ mod platform_impl {
         bitmap_info: u32,
         use_window_color_space: bool,
     ) -> Result<(), AppKitError> {
-        let width_usize =
-            usize::try_from(width).map_err(|_| AppKitError::InvalidDimensions { width, height })?;
-        let height_usize = usize::try_from(height)
-            .map_err(|_| AppKitError::InvalidDimensions { width, height })?;
-        let bytes_per_row = width_usize
-            .checked_mul(4)
-            .ok_or(AppKitError::InvalidDimensions { width, height })?;
-
-        // Copy the caller's bytes: CGImageCreate does not copy pixel data,
-        // and the layer may retain the image past this call.
-        let data = ffi::cf_data_create(pixels);
-        if data.is_null() {
-            return Err(AppKitError::NullReturn("CFDataCreate"));
-        }
-        let provider = ffi::cg_data_provider_create_with_cf_data(data);
-        if provider.is_null() {
-            ffi::cf_release(data);
-            return Err(AppKitError::NullReturn("CGDataProviderCreateWithCFData"));
-        }
-        let borrowed_cs = if use_window_color_space {
-            let ns_cs = ffi::send_id0(
-                platform.window,
-                required_selector(c"colorSpace", "colorSpace")?,
-            );
-            if ns_cs.is_null() {
-                ptr::null_mut()
-            } else {
-                ffi::send_id0(ns_cs, required_selector(c"CGColorSpace", "CGColorSpace")?)
-            }
-        } else {
-            ptr::null_mut()
-        };
-        let (color_space, owns_color_space) = if borrowed_cs.is_null() {
-            let device = ffi::cg_color_space_create_device_rgb();
-            if device.is_null() {
-                ffi::cf_release(provider);
-                ffi::cf_release(data);
-                return Err(AppKitError::NullReturn("CGColorSpaceCreateDeviceRGB"));
-            }
-            (device, true)
-        } else {
-            (borrowed_cs, false)
-        };
-        let image = ffi::cg_image_create(
-            width_usize,
-            height_usize,
-            bytes_per_row,
-            color_space,
+        let image = create_window_cg_image(
+            platform.window,
+            pixels,
+            width,
+            height,
             bitmap_info,
-            provider,
-        );
-        // The CGImage retains the provider and color space; drop our owned refs.
-        ffi::cf_release(provider);
-        if owns_color_space {
-            ffi::cf_release(color_space);
+            use_window_color_space,
+        )?;
+        let set_contents_sel = required_selector(c"setContents:", "setContents:")?;
+        let set_hidden_sel = required_selector(c"setHidden:", "setHidden:")?;
+        let patch_layer = platform.patch_layer;
+        let commit_res = with_disabled_ca_actions(|| {
+            ffi::send_void1_id(platform.layer, set_contents_sel, image);
+            if !patch_layer.is_null() {
+                ffi::send_void1_bool(patch_layer, set_hidden_sel, true);
+                ffi::send_void1_id(patch_layer, set_contents_sel, ptr::null_mut());
+            }
+            Ok(())
+        });
+        if commit_res.is_err() {
+            ffi::cf_release(image);
+            return commit_res;
         }
-        ffi::cf_release(data);
-        if image.is_null() {
-            return Err(AppKitError::NullReturn("CGImageCreate"));
+        if !platform.current_patch_image.is_null() {
+            let prev_patch: *const c_void = platform.current_patch_image;
+            ffi::cf_release(prev_patch);
+            platform.current_patch_image = ptr::null_mut();
         }
-
-        ffi::send_void1_id(
-            platform.layer,
-            required_selector(c"setContents:", "setContents:")?,
-            image,
-        );
         // The layer retained the new image; release the previous frame's
         // owning reference (the layer still holds its own if shown).
         if !platform.current_image.is_null() {
@@ -885,16 +1015,24 @@ mod platform_impl {
         };
         counts.record(&resized);
         handler(resized);
-        let (current_image, still_seen) = {
+        let (current_image, patch_layer, still_seen) = {
             let borrowed = platform.try_borrow().map_err(|_| AppKitError::WindowBusy)?;
-            (borrowed.current_image, borrowed.last_seen_size)
+            (
+                borrowed.current_image,
+                borrowed.patch_layer,
+                borrowed.last_seen_size,
+            )
         };
         if still_seen != resized_to && !current_image.is_null() {
-            ffi::send_void1_id(
-                ids.layer,
-                required_selector(c"setContents:", "setContents:")?,
-                current_image,
-            );
+            let set_contents_sel = required_selector(c"setContents:", "setContents:")?;
+            let set_hidden_sel = required_selector(c"setHidden:", "setHidden:")?;
+            with_disabled_ca_actions(|| {
+                ffi::send_void1_id(ids.layer, set_contents_sel, current_image);
+                if !patch_layer.is_null() {
+                    ffi::send_void1_bool(patch_layer, set_hidden_sel, true);
+                }
+                Ok(())
+            })?;
             {
                 let mut borrowed = platform
                     .try_borrow_mut()
@@ -1304,6 +1442,16 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn present_platform_bgra_opaque_patch(
+        _platform: &mut PlatformWindow,
+        _pixels: &[u8],
+        _rect_px: (u32, u32, u32, u32),
+        _full_width: u32,
+        _full_height: u32,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
     pub(crate) fn backing_scale_factor(
         _platform: &RefCell<PlatformWindow>,
     ) -> Result<f64, AppKitError> {
@@ -1381,6 +1529,7 @@ mod platform_impl {
 pub(crate) use platform_impl::{
     PlatformWindow, backing_scale_factor, close_window, deminiaturize_window, ensure_main_thread,
     hide_app, miniaturize_window, open_about_panel, open_platform, present_platform,
-    present_platform_bgra_opaque, run_platform_with, run_rich_platform_with_schedule,
-    set_window_title, window_appearance, window_number, window_visibility,
+    present_platform_bgra_opaque, present_platform_bgra_opaque_patch, run_platform_with,
+    run_rich_platform_with_schedule, set_window_title, window_appearance, window_number,
+    window_visibility,
 };

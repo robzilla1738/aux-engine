@@ -87,6 +87,8 @@ unsafe extern "C" {
     #[link_name = "objc_msgSend"]
     fn msg_void1_bool(receiver: Id, selector: Sel, arg0: u8);
     #[link_name = "objc_msgSend"]
+    fn msg_void1_rect(receiver: Id, selector: Sel, arg0: NsRect);
+    #[link_name = "objc_msgSend"]
     fn msg_bool0(receiver: Id, selector: Sel) -> u8;
     #[link_name = "objc_msgSend"]
     fn msg_rect0(receiver: Id, selector: Sel) -> NsRect;
@@ -145,8 +147,6 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    #[link_name = "CGColorSpaceCreateDeviceRGB"]
-    fn cg_color_space_create_device_rgb_symbol() -> *mut c_void;
     #[link_name = "CGDataProviderCreateWithCFData"]
     fn cg_data_provider_create_with_cf_data_symbol(data: *const c_void) -> *mut c_void;
     #[link_name = "CGImageCreate"]
@@ -331,6 +331,16 @@ pub(crate) fn send_void1_bool(receiver: Id, selector: Sel, arg: bool) {
     }
 }
 
+pub(crate) fn send_void1_rect(receiver: Id, selector: Sel, rect: NsRect) {
+    // SAFETY: Callers pass a live `CALayer` or `NSView` object and a selector
+    // taking one `CGRect`/`NSRect` by value (`setFrame:`) with void return;
+    // `NsRect` is `#[repr(C)]` matching the arm64 Darwin ABI.
+    #[allow(unsafe_code)]
+    unsafe {
+        msg_void1_rect(receiver, selector, rect);
+    }
+}
+
 pub(crate) fn send_bool0(receiver: Id, selector: Sel) -> bool {
     // SAFETY: All module call sites pass a live object or class and a
     // zero-argument selector returning `BOOL` (`u8` on arm64 Darwin), such as
@@ -412,15 +422,6 @@ pub(crate) fn cg_data_provider_create_with_cf_data(data: *const c_void) -> *mut 
     }
 }
 
-pub(crate) fn cg_color_space_create_device_rgb() -> *mut c_void {
-    // SAFETY: `CGColorSpaceCreateDeviceRGB` takes no inputs and returns a new
-    // RGB color space (+1) owned by the caller, or null on failure.
-    #[allow(unsafe_code)]
-    unsafe {
-        cg_color_space_create_device_rgb_symbol()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cg_image_create(
     width: usize,
@@ -430,12 +431,11 @@ pub(crate) fn cg_image_create(
     bitmap_info: u32,
     provider: *const c_void,
 ) -> *mut c_void {
-    // SAFETY: Callers pass a validated tightly packed RGBA8 buffer geometry, a
-    // live device-RGB color space, a live provider over a copied `CFData`, and
-    // the documented `kCGBitmapByteOrder32Big | kCGImageAlphaLastNonPremult`
-    // flags for straight (non-premultiplied) RGBA bytes. Null decode array and
-    // rendering intent 0 are the documented defaults; the result is a new
-    // `CGImage` (+1) owned by the caller, or null.
+    // SAFETY: Callers pass a validated tightly packed 32-bpp buffer geometry,
+    // a live `CGColorSpaceRef`, a live provider over a copied `CFData`, and a
+    // documented CoreGraphics bitmap-info mask. Null decode array and rendering
+    // intent 0 are the documented defaults; the result is a new `CGImage` (+1)
+    // owned by the caller, or null.
     #[allow(unsafe_code)]
     unsafe {
         cg_image_create_symbol(

@@ -1160,7 +1160,10 @@ fn collect_pending_scripts(
     prepared: &mut std::collections::HashSet<NodeSlot>,
     out: &mut Vec<PendingScript>,
 ) -> Result<(), EmbedError> {
+    let mut import_maps = Vec::new();
+    let mut immediate = Vec::new();
     let mut deferred = Vec::new();
+    let mut modules = Vec::new();
     let mut stack = vec![document.root()];
     while let Some(slot) = stack.pop() {
         let is_element = document.node_type(slot).map_err(EmbedError::Document)? == 1;
@@ -1205,25 +1208,24 @@ fn collect_pending_scripts(
                 match raw_type.as_deref() {
                     Some("importmap") => {
                         let text = document.text_content(slot).map_err(EmbedError::Document)?;
-                        out.push(PendingScript::ImportMap {
+                        import_maps.push(PendingScript::ImportMap {
                             external: src.is_some(),
                             text,
                         });
                     }
                     Some("module") => {
-                        // Spec: WHATWG HTML §4.12.1.1 — non-async module scripts
-                        // are deferred until after parser-inserted classic scripts.
+                        // Spec: WHATWG HTML §4.12.1.1 & §8.1.6.5 — register
+                        // import maps and execute parser-blocking inline
+                        // scripts (e.g. Next.js RSC `self.__next_f` payloads)
+                        // before evaluating deferred or `async` module graphs,
+                        // matching `ae-runtime` (`run_all_scripts_with`).
                         let item = if let Some(src) = src {
                             PendingScript::ModuleExternal { slot, src }
                         } else {
                             let text = document.text_content(slot).map_err(EmbedError::Document)?;
                             PendingScript::ModuleInline { slot, text }
                         };
-                        if has_async {
-                            out.push(item);
-                        } else {
-                            deferred.push(item);
-                        }
+                        modules.push(item);
                     }
                     t if t.is_none_or(|e| e.is_empty() || is_javascript_mime(e)) => {
                         push_classic_script(
@@ -1233,12 +1235,12 @@ fn collect_pending_scripts(
                             has_nomodule,
                             has_defer,
                             has_async,
-                            out,
+                            &mut immediate,
                             &mut deferred,
                         )?;
                     }
                     _ => {
-                        out.push(PendingScript::Skipped);
+                        immediate.push(PendingScript::Skipped);
                     }
                 }
                 continue;
@@ -1254,7 +1256,10 @@ fn collect_pending_scripts(
             stack.push(node);
         }
     }
+    out.extend(import_maps);
+    out.extend(immediate);
     out.extend(deferred);
+    out.extend(modules);
     Ok(())
 }
 
@@ -1272,7 +1277,10 @@ fn push_classic_script(
     if has_nomodule {
         out.push(PendingScript::Skipped);
     } else if let Some(src) = src {
-        if has_defer && !has_async {
+        // Spec: WHATWG HTML §4.12.1.1 — external `defer` and `async` classic
+        // scripts do not block inline document scripts (such as Next.js App
+        // Router flight payload `<script>` blocks at the end of `<body>`).
+        if has_defer || has_async {
             deferred.push(PendingScript::External { slot, src });
         } else {
             out.push(PendingScript::External { slot, src });
@@ -2068,6 +2076,57 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after, "320px");
+        Ok(())
+    }
+
+    #[test]
+    fn async_head_modules_and_scripts_run_after_body_inline_payloads() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|e| e.to_string())?;
+        embed
+            .set_url_base("https://app.example/")
+            .map_err(|e| e.to_string())?;
+        embed.set_module_loader(|url| {
+            if url == "https://static.app.example/boot.mjs" {
+                Ok(
+                    "globalThis.__seen = (globalThis.__rsc || []).join(',') + ':' + (globalThis.__classicAsync || '');"
+                        .to_owned(),
+                )
+            } else {
+                Err(format!("unexpected module {url}"))
+            }
+        });
+        embed
+            .load_html(
+                r#"<!doctype html>
+                <head>
+                  <script type="module" src="https://static.app.example/boot.mjs" async></script>
+                  <script src="https://static.app.example/classic.js" async></script>
+                </head>
+                <body>
+                  <script>globalThis.__rsc = ['chunk1'];</script>
+                  <script>globalThis.__rsc.push('chunk2');</script>
+                </body>"#,
+            )
+            .map_err(|e| e.to_string())?;
+        let report = embed
+            .run_document_scripts(&mut |src| {
+                if src == "https://static.app.example/classic.js" {
+                    Some(
+                        "globalThis.__classicAsync = (globalThis.__rsc || []).length.toString();"
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            embed
+                .eval_js("globalThis.__seen")
+                .map_err(|e| e.to_string())?,
+            "chunk1,chunk2:2"
+        );
         Ok(())
     }
 }

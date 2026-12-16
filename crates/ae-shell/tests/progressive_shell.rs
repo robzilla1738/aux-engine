@@ -554,3 +554,97 @@ history.pushState({ route: "versions" }, "", "/versions");
     browser.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn preloaded_commit_loads_minified_module_imports_and_dcl_scripts_while_skipping_async()
+-> TestResult {
+    let html = br#"<!doctype html><html><head>
+  <script type="module" src="/assets/entry.js"></script>
+  <script src="/loader.js"></script>
+  <script async src="/slow-async.js"></script>
+</head><body><div id="out">Pending</div></body></html>"#;
+    // Minified single-line ES module import (no spaces around `from`) that the
+    // Phase 1 heuristic preloader does not pre-collect.
+    let entry_js = br#"import{tag}from"./dep.js";window.__modVal=tag;document.getElementById("out").textContent=tag;"#;
+    let dep_js = br#"export const tag="from-minified-dep";"#;
+    // Dynamically activated script during DOMContentLoaded (Rocket Loader pattern).
+    let loader_js = br#"document.addEventListener("DOMContentLoaded",function(){var s=document.createElement("script");s.src="/dyn.js";document.head.appendChild(s);});"#;
+    let dyn_js = br#"window.__dynVal="from-dcl-dynamic";"#;
+
+    let server = ScriptedServer::start(move |path| match path {
+        "/app.html" => (
+            Duration::ZERO,
+            http_reply(200, "text/html; charset=utf-8", html),
+        ),
+        "/assets/entry.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", entry_js),
+        ),
+        "/assets/dep.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", dep_js),
+        ),
+        "/loader.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", loader_js),
+        ),
+        "/dyn.js" => (
+            Duration::ZERO,
+            http_reply(200, "application/javascript", dyn_js),
+        ),
+        "/slow-async.js" => (
+            Duration::from_millis(2500),
+            http_reply(200, "application/javascript", b"window.__slowAsync = 1;"),
+        ),
+        _ => (Duration::ZERO, http_reply(404, "text/plain", b"not found")),
+    })?;
+
+    let mut browser = open_test_browser()?;
+    let cache = SharedSubresourceCache::new();
+    let mut coord = NavigationCoordinator::new(1);
+    let url = server.url("/app.html");
+    let token = coord.begin(&url, NavigationMethod::Get)?;
+
+    let started = Instant::now();
+    let prog = ProgressiveNavigation::start_with_wake(
+        token,
+        ProgressiveRequest::Get { url },
+        cache,
+        NetworkPolicy::default(),
+        None,
+    );
+    let ready = wait_critical(&prog, Duration::from_secs(2))?;
+    let _ =
+        browser.navigate_root_preloaded(&ready.final_url, &ready.html, &ready.preloaded_scripts)?;
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "slow <script async> must never block CriticalReady or preloaded commit (elapsed={:?})",
+        started.elapsed()
+    );
+    assert!(
+        browser
+            .script_errors()
+            .iter()
+            .all(|err| err.contains("slow-async.js")),
+        "unexpected non-async script errors: {:?}",
+        browser.script_errors()
+    );
+
+    let root = browser.root_frame();
+    assert_eq!(
+        browser.evaluate_in_frame(root, "window.__modVal")?,
+        "from-minified-dep"
+    );
+    assert_eq!(
+        browser.evaluate_in_frame(root, "window.__dynVal")?,
+        "from-dcl-dynamic"
+    );
+    assert_eq!(
+        browser.evaluate_in_frame(root, "typeof window.__slowAsync")?,
+        "undefined",
+        "slow <script async> must remain skipped during initial progressive commit"
+    );
+
+    browser.shutdown()?;
+    Ok(())
+}

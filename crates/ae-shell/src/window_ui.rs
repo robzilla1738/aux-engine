@@ -5091,18 +5091,78 @@ fn dispatch_hover_link(
     ))
 }
 
+fn find_same_origin_link_with_scroll(
+    session: &mut Session,
+    handle: &mut Window,
+    allowed_origins: &[String],
+) -> Result<Option<(f32, f32, String, String)>, String> {
+    const MAX_SCROLL_PAGES: usize = 6;
+    if let Some(target) = {
+        let tab = session.active();
+        tab.browser
+            .visible_same_origin_link_center_with_renderer(&tab.viewport_renderer, allowed_origins)
+            .map_err(|err| format!("click_same_origin_link layout failed: {err}"))?
+    } {
+        return Ok(Some(target));
+    }
+    // On narrow/responsive viewports where header navigation collapses behind a
+    // hamburger toggle, safe same-origin links often begin just below the
+    // initial fold. Scroll viewport-by-viewport so the cached HitTestScene
+    // updates and any click lands at genuine visible viewport coordinates.
+    let root = session.active().browser.root_frame();
+    let initial_scroll = session
+        .active()
+        .browser
+        .frame_scroll(root)
+        .unwrap_or((0, 0));
+    let step_px = (i32::try_from(session.page_height_pts()).unwrap_or(600) * 3 / 4).max(200);
+    let mut prev_y = initial_scroll.1;
+    for _ in 0..MAX_SCROLL_PAGES {
+        let next_y = prev_y.saturating_add(step_px);
+        let _ = session
+            .active_mut()
+            .browser
+            .scroll_to(initial_scroll.0, next_y);
+        let actual_y = session
+            .active()
+            .browser
+            .frame_scroll(root)
+            .map_or(prev_y, |(_, y)| y);
+        if actual_y == prev_y {
+            break;
+        }
+        prev_y = actual_y;
+        session.active_mut().invalidate_for_scroll();
+        session.present(handle)?;
+        let target = {
+            let tab = session.active();
+            tab.browser
+                .visible_same_origin_link_center_with_renderer(
+                    &tab.viewport_renderer,
+                    allowed_origins,
+                )
+                .map_err(|err| format!("click_same_origin_link layout failed: {err}"))?
+        };
+        if target.is_some() {
+            return Ok(target);
+        }
+    }
+    let _ = session
+        .active_mut()
+        .browser
+        .scroll_to(initial_scroll.0, initial_scroll.1);
+    session.active_mut().invalidate_for_scroll();
+    session.present(handle)?;
+    Ok(None)
+}
+
 fn dispatch_click_same_origin_link(
     session: &mut Session,
     handle: &mut Window,
     pending_scroll: &PendingScroll,
     allowed_origins: &[String],
 ) -> Result<String, String> {
-    let target = {
-        let tab = session.active();
-        tab.browser
-            .visible_same_origin_link_center_with_renderer(&tab.viewport_renderer, allowed_origins)
-            .map_err(|err| format!("click_same_origin_link layout failed: {err}"))?
-    };
+    let target = find_same_origin_link_with_scroll(session, handle, allowed_origins)?;
     let Some((vx, vy, href, text)) = target else {
         return Err(format!(
             "click_same_origin_link found no visible safe same-origin link on {}",

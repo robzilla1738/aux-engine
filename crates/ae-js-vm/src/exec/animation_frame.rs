@@ -296,29 +296,35 @@ impl Realm {
     #[must_use]
     pub fn has_pending_animation_frames(&mut self) -> bool {
         self.with_interp(|vm| -> Result<bool, crate::VmError> {
-            let Ok(registry) = vm.animation_frame_registry() else {
-                return Ok(false);
-            };
-            let Ok(length) = vm.animation_frame_count(registry) else {
-                return Ok(false);
-            };
-            for index in 0..length {
-                let Ok(record) = vm.get_str(registry, &index.to_string()) else {
-                    continue;
-                };
-                if record.cell.is_none() {
-                    continue;
-                }
-                if vm
-                    .animation_frame_record_flags(record)
-                    .is_ok_and(|flags| flags & FRAME_CANCELLED == 0)
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            Ok(vm.has_pending_animation_frames_inner())
         })
         .unwrap_or(false)
+    }
+}
+
+impl Interp<'_> {
+    pub(crate) fn has_pending_animation_frames_inner(&mut self) -> bool {
+        let Ok(registry) = self.animation_frame_registry() else {
+            return false;
+        };
+        let Ok(length) = self.animation_frame_count(registry) else {
+            return false;
+        };
+        for index in 0..length {
+            let Ok(record) = self.get_str(registry, &index.to_string()) else {
+                continue;
+            };
+            if record.cell.is_none() {
+                continue;
+            }
+            if self
+                .animation_frame_record_flags(record)
+                .is_ok_and(|flags| flags & FRAME_CANCELLED == 0)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 

@@ -166,6 +166,51 @@ fn geometry_affecting_transitions_distinguishes_paint_only_from_layout() -> Resu
         );
     })?;
     assert!(doc.has_geometry_affecting_transitions());
+    doc.set_transition_time_ms(99.0);
+    assert!(doc.has_active_transitions());
+    assert!(doc.has_geometry_affecting_transitions());
+    // Transitions expire once the document clock reaches `start_ms + delay_ms + duration_ms`.
+    doc.set_transition_time_ms(100.0);
+    assert!(!doc.has_active_transitions());
+    assert!(!doc.has_geometry_affecting_transitions());
+    Ok(())
+}
+
+/// Spec: CSS Animations 1 §4.2. `next_animation_event_deadline_ms` schedules
+/// exact `animationstart`, `animationiteration`, and `animationend` boundaries
+/// and returns `None` once finished.
+#[test]
+fn next_animation_event_deadline_tracks_start_iteration_and_end() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.root();
+    let host = doc.create_element("div")?;
+    doc.append_child(root, host)?;
+    doc.set_transition_time_ms(0.0);
+    doc.with_transitions_mut(host, |state| {
+        state.active_animations.insert(
+            "slide".to_owned(),
+            ActiveCssAnimation {
+                start_ms: 0.0,
+                paused_at_ms: None,
+                duration_ms: 300.0,
+                delay_ms: 50.0,
+                iterations: 2.0,
+                started: false,
+                last_iteration: 0,
+                finished: false,
+            },
+        );
+    })?;
+    assert_eq!(doc.next_animation_event_deadline_ms(), Some(50));
+    doc.set_transition_time_ms(50.0);
+    assert_eq!(doc.drain_pending_animation_events().len(), 1);
+    assert_eq!(doc.next_animation_event_deadline_ms(), Some(350));
+    doc.set_transition_time_ms(350.0);
+    assert_eq!(doc.drain_pending_animation_events().len(), 1);
+    assert_eq!(doc.next_animation_event_deadline_ms(), Some(650));
+    doc.set_transition_time_ms(650.0);
+    assert_eq!(doc.drain_pending_animation_events().len(), 1);
+    assert_eq!(doc.next_animation_event_deadline_ms(), None);
     Ok(())
 }
 

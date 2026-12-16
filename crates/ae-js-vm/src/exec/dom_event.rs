@@ -73,6 +73,21 @@ pub(super) const FLAG_INITIALIZED: u32 = 1 << 10;
 const FLAG_IN_PASSIVE: u32 = 1 << 11;
 const FLAG_MOUSE_EVENT: u32 = 1 << 12;
 
+/// Whether `type_name` is a CSS Animations Level 1 §4.2 lifecycle event
+/// (including legacy `webkitAnimation*` aliases).
+pub(crate) fn is_animation_event_type(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "animationstart"
+            | "animationiteration"
+            | "animationend"
+            | "animationcancel"
+            | "webkitAnimationStart"
+            | "webkitAnimationIteration"
+            | "webkitAnimationEnd"
+    )
+}
+
 enum ActivationTarget {
     Checkable {
         handle: u64,
@@ -929,6 +944,9 @@ impl<'gc> Interp<'gc> {
             let index = vm.dom_listener_count(reg_root.get(vm))?;
             vm.set_str(reg_root.get(vm), &index.to_string(), rec_root.get(vm), true)?;
             vm.dom_listener_bucket_push(reg_root.get(vm), key, &type_name, rec_root.get(vm))?;
+            if is_animation_event_type(&type_name) {
+                vm.has_animation_event_listeners = true;
+            }
             Ok(Val::undef())
         })
     }

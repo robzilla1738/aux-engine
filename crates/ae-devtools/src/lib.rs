@@ -387,15 +387,9 @@ impl Session {
     /// Returns [`SessionError`] when the interpreter fails.
     pub fn tick_detailed(&mut self, now_ms: i64) -> Result<TickReport, SessionError> {
         let before_epoch = self.realm.dom_mutation_epoch();
-        let timers = self
+        let (timers, frames, _) = self
             .realm
-            .run_due_timers(now_ms)
-            .map_err(SessionError::Realm)?;
-        #[allow(clippy::cast_precision_loss)]
-        let now = now_ms as f64;
-        let (frames, _) = self
-            .realm
-            .run_rendering_update(now)
+            .tick_and_update_rendering(now_ms)
             .map_err(SessionError::Realm)?;
         let after_epoch = self.realm.dom_mutation_epoch();
         Ok(TickReport {
@@ -407,14 +401,80 @@ impl Session {
         })
     }
 
+    /// Monotonic DOM/CSSOM/scroll/canvas mutation epoch reported by the active
+    /// DOM host (`0` when no DOM is installed).
+    #[must_use]
+    pub fn dom_mutation_epoch(&self) -> u64 {
+        self.realm.dom_mutation_epoch()
+    }
+
+    /// Whether any CSS animation lifecycle event listener has been registered
+    /// in this session's realm.
+    #[must_use]
+    pub fn has_animation_event_listeners(&self) -> bool {
+        self.realm.has_animation_event_listeners()
+    }
+
+    /// Dispatches a batch of CSS `@keyframes` animation lifecycle events
+    /// (`animationstart`, `animationiteration`, `animationend`,
+    /// `animationcancel`) in a single interpreter epoch (CSS Animations 1 §4.2).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_animation_events_batch(
+        &mut self,
+        events: &[(u64, &str, &str, f64, &str)],
+    ) -> Result<(), SessionError> {
+        self.realm
+            .fire_animation_events_batch(events)
+            .map_err(SessionError::Realm)
+    }
+
+    /// Dispatches one CSS Transitions lifecycle event (`transitionrun`,
+    /// `transitionstart`, `transitioncancel`) (CSS Transitions 2 §4).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_transition_event(
+        &mut self,
+        handle: u64,
+        event_type: &str,
+        property: &str,
+        elapsed_seconds: f64,
+        pseudo_element: &str,
+    ) -> Result<(), SessionError> {
+        self.realm
+            .fire_transition_event(
+                handle,
+                event_type,
+                property,
+                elapsed_seconds,
+                pseudo_element,
+            )
+            .map_err(SessionError::Realm)
+    }
+
+    /// Dispatches one CSS `transitionend` event (CSS Transitions 2 §4).
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] when dispatch fails.
+    pub fn fire_transition_end(
+        &mut self,
+        handle: u64,
+        property: &str,
+        elapsed_seconds: f64,
+        pseudo_element: &str,
+    ) -> Result<(), SessionError> {
+        self.realm
+            .fire_transition_end(handle, property, elapsed_seconds, pseudo_element)
+            .map_err(SessionError::Realm)
+    }
+
     /// Earliest host timestamp (in milliseconds) at which this session next
     /// needs a wakeup for pending `requestAnimationFrame` callbacks or timers,
     /// or `None` when completely idle.
     pub fn next_wake_deadline_ms(&mut self, now_ms: i64) -> Option<i64> {
-        if self.realm.has_pending_animation_frames() {
-            return Some(now_ms);
-        }
-        self.realm.next_timer_deadline().ok().flatten()
+        self.realm.next_wake_deadline_i64(now_ms)
     }
 
     /// Fires one host-generated mouse event at the DOM node identified by

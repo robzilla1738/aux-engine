@@ -753,13 +753,25 @@ impl WindowProxy {
 
     /// Earliest host timestamp (in milliseconds) at which this window next
     /// needs a wakeup for pending rendering work (queued `requestAnimationFrame`,
-    /// active CSS transitions/animations, or dirty styles) or due timers, or
+    /// active CSS transitions, dirty styles, or exact CSS `@keyframes` lifecycle
+    /// event boundaries when `animation*` listeners exist) or due timers, or
     /// `None` when the window is completely idle.
     pub fn next_wake_deadline_ms(&mut self, now_ms: f64) -> Option<f64> {
-        if self.has_pending_rendering_work() {
+        if self.style_pass_needed() || self.realm.has_pending_animation_frames() {
             return Some(now_ms);
         }
-        self.realm.next_wake_deadline_ms(now_ms)
+        let mut earliest = self.realm.next_wake_deadline_ms(now_ms);
+        let has_anim_listeners = self.realm.has_animation_event_listeners();
+        if let Some(doc_ref) = &self.dom
+            && let Ok(doc) = doc_ref.try_borrow()
+            && (has_anim_listeners || doc.has_inline_animation_event_handlers())
+            && let Some(anim_deadline) = doc.next_animation_event_deadline_ms()
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let deadline = (anim_deadline as f64).max(now_ms);
+            earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+        }
+        earliest
     }
 
     /// Installs the real `localStorage`/`sessionStorage` objects for `context`.

@@ -368,6 +368,16 @@ pub struct ActivePropertyTransition {
     pub delay_ms: f64,
 }
 
+impl ActivePropertyTransition {
+    /// Whether this transition is still within its active phase at `now`.
+    ///
+    /// Spec: CSS Transitions 2 §2.3–§2.4.
+    #[must_use]
+    pub fn is_running_at(&self, now: f64) -> bool {
+        (now - self.start_ms) - self.delay_ms < self.duration_ms
+    }
+}
+
 /// One running CSS `@keyframes` animation lifecycle record (CSS Animations 1 §4.2).
 #[derive(Debug, Clone)]
 pub struct ActiveCssAnimation {
@@ -420,6 +430,42 @@ impl ActiveCssAnimation {
         }
         let elapsed = (now - self.start_ms) - self.delay_ms;
         elapsed < active_duration
+    }
+
+    /// Earliest document-timeline timestamp (in milliseconds) at which this
+    /// animation next produces an `animationstart`, `animationiteration`, or
+    /// `animationend` lifecycle event, or `None` when finished or paused.
+    ///
+    /// Spec: CSS Animations 1 §4.2.
+    #[must_use]
+    pub fn next_event_deadline_ms(&self) -> Option<f64> {
+        if self.finished || self.paused_at_ms.is_some() {
+            return None;
+        }
+        let active_duration = self.active_duration_ms();
+        let start_boundary = self.start_ms + self.delay_ms;
+        if !self.started {
+            return start_boundary.is_finite().then_some(start_boundary);
+        }
+        if active_duration.is_infinite() {
+            if self.duration_ms > 0.0 {
+                #[allow(clippy::cast_precision_loss)]
+                let next_iter = start_boundary
+                    + (self.last_iteration.saturating_add(1) as f64) * self.duration_ms;
+                return next_iter.is_finite().then_some(next_iter);
+            }
+            return None;
+        }
+        let end_boundary = start_boundary + active_duration;
+        if self.duration_ms > 0.0 {
+            #[allow(clippy::cast_precision_loss)]
+            let next_iter =
+                start_boundary + (self.last_iteration.saturating_add(1) as f64) * self.duration_ms;
+            if next_iter < end_boundary && next_iter.is_finite() {
+                return Some(next_iter);
+            }
+        }
+        end_boundary.is_finite().then_some(end_boundary)
     }
 
     /// Spec: CSS Animations 1 §4.2. Sample the timeline independently of style changes.
@@ -574,6 +620,16 @@ pub struct ActiveOpacityTransition {
     pub easing: String,
 }
 
+impl ActiveOpacityTransition {
+    /// Whether this opacity transition is still within its active phase at `now`.
+    ///
+    /// Spec: CSS Transitions 2 §2.3–§2.4.
+    #[must_use]
+    pub fn is_running_at(&self, now: f64) -> bool {
+        (now - self.start_ms) - self.delay_ms < self.duration_ms
+    }
+}
+
 /// One completed transition queued for a `transitionend` event.
 ///
 /// Spec: CSS Transitions 2 §4 — `transitionend` fires at the end of the active
@@ -643,6 +699,16 @@ pub struct ActiveDisplayTransition {
     pub delay_ms: f64,
     /// Serialized `transition-timing-function`, re-parsed at evaluation.
     pub easing: String,
+}
+
+impl ActiveDisplayTransition {
+    /// Whether this `display` transition is still within its active phase.
+    ///
+    /// Spec: CSS Transitions 2 §2.4.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        (self.start.elapsed().as_secs_f64() * 1000.0) - self.delay_ms < self.duration_ms
+    }
 }
 
 impl Drop for Document {
@@ -2424,6 +2490,19 @@ impl Document {
         }
     }
 
+    /// Advances the host-driven transition clock forward to `ms` when unset or
+    /// currently behind `ms`, without ever rewinding an explicitly advanced clock.
+    pub fn advance_transition_time_ms(&self, ms: f64) {
+        if !ms.is_finite() {
+            return;
+        }
+        let target = ms.max(0.0);
+        match self.transition_clock_ms.get() {
+            Some(current) if current >= target => {}
+            _ => self.transition_clock_ms.set(Some(target)),
+        }
+    }
+
     /// The current transition-clock time in milliseconds.
     ///
     /// Returns the host-set value when a host drives the clock, otherwise
@@ -2499,12 +2578,27 @@ impl Document {
         drained
     }
 
-    /// Whether any connected element has a running CSS transition.
+    /// Whether any connected element has a running CSS transition whose active
+    /// phase has not yet elapsed at [`Self::transition_time_ms`].
+    ///
+    /// Spec: CSS Transitions 2 §2.3–§2.4.
     #[must_use]
     pub fn has_active_transitions(&self) -> bool {
+        let now = self.transition_time_ms();
         let states = self.transition_states.borrow();
         states.iter().any(|(slot, state)| {
-            (state.active_opacity.is_some() || !state.active_properties.is_empty())
+            (state
+                .active
+                .as_ref()
+                .is_some_and(ActiveDisplayTransition::is_running)
+                || state
+                    .active_opacity
+                    .as_ref()
+                    .is_some_and(|t| t.is_running_at(now))
+                || state
+                    .active_properties
+                    .values()
+                    .any(|t| t.is_running_at(now)))
                 && self.is_connected(*slot).unwrap_or(false)
         })
     }
@@ -2512,20 +2606,94 @@ impl Document {
     /// Whether any connected element has a running CSS transition on a property
     /// that can affect layout or visual bounding geometry (excluding strictly
     /// geometry-invariant paint properties such as `opacity`, colors, shadows,
-    /// filters, `clip-path`, and `mask-*`).
+    /// filters, `clip-path`, and `mask-*`) at [`Self::transition_time_ms`].
     ///
     /// Spec: CSS Transitions 1 §3 / CSSOM View §5 / Intersection Observer §2.4.
     #[must_use]
     pub fn has_geometry_affecting_transitions(&self) -> bool {
+        let now = self.transition_time_ms();
         let states = self.transition_states.borrow();
         states.iter().any(|(slot, state)| {
-            (state.active.is_some()
-                || state
-                    .active_properties
-                    .keys()
-                    .any(|prop| !is_geometry_invariant_transition_property(prop)))
+            (state
+                .active
+                .as_ref()
+                .is_some_and(ActiveDisplayTransition::is_running)
+                || state.active_properties.iter().any(|(prop, t)| {
+                    !is_geometry_invariant_transition_property(prop) && t.is_running_at(now)
+                }))
                 && self.is_connected(*slot).unwrap_or(false)
         })
+    }
+
+    /// Earliest host timestamp (in milliseconds) at which any connected
+    /// element's CSS `@keyframes` animation next produces a lifecycle event
+    /// (`animationstart`, `animationiteration`, `animationend`), or `None` when
+    /// no unfinished, unpaused animations remain.
+    ///
+    /// Spec: CSS Animations 1 §4.2.
+    #[must_use]
+    pub fn next_animation_event_deadline_ms(&self) -> Option<i64> {
+        let states = self.transition_states.borrow();
+        let mut earliest: Option<f64> = None;
+        for (slot, state) in states.iter() {
+            if state.active_animations.is_empty() || !self.is_connected(*slot).unwrap_or(false) {
+                continue;
+            }
+            for anim in state.active_animations.values() {
+                if let Some(deadline) = anim.next_event_deadline_ms() {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+        }
+        earliest.map(|ms| {
+            let clamped = ms.ceil().clamp(0.0, 9_007_199_254_740_992.0);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                clamped as i64
+            }
+        })
+    }
+
+    /// Whether any connected element with an unfinished CSS `@keyframes`
+    /// animation (or one of its DOM ancestors) carries an inline `onanimation*`
+    /// content-attribute event handler.
+    ///
+    /// Spec: WHATWG HTML §8.1.7.1 / CSS Animations 1 §4.2.
+    #[must_use]
+    pub fn has_inline_animation_event_handlers(&self) -> bool {
+        const ATTRS: &[&str] = &[
+            "onanimationstart",
+            "onanimationiteration",
+            "onanimationend",
+            "onanimationcancel",
+            "onwebkitanimationstart",
+            "onwebkitanimationiteration",
+            "onwebkitanimationend",
+        ];
+        let states = self.transition_states.borrow();
+        for (slot, state) in states.iter() {
+            let has_unfinished = state
+                .active_animations
+                .values()
+                .any(|anim| !anim.finished && anim.paused_at_ms.is_none());
+            if !has_unfinished || !self.is_connected(*slot).unwrap_or(false) {
+                continue;
+            }
+            let mut cur = Some(*slot);
+            while let Some(node) = cur {
+                if ATTRS
+                    .iter()
+                    .any(|attr| self.attribute(node, attr).ok().flatten().is_some())
+                {
+                    return true;
+                }
+                cur = self.parent(node).ok().flatten();
+            }
+        }
+        false
     }
 
     /// Whether any connected element has an active CSS `@keyframes` animation

@@ -7,7 +7,9 @@
 //! SVG 2 §9.4.3 (fill rules); Compositing and Blending 1 §5.1 (`source-over`).
 
 use crate::RasterError;
-use crate::color::{ColorSpace, LinearColor, PremulLinearColor, srgb_decode, srgb_encode};
+use crate::color::{
+    ColorSpace, LinearColor, PremulLinearColor, quantize_u8, srgb_decode, srgb_encode,
+};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, LineSegment, Path};
 use crate::scene::{DisplayCommand, DisplayScene, GlyphPlacement, Image};
@@ -426,6 +428,77 @@ fn compute_layer_bounds(
     Ok(result)
 }
 
+/// Pre-rasterized sRGB sprite or clean background surface used by compositor
+/// animation fast paths to blend cached layers over static backgrounds in
+/// `O(dirty_pixels)` without re-rasterizing geometry, shadows, or glyphs.
+///
+/// Spec: Compositing and Blending Level 1 §5.1 (`source-over` in sRGB);
+/// CSS Transforms 1 §5; CSS Color 4 §4.4.
+#[derive(Debug, Clone)]
+pub struct SrgbSpriteSurface {
+    /// Surface width in device pixels.
+    pub width: u32,
+    /// Surface height in device pixels.
+    pub height: u32,
+    /// Straight-alpha gamma-encoded sRGB pixels `[r, g, b, a]` in `[0, 1]`
+    /// encoded with the rasterizer's exact sRGB transfer curve.
+    pub srgb: Vec<[f32; 4]>,
+    /// Exact 8-bit sRGB RGBA quantization of the same surface for bit-exact
+    /// fast copies of transparent background regions and opaque integer pixels.
+    pub rgba: Vec<u8>,
+}
+
+impl SrgbSpriteSurface {
+    /// Approximate heap bytes retained by this surface.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.srgb
+            .len()
+            .saturating_mul(std::mem::size_of::<[f32; 4]>())
+            .saturating_add(self.rgba.len())
+    }
+
+    /// Extracts a cropped sub-rectangle `(x..x+width, y..y+height)`.
+    ///
+    /// # Errors
+    /// Returns [`RasterError::Validation`] if the crop exceeds the surface bounds.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self, RasterError> {
+        let end_x = x
+            .checked_add(width)
+            .ok_or_else(|| RasterError::Validation("sprite crop x overflows u32".into()))?;
+        let end_y = y
+            .checked_add(height)
+            .ok_or_else(|| RasterError::Validation("sprite crop y overflows u32".into()))?;
+        if end_x > self.width || end_y > self.height {
+            return Err(RasterError::Validation(
+                "sprite crop exceeds surface dimensions".into(),
+            ));
+        }
+        let out_w = width as usize;
+        let out_h = height as usize;
+        let src_w = self.width as usize;
+        let crop_x = x as usize;
+        let crop_y = y as usize;
+        let mut srgb = vec![[0.0_f32; 4]; out_w.saturating_mul(out_h)];
+        let mut rgba = vec![0_u8; out_w.saturating_mul(out_h).saturating_mul(4)];
+        for row in 0..out_h {
+            let src_px_off = (crop_y + row) * src_w + crop_x;
+            let dst_px_off = row * out_w;
+            srgb[dst_px_off..dst_px_off + out_w]
+                .copy_from_slice(&self.srgb[src_px_off..src_px_off + out_w]);
+            let src_b = src_px_off * 4;
+            let dst_b = dst_px_off * 4;
+            rgba[dst_b..dst_b + out_w * 4].copy_from_slice(&self.rgba[src_b..src_b + out_w * 4]);
+        }
+        Ok(Self {
+            width,
+            height,
+            srgb,
+            rgba,
+        })
+    }
+}
+
 impl CpuRasterizer {
     /// Creates a reference rasterizer.
     #[must_use]
@@ -438,102 +511,538 @@ impl CpuRasterizer {
     /// # Errors
     /// Returns validation errors for malformed scene geometry or memory-size overflow.
     pub fn rasterize(&self, scene: &DisplayScene) -> Result<Image, RasterError> {
-        scene.validate()?;
-        let width = usize::try_from(scene.width)
-            .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;
-        let height = usize::try_from(scene.height)
-            .map_err(|_| RasterError::Validation("scene height does not fit usize".into()))?;
-        let pixel_count = width
-            .checked_mul(height)
-            .ok_or_else(|| RasterError::Validation("scene pixel count overflows usize".into()))?;
-        let layer_bounds = compute_layer_bounds(&scene.commands, scene.width, scene.height)?;
-        let root_bounds = PixelBounds::new(0, 0, scene.width, scene.height);
-        let mut stack = vec![LayerSurface::new(
-            root_bounds,
-            PremulLinearColor::from_straight(scene.background),
-        )?];
+        let framebuffer = rasterize_to_surface(scene)?;
+        let pixels = quantize_surface_rgba8(&framebuffer);
+        Image::new(scene.width, scene.height, pixels)
+    }
 
-        let mut blender = SrgbBlender::new();
-        for (idx, command) in scene.commands.iter().enumerate() {
-            match command {
-                DisplayCommand::BeginLayer
-                | DisplayCommand::BeginClipLayer
-                | DisplayCommand::BeginAlphaMask => {
-                    stack.push(LayerSurface::new(
-                        layer_bounds[idx],
-                        PremulLinearColor::from_straight(LinearColor::TRANSPARENT),
-                    )?);
-                }
-                DisplayCommand::EndLayer { opacity, filter } => {
-                    composite_top_layer(&mut stack, *opacity, *filter, &mut blender)?;
-                }
-                DisplayCommand::EndClipLayer {
+    /// Rasterizes a display scene into an [`SrgbSpriteSurface`] retaining both
+    /// unquantized straight-alpha sRGB floats (for exact source-over blending)
+    /// and quantized RGBA8 bytes.
+    ///
+    /// # Errors
+    /// Returns validation errors for malformed scene geometry or memory-size overflow.
+    pub fn rasterize_sprite_surface(
+        &self,
+        scene: &DisplayScene,
+    ) -> Result<SrgbSpriteSurface, RasterError> {
+        let framebuffer = rasterize_to_surface(scene)?;
+        let rgba = quantize_surface_rgba8(&framebuffer);
+        let enc_lut = crate::color::srgb_encode_sqrt_lut();
+        let mut srgb = Vec::with_capacity(framebuffer.pixels.len());
+        for color in framebuffer.pixels {
+            if color.a <= 0.0 {
+                srgb.push([0.0, 0.0, 0.0, 0.0]);
+            } else {
+                let a = color.a.clamp(0.0, 1.0);
+                let inv_a = 1.0 / a;
+                srgb.push([
+                    crate::color::srgb_encode_with_lut(color.r * inv_a, enc_lut),
+                    crate::color::srgb_encode_with_lut(color.g * inv_a, enc_lut),
+                    crate::color::srgb_encode_with_lut(color.b * inv_a, enc_lut),
+                    a,
+                ]);
+            }
+        }
+        Ok(SrgbSpriteSurface {
+            width: scene.width,
+            height: scene.height,
+            srgb,
+            rgba,
+        })
+    }
+}
+
+fn rasterize_to_surface(scene: &DisplayScene) -> Result<LayerSurface, RasterError> {
+    scene.validate()?;
+    let width = usize::try_from(scene.width)
+        .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;
+    let height = usize::try_from(scene.height)
+        .map_err(|_| RasterError::Validation("scene height does not fit usize".into()))?;
+    let _pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| RasterError::Validation("scene pixel count overflows usize".into()))?;
+    let layer_bounds = compute_layer_bounds(&scene.commands, scene.width, scene.height)?;
+    let root_bounds = PixelBounds::new(0, 0, scene.width, scene.height);
+    let mut stack = vec![LayerSurface::new(
+        root_bounds,
+        PremulLinearColor::from_straight(scene.background),
+    )?];
+
+    let mut blender = SrgbBlender::new();
+    for (idx, command) in scene.commands.iter().enumerate() {
+        match command {
+            DisplayCommand::BeginLayer
+            | DisplayCommand::BeginClipLayer
+            | DisplayCommand::BeginAlphaMask => {
+                stack.push(LayerSurface::new(
+                    layer_bounds[idx],
+                    PremulLinearColor::from_straight(LinearColor::TRANSPARENT),
+                )?);
+            }
+            DisplayCommand::EndLayer { opacity, filter } => {
+                composite_top_layer(&mut stack, *opacity, *filter, &mut blender)?;
+            }
+            DisplayCommand::EndClipLayer {
+                path,
+                fill_rule,
+                clip,
+            } => {
+                composite_clip_layer(
+                    &mut stack,
                     path,
-                    fill_rule,
-                    clip,
-                } => {
-                    composite_clip_layer(
-                        &mut stack,
-                        path,
-                        *fill_rule,
-                        *clip,
-                        scene.width,
-                        scene.height,
-                    )?;
+                    *fill_rule,
+                    *clip,
+                    scene.width,
+                    scene.height,
+                )?;
+            }
+            DisplayCommand::EndAlphaMask => {
+                composite_alpha_mask(&mut stack)?;
+            }
+            drawn => {
+                let frame = current_frame(&mut stack)?;
+                draw_command(frame, scene.width, scene.height, drawn, &mut blender)?;
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return Err(RasterError::Validation(
+            "opacity layer was not closed".into(),
+        ));
+    }
+    stack
+        .pop()
+        .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))
+}
+
+fn quantize_surface_rgba8(framebuffer: &LayerSurface) -> Vec<u8> {
+    let tables = crate::color::srgb_quantize_tables();
+    let mut pixels = vec![0_u8; framebuffer.pixels.len().saturating_mul(4)];
+    let mut q_cache: [([u32; 4], [u8; 4], bool); 256] = [([0; 4], [0; 4], false); 256];
+    let mut last_bits: Option<[u32; 4]> = None;
+    let mut last_rgba = [0_u8; 4];
+    for (&color, dst) in framebuffer.pixels.iter().zip(pixels.as_chunks_mut::<4>().0) {
+        let bits = [
+            color.r.to_bits(),
+            color.g.to_bits(),
+            color.b.to_bits(),
+            color.a.to_bits(),
+        ];
+        let rgba = if last_bits == Some(bits) {
+            last_rgba
+        } else {
+            let slot = hash_color_bits(bits);
+            let entry = &mut q_cache[slot];
+            let encoded = if entry.2 && entry.0 == bits {
+                entry.1
+            } else {
+                let e = color.to_rgba8_srgb_with_tables(tables);
+                *entry = (bits, e, true);
+                e
+            };
+            last_bits = Some(bits);
+            last_rgba = encoded;
+            encoded
+        };
+        *dst = rgba;
+    }
+    pixels
+}
+
+#[inline]
+fn blend_srgb_straight(sr: f32, sg: f32, sb: f32, src_a: f32, dst: [f32; 4]) -> [f32; 4] {
+    if src_a <= 0.0 {
+        return dst;
+    }
+    if src_a >= 1.0 || dst[3] <= 0.0 {
+        return [sr, sg, sb, src_a.clamp(0.0, 1.0)];
+    }
+    let dst_weight = dst[3] * (1.0 - src_a);
+    let out_a = src_a + dst_weight;
+    if out_a <= 0.0 {
+        return [0.0; 4];
+    }
+    let inv_out_a = 1.0 / out_a;
+    [
+        (sr * src_a + dst[0] * dst_weight) * inv_out_a,
+        (sg * src_a + dst[1] * dst_weight) * inv_out_a,
+        (sb * src_a + dst[2] * dst_weight) * inv_out_a,
+        out_a,
+    ]
+}
+
+#[inline]
+fn quantize_srgb_fast(srgb: [f32; 4]) -> [u8; 4] {
+    if srgb[3] <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    [
+        quantize_u8(srgb[0]),
+        quantize_u8(srgb[1]),
+        quantize_u8(srgb[2]),
+        quantize_u8(srgb[3]),
+    ]
+}
+
+#[inline]
+fn quantize_srgb_exact(
+    srgb: [f32; 4],
+    dec_lut: &[f32; crate::color::SRGB_LUT_LEN],
+    tables: &crate::color::SrgbQuantizeTables,
+) -> [u8; 4] {
+    if srgb[3] <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let out_a = srgb[3];
+    let inv_a = 1.0 / out_a;
+    [
+        crate::color::quantize_srgb_u8_with_tables(
+            crate::color::srgb_decode_with_lut(srgb[0], dec_lut) * out_a * inv_a,
+            tables,
+        ),
+        crate::color::quantize_srgb_u8_with_tables(
+            crate::color::srgb_decode_with_lut(srgb[1], dec_lut) * out_a * inv_a,
+            tables,
+        ),
+        crate::color::quantize_srgb_u8_with_tables(
+            crate::color::srgb_decode_with_lut(srgb[2], dec_lut) * out_a * inv_a,
+            tables,
+        ),
+        quantize_u8(out_a),
+    ]
+}
+
+/// Restores `dirty = (x0, y0, x1, y1)` in `dst` from `bg` (and optional static
+/// foreground overlay `fg`, both anchored at `bg_origin`) and composites
+/// `sprite` at `sprite_origin` with `opacity` directly into `dst` in sRGB
+/// space (`fg over (sprite over bg)`).
+///
+/// Exact integer device-pixel origins use 1:1 pixel lookups and exact sRGB
+/// transfer quantization for bit-exact parity with full-scene rasterization;
+/// fractional translations use premultiplied-sRGB linear/bilinear filtering.
+///
+/// Spec: Compositing and Blending Level 1 §5.1 (`source-over`);
+/// CSS Transforms 1 §5; CSS Color 4 §4.4.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn composite_srgb_sprite_over_bg(
+    dst: &mut Image,
+    bg: &SrgbSpriteSurface,
+    fg: Option<&SrgbSpriteSurface>,
+    bg_origin: (u32, u32),
+    sprite: &SrgbSpriteSurface,
+    sprite_origin: (f32, f32),
+    opacity: f32,
+    dirty: (u32, u32, u32, u32),
+) {
+    let (left, top, right, bottom) = dirty;
+    let (bg_x, bg_y) = bg_origin;
+    if right <= left
+        || bottom <= top
+        || left < bg_x
+        || top < bg_y
+        || right > bg_x.saturating_add(bg.width)
+        || bottom > bg_y.saturating_add(bg.height)
+        || right > dst.width
+        || bottom > dst.height
+    {
+        return;
+    }
+    if let Some(fg_surf) = fg
+        && (fg_surf.width != bg.width || fg_surf.height != bg.height)
+    {
+        return;
+    }
+
+    let dec_lut = crate::color::srgb_decode_lut();
+    let tables = crate::color::srgb_quantize_tables();
+
+    // 1. Restore the entire dirty rectangle from `bg` (and `fg` over `bg` where
+    //    `fg` has ink).
+    let dst_w = dst.width as usize;
+    let bg_w = bg.width as usize;
+    let copy_w = (right - left) as usize;
+    let copy_bytes = copy_w * 4;
+    let bg_x_off = (left - bg_x) as usize;
+    let dst_x_off = (left as usize) * 4;
+    for vy in top..bottom {
+        let bg_row_idx = (vy - bg_y) as usize;
+        let bg_off = (bg_row_idx * bg_w + bg_x_off) * 4;
+        let dst_off = (vy as usize) * dst_w * 4 + dst_x_off;
+        dst.pixels[dst_off..dst_off + copy_bytes]
+            .copy_from_slice(&bg.rgba[bg_off..bg_off + copy_bytes]);
+        if let Some(fg_surf) = fg {
+            let fg_row = &fg_surf.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w];
+            let fg_rgba_row = &fg_surf.rgba[bg_row_idx * bg_w * 4..(bg_row_idx + 1) * bg_w * 4];
+            let bg_row = &bg.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w];
+            let dst_row =
+                &mut dst.pixels[(vy as usize) * dst_w * 4..((vy as usize) + 1) * dst_w * 4];
+            for vx in left..right {
+                let bx = (vx - bg_x) as usize;
+                let fp = fg_row[bx];
+                if fp[3] <= 0.0 {
+                    continue;
                 }
-                DisplayCommand::EndAlphaMask => {
-                    composite_alpha_mask(&mut stack)?;
-                }
-                drawn => {
-                    let frame = current_frame(&mut stack)?;
-                    draw_command(frame, scene.width, scene.height, drawn, &mut blender)?;
+                let dst_b = (vx as usize) * 4;
+                if fp[3] >= 1.0 {
+                    let fg_b = bx * 4;
+                    dst_row[dst_b..dst_b + 4].copy_from_slice(&fg_rgba_row[fg_b..fg_b + 4]);
+                } else {
+                    let out = blend_srgb_straight(fp[0], fp[1], fp[2], fp[3], bg_row[bx]);
+                    dst_row[dst_b..dst_b + 4]
+                        .copy_from_slice(&quantize_srgb_exact(out, dec_lut, tables));
                 }
             }
         }
-        if stack.len() != 1 {
-            return Err(RasterError::Validation(
-                "opacity layer was not closed".into(),
-            ));
-        }
-        let framebuffer = stack
-            .pop()
-            .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))?;
+    }
 
-        let tables = crate::color::srgb_quantize_tables();
-        let mut pixels = vec![0_u8; pixel_count.saturating_mul(4)];
-        let mut q_cache: [([u32; 4], [u8; 4], bool); 256] = [([0; 4], [0; 4], false); 256];
-        let mut last_bits: Option<[u32; 4]> = None;
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 || sprite.width == 0 || sprite.height == 0 {
+        return;
+    }
+
+    let (orig_x, orig_y) = sprite_origin;
+    let sw = sprite.width as usize;
+    let sh = sprite.height as usize;
+    #[allow(clippy::cast_precision_loss)]
+    let end_x = orig_x + (sprite.width as f32);
+    #[allow(clippy::cast_precision_loss)]
+    let end_y = orig_y + (sprite.height as f32);
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ox0 = (orig_x.floor().max(0.0) as u32).max(left);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let oy0 = (orig_y.floor().max(0.0) as u32).max(top);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ox1 = (end_x.ceil().max(0.0) as u32).min(right);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let oy1 = (end_y.ceil().max(0.0) as u32).min(bottom);
+    if ox1 <= ox0 || oy1 <= oy0 {
+        return;
+    }
+
+    let exact_x = (orig_x - orig_x.round()).abs() <= 1e-4;
+    let exact_y = (orig_y - orig_y.round()).abs() <= 1e-4;
+
+    if exact_x && exact_y {
+        #[allow(clippy::cast_possible_truncation)]
+        let ix = orig_x.round() as i32;
+        #[allow(clippy::cast_possible_truncation)]
+        let iy = orig_y.round() as i32;
+        let mut last_key: Option<([u32; 4], [u32; 4], [u32; 4])> = None;
         let mut last_rgba = [0_u8; 4];
-        for (color, dst) in framebuffer
-            .pixels
-            .into_iter()
-            .zip(pixels.as_chunks_mut::<4>().0)
-        {
-            let bits = [
-                color.r.to_bits(),
-                color.g.to_bits(),
-                color.b.to_bits(),
-                color.a.to_bits(),
-            ];
-            let rgba = if last_bits == Some(bits) {
-                last_rgba
-            } else {
-                let slot = hash_color_bits(bits);
-                let entry = &mut q_cache[slot];
-                let encoded = if entry.2 && entry.0 == bits {
-                    entry.1
-                } else {
-                    let e = color.to_rgba8_srgb_with_tables(tables);
-                    *entry = (bits, e, true);
-                    e
-                };
-                last_bits = Some(bits);
-                last_rgba = encoded;
-                encoded
+        for vy in oy0..oy1 {
+            let Ok(sy) = usize::try_from(i32::try_from(vy).unwrap_or(i32::MAX) - iy) else {
+                continue;
             };
-            *dst = rgba;
+            if sy >= sh {
+                continue;
+            }
+            let bg_row_idx = (vy - bg_y) as usize;
+            let sp_row = &sprite.srgb[sy * sw..(sy + 1) * sw];
+            let sp_rgba_row = &sprite.rgba[sy * sw * 4..(sy + 1) * sw * 4];
+            let bg_row = &bg.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w];
+            let fg_row = fg.map(|f| &f.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w]);
+            let dst_row =
+                &mut dst.pixels[(vy as usize) * dst_w * 4..((vy as usize) + 1) * dst_w * 4];
+            for vx in ox0..ox1 {
+                let Ok(sx) = usize::try_from(i32::try_from(vx).unwrap_or(i32::MAX) - ix) else {
+                    continue;
+                };
+                if sx >= sw {
+                    continue;
+                }
+                let sp = sp_row[sx];
+                if sp[3] <= 0.0 {
+                    continue;
+                }
+                let bx = (vx - bg_x) as usize;
+                let fp = fg_row.map_or([0.0; 4], |r| r[bx]);
+                if fp[3] >= 1.0 {
+                    // Opaque foreground already written in Step 1.
+                    continue;
+                }
+                let eff_a = (sp[3] * opacity).clamp(0.0, 1.0);
+                let dst_b = (vx as usize) * 4;
+                if fp[3] <= 0.0 && eff_a >= 1.0 {
+                    let sp_b = sx * 4;
+                    dst_row[dst_b..dst_b + 4].copy_from_slice(&sp_rgba_row[sp_b..sp_b + 4]);
+                } else {
+                    let bp = bg_row[bx];
+                    let key = (
+                        [
+                            sp[0].to_bits(),
+                            sp[1].to_bits(),
+                            sp[2].to_bits(),
+                            sp[3].to_bits(),
+                        ],
+                        [
+                            bp[0].to_bits(),
+                            bp[1].to_bits(),
+                            bp[2].to_bits(),
+                            bp[3].to_bits(),
+                        ],
+                        [
+                            fp[0].to_bits(),
+                            fp[1].to_bits(),
+                            fp[2].to_bits(),
+                            fp[3].to_bits(),
+                        ],
+                    );
+                    let out = if last_key == Some(key) {
+                        last_rgba
+                    } else {
+                        let mid = blend_srgb_straight(sp[0], sp[1], sp[2], eff_a, bp);
+                        let final_srgb = if fp[3] > 0.0 {
+                            blend_srgb_straight(fp[0], fp[1], fp[2], fp[3], mid)
+                        } else {
+                            mid
+                        };
+                        let q = quantize_srgb_exact(final_srgb, dec_lut, tables);
+                        last_key = Some(key);
+                        last_rgba = q;
+                        q
+                    };
+                    dst_row[dst_b..dst_b + 4].copy_from_slice(&out);
+                }
+            }
         }
-        Image::new(scene.width, scene.height, pixels)
+        return;
+    }
+
+    if exact_x {
+        #[allow(clippy::cast_possible_truncation)]
+        let ix = orig_x.round() as i32;
+        for vy in oy0..oy1 {
+            #[allow(clippy::cast_precision_loss)]
+            let fy = (vy as f32) - orig_y;
+            let row_floor = fy.floor();
+            #[allow(clippy::cast_possible_truncation)]
+            let y0 = row_floor as i32;
+            let ty = fy - row_floor;
+            let wy0 = 1.0 - ty;
+            let wy1 = ty;
+            let row0 = usize::try_from(y0)
+                .ok()
+                .filter(|&r| r < sh)
+                .map(|r| &sprite.srgb[r * sw..(r + 1) * sw]);
+            let row1 = usize::try_from(y0 + 1)
+                .ok()
+                .filter(|&r| r < sh)
+                .map(|r| &sprite.srgb[r * sw..(r + 1) * sw]);
+            if row0.is_none() && row1.is_none() {
+                continue;
+            }
+            let bg_row_idx = (vy - bg_y) as usize;
+            let bg_row = &bg.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w];
+            let fg_row = fg.map(|f| &f.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w]);
+            let dst_row =
+                &mut dst.pixels[(vy as usize) * dst_w * 4..((vy as usize) + 1) * dst_w * 4];
+            for vx in ox0..ox1 {
+                let Ok(sx) = usize::try_from(i32::try_from(vx).unwrap_or(i32::MAX) - ix) else {
+                    continue;
+                };
+                if sx >= sw {
+                    continue;
+                }
+                let p0 = row0.map_or([0.0; 4], |r| r[sx]);
+                let p1 = row1.map_or([0.0; 4], |r| r[sx]);
+                let a0 = p0[3] * wy0;
+                let a1 = p1[3] * wy1;
+                let pa = a0 + a1;
+                if pa <= 0.0 {
+                    continue;
+                }
+                let bx = (vx - bg_x) as usize;
+                let fp = fg_row.map_or([0.0; 4], |r| r[bx]);
+                if fp[3] >= 1.0 {
+                    continue;
+                }
+                let eff_a = (pa * opacity).clamp(0.0, 1.0);
+                let inv_pa = 1.0 / pa;
+                let sr = (p0[0] * a0 + p1[0] * a1) * inv_pa;
+                let sg = (p0[1] * a0 + p1[1] * a1) * inv_pa;
+                let sb = (p0[2] * a0 + p1[2] * a1) * inv_pa;
+                let mid = blend_srgb_straight(sr, sg, sb, eff_a, bg_row[bx]);
+                let final_srgb = if fp[3] > 0.0 {
+                    blend_srgb_straight(fp[0], fp[1], fp[2], fp[3], mid)
+                } else {
+                    mid
+                };
+                let dst_b = (vx as usize) * 4;
+                dst_row[dst_b..dst_b + 4].copy_from_slice(&quantize_srgb_fast(final_srgb));
+            }
+        }
+        return;
+    }
+
+    // General fractional (x, y): premultiplied-sRGB 4-tap bilinear composite.
+    for vy in oy0..oy1 {
+        #[allow(clippy::cast_precision_loss)]
+        let fy = (vy as f32) - orig_y;
+        let row_floor = fy.floor();
+        #[allow(clippy::cast_possible_truncation)]
+        let y0 = row_floor as i32;
+        let ty = fy - row_floor;
+        let wy0 = 1.0 - ty;
+        let wy1 = ty;
+        let row0 = usize::try_from(y0)
+            .ok()
+            .filter(|&r| r < sh)
+            .map(|r| &sprite.srgb[r * sw..(r + 1) * sw]);
+        let row1 = usize::try_from(y0 + 1)
+            .ok()
+            .filter(|&r| r < sh)
+            .map(|r| &sprite.srgb[r * sw..(r + 1) * sw]);
+        if row0.is_none() && row1.is_none() {
+            continue;
+        }
+        let bg_row_idx = (vy - bg_y) as usize;
+        let bg_row = &bg.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w];
+        let fg_row = fg.map(|f| &f.srgb[bg_row_idx * bg_w..(bg_row_idx + 1) * bg_w]);
+        let dst_row = &mut dst.pixels[(vy as usize) * dst_w * 4..((vy as usize) + 1) * dst_w * 4];
+        for vx in ox0..ox1 {
+            #[allow(clippy::cast_precision_loss)]
+            let fx = (vx as f32) - orig_x;
+            let col_floor = fx.floor();
+            #[allow(clippy::cast_possible_truncation)]
+            let x0 = col_floor as i32;
+            let tx = fx - col_floor;
+            let wx0 = 1.0 - tx;
+            let wx1 = tx;
+            let s0 = usize::try_from(x0).ok().filter(|&c| c < sw);
+            let s1 = usize::try_from(x0 + 1).ok().filter(|&c| c < sw);
+            let p00 = row0.zip(s0).map_or([0.0; 4], |(r, c)| r[c]);
+            let p10 = row0.zip(s1).map_or([0.0; 4], |(r, c)| r[c]);
+            let p01 = row1.zip(s0).map_or([0.0; 4], |(r, c)| r[c]);
+            let p11 = row1.zip(s1).map_or([0.0; 4], |(r, c)| r[c]);
+            let a00 = p00[3] * (wx0 * wy0);
+            let a10 = p10[3] * (wx1 * wy0);
+            let a01 = p01[3] * (wx0 * wy1);
+            let a11 = p11[3] * (wx1 * wy1);
+            let pa = a00 + a10 + a01 + a11;
+            if pa <= 0.0 {
+                continue;
+            }
+            let bx = (vx - bg_x) as usize;
+            let fp = fg_row.map_or([0.0; 4], |r| r[bx]);
+            if fp[3] >= 1.0 {
+                continue;
+            }
+            let eff_a = (pa * opacity).clamp(0.0, 1.0);
+            let inv_pa = 1.0 / pa;
+            let sr = (p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) * inv_pa;
+            let sg = (p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11) * inv_pa;
+            let sb = (p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_pa;
+            let mid = blend_srgb_straight(sr, sg, sb, eff_a, bg_row[bx]);
+            let final_srgb = if fp[3] > 0.0 {
+                blend_srgb_straight(fp[0], fp[1], fp[2], fp[3], mid)
+            } else {
+                mid
+            };
+            let dst_b = (vx as usize) * 4;
+            dst_row[dst_b..dst_b + 4].copy_from_slice(&quantize_srgb_fast(final_srgb));
+        }
     }
 }
 
@@ -3419,5 +3928,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn srgb_sprite_composite_matches_full_layer_rasterization() -> Result<(), RasterError> {
+        let bg_color = LinearColor::new(0.02, 0.04, 0.08, 1.0)?;
+        let bg_stripe = LinearColor::new(0.65, 0.12, 0.28, 1.0)?;
+        let shadow_color = LinearColor::new(0.012, 0.076, 0.686, 0.35)?;
+        let pill_color = LinearColor::new(0.012, 0.076, 0.686, 1.0)?;
+        let bg_scene = DisplayScene::new(
+            48,
+            32,
+            bg_color,
+            vec![DisplayCommand::SolidRect {
+                rect: Rect::new(0.0, 12.0, 48.0, 22.0)?,
+                color: bg_stripe,
+                clip: None,
+            }],
+        )?;
+        let sprite_cmds = vec![
+            DisplayCommand::SolidRect {
+                rect: Rect::new(0.0, 0.0, 16.0, 10.0)?,
+                color: shadow_color,
+                clip: None,
+            },
+            DisplayCommand::SolidRect {
+                rect: Rect::new(2.0, 2.0, 14.0, 8.0)?,
+                color: pill_color,
+                clip: None,
+            },
+        ];
+        let sprite_scene =
+            DisplayScene::new(16, 10, LinearColor::TRANSPARENT, sprite_cmds.clone())?;
+        let raster = CpuRasterizer::new();
+        let bg_surface = raster.rasterize_sprite_surface(&bg_scene)?;
+        let sprite_surface = raster.rasterize_sprite_surface(&sprite_scene)?;
+
+        for &(dx, dy, opacity) in &[(6_u32, 8_u32, 0.65_f32), (14, 10, 1.0), (20, 4, 0.25)] {
+            let mut dst = raster.rasterize(&bg_scene)?;
+            composite_srgb_sprite_over_bg(
+                &mut dst,
+                &bg_surface,
+                None,
+                (0, 0),
+                &sprite_surface,
+                (exact_u32_to_f32(dx), exact_u32_to_f32(dy)),
+                opacity,
+                (0, 0, 48, 32),
+            );
+            let shifted_sprite = vec![
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(
+                        exact_u32_to_f32(dx),
+                        exact_u32_to_f32(dy),
+                        exact_u32_to_f32(dx + 16),
+                        exact_u32_to_f32(dy + 10),
+                    )?,
+                    color: shadow_color,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(
+                        exact_u32_to_f32(dx + 2),
+                        exact_u32_to_f32(dy + 2),
+                        exact_u32_to_f32(dx + 14),
+                        exact_u32_to_f32(dy + 8),
+                    )?,
+                    color: pill_color,
+                    clip: None,
+                },
+            ];
+            let mut full_cmds = bg_scene.commands.clone();
+            full_cmds.push(DisplayCommand::BeginLayer);
+            full_cmds.extend(shifted_sprite);
+            full_cmds.push(DisplayCommand::EndLayer {
+                opacity,
+                filter: crate::scene::LayerFilter::None,
+            });
+            let want = raster.rasterize(&DisplayScene::new(48, 32, bg_color, full_cmds)?)?;
+            assert_eq!(
+                dst, want,
+                "integer sprite composite mismatch at dx={dx} dy={dy} opacity={opacity}"
+            );
+        }
+
+        // Crop preserves exact sub-surface bytes and sRGB floats.
+        let cropped = bg_surface.crop(4, 10, 20, 12)?;
+        assert_eq!(cropped.width, 20);
+        assert_eq!(cropped.height, 12);
+        assert_eq!(cropped.srgb[2 * 20], bg_surface.srgb[12 * 48 + 4]);
+        Ok(())
     }
 }

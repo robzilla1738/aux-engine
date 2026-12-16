@@ -176,6 +176,9 @@ pub struct Realm {
     /// evaluated, so idle ticks skip redundant observer & layout walks.
     last_observer_layout_rev: Option<u64>,
     has_animation_event_listeners: bool,
+    /// Current document readiness state for the primary document
+    /// (`"loading"`, `"interactive"`, or `"complete"`, WHATWG HTML §13.2.7).
+    document_ready_state: &'static str,
     /// Host clock behind `performance.now()`/`performance.timeOrigin`
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
@@ -422,6 +425,7 @@ impl Realm {
             eval_deadline: None,
             last_observer_layout_rev: None,
             has_animation_event_listeners: false,
+            document_ready_state: "loading",
             performance: perf_api::PerformanceClock::process(),
             canvas2d: std::collections::BTreeMap::new(),
             jit: jit::JitState::default(),
@@ -1128,6 +1132,7 @@ impl Realm {
         let eval_deadline = self.eval_deadline;
         let last_observer_layout_rev = self.last_observer_layout_rev;
         let has_animation_event_listeners = self.has_animation_event_listeners;
+        let document_ready_state = self.document_ready_state;
         let gc_epoch = {
             let stats = self.heap.stats();
             stats
@@ -1163,6 +1168,7 @@ impl Realm {
             vm.eval_deadline = eval_deadline;
             vm.last_observer_layout_rev = last_observer_layout_rev;
             vm.has_animation_event_listeners = has_animation_event_listeners;
+            vm.document_ready_state = document_ready_state;
             vm.gc_epoch = gc_epoch;
             vm.performance = performance;
             vm.canvas2d = canvas2d.take().unwrap_or_default();
@@ -1305,6 +1311,7 @@ impl Realm {
                 vm.jit,
                 vm.last_observer_layout_rev,
                 vm.has_animation_event_listeners,
+                vm.document_ready_state,
                 saved_out,
             ))
         });
@@ -1328,6 +1335,7 @@ impl Realm {
                 jit,
                 last_observer_layout_rev_out,
                 has_animation_event_listeners_out,
+                document_ready_state_out,
                 saved_out,
             )) => {
                 self.program = program;
@@ -1347,6 +1355,7 @@ impl Realm {
                 self.jit = jit;
                 self.last_observer_layout_rev = last_observer_layout_rev_out;
                 self.has_animation_event_listeners = has_animation_event_listeners_out;
+                self.document_ready_state = document_ready_state_out;
                 if let Some(saved) = saved_out {
                     self.page_modules = saved;
                 } else if let Some(saved) = page_modules {
@@ -2443,6 +2452,12 @@ pub(crate) struct Interp<'gc> {
     /// evaluated.
     pub(crate) last_observer_layout_rev: Option<u64>,
     pub(crate) has_animation_event_listeners: bool,
+    pub(crate) document_ready_state: &'static str,
+    /// Single-entry epoch-keyed cache for live `HTMLCollection`/`NodeList`
+    /// host queries so indexed loops (`for (i = 0; i < els.length; i++) els[i]`)
+    /// stay O(N) instead of O(N²) while remaining 100% live across any DOM
+    /// mutation (`epoch == 0` disables caching for stateless test hosts).
+    pub(crate) dom_collection_cache: Option<(u64, u64, u32, String, String, Vec<u64>)>,
     /// Current timer nesting level (WHATWG HTML §8.6.1 step 10). Zero outside
     /// timer callbacks; incremented for timers scheduled inside a callback so
     /// nesting > 5 clamps delays < 4 ms to 4 ms (step 11).

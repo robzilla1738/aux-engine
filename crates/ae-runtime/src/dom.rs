@@ -290,7 +290,7 @@ impl StyleInvalidation {
 
 #[derive(Clone, Debug)]
 pub struct RuntimeDomHost {
-    pub(crate) view: Rc<dyn DocumentView>,
+    view: Rc<RefCell<Rc<dyn DocumentView>>>,
     shared: SharedDocumentsRef,
     /// The primary document's focused element, `None` while focus rests on the
     /// viewport.
@@ -360,7 +360,7 @@ impl RuntimeDomHost {
         }));
         Ok((
             Self {
-                view: Rc::new(OfflineView),
+                view: Rc::new(RefCell::new(Rc::new(OfflineView))),
                 shared,
                 focused: None,
                 selection_backwards: false,
@@ -453,7 +453,7 @@ impl RuntimeDomHost {
         }));
         Ok((
             Self {
-                view: Rc::new(OfflineView),
+                view: Rc::new(RefCell::new(Rc::new(OfflineView))),
                 shared,
                 focused: None,
                 selection_backwards: false,
@@ -464,6 +464,19 @@ impl RuntimeDomHost {
             },
             document,
         ))
+    }
+
+    /// Replaces the [`DocumentView`] backing CSSOM, layout, and media-query
+    /// queries across every clone of this host, invalidating cached style and
+    /// layout snapshots (CSSOM View §4 & §5).
+    pub fn set_document_view(&self, view: Rc<dyn DocumentView>) {
+        *self.view.borrow_mut() = view;
+        self.bump_primary_layout_epoch();
+        self.style.mark_dirty();
+    }
+
+    fn view(&self) -> Rc<dyn DocumentView> {
+        Rc::clone(&self.view.borrow())
     }
 
     pub(crate) fn shared_documents(&self) -> SharedDocumentsRef {
@@ -836,7 +849,7 @@ impl RuntimeDomHost {
     }
 
     fn resample_time_for_layout(&self, document: &Document) -> Option<f64> {
-        if !self.view.samples_live_animation_clock() {
+        if !self.view().samples_live_animation_clock() {
             return None;
         }
         let shared = self.shared.try_borrow().ok()?;
@@ -846,7 +859,7 @@ impl RuntimeDomHost {
 
     fn style_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
         let shared = self.shared.try_borrow().ok()?;
-        let (vw, vh) = self.view.viewport();
+        let (vw, vh) = self.view().viewport();
         // Spec: CSS Transitions 1 §3 / CSS Animations 1 §4 / CSSOM View.
         // `cached_styles` (`getComputedStyle`) depends on the document timeline
         // while any transition or `@keyframes` animation is active.
@@ -864,7 +877,8 @@ impl RuntimeDomHost {
 
     fn layout_cache_key(&self, document: &Document) -> Option<LayoutCacheKey> {
         let shared = self.shared.try_borrow().ok()?;
-        let (vw, vh) = self.view.viewport();
+        let view = self.view();
+        let (vw, vh) = view.viewport();
         // Spec: CSS Transitions 1 §3 / CSS Animations 1 §3 / CSSOM View.
         // `cached_layout` (`StyleMap` + `Fragment`) only depends on the
         // document timeline when a geometry-affecting transition is running or
@@ -872,7 +886,7 @@ impl RuntimeDomHost {
         // (`AnimationLayoutImpact::FullRebuild`). Strictly paint-only or
         // `CompositorTransformOnly` animations leave `Fragment` invariant.
         let layout_depends_on_clock = document.has_geometry_affecting_transitions()
-            || (self.view.samples_live_animation_clock()
+            || (view.samples_live_animation_clock()
                 && document.has_active_css_animations()
                 && !matches!(
                     self.cached_anim_impact(&shared),
@@ -907,7 +921,7 @@ impl RuntimeDomHost {
             return Ok(Arc::clone(cached));
         }
         let (styles, fragment, impact) = self
-            .view
+            .view()
             .layout_with_cssom_classified(document, overrides, adopted)?;
         let built = Arc::new((styles, fragment));
         self.style.clear_dirty();
@@ -946,10 +960,11 @@ impl RuntimeDomHost {
                 return Ok(Arc::clone(cached));
             }
         }
+        let view = self.view();
         let built = Arc::new(if cssom {
-            self.view.styles_for_cssom(document, overrides, adopted)?
+            view.styles_for_cssom(document, overrides, adopted)?
         } else {
-            self.view.styles_with_cssom(document, overrides, adopted)?
+            view.styles_with_cssom(document, overrides, adopted)?
         });
         self.style.clear_dirty();
         if let Some(key) = key
@@ -3664,7 +3679,7 @@ impl DomHost for RuntimeDomHost {
             return Ok(None);
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
-        let viewport = self.view.viewport();
+        let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             let slot =
@@ -3684,7 +3699,7 @@ impl DomHost for RuntimeDomHost {
             return Ok(Vec::new());
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
-        let viewport = self.view.viewport();
+        let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             let slots =
@@ -3694,7 +3709,7 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn viewport_size(&mut self) -> (f64, f64) {
-        self.view.viewport()
+        self.view().viewport()
     }
 
     fn computed_list_image(&mut self, element: u64) -> Result<String, DomHostError> {
@@ -3770,7 +3785,7 @@ impl DomHost for RuntimeDomHost {
             return Ok(Vec::new());
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
-        let viewport = self.view.viewport();
+        let viewport = self.view().viewport();
         self.read_host_at(index, |doc| {
             let cached = self.cached_layout(doc, &overrides, &adopted)?;
             let resample = self.resample_time_for_layout(doc);
@@ -3785,7 +3800,7 @@ impl DomHost for RuntimeDomHost {
             return Ok(ClientRect::EMPTY);
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
-        let viewport = self.view.viewport();
+        let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             let resample = self.resample_time_for_layout(document);
@@ -3804,7 +3819,7 @@ impl DomHost for RuntimeDomHost {
             return Ok(ae_js_vm::LayoutBoxMetrics::EMPTY);
         }
         let (overrides, adopted) = self.cssom_state_for_doc(index)?;
-        let viewport = self.view.viewport();
+        let viewport = self.view().viewport();
         self.read_host_at(index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             hit_test::box_metrics_in(&cached.0, &cached.1, viewport, document, slot)
@@ -3831,7 +3846,7 @@ impl DomHost for RuntimeDomHost {
             }
         };
         let (overrides, adopted) = self.cssom_state_for_doc(t_index)?;
-        let viewport = self.view.viewport();
+        let viewport = self.view().viewport();
         self.read_host_at(t_index, |document| {
             let cached = self.cached_layout(document, &overrides, &adopted)?;
             let resample = self.resample_time_for_layout(document);
@@ -3860,7 +3875,7 @@ impl DomHost for RuntimeDomHost {
             let Some(style) = styles.cssom_style(slot, pseudo) else {
                 return Ok(String::new());
             };
-            let viewport = self.view.viewport();
+            let viewport = self.view().viewport();
             let root_font_px = element_child(doc, doc.root())
                 .ok()
                 .flatten()
@@ -3912,14 +3927,15 @@ impl DomHost for RuntimeDomHost {
     fn layout_revision(&self) -> Option<u64> {
         let shared = self.shared.try_borrow().ok()?;
         let doc = shared.documents.first()?.try_borrow().ok()?;
-        let (vw, vh) = self.view.viewport();
+        let view = self.view();
+        let (vw, vh) = view.viewport();
         let scroll = doc.scroll_offset();
         // Spec: CSS Animations 1 §3 / Intersection Observer §2.4 / Resize
         // Observer §3.4. Only advance the observer layout revision with the
         // document timeline when a geometry-affecting transition is running or
         // the view samples live `@keyframes` that can move or resize boxes.
         let has_geometry_anims = doc.has_geometry_affecting_transitions()
-            || (self.view.samples_live_animation_clock()
+            || (view.samples_live_animation_clock()
                 && doc.has_active_css_animations()
                 && !matches!(
                     self.cached_anim_impact(&shared),
@@ -3960,7 +3976,7 @@ impl DomHost for RuntimeDomHost {
             let Some(style) = styles.cssom_style(slot, None) else {
                 return Ok(None);
             };
-            let viewport = self.view.viewport();
+            let viewport = self.view().viewport();
             let root_font_px = element_child(doc, doc.root())
                 .ok()
                 .flatten()
@@ -4035,7 +4051,7 @@ impl DomHost for RuntimeDomHost {
                 return Ok(0);
             }
             let styles = self.cached_styles(doc, false, &overrides, &adopted)?;
-            let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
+            let fonts = self.view().font_set_with_cssom(doc, &overrides, &adopted)?;
             let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
                 .map_err(|e| DomHostError::Host(e.to_string()))?;
             Ok(u32::try_from(positions.len()).unwrap_or(u32::MAX))
@@ -4061,7 +4077,7 @@ impl DomHost for RuntimeDomHost {
                 ));
             }
             let styles = self.cached_styles(doc, false, &overrides, &adopted)?;
-            let fonts = self.view.font_set_with_cssom(doc, &overrides, &adopted)?;
+            let fonts = self.view().font_set_with_cssom(doc, &overrides, &adopted)?;
             let positions = svg::text_char_positions(doc, &styles, &fonts, slot)
                 .map_err(|e| DomHostError::Host(e.to_string()))?;
             let idx = usize::try_from(char_index).unwrap_or(usize::MAX);
@@ -4078,7 +4094,7 @@ impl DomHost for RuntimeDomHost {
         y: f64,
     ) -> Result<(Option<u64>, Option<u64>), DomHostError> {
         let (overrides, adopted) = self.cssom_state_for_doc(0)?;
-        let viewport = self.view.viewport();
+        let viewport = self.view().viewport();
         let hit = self.read_host_at(0, |doc| {
             let cached = self.cached_layout(doc, &overrides, &adopted)?;
             Ok(hit_test::unretargeted_element_from_point_in(
@@ -4115,7 +4131,7 @@ impl DomHost for RuntimeDomHost {
     fn media_query_matches(&mut self, query: &str) -> (String, bool) {
         let tokens = ae_css::parser::parse_component_values_str(query);
         let list = ae_css::media::parse_media_query_list(&tokens);
-        let env = hit_test::media_environment(self.view.viewport());
+        let env = hit_test::media_environment(self.view().viewport());
         let serialized = if list.queries.is_empty() {
             String::new()
         } else {
@@ -4134,7 +4150,8 @@ impl DomHost for RuntimeDomHost {
     fn style_sheet_css_text(&mut self, owner: u64) -> Result<Option<String>, DomHostError> {
         let (index, slot) = unpack(owner);
         let (overrides, _) = self.cssom_state_for_doc(index)?;
-        self.read_host_at(index, |doc| self.view.sheet_css_text(doc, slot, &overrides))
+        let view = self.view();
+        self.read_host_at(index, |doc| view.sheet_css_text(doc, slot, &overrides))
     }
 
     fn set_style_sheet_css_text(&mut self, owner: u64, css_text: &str) -> Result<(), DomHostError> {
@@ -4217,7 +4234,7 @@ impl DomHost for RuntimeDomHost {
             if !active {
                 return Ok(ae_js_vm::LinkedStylesheetOutcome::Skip);
             }
-            match self.view.load_linked_stylesheet(document, slot)? {
+            match self.view().load_linked_stylesheet(document, slot)? {
                 Some(false) => Ok(ae_js_vm::LinkedStylesheetOutcome::Failed),
                 Some(true) | None => Ok(ae_js_vm::LinkedStylesheetOutcome::Loaded),
             }

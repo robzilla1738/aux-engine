@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use ae_js_syntax::{ModuleItem, Script, Stmt};
 
@@ -61,8 +62,9 @@ pub(crate) enum ExportRec {
 pub(crate) struct PreparedModule {
     /// Stable id. Relative specifiers resolve against it.
     pub id: String,
-    /// Parsed module.
-    pub script: Script,
+    /// Parsed module (shared via `Arc` so extending the module graph on dynamic
+    /// `import()` never deep-clones previously parsed ASTs).
+    pub script: Arc<Script>,
     /// Import bindings.
     pub imports: Vec<ImportRec>,
     /// Export entries.
@@ -119,6 +121,9 @@ pub(crate) struct NewModule {
     pub bytes: Option<Vec<u8>>,
     /// Requested module type.
     pub kind: ModuleType,
+    /// Pre-parsed AST when `kind == ModuleType::Source`, avoiding a second parse
+    /// when `collect_new_sources` already parsed the module to discover imports.
+    pub script: Option<Arc<Script>>,
 }
 
 /// Where an import reads.
@@ -157,7 +162,7 @@ impl DiscoveredModule {
     ) -> PreparedModule {
         PreparedModule {
             id: self.id,
-            script: self.script,
+            script: Arc::new(self.script),
             imports,
             exports,
             deps,
@@ -284,14 +289,14 @@ pub(crate) fn extend_graph_with_map(
                     });
                 }
                 (
-                    synthetic_default_script()?,
+                    Arc::new(synthetic_default_script()?),
                     Some(module.source.clone()),
                     None,
                     None,
                 )
             }
             ModuleType::Text => (
-                synthetic_default_script()?,
+                Arc::new(synthetic_default_script()?),
                 None,
                 Some(module.source.clone()),
                 None,
@@ -302,13 +307,23 @@ pub(crate) fn extend_graph_with_map(
                         message: format!("{}: byte loader returned no bytes", module.id),
                     });
                 };
-                (synthetic_default_script()?, None, None, Some(bytes))
+                (
+                    Arc::new(synthetic_default_script()?),
+                    None,
+                    None,
+                    Some(bytes),
+                )
             }
             ModuleType::Source => {
-                let script =
-                    ae_js_syntax::parse_module(&module.source).map_err(|err| ResolveError {
-                        message: format!("{}: {err}", module.id),
-                    })?;
+                let script = if let Some(parsed) = &module.script {
+                    Arc::clone(parsed)
+                } else {
+                    Arc::new(ae_js_syntax::parse_module(&module.source).map_err(|err| {
+                        ResolveError {
+                            message: format!("{}: {err}", module.id),
+                        }
+                    })?)
+                };
                 (script, None, None, None)
             }
         };

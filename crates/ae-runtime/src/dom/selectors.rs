@@ -98,25 +98,48 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// Descendant elements of `scope` in tree order. The scope node itself is excluded.
-fn descendant_elements(document: &Document, scope: NodeSlot) -> Result<Vec<NodeSlot>, DomError> {
-    let mut elements = Vec::new();
-    let mut stack = vec![scope];
-    while let Some(node) = stack.pop() {
-        if node != scope && is_element(document, node) {
-            elements.push(node);
-        }
-        let mut children = Vec::new();
-        let mut child = document.first_child(node)?;
-        while let Some(current) = child {
-            children.push(current);
-            child = document.next_sibling(current)?;
-        }
-        for child in children.into_iter().rev() {
-            stack.push(child);
-        }
+/// Advances to the next descendant of `scope` in WHATWG DOM tree order without
+/// heap allocation (first child, then next sibling, then climbing parents up to
+/// `scope`).
+fn next_descendant(
+    document: &Document,
+    scope: NodeSlot,
+    current: NodeSlot,
+) -> Result<Option<NodeSlot>, DomError> {
+    if let Some(child) = document.first_child(current)? {
+        return Ok(Some(child));
     }
-    Ok(elements)
+    let mut node = current;
+    while node != scope {
+        if let Some(sibling) = document.next_sibling(node)? {
+            return Ok(Some(sibling));
+        }
+        let Some(parent) = document.parent(node)? else {
+            return Ok(None);
+        };
+        node = parent;
+    }
+    Ok(None)
+}
+
+/// Visits descendant elements of `scope` in tree order (excluding `scope`
+/// itself) with zero intermediate allocation, stopping early when `visit`
+/// returns `Ok(false)`.
+///
+/// Spec: WHATWG DOM §4.2.6 (tree-order descendant traversal).
+fn visit_descendant_elements<E: From<DomError>>(
+    document: &Document,
+    scope: NodeSlot,
+    mut visit: impl FnMut(NodeSlot) -> Result<bool, E>,
+) -> Result<(), E> {
+    let mut current = document.first_child(scope)?;
+    while let Some(node) = current {
+        if is_element(document, node) && !visit(node)? {
+            return Ok(());
+        }
+        current = next_descendant(document, scope, node)?;
+    }
+    Ok(())
 }
 
 /// Parses a selector list; any parse failure is `SyntaxError`.
@@ -139,16 +162,23 @@ pub(crate) fn query_selector(
     let scope = Scope::new(document, scope, &slots)?;
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
-    for node in descendant_elements(document, scope.root)? {
-        if matches_selector_list(
-            &list,
-            &StyleElement::new(document, node).with_slot_cache(&slots),
-            &context,
-        ) {
-            return Ok(Some(node));
-        }
-    }
-    Ok(None)
+    let mut found = None;
+    visit_descendant_elements(
+        document,
+        scope.root,
+        |node| -> Result<bool, SelectorError> {
+            if matches_selector_list(
+                &list,
+                &StyleElement::new(document, node).with_slot_cache(&slots),
+                &context,
+            ) {
+                found = Some(node);
+                return Ok(false);
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(found)
 }
 
 /// `querySelectorAll` (WHATWG DOM §4.2.6): every matching descendant in tree order.
@@ -167,15 +197,20 @@ pub(crate) fn query_selector_all(
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     let mut matches = Vec::new();
-    for node in descendant_elements(document, scope.root)? {
-        if matches_selector_list(
-            &list,
-            &StyleElement::new(document, node).with_slot_cache(&slots),
-            &context,
-        ) {
-            matches.push(node);
-        }
-    }
+    visit_descendant_elements(
+        document,
+        scope.root,
+        |node| -> Result<bool, SelectorError> {
+            if matches_selector_list(
+                &list,
+                &StyleElement::new(document, node).with_slot_cache(&slots),
+                &context,
+            ) {
+                matches.push(node);
+            }
+            Ok(true)
+        },
+    )?;
     Ok(matches)
 }
 
@@ -275,15 +310,17 @@ pub(crate) fn get_elements_by_tag_name(
         name
     };
     let mut matches = Vec::new();
-    for node in descendant_elements(document, scope)? {
-        let keep = all || {
-            let qualified = document.element_qualified_name(node)?;
-            qualified == query
-        };
+    visit_descendant_elements(document, scope, |node| -> Result<bool, SelectorError> {
+        let keep = all
+            || match document.element_prefix(node)? {
+                None => document.element_local_name(node)? == query,
+                Some(_) => document.element_qualified_name(node)? == query,
+            };
         if keep {
             matches.push(node);
         }
-    }
+        Ok(true)
+    })?;
     Ok(matches)
 }
 
@@ -302,16 +339,18 @@ pub(crate) fn get_elements_by_class_name(
         return Ok(Vec::new());
     }
     let mut matches = Vec::new();
-    for node in descendant_elements(document, scope)? {
-        let class = document.attribute(node, "class")?;
-        let Some(class) = class else {
-            continue;
+    visit_descendant_elements(document, scope, |node| -> Result<bool, SelectorError> {
+        let Some(class) = document.attribute(node, "class")? else {
+            return Ok(true);
         };
-        let classes: Vec<&str> = class.split_ascii_whitespace().collect();
-        if tokens.iter().all(|token| classes.contains(token)) {
+        if tokens
+            .iter()
+            .all(|token| class.split_ascii_whitespace().any(|c| c == *token))
+        {
             matches.push(node);
         }
-    }
+        Ok(true)
+    })?;
     Ok(matches)
 }
 
@@ -327,13 +366,14 @@ pub(crate) fn get_elements_by_name(
 ) -> Result<Vec<NodeSlot>, SelectorError> {
     const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
     let mut matches = Vec::new();
-    for node in descendant_elements(document, scope)? {
+    visit_descendant_elements(document, scope, |node| -> Result<bool, SelectorError> {
         if document.element_namespace_uri(node)? == Some(HTML_NS)
             && document.attribute(node, "name")? == Some(name)
         {
             matches.push(node);
         }
-    }
+        Ok(true)
+    })?;
     Ok(matches)
 }
 
@@ -356,12 +396,15 @@ pub(crate) fn get_element_by_id_in(
     if id.is_empty() {
         return Ok(None);
     }
-    for node in descendant_elements(document, scope)? {
+    let mut found = None;
+    visit_descendant_elements(document, scope, |node| -> Result<bool, SelectorError> {
         if document.attribute(node, "id")? == Some(id) {
-            return Ok(Some(node));
+            found = Some(node);
+            return Ok(false);
         }
-    }
-    Ok(None)
+        Ok(true)
+    })?;
+    Ok(found)
 }
 
 #[cfg(test)]

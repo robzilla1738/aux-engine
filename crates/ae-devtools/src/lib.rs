@@ -347,6 +347,16 @@ impl Session {
         self.realm.set_instruction_fuel(fuel);
     }
 
+    /// Sets the cooperative macrotask/animation-frame wall-clock deadline (`None` disables).
+    pub fn set_task_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.realm.set_task_deadline(deadline);
+    }
+
+    /// Sets the hard wall-clock evaluation deadline (`None` disables).
+    pub fn set_eval_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.realm.set_eval_deadline(deadline);
+    }
+
     /// Sets `document.currentScript` during classic script execution (WHATWG HTML §4.12.1).
     ///
     /// # Errors

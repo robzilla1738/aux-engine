@@ -3810,10 +3810,36 @@ impl<'gc> Interp<'gc> {
         Ok(count)
     }
 
+    /// Fires trusted `readystatechange` (`"interactive"`), `DOMContentLoaded`,
+    /// `readystatechange` (`"complete"`), and window `load` per WHATWG HTML §13.2.7.
     pub(crate) fn fire_dom_content_loaded_and_window_load_internal(
         &mut self,
     ) -> Result<(), Fail<'gc>> {
         let doc_handle = self.dom_primary_document_handle()?;
+        let doc_key = doc_handle.to_string();
+
+        // Step 1: transition current document readiness to "interactive" and
+        // fire non-bubbling `readystatechange` at `document`.
+        self.document_ready_state = "interactive";
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let ts_rs1 = self.dom_event_next_time_stamp()?;
+        let rs1_cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
+            "readystatechange".clone_into(&mut object.text);
+            object.number = ts_rs1;
+            object
+        })?;
+        let rs1 = Val::from_cell(rs1_cell);
+        self.dom_event_attach_own_is_trusted(rs1)?;
+        self.dom_dispatch_path_host_trusted(rs1, std::slice::from_ref(&doc_key))?;
+        self.drain_microtasks()?;
+
+        // Step 4: fire bubbling `DOMContentLoaded` at `document`.
         let proto = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
@@ -3829,10 +3855,36 @@ impl<'gc> Interp<'gc> {
         })?;
         let dcl = Val::from_cell(dcl_cell);
         self.dom_event_attach_own_is_trusted(dcl)?;
-        let dcl_path = self.dom_event_dispatch_keys(&doc_handle.to_string(), "DOMContentLoaded")?;
+        let dcl_path = self.dom_event_dispatch_keys(&doc_key, "DOMContentLoaded")?;
         self.dom_dispatch_path_host_trusted(dcl, &dcl_path)?;
         self.drain_microtasks()?;
 
+        // Step 7: transition current document readiness to "complete" and fire
+        // non-bubbling `readystatechange` at `document`.
+        self.document_ready_state = "complete";
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let ts_rs2 = self.dom_event_next_time_stamp()?;
+        let rs2_cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
+            "readystatechange".clone_into(&mut object.text);
+            object.number = ts_rs2;
+            object
+        })?;
+        let rs2 = Val::from_cell(rs2_cell);
+        self.dom_event_attach_own_is_trusted(rs2)?;
+        self.dom_dispatch_path_host_trusted(rs2, std::slice::from_ref(&doc_key))?;
+        self.drain_microtasks()?;
+
+        // Step 8: fire `load` at `window`.
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
         let ts2 = self.dom_event_next_time_stamp()?;
         let load_cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);

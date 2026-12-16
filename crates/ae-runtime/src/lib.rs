@@ -866,13 +866,13 @@ impl WindowProxy {
 
     fn install_dom_host(
         &mut self,
-        mut host: dom::RuntimeDomHost,
+        host: dom::RuntimeDomHost,
         document: dom::DocumentRef,
         view: Rc<dyn dom::DocumentView>,
     ) -> Result<(), RuntimeError> {
         self.dom_view = Some(Rc::clone(&view));
         let style = host.style_invalidation();
-        host.view = view;
+        host.set_document_view(view);
         let shared = host.shared_documents();
         self.realm
             .install_dom(Box::new(host))
@@ -2257,6 +2257,77 @@ mod tests {
                 after.live_cells
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn html_meta_media_ready_state_and_live_collection_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut loop_driver = EventLoop::for_document()?;
+        loop_driver.window().install_dom()?;
+        loop_driver.window().set_document_html(
+            r#"<!doctype html>
+            <html>
+              <head>
+                <meta id="cfg" name="app" http-equiv="x-test" content='{"ok":true}' media="all">
+                <link id="lnk" rel="preload" as="script" href="/app.js" crossorigin="anonymous">
+              </head>
+              <body>
+                <video id="vid" muted playsinline></video>
+                <div class="card">a</div>
+                <div class="card">b</div>
+                <script>
+                  window.__log = [document.readyState];
+                  document.addEventListener('readystatechange', function () {
+                    window.__log.push('rs:' + document.readyState);
+                  });
+                  document.addEventListener('DOMContentLoaded', function () {
+                    window.__log.push('dcl:' + document.readyState);
+                  });
+                  window.addEventListener('load', function () {
+                    window.__log.push('load:' + document.readyState);
+                  });
+                  var meta = document.getElementById('cfg');
+                  window.__meta = JSON.parse(meta.content).ok + ':' + meta.name + ':' + meta.httpEquiv;
+                  var vid = document.getElementById('vid');
+                  var pausedBefore = vid.paused;
+                  vid.play();
+                  var pausedPlay = vid.paused;
+                  vid.pause();
+                  window.__media = pausedBefore + ':' + pausedPlay + ':' + vid.paused + ':' + vid.muted + ':' + vid.playsInline;
+                  var divs = document.getElementsByTagName('div');
+                  var firstLen = divs.length;
+                  var firstText = divs[0].textContent + divs[1].textContent;
+                  var extra = document.createElement('div');
+                  extra.textContent = 'c';
+                  document.body.appendChild(extra);
+                  window.__live = firstLen + ':' + firstText + ':' + divs.length + ':' + divs[2].textContent;
+                </script>
+              </body>
+            </html>"#,
+        )?;
+        let report = loop_driver.window().run_classic_scripts()?;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        loop_driver
+            .window()
+            .realm
+            .fire_dom_content_loaded_and_window_load()?;
+        assert_eq!(
+            loop_driver.window().eval("window.__meta")?.value,
+            "true:app:x-test"
+        );
+        assert_eq!(
+            loop_driver.window().eval("window.__media")?.value,
+            "true:false:true:true:true"
+        );
+        assert_eq!(
+            loop_driver.window().eval("window.__live")?.value,
+            "2:ab:3:c"
+        );
+        assert_eq!(
+            loop_driver.window().eval("window.__log.join(',')")?.value,
+            "loading,rs:interactive,dcl:interactive,rs:complete,load:complete"
+        );
         Ok(())
     }
 }

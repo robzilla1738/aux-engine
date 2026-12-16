@@ -48,10 +48,16 @@ use crate::net_loader::{
 
 const MAX_CRITICAL_STYLESHEETS: usize = 32;
 const MAX_IMPORT_DEPTH: usize = 4;
-const MAX_CRITICAL_SCRIPTS: usize = 64;
+const MAX_CRITICAL_SCRIPTS: usize = 160;
 const MAX_MODULE_DEPTH: usize = 6;
 const MAX_PROGRESSIVE_SUBRESOURCES: usize = 256;
 const HIGH_PRIORITY_IMAGE_COUNT: usize = 6;
+/// Upper bound on Phase-1 critical stylesheet + script prefetching before
+/// emitting `CriticalReady` so a slow third-party resource cannot hang first
+/// paint across a full `page_deadline`.
+const CRITICAL_PHASE_BUDGET: Duration = Duration::from_secs(8);
+/// Per-resource ceiling during Phase-1 critical prefetching.
+const CRITICAL_RESOURCE_BUDGET: Duration = Duration::from_secs(4);
 
 /// Main-document request issued by [`ProgressiveNavigation::start_with_wake`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,14 +534,18 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
     };
 
     let discovered = discover_document_resources(&fetched.html, &base_url);
-    let page_deadline = Instant::now() + ctx.policy.page_deadline;
+    let now = Instant::now();
+    let page_deadline = now + ctx.policy.page_deadline;
+    let critical_deadline = now + ctx.policy.page_deadline.min(CRITICAL_PHASE_BUDGET);
+    let mut critical_policy = ctx.policy;
+    critical_policy.resource_timeout = ctx.policy.resource_timeout.min(CRITICAL_RESOURCE_BUDGET);
     let fetched_sheets = fetch_critical_stylesheets(
         &discovered.stylesheets,
         &base_url,
         &partition,
         &ctx.shared_cache,
-        ctx.policy,
-        page_deadline,
+        critical_policy,
+        critical_deadline,
         &ctx.cancelled,
     );
     if ctx.is_cancelled() {
@@ -548,8 +558,8 @@ fn run_progressive_navigation(ctx: &ProgressiveWorkerCtx, request: &ProgressiveR
         &discovered.inline_module_imports,
         &base_url,
         &partition,
-        ctx.policy,
-        page_deadline,
+        critical_policy,
+        critical_deadline,
         &ctx.cancelled,
     );
     if ctx.is_cancelled() {
@@ -947,16 +957,19 @@ fn collect_script_element(
         .trim()
         .to_ascii_lowercase();
     if let Ok(Some(src)) = doc.attribute(node, "src") {
-        // Spec: WHATWG HTML §4.12.1.1 — `<script async>` does not block HTML
-        // parsing or `DOMContentLoaded`, so slow third-party async scripts
-        // must not stall first usable paint (`CriticalReady`).
-        if doc.attribute(node, "async").ok().flatten().is_some() {
-            return;
-        }
         let is_exec = type_attr.is_empty()
             || type_attr == "module"
             || MimeType::parse(&type_attr).is_some_and(|m| script_mime(&m));
         if is_exec && let Ok(resolved) = resolve_reference(base_url, src) {
+            // Spec: WHATWG HTML §4.12.1.1 — skip slow cross-origin `<script async>`
+            // third-party trackers before `CriticalReady`, but preload same-origin
+            // `<script async>` app chunks (e.g. Next.js/Vite hydration bundles) so
+            // progressive pages hydrate cleanly without stalling on third-party tags.
+            if doc.attribute(node, "async").ok().flatten().is_some()
+                && !is_same_origin(base_url, &resolved)
+            {
+                return;
+            }
             out.scripts.push(resolved);
         }
     } else if type_attr == "module"
@@ -1208,45 +1221,125 @@ fn fetch_critical_scripts(
     preloaded
 }
 
+/// Returns `true` when `resolved` shares the same HTTP(S) origin (scheme, host,
+/// and effective port) as `base`.
+///
+/// Spec: WHATWG HTML §7.5 (tuple origin equality).
+fn is_same_origin(base: &Url, resolved: &str) -> bool {
+    let Ok(other) = Url::parse(resolved) else {
+        return false;
+    };
+    let default_port = |u: &Url| -> Option<u16> {
+        if let Some(p) = u.port() {
+            return Some(p);
+        }
+        match u.protocol().as_str() {
+            "http:" => Some(80),
+            "https:" => Some(443),
+            _ => None,
+        }
+    };
+    base.protocol() == other.protocol()
+        && base.hostname().eq_ignore_ascii_case(&other.hostname())
+        && default_port(base) == default_port(&other)
+}
+
 /// Lightweight static ES module `import`/`export ... from "..."` specifier scan
 /// used purely for off-thread prefetch discovery (actual module resolution and
 /// evaluation still run through `ae-js-vm`).
+///
+/// Handles both formatted and minified Rollup/Vite/esbuild syntax (multiple
+/// statements per line, `import{a}from"./chunk.js"`, `export*from"./b.js"`,
+/// and bare side-effect `import"./poly.js"`).
 fn extract_static_module_specifiers(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
     let mut specs = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if !(trimmed.starts_with("import") || trimmed.starts_with("export")) {
+    let mut i = 0usize;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    while i < len {
+        let b = bytes[i];
+        // Skip string literals so `from "..."` inside strings is not misread.
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
             continue;
         }
-        let rest = if let Some((_, after_from)) = trimmed.split_once(" from ") {
-            after_from.trim()
-        } else if let Some(after_imp) = trimmed.strip_prefix("import") {
-            let candidate = after_imp.trim();
-            if candidate.starts_with('"') || candidate.starts_with('\'') {
-                candidate
-            } else {
+        // Skip `//` and `/* ... */` comments.
+        if b == b'/' && i + 1 < len {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
                 continue;
             }
-        } else {
-            continue;
-        };
-        let mut chars = rest.chars();
-        let Some(quote @ ('"' | '\'')) = chars.next() else {
-            continue;
-        };
-        let mut spec = String::new();
-        for ch in chars {
-            if ch == quote {
-                if !spec.is_empty() {
-                    specs.push(spec);
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
                 }
-                break;
+                i = (i + 2).min(len);
+                continue;
             }
-            if ch == '\\' {
-                break;
-            }
-            spec.push(ch);
         }
+        let prev_is_ident = i > 0 && is_ident(bytes[i - 1]);
+        let matched_kw = if !prev_is_ident && bytes[i..].starts_with(b"from") {
+            let after = i + 4;
+            if after < len && is_ident(bytes[after]) {
+                None
+            } else {
+                Some(after)
+            }
+        } else if !prev_is_ident && bytes[i..].starts_with(b"import") {
+            let after = i + 6;
+            if after < len && is_ident(bytes[after]) {
+                None
+            } else {
+                Some(after)
+            }
+        } else {
+            None
+        };
+        if let Some(mut j) = matched_kw {
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                let start = j + 1;
+                let mut end = start;
+                let mut escaped = false;
+                while end < len && bytes[end] != quote {
+                    if bytes[end] == b'\\' || bytes[end] == b'\n' || bytes[end] == b'\r' {
+                        escaped = true;
+                        break;
+                    }
+                    end += 1;
+                }
+                if !escaped && end < len && end > start {
+                    if let Ok(spec) = std::str::from_utf8(&bytes[start..end]) {
+                        specs.push(spec.to_owned());
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
     }
     specs
 }
@@ -1338,5 +1431,45 @@ fn collect_component_value_urls(
             }
             ComponentValue::PreservedToken(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_static_module_specifiers_handles_minified_bundles() {
+        let minified = r#"import{a as b,c}from"./chunk-1.js";import"./poly.js";export*from'./reexp.js';const s="from \"./not-a-dep.js\"";/* from "./comment.js" */export{x}from"https://cdn.example/m.js";"#;
+        let specs = extract_static_module_specifiers(minified);
+        assert_eq!(
+            specs,
+            vec![
+                "./chunk-1.js".to_owned(),
+                "./poly.js".to_owned(),
+                "./reexp.js".to_owned(),
+                "https://cdn.example/m.js".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn discover_preloads_same_origin_async_scripts_but_skips_cross_origin_async()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = Url::parse("https://app.example/page")?;
+        let html = r#"<!doctype html><head>
+            <script src="/_next/static/chunks/app.js" async></script>
+            <script src="https://tracker.other/tag.js" async></script>
+            <script src="https://cdn.other/lib.js" defer></script>
+        </head><body></body>"#;
+        let discovered = discover_document_resources(html, &base);
+        assert_eq!(
+            discovered.scripts,
+            vec![
+                "https://app.example/_next/static/chunks/app.js".to_owned(),
+                "https://cdn.other/lib.js".to_owned(),
+            ]
+        );
+        Ok(())
     }
 }

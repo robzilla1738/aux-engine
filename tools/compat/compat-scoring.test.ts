@@ -1436,3 +1436,45 @@ test("historical Wave 6, Wave 7, and Wave 8 native reports stay immutable and au
     "substack-com",
   ]);
 });
+
+test("Moonshot 02 Node B v3-strict 100-site native baseline preserves dual-scoring, binary provenance, and zero-crash integrity", () => {
+  const nodeBSha = "eecc44525fa97e87ac8515e5b01b7dd6465a149c";
+  const report = loadNativeJourneyReport(
+    join(evidenceDir, "native-journeys-100-moonshot02-b-2026-12-16.json"),
+  );
+  assert.equal(report.schema, NATIVE_JOURNEY_REPORT_SCHEMA_V3);
+  assert.equal(report.scoringVersion, NATIVE_SCORING_STRICT);
+  assert.equal(report.legacyScoringVersion, NATIVE_SCORING_LEGACY);
+  assert.equal(report.engineSha, nodeBSha);
+  assert.equal(report.chromeVersion, "160.0.8195.7");
+  assert.equal(
+    report.binaryIdentity?.binarySha256,
+    "3da45d6cb65847a7ce987e25ea6f0c9b04de81aa25dd9710390a13598ff76a77",
+  );
+  assert.equal(report.binaryIdentity?.machoUuid, "126DF7D7-54FE-35B8-B681-B67201557E12");
+
+  const dual = summarizeNativeJourneyDual(report.journeys);
+  assert.equal(dual.strict.allDenominator, 100);
+  assert.equal(dual.strict.allPassed, 49);
+  assert.equal(dual.strict.allFailed, 43);
+  assert.equal(dual.strict.allBlockedExternal, 8);
+  assert.equal(dual.strict.matchedReachableDenominator, 92);
+  assert.equal(dual.strict.crashes, 0);
+  assert.equal(dual.legacy.allPassed, 50);
+  assert.equal(dual.harnessCorrections.legacyPassedStrictFailed, 1);
+  assert.deepEqual(dual.harnessCorrections.legacyPassedStrictFailedIds, ["bbc-com"]);
+
+  // Confirm all 5 historical probe groups are present and accounted for.
+  const byId = new Map(report.journeys.map((j) => [j.id, j]));
+  assert.equal(byId.get("apple-com")?.status, "passed");
+  assert.equal(byId.get("vercel-com")?.status, "passed");
+  assert.equal(byId.get("withaux-com")?.status, "passed");
+  assert.equal(byId.get("developer-mozilla-org")?.status, "passed");
+  assert.equal(byId.get("wikipedia-org")?.status, "passed");
+
+  const w8Raw = readJsonObject(join(evidenceDir, "wave8-100-2026-12-15.json"));
+  const overlap = computeNativeHeadlessOverlap(report, w8Raw);
+  assert.equal(overlap.nativePassed, 49);
+  assert.equal(overlap.nativePassedOnRecognizableDesktop, 39);
+  assert.equal(overlap.nativePassedOnPriorityRecognizableDesktop, 7);
+});

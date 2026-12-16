@@ -775,3 +775,303 @@ fn static_flex_item_with_z_index_paints_above_later_auto_absolute() -> TestResul
     assert_eq!(list.items[1].node, red_slot);
     Ok(())
 }
+
+fn named_element<'a>(
+    node: NodeSlot,
+    style: &'a ComputedStyle,
+    children: Vec<Node<'a>>,
+) -> ElementNode<'a> {
+    ElementNode {
+        name: "div",
+        style,
+        node: Some(node),
+        first_line: None,
+        marker: None,
+        children,
+    }
+}
+
+fn hit_at(scene: &ae_paint::HitTestScene, x: f32, y: f32) -> Result<Option<NodeSlot>, String> {
+    Ok(scene
+        .hit_test_point(ae_raster::Point { x, y })
+        .map_err(|e| e.to_string())?
+        .map(|r| r.dom_node))
+}
+
+#[test]
+fn hit_test_scene_respects_transforms_clips_stacking_and_pointer_events() -> TestResult {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("height", "200px"),
+    ]);
+    let shifted_style = styles(&[
+        ("position", "absolute"),
+        ("left", "10px"),
+        ("top", "10px"),
+        ("width", "40px"),
+        ("height", "40px"),
+        ("transform", "translate(80px, 20px)"),
+        ("background-color", "red"),
+    ]);
+    let overlay_none_style = styles(&[
+        ("position", "absolute"),
+        ("left", "80px"),
+        ("top", "20px"),
+        ("width", "60px"),
+        ("height", "60px"),
+        ("z-index", "10"),
+        ("pointer-events", "none"),
+        ("background-color", "rgba(0,0,255,0.2)"),
+    ]);
+    let clip_parent_style = styles(&[
+        ("position", "absolute"),
+        ("left", "10px"),
+        ("top", "100px"),
+        ("width", "50px"),
+        ("height", "50px"),
+        ("overflow-x", "hidden"),
+        ("overflow-y", "hidden"),
+        ("border-top-left-radius", "25px"),
+        ("border-top-right-radius", "25px"),
+        ("border-bottom-right-radius", "25px"),
+        ("border-bottom-left-radius", "25px"),
+    ]);
+    let clipped_child_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+        ("background-color", "green"),
+    ]);
+
+    let shifted_id = NodeSlot::new(10, 1);
+    let overlay_id = NodeSlot::new(11, 1);
+    let clip_parent_id = NodeSlot::new(12, 1);
+    let clipped_child_id = NodeSlot::new(13, 1);
+
+    let tree = layout_document(
+        &root_style,
+        vec![
+            Node::Element(named_element(shifted_id, &shifted_style, Vec::new())),
+            Node::Element(named_element(overlay_id, &overlay_none_style, Vec::new())),
+            Node::Element(named_element(
+                clip_parent_id,
+                &clip_parent_style,
+                vec![Node::Element(named_element(
+                    clipped_child_id,
+                    &clipped_child_style,
+                    Vec::new(),
+                ))],
+            )),
+        ],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |_, fragment| match fragment.node {
+        Some(n) if n == shifted_id => Some(shifted_style.clone()),
+        Some(n) if n == overlay_id => Some(overlay_none_style.clone()),
+        Some(n) if n == clip_parent_id => Some(clip_parent_style.clone()),
+        Some(n) if n == clipped_child_id => Some(clipped_child_style.clone()),
+        _ => None,
+    })?;
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let _ = builder.build();
+    let scene = builder.hit_test_scene();
+
+    // Unshifted original position (20, 20) misses shifted element.
+    assert_eq!(hit_at(&scene, 20.0, 20.0)?, None);
+    // Transformed position (100, 40) passes through `pointer-events: none` overlay to shifted element.
+    assert_eq!(hit_at(&scene, 100.0, 40.0)?, Some(shifted_id));
+    let bounds = scene
+        .bounds_of(shifted_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("shifted bounds missing")?;
+    assert!((bounds.x0 - 90.0).abs() <= 0.1 && (bounds.y0 - 30.0).abs() <= 0.1);
+    assert!((bounds.x1 - 130.0).abs() <= 0.1 && (bounds.y1 - 70.0).abs() <= 0.1);
+
+    // Inside circular `border-radius: 25px` clip at center (35, 125) hits child.
+    assert_eq!(hit_at(&scene, 35.0, 125.0)?, Some(clipped_child_id));
+    // Corner outside circular `border-radius: 25px` clip (12, 102) is clipped out!
+    assert_ne!(hit_at(&scene, 12.0, 102.0)?, Some(clipped_child_id));
+    // Overflow outside clip box (80, 125) is clipped out.
+    assert_eq!(hit_at(&scene, 80.0, 125.0)?, None);
+    Ok(())
+}
+
+#[test]
+fn hit_test_scene_nested_overflow_scroll_moves_paint_and_hit_identically() -> TestResult {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("height", "200px"),
+    ]);
+    let scroller_style = styles(&[
+        ("display", "block"),
+        ("width", "120px"),
+        ("height", "60px"),
+        ("overflow-y", "auto"),
+    ]);
+    let top_item_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "50px"),
+        ("background-color", "red"),
+    ]);
+    let bottom_item_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "50px"),
+        ("background-color", "blue"),
+    ]);
+
+    let scroller_id = NodeSlot::new(20, 1);
+    let top_id = NodeSlot::new(21, 1);
+    let bottom_id = NodeSlot::new(22, 1);
+
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(named_element(
+            scroller_id,
+            &scroller_style,
+            vec![
+                Node::Element(named_element(top_id, &top_item_style, Vec::new())),
+                Node::Element(named_element(bottom_id, &bottom_item_style, Vec::new())),
+            ],
+        ))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |_, fragment| match fragment.node {
+        Some(n) if n == scroller_id => Some(scroller_style.clone()),
+        Some(n) if n == top_id => Some(top_item_style.clone()),
+        Some(n) if n == bottom_id => Some(bottom_item_style.clone()),
+        _ => None,
+    })?;
+
+    // Scroll = 0: (50, 20) hits top item; (50, 80) is outside scroller clip.
+    let mut builder0 = DisplayListBuilder::new(&tree, &map);
+    let _ = builder0.build();
+    let scene0 = builder0.hit_test_scene();
+    assert_eq!(hit_at(&scene0, 50.0, 20.0)?, Some(top_id));
+    assert_eq!(hit_at(&scene0, 50.0, 80.0)?, None);
+    let container = scene0
+        .scroll_container_at(ae_raster::Point { x: 50.0, y: 20.0 })
+        .map_err(|e| e.to_string())?
+        .ok_or("missing scroll container")?;
+    assert_eq!(container.dom_node, scroller_id);
+    assert!((container.max_scroll_y - 40.0).abs() <= 0.5);
+
+    // Scroll nested container down by 40px: bottom item moves from y=[50,100] to y=[10,60]!
+    let mut builder1 = DisplayListBuilder::new(&tree, &map);
+    let mut offsets = HashMap::new();
+    offsets.insert(scroller_id, ae_raster::Point { x: 0.0, y: 40.0 });
+    builder1.set_element_scroll_offsets(offsets);
+    let list1 = builder1.build();
+    let scene1 = builder1.hit_test_scene();
+
+    assert_eq!(hit_at(&scene1, 50.0, 30.0)?, Some(bottom_id));
+    // Scrolled top item is now clipped above y=0, and bottom item below y=60 is clipped too.
+    assert_eq!(hit_at(&scene1, 50.0, 70.0)?, None);
+    // Verify painted display item for bottom_id uses the exact same scrolled transform.
+    let bottom_item = list1
+        .items
+        .iter()
+        .find(|item| {
+            matches!(
+                item.kind,
+                DisplayItemKind::SolidRect { color, .. }
+                    if (color.b - 1.0).abs() < 0.01 && color.r < 0.01
+            )
+        })
+        .ok_or("missing painted blue bottom item")?;
+    let tx = builder1
+        .properties()
+        .transforms
+        .to_root(bottom_item.transform)
+        .map_err(|e| e.to_string())?;
+    let painted_top = tx.transform_point(ae_raster::Point { x: 50.0, y: 50.0 });
+    assert!(
+        (painted_top.y - 10.0).abs() <= 0.1,
+        "painted y should be shifted by -40px to 10.0, got {}",
+        painted_top.y
+    );
+    Ok(())
+}
+
+#[test]
+fn hit_test_scene_scroll_container_respects_stacking_order() -> TestResult {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("height", "200px"),
+    ]);
+    let modal_scroller_style = styles(&[
+        ("position", "absolute"),
+        ("left", "0px"),
+        ("top", "0px"),
+        ("width", "100px"),
+        ("height", "50px"),
+        ("z-index", "20"),
+        ("overflow-y", "auto"),
+    ]);
+    let bg_scroller_style = styles(&[
+        ("position", "absolute"),
+        ("left", "0px"),
+        ("top", "0px"),
+        ("width", "100px"),
+        ("height", "50px"),
+        ("z-index", "1"),
+        ("overflow-y", "auto"),
+    ]);
+    let tall_child_style = styles(&[
+        ("display", "block"),
+        ("width", "80px"),
+        ("height", "120px"),
+        ("background-color", "gray"),
+    ]);
+
+    let modal_id = NodeSlot::new(30, 1);
+    let modal_child_id = NodeSlot::new(31, 1);
+    let bg_id = NodeSlot::new(32, 1);
+    let bg_child_id = NodeSlot::new(33, 1);
+
+    let tree = layout_document(
+        &root_style,
+        vec![
+            Node::Element(named_element(
+                modal_id,
+                &modal_scroller_style,
+                vec![Node::Element(named_element(
+                    modal_child_id,
+                    &tall_child_style,
+                    Vec::new(),
+                ))],
+            )),
+            Node::Element(named_element(
+                bg_id,
+                &bg_scroller_style,
+                vec![Node::Element(named_element(
+                    bg_child_id,
+                    &tall_child_style,
+                    Vec::new(),
+                ))],
+            )),
+        ],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |_, fragment| match fragment.node {
+        Some(n) if n == modal_id => Some(modal_scroller_style.clone()),
+        Some(n) if n == bg_id => Some(bg_scroller_style.clone()),
+        Some(n) if n == modal_child_id || n == bg_child_id => Some(tall_child_style.clone()),
+        _ => None,
+    })?;
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let _ = builder.build();
+    let scene = builder.hit_test_scene();
+
+    // Even though `bg_id` appears later in DOM order, `modal_id` has z-index: 20.
+    let target = scene
+        .scroll_container_at(ae_raster::Point { x: 40.0, y: 25.0 })
+        .map_err(|e| e.to_string())?
+        .ok_or("missing modal scroll container")?;
+    assert_eq!(target.dom_node, modal_id);
+    Ok(())
+}

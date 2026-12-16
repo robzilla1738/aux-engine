@@ -1008,13 +1008,7 @@ fn window_post_message<'gc>(
         if !vm.is_callable(deliver_fn)? {
             return Err(host("missing postMessage delivery callback"));
         }
-        vm.timer_schedule(
-            deliver_fn,
-            Val::number(0.0),
-            &[cloned_root.get(vm), origin_root.get(vm)],
-            false,
-            4,
-        )?;
+        vm.queue_event_loop_task(deliver_fn, &[cloned_root.get(vm), origin_root.get(vm)])?;
         Ok(Val::undef())
     })
 }

@@ -1995,6 +1995,51 @@ fn message_channel_delivers_tasks_in_fifo_order() -> TestResult {
     Ok(())
 }
 
+/// Spec: WHATWG HTML §8.6.1 step 11 vs §9.3.3 (`MessagePort.postMessage`).
+/// The 4 ms nested-timer clamp applies solely to `setTimeout`/`setInterval`
+/// chains past nesting level 5, never to `MessageChannel` task chains (such as
+/// React 19's scheduler).
+#[test]
+fn message_channel_chain_is_not_clamped_by_html_4ms_timer_nesting() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "var mcSteps = 0;
+         var ch = new MessageChannel();
+         ch.port1.onmessage = function() {
+             mcSteps++;
+             if (mcSteps < 12) ch.port2.postMessage(null);
+         };
+         ch.port2.postMessage(null);",
+    )?;
+    let outcome = window.run_due_timers(0)?;
+    assert_eq!(outcome.errors, Vec::<String>::new());
+    assert_eq!(
+        window.eval("String(mcSteps)")?.value,
+        "12",
+        "MessageChannel chain must complete in one pump without 4ms timer clamping"
+    );
+    assert_eq!(window.next_timer_deadline()?, None);
+
+    // Nested setTimeout(fn, 0) beyond depth 5 MUST still clamp to 4 ms.
+    window.eval(
+        "var stSteps = 0;
+         function step() {
+             stSteps++;
+             if (stSteps < 10) setTimeout(step, 0);
+         }
+         setTimeout(step, 0);",
+    )?;
+    let _ = window.run_due_timers(0)?;
+    assert_eq!(
+        window.eval("String(stSteps)")?.value,
+        "5",
+        "nested setTimeout(fn, 0) must clamp at nesting level > 5"
+    );
+    assert_eq!(window.next_timer_deadline()?, Some(4));
+    Ok(())
+}
+
 #[test]
 fn foreach_and_mutation_observer_survive_minor_gc_mid_callback() -> TestResult {
     let mut loop_host = EventLoop::for_document()?;

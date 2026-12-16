@@ -183,7 +183,7 @@ impl<'gc> Interp<'gc> {
         if !self.is_callable(deliver_fn)? {
             return Err(host("missing MessagePort delivery callback"));
         }
-        self.timer_schedule(deliver_fn, Val::number(0.0), &[port, data], false, 4)?;
+        self.queue_event_loop_task(deliver_fn, &[port, data])?;
         Ok(())
     }
 

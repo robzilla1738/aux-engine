@@ -13,7 +13,7 @@ use ae_base::NodeSlot;
 use ae_css::font_face::{FontFaceSource, UnicodeRange};
 use ae_css::media::MediaEnvironment;
 use ae_css::parser::ComponentValue;
-use ae_css::stylesheet::{RuleCondition, Stylesheet};
+use ae_css::stylesheet::{KeyframesRule, NamedDefinition, RuleCondition, Stylesheet};
 use ae_css::tokenizer::Token;
 use ae_css::values::{LengthPercentage, ValueContext, parse_angle};
 use ae_dom::{Document, DomError, Namespace, SlotAssignments};
@@ -46,9 +46,126 @@ const VIEWPORT_HEIGHT: f64 = 768.0;
 /// Per-tree-scope adopted stylesheet map (`None` for the `Document`, `Some(host)` for a shadow root).
 pub type AdoptedSheetMap = HashMap<Option<NodeSlot>, Vec<Arc<Stylesheet>>>;
 
+/// Layout and bounding-geometry impact of active CSS `@keyframes` animations
+/// in a resolved [`StyleMap`].
+///
+/// Spec: CSS Animations 1 §3 / CSSOM View §5 / Intersection Observer §2.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimationLayoutImpact {
+    /// Every active `@keyframes` animation only touches strictly
+    /// geometry-invariant paint properties (`opacity`, colors, shadows,
+    /// filters, `clip-path`, `mask-*`). Neither layout nor observer bounding
+    /// rects depend on the document timeline clock.
+    None,
+    /// At least one active `@keyframes` animation touches `transform` /
+    /// `translate` / `scale` / `rotate`, and every such element is classified
+    /// as [`ae_style::AnimationFastKind::CompositorOnly`] so the fragment tree
+    /// stays valid and `hit_test` resamples live transforms in O(1).
+    CompositorTransformOnly,
+    /// At least one active `@keyframes` animation affects layout or combines
+    /// `transform` with non-compositor paint properties, requiring full
+    /// cascade + layout rebuilds when the animation clock advances.
+    FullRebuild,
+}
+
+fn keyframes_declares_transform(rule: &KeyframesRule) -> bool {
+    rule.keyframes.iter().any(|block| {
+        block.declarations.iter().any(|raw| {
+            ae_style::expand_shorthands(std::slice::from_ref(raw))
+                .iter()
+                .any(|decl| {
+                    matches!(
+                        decl.name.as_str(),
+                        "transform" | "translate" | "scale" | "rotate"
+                    )
+                })
+        })
+    })
+}
+
+/// Classifies how active `@keyframes` animations in `styles` affect layout and
+/// visual bounding geometry across the resolved stylesheets.
+///
+/// Spec: CSS Animations 1 §3 / CSSOM View §5 / Intersection Observer §2.4.
+#[must_use]
+pub fn classify_animation_layout_impact<S: std::hash::BuildHasher>(
+    styles: &StyleMap,
+    sheets: &[Arc<Stylesheet>],
+    shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>, S>,
+) -> AnimationLayoutImpact {
+    let mut has_any_active = false;
+    for node in styles.style_nodes() {
+        let Some(style) = styles.style(node) else {
+            continue;
+        };
+        if style.active_animations.is_empty() {
+            continue;
+        }
+        if style.fast_animations.is_none() {
+            return AnimationLayoutImpact::FullRebuild;
+        }
+        has_any_active = true;
+    }
+    if !has_any_active {
+        return AnimationLayoutImpact::None;
+    }
+
+    let mut anim_has_transform: HashMap<&str, bool> = HashMap::new();
+    for sheet in sheets.iter().chain(shadow_sheets.values().flatten()) {
+        for scoped in &sheet.scoped_definitions {
+            if let NamedDefinition::Animation(kf) = &scoped.definition {
+                let tf = keyframes_declares_transform(kf);
+                anim_has_transform
+                    .entry(kf.name.as_str())
+                    .and_modify(|existing| *existing |= tf)
+                    .or_insert(tf);
+            }
+        }
+        for (name, kf) in &sheet.keyframes {
+            let tf = keyframes_declares_transform(kf);
+            anim_has_transform
+                .entry(name.as_str())
+                .and_modify(|existing| *existing |= tf)
+                .or_insert(tf);
+        }
+    }
+
+    let mut impact = AnimationLayoutImpact::None;
+    for node in styles.style_nodes() {
+        let Some(style) = styles.style(node) else {
+            continue;
+        };
+        if style.active_animations.is_empty() {
+            continue;
+        }
+        let Some(fast) = &style.fast_animations else {
+            return AnimationLayoutImpact::FullRebuild;
+        };
+        let touches_transform = style
+            .active_animations
+            .iter()
+            .any(|name| anim_has_transform.get(name.as_str()) != Some(&false));
+        if touches_transform {
+            if fast.kind() == ae_style::AnimationFastKind::CompositorOnly {
+                impact = AnimationLayoutImpact::CompositorTransformOnly;
+            } else {
+                return AnimationLayoutImpact::FullRebuild;
+            }
+        }
+    }
+    impact
+}
+
 pub trait DocumentView {
     /// CSS viewport size, width then height.
     fn viewport(&self) -> (f64, f64);
+
+    /// Whether [`Self::styles_with_cssom`] and [`Self::layout_with_cssom`]
+    /// sample CSS `@keyframes` animations at [`Document::transition_time_ms`]
+    /// rather than freezing them at the timeline origin (`0.0`).
+    fn samples_live_animation_clock(&self) -> bool {
+        false
+    }
 
     /// Recompute style from the current DOM without forcing layout.
     ///
@@ -114,6 +231,28 @@ pub trait DocumentView {
         _adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment), DomHostError> {
         self.layout(document)
+    }
+
+    /// Lay out the current DOM including CSSOM rule overrides and
+    /// `adoptedStyleSheets`, also classifying how active `@keyframes`
+    /// animations affect layout and bounding geometry.
+    ///
+    /// # Errors
+    /// Returns the host's resource, cascade or layout failure.
+    fn layout_with_cssom_classified(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment, AnimationLayoutImpact), DomHostError> {
+        let (styles, fragment) =
+            self.layout_with_cssom(document, sheet_overrides, adopted_sheets)?;
+        let impact = if styles.has_active_animations() {
+            AnimationLayoutImpact::FullRebuild
+        } else {
+            AnimationLayoutImpact::None
+        };
+        Ok((styles, fragment, impact))
     }
 
     /// Build the active [`FontSet`] including `@font-face` rules for `document`.
@@ -255,13 +394,22 @@ pub(super) fn boxes_in(
     viewport: (f64, f64),
     document: &Document,
     element: NodeSlot,
+    resample_time_ms: Option<f64>,
 ) -> Result<Vec<PhysicalRect>, DomHostError> {
     if !document.is_connected(element).map_err(dom_host_error)? {
         return Ok(Vec::new());
     }
     let root_font_px = root_font_size_px(document, styles, viewport);
     let mut boxes = Vec::new();
-    collect_element_boxes_transformed(root, styles, element, viewport, root_font_px, &mut boxes);
+    collect_element_boxes_transformed(
+        root,
+        styles,
+        element,
+        viewport,
+        root_font_px,
+        resample_time_ms,
+        &mut boxes,
+    );
     Ok(boxes)
 }
 
@@ -314,6 +462,7 @@ pub(super) fn intersection_clip_rect_in(
     document: &Document,
     root_opt: Option<NodeSlot>,
     target: NodeSlot,
+    resample_time_ms: Option<f64>,
 ) -> Result<Option<ClientRect>, DomHostError> {
     if !document.is_connected(target).map_err(dom_host_error)? {
         return Ok(None);
@@ -345,6 +494,7 @@ pub(super) fn intersection_clip_rect_in(
         stop_root,
         viewport,
         root_font_px,
+        resample_time_ms,
     )
     .map_err(dom_host_error)
 }
@@ -471,6 +621,25 @@ fn styles_with_loader(
     adopted_sheets: &AdoptedSheetMap,
     suppress_visited: bool,
 ) -> Result<StyleMap, DomHostError> {
+    styles_with_loader_classified(
+        document,
+        loader,
+        color_profile_fetch,
+        sheet_overrides,
+        adopted_sheets,
+        suppress_visited,
+    )
+    .map(|(styles, _)| styles)
+}
+
+fn styles_with_loader_classified(
+    document: &Document,
+    loader: &mut dyn StylesheetLoader,
+    color_profile_fetch: Option<ColorProfileFetch<'_>>,
+    sheet_overrides: &HashMap<NodeSlot, String>,
+    adopted_sheets: &AdoptedSheetMap,
+    suppress_visited: bool,
+) -> Result<(StyleMap, AnimationLayoutImpact), DomHostError> {
     let mut collected = collect_stylesheets_with_overrides(document, loader, sheet_overrides)
         .map_err(dom_host_error)?;
     if let Some(fetch) = color_profile_fetch {
@@ -505,15 +674,18 @@ fn styles_with_loader(
     )
     .map_err(dom_host_error)?;
     if !has_container_queries(&sheets, &shadow_sheets) {
-        return Ok(initial);
+        let impact = classify_animation_layout_impact(&initial, &sheets, &shadow_sheets);
+        return Ok((initial, impact));
     }
     let Some(container_boxes) = measure_container_boxes(document, &initial) else {
-        return Ok(initial);
+        let impact = classify_animation_layout_impact(&initial, &sheets, &shadow_sheets);
+        return Ok((initial, impact));
     };
     if container_boxes.is_empty() {
-        return Ok(initial);
+        let impact = classify_animation_layout_impact(&initial, &sheets, &shadow_sheets);
+        return Ok((initial, impact));
     }
-    RenderTree::build_scoped_with_options(
+    let styles = RenderTree::build_scoped_with_options(
         document,
         &sheets,
         &shadow_sheets,
@@ -524,7 +696,9 @@ fn styles_with_loader(
             animation_time_ms: 0.0,
         },
     )
-    .map_err(dom_host_error)
+    .map_err(dom_host_error)?;
+    let impact = classify_animation_layout_impact(&styles, &sheets, &shadow_sheets);
+    Ok((styles, impact))
 }
 
 fn has_container_queries(
@@ -730,9 +904,28 @@ impl DocumentView for OfflineView {
         sheet_overrides: &HashMap<NodeSlot, String>,
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment), DomHostError> {
-        let styles = self.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
+        self.layout_with_cssom_classified(document, sheet_overrides, adopted_sheets)
+            .map(|(styles, fragment, _)| (styles, fragment))
+    }
+
+    fn layout_with_cssom_classified(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment, AnimationLayoutImpact), DomHostError> {
+        let mut loader = NoLoader;
+        let (styles, impact) = styles_with_loader_classified(
+            document,
+            &mut loader,
+            None,
+            sheet_overrides,
+            adopted_sheets,
+            false,
+        )?;
         let fonts = FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?;
-        layout_with_styles(styles, document, fonts)
+        let (styles, fragment) = layout_with_styles(styles, document, fonts)?;
+        Ok((styles, fragment, impact))
     }
 }
 
@@ -801,9 +994,29 @@ impl DocumentView for FileDocumentView {
         sheet_overrides: &HashMap<NodeSlot, String>,
         adopted_sheets: &AdoptedSheetMap,
     ) -> Result<(StyleMap, Fragment), DomHostError> {
-        let styles = self.styles_with_cssom(document, sheet_overrides, adopted_sheets)?;
+        self.layout_with_cssom_classified(document, sheet_overrides, adopted_sheets)
+            .map(|(styles, fragment, _)| (styles, fragment))
+    }
+
+    fn layout_with_cssom_classified(
+        &self,
+        document: &Document,
+        sheet_overrides: &HashMap<NodeSlot, String>,
+        adopted_sheets: &AdoptedSheetMap,
+    ) -> Result<(StyleMap, Fragment, AnimationLayoutImpact), DomHostError> {
+        let mut loader = self.loader.clone();
+        let profile_loader = self.loader.clone();
+        let (styles, impact) = styles_with_loader_classified(
+            document,
+            &mut loader,
+            Some(&|href| profile_loader.read_bytes(href)),
+            sheet_overrides,
+            adopted_sheets,
+            false,
+        )?;
         let fonts = self.font_set_with_cssom(document, sheet_overrides, adopted_sheets)?;
-        layout_with_styles(styles, document, fonts)
+        let (styles, fragment) = layout_with_styles(styles, document, fonts)?;
+        Ok((styles, fragment, impact))
     }
 
     fn font_set_with_cssom(
@@ -1222,6 +1435,7 @@ fn walk_intersection_clip(
     stop_root: Option<NodeSlot>,
     viewport: (f64, f64),
     root_font_px: f64,
+    resample_time_ms: Option<f64>,
 ) -> Result<Option<ClientRect>, DomError> {
     let mut clip = ClientRect {
         x: -1.0e18,
@@ -1246,8 +1460,14 @@ fn walk_intersection_clip(
         if !is_doc_root_el
             && let Some(style) = styles.style(cb)
             && style_clips_overflow(style)
-            && let Some(mut pad_rect) =
-                transformed_padding_rect(frag_root, styles, cb, viewport, root_font_px)
+            && let Some(mut pad_rect) = transformed_padding_rect(
+                frag_root,
+                styles,
+                cb,
+                viewport,
+                root_font_px,
+                resample_time_ms,
+            )
         {
             let (clip_x, clip_y) = overflow_clip_axes(style);
             if !clip_x {
@@ -1431,6 +1651,7 @@ fn collect_element_boxes_transformed(
     element: NodeSlot,
     viewport: (f64, f64),
     root_font_px: f64,
+    resample_time_ms: Option<f64>,
     boxes: &mut Vec<PhysicalRect>,
 ) {
     collect_transformed(
@@ -1439,6 +1660,7 @@ fn collect_element_boxes_transformed(
         element,
         viewport,
         root_font_px,
+        resample_time_ms,
         Affine2D::IDENTITY,
         boxes,
     );
@@ -1449,18 +1671,21 @@ fn collect_element_boxes_transformed(
             element,
             viewport,
             root_font_px,
+            resample_time_ms,
             Affine2D::IDENTITY,
             boxes,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_transformed(
     fragment: &Fragment,
     styles: &StyleMap,
     element: NodeSlot,
     viewport: (f64, f64),
     root_font_px: f64,
+    resample_time_ms: Option<f64>,
     parent_affine: Affine2D,
     boxes: &mut Vec<PhysicalRect>,
 ) {
@@ -1471,6 +1696,7 @@ fn collect_transformed(
             fragment.rect,
             viewport,
             root_font_px,
+            resample_time_ms,
         ))
     } else {
         parent_affine
@@ -1485,18 +1711,21 @@ fn collect_transformed(
             element,
             viewport,
             root_font_px,
+            resample_time_ms,
             own_affine,
             boxes,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_inline_text_transformed(
     fragment: &Fragment,
     styles: &StyleMap,
     element: NodeSlot,
     viewport: (f64, f64),
     root_font_px: f64,
+    resample_time_ms: Option<f64>,
     parent_affine: Affine2D,
     boxes: &mut Vec<PhysicalRect>,
 ) {
@@ -1507,6 +1736,7 @@ fn collect_inline_text_transformed(
             fragment.rect,
             viewport,
             root_font_px,
+            resample_time_ms,
         ))
     } else {
         parent_affine
@@ -1524,6 +1754,7 @@ fn collect_inline_text_transformed(
             element,
             viewport,
             root_font_px,
+            resample_time_ms,
             own_affine,
             boxes,
         );
@@ -1536,6 +1767,7 @@ fn transformed_padding_rect(
     element: NodeSlot,
     viewport: (f64, f64),
     root_font_px: f64,
+    resample_time_ms: Option<f64>,
 ) -> Option<ClientRect> {
     find_transformed_padding(
         root,
@@ -1543,16 +1775,19 @@ fn transformed_padding_rect(
         element,
         viewport,
         root_font_px,
+        resample_time_ms,
         Affine2D::IDENTITY,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_transformed_padding(
     fragment: &Fragment,
     styles: &StyleMap,
     element: NodeSlot,
     viewport: (f64, f64),
     root_font_px: f64,
+    resample_time_ms: Option<f64>,
     parent_affine: Affine2D,
 ) -> Option<ClientRect> {
     let own_affine = if let Some(node) = border_box(fragment) {
@@ -1562,6 +1797,7 @@ fn find_transformed_padding(
             fragment.rect,
             viewport,
             root_font_px,
+            resample_time_ms,
         ))
     } else {
         parent_affine
@@ -1576,9 +1812,15 @@ fn find_transformed_padding(
         return Some(client_rect(own_affine.map_rect(pad)));
     }
     for child in &fragment.children {
-        if let Some(found) =
-            find_transformed_padding(child, styles, element, viewport, root_font_px, own_affine)
-        {
+        if let Some(found) = find_transformed_padding(
+            child,
+            styles,
+            element,
+            viewport,
+            root_font_px,
+            resample_time_ms,
+            own_affine,
+        ) {
             return Some(found);
         }
     }
@@ -1591,10 +1833,19 @@ fn fragment_local_affine(
     rect: PhysicalRect,
     viewport: (f64, f64),
     root_font_px: f64,
+    resample_time_ms: Option<f64>,
 ) -> Affine2D {
-    let Some(style) = styles.style(node) else {
+    let Some(base_style) = styles.style(node) else {
         return Affine2D::IDENTITY;
     };
+    let resampled = resample_time_ms.and_then(|time_ms| {
+        base_style
+            .fast_animations
+            .as_ref()
+            .and_then(|fast| fast.resample_compositor(base_style, time_ms))
+            .map(|(updated, _)| updated)
+    });
+    let style: &ComputedStyle = resampled.as_ref().unwrap_or(base_style);
     let Some(PropertyValue::Tokens(tokens)) = style.get("transform") else {
         return Affine2D::IDENTITY;
     };

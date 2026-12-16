@@ -390,19 +390,45 @@ pub struct ActiveCssAnimation {
 }
 
 impl ActiveCssAnimation {
+    /// Spec: CSS Animations 1 §4.2 / Web Animations 1 §3.8.2. Active duration
+    /// in milliseconds (`f64::INFINITY` for infinite iterations, `0.0` for
+    /// non-positive duration or iteration count).
+    #[must_use]
+    pub fn active_duration_ms(&self) -> f64 {
+        if self.duration_ms <= 0.0 || self.iterations <= 0.0 {
+            0.0
+        } else if self.iterations.is_infinite() {
+            f64::INFINITY
+        } else {
+            self.duration_ms * self.iterations
+        }
+    }
+
+    /// Whether this animation is still actively running at `now` on the
+    /// document timeline (neither finished, nor paused, nor past the end of
+    /// its finite active phase).
+    ///
+    /// Spec: CSS Animations 1 §4.2 / Web Animations 1 §3.5.3 (after phase).
+    #[must_use]
+    pub fn is_running_at(&self, now: f64) -> bool {
+        if self.finished || self.paused_at_ms.is_some() {
+            return false;
+        }
+        let active_duration = self.active_duration_ms();
+        if active_duration.is_infinite() {
+            return true;
+        }
+        let elapsed = (now - self.start_ms) - self.delay_ms;
+        elapsed < active_duration
+    }
+
     /// Spec: CSS Animations 1 §4.2. Sample the timeline independently of style changes.
     fn sample(&mut self, now: f64, name: &str, events: &mut Vec<PendingAnimationEvent>) {
         if self.finished || self.paused_at_ms.is_some() {
             return;
         }
         let elapsed = (now - self.start_ms) - self.delay_ms;
-        let active_duration = if self.duration_ms <= 0.0 || self.iterations <= 0.0 {
-            0.0
-        } else if self.iterations.is_infinite() {
-            f64::INFINITY
-        } else {
-            self.duration_ms * self.iterations
-        };
+        let active_duration = self.active_duration_ms();
         if elapsed >= 0.0 {
             if !self.started {
                 self.started = true;
@@ -453,6 +479,38 @@ impl ActiveCssAnimation {
             }
         }
     }
+}
+
+/// Whether a canonical CSS transition property name is strictly
+/// geometry-invariant (cannot affect layout boxes, `getBoundingClientRect`,
+/// `ResizeObserver`, or `IntersectionObserver`).
+fn is_geometry_invariant_transition_property(name: &str) -> bool {
+    matches!(
+        name,
+        "opacity"
+            | "filter"
+            | "backdrop-filter"
+            | "color"
+            | "background-color"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "outline-color"
+            | "text-decoration-color"
+            | "caret-color"
+            | "box-shadow"
+            | "text-shadow"
+            | "clip-path"
+            | "mask-position"
+            | "-webkit-mask-position"
+            | "mask-image"
+            | "-webkit-mask-image"
+    )
 }
 
 /// CSS `@keyframes` animation event kind (CSS Animations 1 §4.2).
@@ -2451,16 +2509,39 @@ impl Document {
         })
     }
 
-    /// Whether any connected element has an unfinished finite CSS `@keyframes`
-    /// animation lifecycle.
+    /// Whether any connected element has a running CSS transition on a property
+    /// that can affect layout or visual bounding geometry (excluding strictly
+    /// geometry-invariant paint properties such as `opacity`, colors, shadows,
+    /// filters, `clip-path`, and `mask-*`).
+    ///
+    /// Spec: CSS Transitions 1 §3 / CSSOM View §5 / Intersection Observer §2.4.
+    #[must_use]
+    pub fn has_geometry_affecting_transitions(&self) -> bool {
+        let states = self.transition_states.borrow();
+        states.iter().any(|(slot, state)| {
+            (state.active.is_some()
+                || state
+                    .active_properties
+                    .keys()
+                    .any(|prop| !is_geometry_invariant_transition_property(prop)))
+                && self.is_connected(*slot).unwrap_or(false)
+        })
+    }
+
+    /// Whether any connected element has an active CSS `@keyframes` animation
+    /// lifecycle at [`Self::transition_time_ms`] (not finished, not paused, and
+    /// not yet past its finite active duration).
+    ///
+    /// Spec: CSS Animations 1 §4.2 / Web Animations 1 §3.5.3.
     #[must_use]
     pub fn has_active_css_animations(&self) -> bool {
+        let now = self.transition_time_ms();
         let states = self.transition_states.borrow();
         states.iter().any(|(slot, state)| {
             state
                 .active_animations
                 .values()
-                .any(|anim| !anim.finished && anim.paused_at_ms.is_none())
+                .any(|anim| anim.is_running_at(now))
                 && self.is_connected(*slot).unwrap_or(false)
         })
     }

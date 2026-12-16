@@ -152,16 +152,6 @@ impl<'gc> Interp<'gc> {
             let extra: Vec<_> = extra.iter().map(|value| vm.root_native(*value)).collect();
             let number = vm.to_number(delay)?;
             let requested = delay_ms(number);
-            let registry = vm.timer_registry()?;
-            let registry = vm.root_native(registry);
-            let now = ms(vm.timer_number(registry.get(vm), "now")?);
-            let next = vm.timer_number(registry.get(vm), "next")?;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let id = if next.is_finite() && next >= 1.0 {
-                next as u64
-            } else {
-                1
-            };
             // Spec: WHATWG HTML §8.6.1 steps 10–11 ("timer initialization steps"):
             // increment the nesting level from the currently executing timer; if
             // the resulting nesting level is greater than 5 and timeout is less
@@ -173,25 +163,79 @@ impl<'gc> Interp<'gc> {
             } else {
                 requested
             };
-            let deadline = now.saturating_add(effective_delay);
             // A repeating timer's interval never drops below 1 ms (or 4 ms once
             // nested past 5): a zero-delay interval would otherwise fire forever
             // inside one pump.
             let interval = if repeat { effective_delay.max(1) } else { 0 };
+            let extra_vals: Vec<Val<'gc>> = extra.iter().map(|root| root.get(vm)).collect();
+            vm.enqueue_task_record(
+                callback.get(vm),
+                &extra_vals,
+                effective_delay,
+                interval,
+                nesting,
+            )
+        })
+    }
+
+    /// Queues a non-timer event-loop task (e.g. `MessagePort.postMessage`,
+    /// `window.postMessage`, async `XMLHttpRequest` delivery) at the current
+    /// host timestamp without incrementing `timer_nesting` or applying the
+    /// WHATWG HTML §8.6.1 4 ms nested-timer clamp.
+    ///
+    /// Spec: WHATWG HTML §8.1.7.2 ("queue a task"), §9.3.3 (`MessagePort`),
+    /// §9.4.3 (`window.postMessage`). The 4 ms clamp applies solely to timer
+    /// initialization steps (§8.6.1 step 11), not to message-port or
+    /// networking task sources.
+    pub(crate) fn queue_event_loop_task(
+        &mut self,
+        callback: Val<'gc>,
+        extra: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("parameter 1 is not of type 'Function'"));
+        }
+        self.enqueue_task_record(callback, extra, 0, 0, 0)
+    }
+
+    fn enqueue_task_record(
+        &mut self,
+        callback: Val<'gc>,
+        extra: &[Val<'gc>],
+        effective_delay: i64,
+        interval: i64,
+        nesting: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.with_native_roots(|vm| {
+            let callback = vm.root_native(callback);
+            let extra: Vec<_> = extra.iter().map(|value| vm.root_native(*value)).collect();
+            let registry = vm.timer_registry()?;
+            let registry = vm.root_native(registry);
+            let now = ms(vm.timer_number(registry.get(vm), "now")?);
+            let next = vm.timer_number(registry.get(vm), "next")?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let id = if next.is_finite() && next >= 1.0 {
+                next as u64
+            } else {
+                1
+            };
+            let deadline = now.saturating_add(effective_delay);
             let args = vm.new_array()?;
+            let args = vm.root_native(args);
             for (index, value) in extra.iter().enumerate() {
-                vm.set_str(args, &index.to_string(), value.get(vm), true)?;
+                vm.set_str(args.get(vm), &index.to_string(), value.get(vm), true)?;
             }
             let record = vm.new_object()?;
+            let record = vm.root_native(record);
             #[allow(clippy::cast_precision_loss)]
-            vm.timer_set_number(record, "id", id as f64)?;
-            vm.set_str(record, "callback", callback.get(vm), true)?;
-            vm.set_str(record, "args", args, true)?;
+            vm.timer_set_number(record.get(vm), "id", id as f64)?;
+            vm.set_str(record.get(vm), "callback", callback.get(vm), true)?;
+            vm.set_str(record.get(vm), "args", args.get(vm), true)?;
             #[allow(clippy::cast_precision_loss)]
-            vm.timer_set_number(record, "deadline", deadline as f64)?;
+            vm.timer_set_number(record.get(vm), "deadline", deadline as f64)?;
             #[allow(clippy::cast_precision_loss)]
-            vm.timer_set_number(record, "interval", interval as f64)?;
-            vm.timer_set_number(record, "nesting", f64::from(nesting))?;
+            vm.timer_set_number(record.get(vm), "interval", interval as f64)?;
+            vm.timer_set_number(record.get(vm), "nesting", f64::from(nesting))?;
             // Reuse the first cleared slot so long-lived timer queues stay O(live).
             let length = vm.timer_len(registry.get(vm))?;
             let mut target_index = length;
@@ -202,7 +246,12 @@ impl<'gc> Interp<'gc> {
                     break;
                 }
             }
-            vm.set_str(registry.get(vm), &target_index.to_string(), record, true)?;
+            vm.set_str(
+                registry.get(vm),
+                &target_index.to_string(),
+                record.get(vm),
+                true,
+            )?;
             #[allow(clippy::cast_precision_loss)]
             vm.timer_set_number(registry.get(vm), "next", (id + 1) as f64)?;
             #[allow(clippy::cast_precision_loss)]
@@ -310,11 +359,9 @@ impl<'gc> Interp<'gc> {
                 }
                 record.set(vm, current);
                 let interval = vm.timer_number(record.get(vm), "interval")?;
-                let callback = vm.get_str(record.get(vm), "callback")?;
-                let args = vm.get_str(record.get(vm), "args")?;
                 let nesting_val = vm.timer_number(record.get(vm), "nesting")?;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let record_nesting = if nesting_val.is_finite() && nesting_val >= 1.0 {
+                let record_nesting = if nesting_val.is_finite() && nesting_val >= 0.0 {
                     nesting_val as u32
                 } else {
                     1
@@ -324,6 +371,8 @@ impl<'gc> Interp<'gc> {
                     // Spec §8.6.1: a one-shot timer is removed before its steps run.
                     vm.set_str(registry.get(vm), &index.to_string(), Val::undef(), true)?;
                 }
+                let callback = vm.get_str(record.get(vm), "callback")?;
+                let args = vm.get_str(record.get(vm), "args")?;
                 let mut call_args = Vec::new();
                 let arg_len = vm.timer_len(args)?;
                 for arg_index in 0..arg_len {

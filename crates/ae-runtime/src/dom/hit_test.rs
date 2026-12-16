@@ -214,6 +214,22 @@ pub trait DocumentView {
         effective_sheet_text(document, owner, &mut loader, sheet_overrides).map_err(dom_host_error)
     }
 
+    /// Fetches and validates a connected `<link rel="stylesheet">` element.
+    ///
+    /// Spec: WHATWG HTML §4.2.4.11 ("Link type `stylesheet`"). Returns
+    /// `Ok(Some(true))` on load success, `Ok(Some(false))` on HTTP/network
+    /// failure, or `Ok(None)` when this view has no external resource loader.
+    ///
+    /// # Errors
+    /// Returns a DOM host error if the node cannot be inspected.
+    fn load_linked_stylesheet(
+        &self,
+        _document: &Document,
+        _owner: NodeSlot,
+    ) -> Result<Option<bool>, DomHostError> {
+        Ok(None)
+    }
+
     /// Lay out the current DOM, retaining the cascade used to build the boxes.
     ///
     /// # Errors

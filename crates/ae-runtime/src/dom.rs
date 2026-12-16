@@ -150,6 +150,9 @@ pub(crate) struct SharedDocuments {
     /// mutation callback, so it records the element here and the window
     /// prepares the batch at its next safe point.
     pending_scripts: Vec<NodeSlot>,
+    /// Connected HTML `<link rel="stylesheet">` handles whose linked resource
+    /// load task must be queued on the realm event loop (WHATWG HTML §4.2.4.11).
+    pending_stylesheet_links: Vec<u64>,
     /// Monotonic revision bumped whenever primary-document tree/CSSOM state changes.
     doc_epoch: u64,
     /// Monotonic revision bumped on paint-only mutations (e.g. `<canvas>` 2D
@@ -344,6 +347,7 @@ impl RuntimeDomHost {
             cssom_sheet_overrides: std::collections::HashMap::new(),
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
+            pending_stylesheet_links: Vec::new(),
             doc_epoch: 0,
             paint_epoch: 0,
             cached_layout: None,
@@ -435,6 +439,7 @@ impl RuntimeDomHost {
             cssom_sheet_overrides: std::collections::HashMap::new(),
             adopted_sheets: std::collections::HashMap::new(),
             pending_scripts: Vec::new(),
+            pending_stylesheet_links: Vec::new(),
             doc_epoch: 0,
             paint_epoch: 0,
             cached_layout: None,
@@ -568,6 +573,7 @@ impl SharedDocuments {
         // The queued elements belong to the replaced tree; their slots are
         // stale once the new document body is installed.
         self.pending_scripts.clear();
+        self.pending_stylesheet_links.clear();
         self.bump_layout_epoch();
     }
 
@@ -581,6 +587,22 @@ impl SharedDocuments {
     /// Removes every queued script element, in insertion order.
     pub(crate) fn take_pending_scripts(&mut self) -> Vec<NodeSlot> {
         std::mem::take(&mut self.pending_scripts)
+    }
+
+    /// Records `handle` for asynchronous `<link rel="stylesheet">` load event
+    /// delivery unless it is already queued.
+    pub(crate) fn queue_pending_stylesheet_link(&mut self, handle: u64) {
+        if !self.pending_stylesheet_links.contains(&handle) {
+            self.pending_stylesheet_links.push(handle);
+        }
+    }
+
+    /// Drains queued `<link rel="stylesheet">` handles in insertion order.
+    pub(crate) fn take_pending_stylesheet_links(&mut self) -> Vec<u64> {
+        if self.pending_stylesheet_links.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.pending_stylesheet_links)
     }
 
     pub(crate) fn has_nested_source(&self, host_slot: NodeSlot, source: &str) -> bool {
@@ -686,6 +708,67 @@ impl RuntimeDomHost {
             shared.queue_pending_script(slot);
         }
         Ok(())
+    }
+
+    /// Queues connected HTML `<link rel="stylesheet">` elements from a host
+    /// tree insertion so the realm schedules their asynchronous `load`/`error`
+    /// networking tasks (WHATWG HTML §4.2.4 & §4.2.4.11).
+    fn note_inserted_stylesheet_links(
+        &self,
+        index: usize,
+        candidates: &[NodeSlot],
+    ) -> Result<(), DomHostError> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let document = self.document_at(index)?;
+        let active = {
+            let document = document
+                .try_borrow()
+                .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+            let mut active = Vec::new();
+            for slot in candidates {
+                if document.is_connected(*slot).map_err(dom_host_error)?
+                    && stylesheets::is_active_stylesheet_link(&document, *slot)
+                        .map_err(dom_host_error)?
+                {
+                    active.push(pack_in(index, *slot));
+                }
+            }
+            active
+        };
+        if active.is_empty() {
+            return Ok(());
+        }
+        let mut shared = self
+            .shared
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        for handle in active {
+            shared.queue_pending_stylesheet_link(handle);
+        }
+        Ok(())
+    }
+
+    /// Queues a connected `<link rel="stylesheet">` element when a relevant
+    /// attribute (`href`, `rel`, `disabled`, `type`) changes in a way that
+    /// triggers stylesheet resource loading (WHATWG HTML §4.2.4.11).
+    fn note_mutated_stylesheet_link_attr(
+        &self,
+        index: usize,
+        slot: NodeSlot,
+        attr_name: &str,
+        changed: bool,
+    ) -> Result<(), DomHostError> {
+        if !changed
+            || !(attr_name.eq_ignore_ascii_case("href")
+                || attr_name.eq_ignore_ascii_case("rel")
+                || attr_name.eq_ignore_ascii_case("disabled")
+                || attr_name.eq_ignore_ascii_case("type"))
+        {
+            return Ok(());
+        }
+        self.note_inserted_stylesheet_links(index, &[slot])
     }
 
     fn cssom_state_for_doc(
@@ -1251,6 +1334,26 @@ fn script_candidates(document: &Document, node: NodeSlot) -> Result<Vec<NodeSlot
     Ok(scripts)
 }
 
+/// HTML `link` elements in `node`'s subtree, collected before a fragment moves
+/// its children into the target parent.
+fn stylesheet_link_candidates(
+    document: &Document,
+    node: NodeSlot,
+) -> Result<Vec<NodeSlot>, DomError> {
+    let mut descendants = Vec::new();
+    collect_preorder(document, node, &mut descendants)?;
+    let mut links = Vec::new();
+    if is_html_element(document, node, "link")? {
+        links.push(node);
+    }
+    for slot in descendants {
+        if is_html_element(document, slot, "link")? {
+            links.push(slot);
+        }
+    }
+    Ok(links)
+}
+
 /// Host report for a tree move that would need document adoption.
 ///
 /// Spec: WHATWG DOM §4.2.3 "adopt". `ae-dom` rows belong to one heap, so this
@@ -1650,7 +1753,12 @@ impl DomHost for RuntimeDomHost {
         }
         // Collected before the insertion: a fragment detaches its children as
         // it moves them, so the subtree is only readable now.
-        let scripts = self.read_at(index, |document| script_candidates(document, child_slot))?;
+        let (scripts, links) = self.read_at(index, |document| {
+            Ok((
+                script_candidates(document, child_slot)?,
+                stylesheet_link_candidates(document, child_slot)?,
+            ))
+        })?;
         let (affects_connected, style_changed) = self
             .read_at(index, |document| {
                 let connected = index == 0
@@ -1671,6 +1779,7 @@ impl DomHost for RuntimeDomHost {
         }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
+        self.note_inserted_stylesheet_links(index, &links)?;
         Ok(())
     }
 
@@ -1695,7 +1804,12 @@ impl DomHost for RuntimeDomHost {
             }
             None => None,
         };
-        let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
+        let (scripts, links) = self.read_at(index, |document| {
+            Ok((
+                script_candidates(document, node_slot)?,
+                stylesheet_link_candidates(document, node_slot)?,
+            ))
+        })?;
         let (affects_connected, style_changed) = self
             .read_at(index, |document| {
                 let connected = index == 0
@@ -1716,6 +1830,7 @@ impl DomHost for RuntimeDomHost {
         }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
+        self.note_inserted_stylesheet_links(index, &links)?;
         Ok(pack_in(index, inserted))
     }
 
@@ -1726,7 +1841,12 @@ impl DomHost for RuntimeDomHost {
         if node_document != index || child_document != index {
             return Err(cross_document());
         }
-        let scripts = self.read_at(index, |document| script_candidates(document, node_slot))?;
+        let (scripts, links) = self.read_at(index, |document| {
+            Ok((
+                script_candidates(document, node_slot)?,
+                stylesheet_link_candidates(document, node_slot)?,
+            ))
+        })?;
         // A replacement removes the old child and inserts the new one, so either
         // side can change structural matching (`:nth-child`, `:empty`, `:has`).
         let (affects_connected, style_changed) = self
@@ -1752,6 +1872,7 @@ impl DomHost for RuntimeDomHost {
         }
         self.clear_sheet_override(index, parent_slot);
         self.note_inserted_scripts(index, &scripts)?;
+        self.note_inserted_stylesheet_links(index, &links)?;
         Ok(pack_in(index, replaced))
     }
 
@@ -2040,15 +2161,17 @@ impl DomHost for RuntimeDomHost {
 
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        let changed = self.with_at_no_layout(index, |document| {
+        let (value_changed, layout_changed) = self.with_at_no_layout(index, |document| {
             let same = document.attribute(slot, name).ok().flatten() == Some(value);
             document.set_attribute(slot, name, value)?;
-            Ok(index == 0 && !same && document.is_connected(slot)?)
+            let connected = document.is_connected(slot)?;
+            Ok((!same && connected, index == 0 && !same && connected))
         })?;
-        if changed {
+        if layout_changed {
             self.bump_primary_layout_epoch();
             self.style.mark_dirty();
         }
+        self.note_mutated_stylesheet_link_attr(index, slot, name, value_changed)?;
         Ok(())
     }
 
@@ -2060,13 +2183,19 @@ impl DomHost for RuntimeDomHost {
         value: &str,
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        let connected = self.with_at_no_layout(index, |document| {
+        let (value_changed, connected) = self.with_at_no_layout(index, |document| {
+            let same = namespace.is_none()
+                && document.attribute(slot, qualified_name).ok().flatten() == Some(value);
             document.set_attribute_ns(slot, namespace, qualified_name, value)?;
-            Ok(index == 0 && document.is_connected(slot)?)
+            let is_conn = document.is_connected(slot)?;
+            Ok((!same && is_conn, index == 0 && is_conn))
         })?;
         if connected {
             self.bump_primary_layout_epoch();
             self.style.mark_dirty();
+        }
+        if namespace.is_none() {
+            self.note_mutated_stylesheet_link_attr(index, slot, qualified_name, value_changed)?;
         }
         Ok(())
     }
@@ -2220,28 +2349,40 @@ impl DomHost for RuntimeDomHost {
         local_name: &str,
     ) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        let connected = self.with_at_no_layout(index, |document| {
+        let (existed_connected, connected) = self.with_at_no_layout(index, |document| {
+            let existed = namespace.is_none()
+                && document
+                    .attribute(slot, local_name)
+                    .ok()
+                    .flatten()
+                    .is_some();
             document.remove_attribute_ns(slot, namespace, local_name)?;
-            Ok(index == 0 && document.is_connected(slot)?)
+            let is_conn = document.is_connected(slot)?;
+            Ok((existed && is_conn, index == 0 && is_conn))
         })?;
         if connected {
             self.bump_primary_layout_epoch();
             self.style.mark_dirty();
+        }
+        if namespace.is_none() {
+            self.note_mutated_stylesheet_link_attr(index, slot, local_name, existed_connected)?;
         }
         Ok(())
     }
 
     fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        let changed = self.with_at_no_layout(index, |document| {
+        let (existed_connected, changed) = self.with_at_no_layout(index, |document| {
             let existed = document.attribute(slot, name).ok().flatten().is_some();
             document.remove_attribute(slot, name)?;
-            Ok(index == 0 && existed && document.is_connected(slot)?)
+            let is_conn = document.is_connected(slot)?;
+            Ok((existed && is_conn, index == 0 && existed && is_conn))
         })?;
         if changed {
             self.bump_primary_layout_epoch();
             self.style.mark_dirty();
         }
+        self.note_mutated_stylesheet_link_attr(index, slot, name, existed_connected)?;
         Ok(())
     }
 
@@ -2305,11 +2446,15 @@ impl DomHost for RuntimeDomHost {
 
     fn set_inner_html(&mut self, handle: u64, html: &str) -> Result<(), DomHostError> {
         let (index, slot) = unpack(handle);
-        self.with_at(index, |document| document.set_inner_html(slot, html))?;
+        let links = self.with_at(index, |document| {
+            document.set_inner_html(slot, html)?;
+            stylesheet_link_candidates(document, slot)
+        })?;
         // The fragment parser can insert elements and non-empty text, so this
         // always participates in structural matching.
         self.style.mark_dirty();
         self.clear_sheet_override(index, slot);
+        self.note_inserted_stylesheet_links(index, &links)?;
         Ok(())
     }
 
@@ -3054,7 +3199,7 @@ impl DomHost for RuntimeDomHost {
                 "the node is not a shadow root".to_owned(),
             ));
         };
-        self.with_at(index, |document| {
+        let links = self.with_at(index, |document| {
             let root = slot_of(root);
             // Spec: WHATWG HTML §13.2.6, fragment parsing. The shadow root is
             // not an element, so parse into a context element named after the
@@ -3068,9 +3213,10 @@ impl DomHost for RuntimeDomHost {
             while let Some(child) = document.first_child(context)? {
                 document.append_child(root, child)?;
             }
-            Ok(())
+            stylesheet_link_candidates(document, root)
         })?;
         self.style.mark_dirty();
+        self.note_inserted_stylesheet_links(index, &links)?;
         Ok(())
     }
 
@@ -4038,6 +4184,32 @@ impl DomHost for RuntimeDomHost {
         // `adoptedStyleSheets` participates in the cascade for that tree scope.
         self.style.mark_dirty();
         Ok(())
+    }
+
+    fn take_pending_stylesheet_links(&mut self) -> Vec<u64> {
+        self.shared
+            .try_borrow_mut()
+            .map(|mut shared| shared.take_pending_stylesheet_links())
+            .unwrap_or_default()
+    }
+
+    fn load_linked_stylesheet(
+        &mut self,
+        handle: u64,
+    ) -> Result<ae_js_vm::LinkedStylesheetOutcome, DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.read_host_at(index, |document| {
+            let active = document.is_connected(slot).map_err(dom_host_error)?
+                && stylesheets::is_active_stylesheet_link(document, slot)
+                    .map_err(dom_host_error)?;
+            if !active {
+                return Ok(ae_js_vm::LinkedStylesheetOutcome::Skip);
+            }
+            match self.view.load_linked_stylesheet(document, slot)? {
+                Some(false) => Ok(ae_js_vm::LinkedStylesheetOutcome::Failed),
+                Some(true) | None => Ok(ae_js_vm::LinkedStylesheetOutcome::Loaded),
+            }
+        })
     }
 }
 

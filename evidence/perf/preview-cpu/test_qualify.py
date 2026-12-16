@@ -208,6 +208,32 @@ class PreviewCpuQualificationTests(unittest.TestCase):
         self.assertFalse(min_fail["passed"])
         self.assertIn("missing-immediate-restore-frame", min_fail["reasons"])
 
+    def test_saved_node_q_qualification_report_integrity(self) -> None:
+        report_path = HERE / "node-q-qualification-714cf8c91-2026-12-16.json"
+        self.assertTrue(report_path.is_file())
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["schema"], "aux-engine/preview-cpu-qualification@1")
+        self.assertEqual(report["baselineSha"], "d234bc14e96ea97393f27375b158c25908fd2c9b")
+        self.assertEqual(report["candidateSha"], "714cf8c91d2b994a34e4fe91362358938e259ccd")
+        self.assertEqual(report["scenariosTotal"], 14)
+        self.assertEqual(len(report["scenarios"]), 14)
+        self.assertTrue(report["soakPassed"])
+        self.assertGreaterEqual(report["soak"]["elapsed_secs"], 600.0)
+        self.assertFalse(report["soak"]["crashed"])
+
+        by_id = {s["id"]: s for s in report["scenarios"]}
+        self.assertLessEqual(by_id["live-withaux-home"]["candidate_summary"]["worst_tree_cpu_pct"], 1.0)
+        self.assertLessEqual(
+            by_id["reduced-aux-trigger-fixture"]["candidate_summary"]["worst_tree_cpu_pct"], 10.0
+        )
+        self.assertGreaterEqual(by_id["reduced-aux-trigger-fixture"]["cpu_reduction_pct"], 90.0)
+        self.assertLessEqual(
+            by_id["hidden-tab-behind-quiet-control"]["candidate_summary"]["worst_tree_cpu_pct"], 0.5
+        )
+        self.assertLessEqual(
+            by_id["minimized-window-quiet"]["candidate_summary"]["worst_tree_cpu_pct"], 0.5
+        )
+
     def test_fixture_server_serves_all_routes_and_valid_png(self) -> None:
         server, origin = fixture_server.start_fixture_server("127.0.0.1", 0)
         try:

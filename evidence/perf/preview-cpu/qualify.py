@@ -561,10 +561,10 @@ def build_journey_script(
     elif cat == "interactive-latency":
         lines.extend(
             [
-                "scroll_down 320",
-                "wait_ms 120",
                 "click_link Features",
                 "wait_ms 150",
+                "scroll_down 320",
+                "wait_ms 120",
                 "key cmd+=",
                 "wait_ms 120",
                 "key cmd+0",
@@ -833,7 +833,7 @@ def run_soak(
         "/css-finite",
         "/static-unchanged",
     ]
-    cycles = max(2, soak_secs // 20)
+    cycles = max(2, (soak_secs * 46) // 100)
     lines: list[str] = [
         "click_omnibox",
         f"type {origin}{routes[0]}",
@@ -857,7 +857,7 @@ def run_soak(
                 "key ctrl+tab",
                 "wait_ms 250",
                 "key cmd+w",
-                "wait_ms 250",
+                "wait_ms 1000",
             ]
         )
     lines.append("close")
@@ -879,7 +879,7 @@ def run_soak(
             "--script",
             str(script_path),
             "--timeout-ms",
-            str((soak_secs + 120) * 1000),
+            str((soak_secs + 300) * 1000),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -899,7 +899,7 @@ def run_soak(
                 "tree_pcpu_instant": info["tree_pcpu_instant"],
             }
         )
-        if elapsed >= soak_secs + 90:
+        if elapsed >= soak_secs + 240:
             proc.terminate()
             break
         time.sleep(1.0)

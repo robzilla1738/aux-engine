@@ -8,12 +8,12 @@ node (N00) has passed its acceptance review.
 
 | Area | Latest recorded result | Limits |
 | --- | --- | --- |
-| [Workspace](#checkout-and-verification) | 4,164 tests passed on macOS arm64 and 4,096 on Linux x86-64 | Different revisions, eight ignored on each. Native Linux arm64 verification remains open. |
+| [Workspace](#checkout-and-verification) | 4,487 tests passed on macOS arm64 (`714cf8c91`, 224 suites, 12 ignored) | Apple Silicon macOS is the active priority; full `cargo xtask verify` green on `714cf8c91`. |
 | [CSS rendering](#measured-rendering) | 673 of 678 reference pairs passed, including 672 exact matches | Four CSS directories from Web Platform Tests (WPT). |
 | [JavaScript interpreter](#full-test262-run) | 52,336 of 52,336 runnable Test262 cases passed | Tier 0 only. Excludes staging and fixtures. |
 | [JavaScript compilers](#javascript-call-optimization) | 1,050 of 1,328 cases ran native code in at least one tier | Nine Test262 directories. A compiled callback can count even if its caller runs in the interpreter. |
-| [Live sites](#live-site-rendering-breadth) | 46 of 100 URLs produced a PNG, 39 above the non-white pixel threshold | A snapshot of headless rendering. Page accuracy and interaction need separate checks. |
-| [Interactive shell](#interactive-shell-and-multi-surface-replay) | Native macOS window with tabs, input, scrolling and animation | The Wayland replay adapter does not provide a native Linux window. |
+| [Live sites](#live-site-rendering-breadth) | 70/100 meaningful, 62/100 recognizable, 40/100 Strong (`>=80`) on `b4944573e` (`wave8-100`) | Chrome 160.0.8195.7 oracle; 42/100 native pinned journeys PASS (0 crashes). See [RESEARCH-PREVIEW-STATUS.md](RESEARCH-PREVIEW-STATUS.md). |
+| [Interactive shell & macOS CPU](#interactive-shell-and-multi-surface-replay) | Native macOS Preview app: `withaux.com` **`74.75% -> 0.015%`** CPU (`-99.98%`), reduced trigger `97.60% -> 7.21%`, hidden/minimized `0.016%`, 10-min 276-cycle soak `0` crashes | Alternating 3×60s Node Q qualification (`d234bc14e` vs `714cf8c91`). See [CPU-MOONSHOT-REPORT.md](CPU-MOONSHOT-REPORT.md). |
 
 See the [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue) for next
 steps and the [node states](#node-states) for outstanding review gates.
@@ -28,6 +28,12 @@ Run commands from the repository root. The engine builds independently of
 the Aux browser. See the [setup instructions](../README.md#run-locally)
 for tool versions and a render check. The [pinned corpora](../corpus-pins.toml)
 live in `.corpora/` by default.
+
+### December 16 macOS Preview CPU Moonshot Qualification (`714cf8c91`)
+
+`cargo xtask verify` passed on macOS arm64 (`rustc 1.99.0`) at `714cf8c91d2b994a34e4fe91362358938e259ccd`, recording **4,487 passed, 0 failed, and 12 ignored across 224 suites**, `0` unsafe-ledger violations across 55 crates, `0` oxlint warnings/errors across 42 files, `15/15` `compat-scoring.test.ts`, and `9/9` `evidence/perf/preview-cpu/test_qualify.py`.
+
+Alternating `15s` warmup + `3 × 60s` packaged `Aux Engine Preview.app` qualification comparing Node B (`d234bc14e`) against Node Q (`714cf8c91`) on Apple Silicon macOS (`1120 × 760` pt, `2×` Retina, `AUX_CPU_TRACE_JSON` OFF during timed runs) reduced `https://withaux.com/` median tree CPU from **`74.75%` to `0.015%` (`-99.98%`)**, reduced the local trigger fixture from **`97.60%` to `7.21%` (`-92.61%`, `2,257` frames/75s)**, reduced minimized-window CPU from **`86.19%` to `0.016%` (`-99.98%`)**, held hidden-tab CPU at **`0.016%`** with `0` hidden paints, and completed a **10-minute (`606.49s`, `276`-cycle) nav/scroll/tab-switch soak** with `0` crashes (`329.84 MB` peak -> `305.64 MB` settled RSS). Full per-scenario tables, Mach-O UUIDs, diagnostic traces, and open gates (120 Hz hardware display) are recorded in [docs/CPU-MOONSHOT-REPORT.md](CPU-MOONSHOT-REPORT.md) and [evidence/perf/preview-cpu/node-q-qualification-714cf8c91-2026-12-16.json](../evidence/perf/preview-cpu/node-q-qualification-714cf8c91-2026-12-16.json).
 
 ### December 14 browser API and rendering update
 

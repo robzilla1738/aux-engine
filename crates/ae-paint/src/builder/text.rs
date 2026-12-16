@@ -248,12 +248,14 @@ struct Unresolved;
 /// `in_math` is true when a `MathML` box is an ancestor: layout scales those
 /// glyphs in a way the fragment does not record, so paint counts the fragment
 /// instead of rendering it at the wrong size.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_text(
     fragment: &Fragment,
     slot: NodeSlot,
     style: Option<&ComputedStyle>,
     in_math: bool,
     selected: bool,
+    skip_inline_background: bool,
     diagnostics: &mut TextDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
@@ -332,7 +334,9 @@ pub(super) fn emit_text(
             })
         })
         .unwrap_or(bounds);
-    push_solid(slot, bg_bounds, inline_background(style), items);
+    if !skip_inline_background {
+        push_solid(slot, bg_bounds, inline_background(style), items);
+    }
     if let Some((background, _)) = highlight {
         push_solid(slot, bg_bounds, Some(background), items);
     }
@@ -783,10 +787,12 @@ pub(super) fn inline_background(style: &ComputedStyle) -> Option<LinearColor> {
 /// The initial value of `display` is `inline`. A computed style omits that
 /// longhand when no rule set it, which is the normal span. A block box sets
 /// `display` explicitly, so its text run does not paint a second background.
-fn is_inline_display(style: &ComputedStyle) -> bool {
+pub(super) fn is_inline_display(style: &ComputedStyle) -> bool {
     match style.get("display") {
         None => true,
-        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("inline"),
+        Some(PropertyValue::Keyword(keyword)) => {
+            keyword.eq_ignore_ascii_case("inline") || keyword.eq_ignore_ascii_case("run-in")
+        }
         Some(_) => false,
     }
 }

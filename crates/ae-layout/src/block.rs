@@ -1937,6 +1937,13 @@ fn inline_has_background(style: &ComputedStyle) -> bool {
     }
 }
 
+fn inline_has_border(used: &UsedStyle) -> bool {
+    used.border.top > 0.0
+        || used.border.right > 0.0
+        || used.border.bottom > 0.0
+        || used.border.left > 0.0
+}
+
 #[allow(clippy::too_many_lines)]
 fn push_inline<'a>(
     element: &'a ElementNode<'a>,
@@ -2027,7 +2034,7 @@ fn push_inline<'a>(
     }
     let mut nested_groups = groups.clone();
     if !is_effect_group
-        && inline_has_background(element.style)
+        && (inline_has_background(element.style) || inline_has_border(&used))
         && let Some(slot) = element.node
     {
         nested_groups.push(slot);

@@ -412,6 +412,157 @@ pub(super) fn emit_box(
     (clips, transforms, outline_start)
 }
 
+/// Emits padded, rounded background and border decorations for a non-replaced
+/// `display: inline` fragment (`<code>`, `<kbd>`, `<mark>`, inline badges).
+///
+/// Spec: CSS 2.2 §§8.4, 9.4.2, 10.6.1, CSS Backgrounds 3 §§3.2, 4, &
+/// CSS Fragmentation 3 §5 (`box-decoration-break: slice`) — an inline box's
+/// background and border expand outward from its font content area by padding
+/// and border width without changing line height, omitting start/end edges at
+/// line-break boundaries unless `box-decoration-break: clone`.
+pub(super) fn emit_inline_box(
+    fragment: &Fragment,
+    slot: NodeSlot,
+    computed: &ComputedStyle,
+    images: Option<&crate::display::ImagePaintStore>,
+    inline_edges: (bool, bool),
+    items: &mut Vec<DisplayItem>,
+) -> bool {
+    if !paints_visible(computed) || !super::text::is_inline_display(computed) {
+        return false;
+    }
+    let has_bg = super::text::inline_background(computed).is_some();
+    let has_border_prop = computed.get("border").is_some()
+        || computed.get("border-top").is_some()
+        || computed.get("border-right").is_some()
+        || computed.get("border-bottom").is_some()
+        || computed.get("border-left").is_some()
+        || computed.get("border-style").is_some()
+        || computed.get("border-top-style").is_some()
+        || computed.get("border-right-style").is_some()
+        || computed.get("border-bottom-style").is_some()
+        || computed.get("border-left-style").is_some();
+    if !has_bg && !has_border_prop {
+        return false;
+    }
+    let mut inline_diag = BuildDiagnostics::default();
+    let mut sides = if has_border_prop {
+        resolve_sides(computed, &mut inline_diag)
+    } else {
+        Edges {
+            top: None,
+            right: None,
+            bottom: None,
+            left: None,
+        }
+    };
+    let clone_break = matches!(
+        computed.get("box-decoration-break"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("clone")
+    );
+    let (has_start, has_end) = if clone_break {
+        (true, true)
+    } else {
+        inline_edges
+    };
+    let is_rtl = matches!(
+        computed.get("direction"),
+        Some(PropertyValue::Keyword(kw)) if kw.eq_ignore_ascii_case("rtl")
+    );
+    let (has_left, has_right) = if is_rtl {
+        (has_end, has_start)
+    } else {
+        (has_start, has_end)
+    };
+    if !has_left {
+        sides.left = None;
+    }
+    if !has_right {
+        sides.right = None;
+    }
+    let has_border = [sides.top, sides.right, sides.bottom, sides.left]
+        .iter()
+        .any(Option::is_some);
+    if !has_bg && !has_border {
+        return false;
+    }
+    let content = fragment
+        .inline_content_box
+        .map_or(fragment.rect, |(cy, ch)| PhysicalRect {
+            x: fragment.rect.x,
+            y: cy,
+            width: fragment.rect.width,
+            height: ch,
+        });
+    let ctx = gradient::gradient_value_context(computed);
+    let pad = |name: &str| -> f64 {
+        match computed.get(name) {
+            Some(PropertyValue::LengthPercentage(lp)) => lp
+                .resolve(&ctx)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0),
+            _ => 0.0,
+        }
+    };
+    let expand_top = pad("padding-top") + sides.top.map_or(0.0, |s| s.width);
+    let expand_right = if has_right {
+        pad("padding-right") + sides.right.map_or(0.0, |s| s.width)
+    } else {
+        0.0
+    };
+    let expand_bottom = pad("padding-bottom") + sides.bottom.map_or(0.0, |s| s.width);
+    let expand_left = if has_left {
+        pad("padding-left") + sides.left.map_or(0.0, |s| s.width)
+    } else {
+        0.0
+    };
+    let expanded = PhysicalRect {
+        x: content.x - expand_left,
+        y: content.y - expand_top,
+        width: content.width + expand_left + expand_right,
+        height: content.height + expand_top + expand_bottom,
+    };
+    let Some(rect) = BoxRect::from_physical(expanded) else {
+        return false;
+    };
+    if rect.is_empty() {
+        return false;
+    }
+    let mut corners = resolve_corners(computed, rect, &mut inline_diag);
+    if !has_left {
+        corners.top_left = Radius { x: 0.0, y: 0.0 };
+        corners.bottom_left = Radius { x: 0.0, y: 0.0 };
+    }
+    if !has_right {
+        corners.top_right = Radius { x: 0.0, y: 0.0 };
+        corners.bottom_right = Radius { x: 0.0, y: 0.0 };
+    }
+    if has_bg {
+        emit_background(
+            rect,
+            corners,
+            computed,
+            slot,
+            images,
+            &mut inline_diag,
+            items,
+        );
+    }
+    if has_border {
+        emit_borders_with_sides(
+            &FragmentKind::Text,
+            rect,
+            corners,
+            sides,
+            computed,
+            slot,
+            &mut inline_diag,
+            items,
+        );
+    }
+    true
+}
+
 /// WHATWG HTML §15.3.12. Intersect the border with three disjoint
 /// rectangles outside the legend. Reuse the original border geometry so
 /// patterns and rounded corners have the same phase on both sides.
@@ -1658,6 +1809,7 @@ fn emit_svg(
                     &fragment,
                     slot,
                     Some(&run.style),
+                    false,
                     false,
                     false,
                     text,
@@ -3840,6 +3992,29 @@ fn emit_borders(
     items: &mut Vec<DisplayItem>,
 ) {
     let sides = resolve_sides(computed, diagnostics);
+    emit_borders_with_sides(
+        kind,
+        rect,
+        corners,
+        sides,
+        computed,
+        slot,
+        diagnostics,
+        items,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_borders_with_sides(
+    kind: &FragmentKind,
+    rect: BoxRect,
+    corners: Corners,
+    sides: Edges<Option<BorderSide>>,
+    computed: &ComputedStyle,
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
     let painted = [sides.top, sides.right, sides.bottom, sides.left]
         .iter()
         .flatten()
@@ -6462,6 +6637,216 @@ mod tests {
         assert_eq!(
             background_layer_position(&zero_style, 0, 100.0, 50.0, 20.0, 10.0, &ctx),
             Some((0.0, 20.0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_box_emits_padded_rounded_background_and_border() -> Result<(), String> {
+        // Spec: CSS 2.2 §§8.4, 9.4.2, 10.6.1 & CSS Backgrounds 3 §§3.2, 4 —
+        // non-replaced inline elements (`<code>`, `<kbd>`, including nested
+        // `<code><span>...</span></code>`) paint background and border expanded
+        // outward by padding + border width.
+        let mut root_style = ComputedStyle::default();
+        root_style
+            .properties
+            .insert("display".to_owned(), value("display", "block"));
+        root_style
+            .properties
+            .insert("width".to_owned(), value("width", "200px"));
+
+        let mut code_style = ComputedStyle::default();
+        for (prop, raw) in [
+            ("background-color", "rgb(248, 249, 250)"),
+            ("border", "1px solid rgb(234, 236, 240)"),
+            ("border-radius", "2px"),
+            ("padding-top", "1px"),
+            ("padding-bottom", "1px"),
+            ("padding-left", "4px"),
+            ("padding-right", "4px"),
+        ] {
+            code_style
+                .properties
+                .insert(prop.to_owned(), value(prop, raw));
+        }
+        let span_style = ComputedStyle::default();
+
+        let code_slot = NodeSlot::new(2, 0);
+        let span_slot = NodeSlot::new(3, 0);
+        let root_slot = NodeSlot::new(1, 0);
+
+        let span_el = ae_layout::ElementNode {
+            node: Some(span_slot),
+            first_line: None,
+            marker: None,
+            name: "span",
+            style: &span_style,
+            children: vec![ae_layout::Node::Text("http:")],
+        };
+        let code_el = ae_layout::ElementNode {
+            node: Some(code_slot),
+            first_line: None,
+            marker: None,
+            name: "code",
+            style: &code_style,
+            children: vec![ae_layout::Node::Element(span_el)],
+        };
+        let root_el = ae_layout::ElementNode {
+            node: Some(root_slot),
+            first_line: None,
+            marker: None,
+            name: "div",
+            style: &root_style,
+            children: vec![ae_layout::Node::Element(code_el)],
+        };
+        let fonts = ae_text::FontSet::builtin().map_err(|err| err.to_string())?;
+        let laid = ae_layout::layout(
+            &root_el,
+            &fonts,
+            &ae_layout::ConstraintSpace::horizontal(200.0),
+        )
+        .map_err(|err| err.to_string())?;
+        let mut map = crate::StyleMap::default();
+        map.insert(root_slot, std::sync::Arc::new(root_style));
+        map.insert(code_slot, std::sync::Arc::new(code_style));
+        map.insert(span_slot, std::sync::Arc::new(span_style));
+
+        let mut builder = crate::DisplayListBuilder::new(&laid.fragment_tree, &map);
+        let list = builder.build();
+        let code_items: Vec<_> = list
+            .items
+            .iter()
+            .filter(|item| item.node == code_slot)
+            .collect();
+        assert!(
+            code_items.len() >= 2,
+            "expected nested inline <code><span> to emit both background and border items, got {}",
+            code_items.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_box_slices_horizontal_edges_across_line_breaks() -> Result<(), String> {
+        fn fill_style_map(
+            fragment: &Fragment,
+            idx: &mut u32,
+            by_node: &std::collections::HashMap<NodeSlot, std::sync::Arc<ComputedStyle>>,
+            out: &mut crate::StyleMap,
+        ) {
+            let slot = crate::fragment_slot(*idx);
+            *idx += 1;
+            if let Some(node) = fragment.node
+                && let Some(style) = by_node.get(&node)
+            {
+                out.insert(slot, std::sync::Arc::clone(style));
+            }
+            for child in &fragment.children {
+                fill_style_map(child, idx, by_node, out);
+            }
+        }
+        // Spec: CSS Fragmentation 3 §5 (`box-decoration-break: slice`) —
+        // a line-broken RTL inline element omits its left border on the first
+        // line and omits its right border on the last line.
+        let mut root_style = ComputedStyle::default();
+        root_style
+            .properties
+            .insert("display".to_owned(), value("display", "block"));
+        root_style
+            .properties
+            .insert("width".to_owned(), value("width", "200px"));
+        root_style
+            .properties
+            .insert("direction".to_owned(), value("direction", "rtl"));
+
+        let mut span_style = ComputedStyle::default();
+        span_style
+            .properties
+            .insert("border".to_owned(), value("border", "5px solid blue"));
+        span_style
+            .properties
+            .insert("direction".to_owned(), value("direction", "rtl"));
+
+        let br_style = ComputedStyle::default();
+
+        let root_slot = NodeSlot::new(1, 0);
+        let span_slot = NodeSlot::new(2, 0);
+        let br_slot = NodeSlot::new(3, 0);
+
+        let br_el = ae_layout::ElementNode {
+            node: Some(br_slot),
+            first_line: None,
+            marker: None,
+            name: "br",
+            style: &br_style,
+            children: Vec::new(),
+        };
+        let span_el = ae_layout::ElementNode {
+            node: Some(span_slot),
+            first_line: None,
+            marker: None,
+            name: "span",
+            style: &span_style,
+            children: vec![
+                ae_layout::Node::Text("Run-in"),
+                ae_layout::Node::Element(br_el),
+                ae_layout::Node::Text("header"),
+            ],
+        };
+        let root_el = ae_layout::ElementNode {
+            node: Some(root_slot),
+            first_line: None,
+            marker: None,
+            name: "div",
+            style: &root_style,
+            children: vec![ae_layout::Node::Element(span_el)],
+        };
+        let fonts = ae_text::FontSet::builtin().map_err(|err| err.to_string())?;
+        let laid = ae_layout::layout(
+            &root_el,
+            &fonts,
+            &ae_layout::ConstraintSpace::horizontal(200.0),
+        )
+        .map_err(|err| err.to_string())?;
+        let mut by_node = std::collections::HashMap::new();
+        by_node.insert(root_slot, std::sync::Arc::new(root_style));
+        by_node.insert(span_slot, std::sync::Arc::new(span_style));
+        by_node.insert(br_slot, std::sync::Arc::new(br_style));
+        let mut map = crate::StyleMap::default();
+        let mut idx = 0_u32;
+        fill_style_map(&laid.fragment_tree.root, &mut idx, &by_node, &mut map);
+
+        let mut builder = crate::DisplayListBuilder::new(&laid.fragment_tree, &map);
+        let list = builder.build();
+        let border_paths: Vec<_> = list
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                DisplayItemKind::FillPath { path, .. } => path.control_bounds(),
+                _ => None,
+            })
+            .collect();
+        let text_rects: Vec<_> = laid
+            .fragment_tree
+            .root
+            .children
+            .iter()
+            .flat_map(|line| &line.children)
+            .filter(|frag| matches!(frag.kind, FragmentKind::Text))
+            .map(|frag| frag.rect)
+            .collect();
+        assert_eq!(border_paths.len(), 2, "expected 2 sliced line border paths");
+        assert_eq!(text_rects.len(), 2, "expected 2 line text fragments");
+        // Line 1 (RTL start): no left border expansion, +5px right border expansion.
+        assert!((f64::from(border_paths[0].x0) - text_rects[0].x).abs() < 1e-2);
+        assert!(
+            (f64::from(border_paths[0].x1) - (text_rects[0].x + text_rects[0].width + 5.0)).abs()
+                < 1e-2
+        );
+        // Line 2 (RTL end): +5px left border expansion, no right border expansion.
+        assert!((f64::from(border_paths[1].x0) - (text_rects[1].x - 5.0)).abs() < 1e-2);
+        assert!(
+            (f64::from(border_paths[1].x1) - (text_rects[1].x + text_rects[1].width)).abs() < 1e-2
         );
         Ok(())
     }

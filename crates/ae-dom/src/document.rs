@@ -303,6 +303,14 @@ pub struct Document {
     transition_clock_ms: std::cell::Cell<Option<f64>>,
     /// Document creation instant backing the default transition clock.
     transition_epoch: std::time::Instant,
+    /// Last rendered viewport size `(width, height)` in CSS pixels, used for
+    /// offscreen infinite CSS animation event throttling (Web Animations 1 §4.8).
+    animation_viewport: std::cell::Cell<Option<(f64, f64)>>,
+    /// When `true`, [`Document::with_transitions_mut`] evaluates against a
+    /// scratch record instead of mutating [`Self::transition_states`] (used
+    /// when a partial stylesheet-less cascade queries layout without external
+    /// `<link>` sheets so it cannot corrupt real transitions/animations).
+    suppress_transition_mutations: std::cell::Cell<bool>,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     /// Monotonic revision bumped on every `<canvas>` bitmap mutation.
@@ -351,6 +359,29 @@ pub struct ElementTransitions {
     pub active_animations: std::collections::HashMap<String, ActiveCssAnimation>,
     /// Queued CSS `@keyframes` animation events awaiting host dispatch.
     pub pending_animation_events: Vec<PendingAnimationEvent>,
+    /// Last laid-out document-space bounding box `(x0, y0, x1, y1)` in CSS
+    /// pixels for non-fixed, non-sticky elements, used to throttle offscreen
+    /// infinite CSS `@keyframes` iteration events (Web Animations 1 §4.8).
+    /// `None` when not yet laid out or positioned `fixed`/`sticky`.
+    pub layout_bounds: Option<(f64, f64, f64, f64)>,
+}
+
+/// Document-space axis-aligned bounding box `(x0, y0, x1, y1)` in CSS pixels
+/// used for offscreen infinite CSS animation throttling (Web Animations 1 §4.8).
+pub type AnimationBounds = (f64, f64, f64, f64);
+
+/// RAII guard returned by [`Document::suppress_transition_state_updates`] that
+/// restores transition-state writes on drop.
+#[derive(Debug)]
+pub struct TransitionMutationGuard<'a> {
+    doc: &'a Document,
+    previous: bool,
+}
+
+impl Drop for TransitionMutationGuard<'_> {
+    fn drop(&mut self) {
+        self.doc.suppress_transition_mutations.set(self.previous);
+    }
 }
 
 /// One running generic CSS property transition record (CSS Transitions 2 §2.4).
@@ -789,6 +820,8 @@ impl Document {
             transition_states: std::cell::RefCell::new(std::collections::HashMap::new()),
             transition_clock_ms: std::cell::Cell::new(None),
             transition_epoch: std::time::Instant::now(),
+            animation_viewport: std::cell::Cell::new(None),
+            suppress_transition_mutations: std::cell::Cell::new(false),
             canvas_bitmaps: std::collections::HashMap::new(),
             canvas_revision: 0,
             canvas_slot_revisions: std::collections::HashMap::new(),
@@ -2456,6 +2489,19 @@ impl Document {
         Ok(read(state))
     }
 
+    /// Suppresses writes to [`Self::transition_states`] until the returned
+    /// guard drops, so partial stylesheet-less style passes (e.g. `OfflineView`
+    /// when external `<link rel="stylesheet">` sheets are inert) cannot start
+    /// spurious transitions or cancel real external-CSS animations.
+    #[must_use]
+    pub fn suppress_transition_state_updates(&self) -> TransitionMutationGuard<'_> {
+        let previous = self.suppress_transition_mutations.replace(true);
+        TransitionMutationGuard {
+            doc: self,
+            previous,
+        }
+    }
+
     /// Spec: CSS Transitions 2 §2. Mutable access to the element's transition state.
     ///
     /// # Errors
@@ -2466,9 +2512,97 @@ impl Document {
         write: impl FnOnce(&mut ElementTransitions) -> T,
     ) -> Result<T, DomError> {
         self.require_element(node)?;
+        if self.suppress_transition_mutations.get() {
+            let mut scratch = self
+                .transition_states
+                .borrow()
+                .get(&node)
+                .cloned()
+                .unwrap_or_default();
+            return Ok(write(&mut scratch));
+        }
         let mut states = self.transition_states.borrow_mut();
         let state = states.entry(node).or_default();
         Ok(write(state))
+    }
+
+    /// Whether any element currently has tracked CSS `@keyframes` animations.
+    #[must_use]
+    pub fn has_any_tracked_animations(&self) -> bool {
+        self.transition_states
+            .borrow()
+            .values()
+            .any(|state| !state.active_animations.is_empty())
+    }
+
+    /// Updates the rendered viewport dimensions and document-space layout
+    /// bounding boxes `(x0, y0, x1, y1)` for tracked CSS `@keyframes`
+    /// animations so offscreen infinite animations do not wake the event loop.
+    ///
+    /// Spec: Web Animations 1 §4.8 (offscreen animation throttling). Elements
+    /// mapped to `None` (e.g. `position: fixed`/`sticky`) are never throttled.
+    pub fn sync_animation_layout_bounds<S: std::hash::BuildHasher>(
+        &self,
+        viewport_width: f64,
+        viewport_height: f64,
+        bounds: &std::collections::HashMap<NodeSlot, Option<AnimationBounds>, S>,
+    ) {
+        if viewport_width.is_finite()
+            && viewport_height.is_finite()
+            && viewport_width > 0.0
+            && viewport_height > 0.0
+        {
+            self.animation_viewport
+                .set(Some((viewport_width, viewport_height)));
+        }
+        let mut states = self.transition_states.borrow_mut();
+        for (slot, state) in states.iter_mut() {
+            if state.active_animations.is_empty() {
+                continue;
+            }
+            if let Some(&rect) = bounds.get(slot) {
+                state.layout_bounds = rect;
+            } else if self.element_namespace(*slot).ok() == Some(Namespace::Svg) {
+                // SVG descendants inherit the `<svg>` container's layout box.
+                let mut cur = self.parent(*slot).ok().flatten();
+                let mut found = Some((
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ));
+                while let Some(ancestor) = cur {
+                    if let Some(&rect) = bounds.get(&ancestor) {
+                        found = rect;
+                        break;
+                    }
+                    cur = self.parent(ancestor).ok().flatten();
+                }
+                state.layout_bounds = found;
+            } else {
+                // Tracked HTML element with no rendered fragment box (e.g. collapsed/hidden).
+                state.layout_bounds = Some((
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ));
+            }
+        }
+    }
+
+    /// Whether an infinite CSS `@keyframes` animation on `state` is strictly
+    /// outside the current scrolled viewport (Web Animations 1 §4.8).
+    ///
+    /// Finite animations are never throttled so `animationend` always fires on
+    /// time. Fixed/sticky elements and documents without recorded layout bounds
+    /// (`layout_bounds == None`) are never throttled.
+    fn is_offscreen_infinite_animation(
+        &self,
+        state: &ElementTransitions,
+        anim: &ActiveCssAnimation,
+    ) -> bool {
+        anim.iterations.is_infinite() && self.is_bounds_offscreen(state.layout_bounds)
     }
 
     /// Spec: CSS Transitions 2 §2. Drop transition state for nodes no longer present,
@@ -2567,7 +2701,11 @@ impl Document {
         let mut states = self.transition_states.borrow_mut();
         let mut drained: Vec<(NodeSlot, PendingAnimationEvent)> = Vec::new();
         for (node, state) in states.iter_mut() {
+            let layout_bounds = state.layout_bounds;
             for (name, animation) in &mut state.active_animations {
+                if animation.iterations.is_infinite() && self.is_bounds_offscreen(layout_bounds) {
+                    continue;
+                }
                 animation.sample(now, name, &mut state.pending_animation_events);
             }
             for event in state.pending_animation_events.drain(..) {
@@ -2576,6 +2714,28 @@ impl Document {
         }
         drained.sort_by_key(|(node, _)| (node.raw_index(), node.generation()));
         drained
+    }
+
+    fn is_bounds_offscreen(&self, layout_bounds: Option<(f64, f64, f64, f64)>) -> bool {
+        let (Some((vw, vh)), Some((x0, y0, x1, y1))) =
+            (self.animation_viewport.get(), layout_bounds)
+        else {
+            return false;
+        };
+        if x0.is_nan() || y0.is_nan() || x1.is_nan() || y1.is_nan() {
+            return false;
+        }
+        if !x0.is_finite() && x0.is_sign_negative() {
+            return true;
+        }
+        let (scroll_x, scroll_y) = self.scroll_offset();
+        let sx = f64::from(scroll_x);
+        let sy = f64::from(scroll_y);
+        if x1 > x0 && y1 > y0 {
+            x1 <= sx || x0 >= sx + vw || y1 <= sy || y0 >= sy + vh
+        } else {
+            x1 < sx || x0 > sx + vw || y1 < sy || y0 > sy + vh
+        }
     }
 
     /// Whether any connected element has a running CSS transition whose active
@@ -2640,6 +2800,9 @@ impl Document {
                 continue;
             }
             for anim in state.active_animations.values() {
+                if self.is_offscreen_infinite_animation(state, anim) {
+                    continue;
+                }
                 if let Some(deadline) = anim.next_event_deadline_ms() {
                     earliest = Some(match earliest {
                         Some(cur) => cur.min(deadline),

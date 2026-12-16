@@ -1219,8 +1219,32 @@ impl<'gc> Interp<'gc> {
                 Ok(true)
             };
 
+            let is_trusted_event = flags & FLAG_TRUSTED != 0;
+            let legacy_type = is_trusted_event
+                .then(|| Self::legacy_webkit_event_type(&type_name))
+                .flatten();
+            let on_attr = Self::dom_event_handler_type_is_attributable(&type_name)
+                .then(|| format!("on{}", type_name.to_ascii_lowercase()));
+            let legacy_on_attr = legacy_type
+                .filter(|lt| Self::dom_event_handler_type_is_attributable(lt))
+                .map(|lt| format!("on{}", lt.to_ascii_lowercase()));
+
             // Capture phase: root -> target's parent.
             for key in path.iter().skip(1).rev() {
+                let ec = vm.dom_event_argument(event.get(vm))?;
+                if vm.dom_event_flag(ec, FLAG_STOP)? {
+                    break;
+                }
+                if !vm.dom_path_step_has_work(
+                    key,
+                    &type_name,
+                    legacy_type,
+                    None,
+                    None,
+                    ListenerPhase::Capturing,
+                )? {
+                    continue;
+                }
                 if prepare_item(vm, key)? {
                     let phase = if orig_target_handle.is_some_and(|th| {
                         key.parse::<u64>().ok() == vm.dom_retarget_handle(th, Some(key)).ok()
@@ -1239,28 +1263,71 @@ impl<'gc> Interp<'gc> {
                 }
             }
             // Target: capture listeners, then bubble listeners, both AT_TARGET.
-            if let Some(key) = path.first()
-                && prepare_item(vm, key)?
-            {
-                vm.dom_invoke_path_item(
-                    event,
-                    key,
-                    ListenerPhase::Capturing,
-                    PHASE_AT_TARGET,
-                    &type_name,
-                )?;
-                vm.dom_invoke_path_item(
-                    event,
-                    key,
-                    ListenerPhase::Bubbling,
-                    PHASE_AT_TARGET,
-                    &type_name,
-                )?;
+            if let Some(key) = path.first() {
+                let ec = vm.dom_event_argument(event.get(vm))?;
+                if !vm.dom_event_flag(ec, FLAG_STOP)? {
+                    let mut prepared = false;
+                    let need_cap = vm.dom_path_step_has_work(
+                        key,
+                        &type_name,
+                        legacy_type,
+                        None,
+                        None,
+                        ListenerPhase::Capturing,
+                    )?;
+                    if need_cap && prepare_item(vm, key)? {
+                        prepared = true;
+                        vm.dom_invoke_path_item(
+                            event,
+                            key,
+                            ListenerPhase::Capturing,
+                            PHASE_AT_TARGET,
+                            &type_name,
+                        )?;
+                    }
+                    // Re-evaluate after capture: a capture listener on the
+                    // target may add a bubble listener or call stopPropagation
+                    // (WHATWG DOM §2.9).
+                    let ec = vm.dom_event_argument(event.get(vm))?;
+                    if !vm.dom_event_flag(ec, FLAG_STOP)? {
+                        let need_bub = vm.dom_path_step_has_work(
+                            key,
+                            &type_name,
+                            legacy_type,
+                            on_attr.as_deref(),
+                            legacy_on_attr.as_deref(),
+                            ListenerPhase::Bubbling,
+                        )?;
+                        if need_bub && (prepared || prepare_item(vm, key)?) {
+                            vm.dom_invoke_path_item(
+                                event,
+                                key,
+                                ListenerPhase::Bubbling,
+                                PHASE_AT_TARGET,
+                                &type_name,
+                            )?;
+                        }
+                    }
+                }
             }
             // Bubble phase only when the event bubbles; the target already ran.
             let event_cell = vm.dom_event_argument(event.get(vm))?;
             if vm.dom_event_flag(event_cell, FLAG_BUBBLES)? {
                 for key in path.iter().skip(1) {
+                    let ec = vm.dom_event_argument(event.get(vm))?;
+                    if vm.dom_event_flag(ec, FLAG_STOP)? {
+                        break;
+                    }
+                    if !vm.dom_path_step_has_work(
+                        key,
+                        &type_name,
+                        legacy_type,
+                        on_attr.as_deref(),
+                        legacy_on_attr.as_deref(),
+                        ListenerPhase::Bubbling,
+                    )? {
+                        continue;
+                    }
                     if prepare_item(vm, key)? {
                         let phase = if orig_target_handle.is_some_and(|th| {
                             key.parse::<u64>().ok() == vm.dom_retarget_handle(th, Some(key)).ok()
@@ -1672,16 +1739,91 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    fn dom_target_has_live_bucket_listener(
+        &mut self,
+        key: &str,
+        type_name: &str,
+        phase_filter: Option<ListenerPhase>,
+    ) -> Result<bool, Fail<'gc>> {
+        let registry = self.dom_listener_registry()?;
+        let buckets = self.dom_listener_buckets(registry)?;
+        let bucket_key = format!("{key}\0{type_name}");
+        let bucket = self.get_str(buckets, &bucket_key)?;
+        if bucket.cell.is_none() {
+            return Ok(false);
+        }
+        let length = self.dom_listener_count(bucket)?;
+        for index in 0..length {
+            let record = self.get_str(bucket, &index.to_string())?;
+            if record.cell.is_none() {
+                continue;
+            }
+            let flags = self.dom_record_flags(record)?;
+            if flags & LISTENER_REMOVED != 0 {
+                continue;
+            }
+            let capture = flags & LISTENER_CAPTURE != 0;
+            let matches_phase = match phase_filter {
+                Some(ListenerPhase::Capturing) => capture,
+                Some(ListenerPhase::Bubbling) => !capture,
+                None => true,
+            };
+            if matches_phase {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn dom_path_step_has_work(
+        &mut self,
+        key: &str,
+        type_name: &str,
+        legacy_type: Option<&str>,
+        on_attr: Option<&str>,
+        legacy_on_attr: Option<&str>,
+        mode: ListenerPhase,
+    ) -> Result<bool, Fail<'gc>> {
+        if self.dom_target_has_live_bucket_listener(key, type_name, Some(mode))? {
+            return Ok(true);
+        }
+        if let Some(lt) = legacy_type
+            && self.dom_target_has_live_bucket_listener(key, lt, Some(mode))?
+        {
+            return Ok(true);
+        }
+        if mode == ListenerPhase::Bubbling
+            && (on_attr.is_some() || legacy_on_attr.is_some())
+            && key != WINDOW_TARGET_KEY
+            && !super::dom_events_target::dom_key_is_event_target(key)
+            && let Ok(handle) = key.parse::<u64>()
+            && self.dom_host_call_raw(|h| h.node_type(handle))? == NODE_TYPE_ELEMENT
+        {
+            if let Some(attr) = on_attr
+                && self
+                    .dom_host_call_raw(|h| h.get_attribute(handle, attr))?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+            if let Some(attr) = legacy_on_attr
+                && self
+                    .dom_host_call_raw(|h| h.get_attribute(handle, attr))?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn dom_target_has_any_listener_or_attr(
         &mut self,
         key: &str,
         type_name: &str,
     ) -> Result<bool, Fail<'gc>> {
-        let records = self.dom_listener_snapshot(key, type_name)?;
-        for rec in records {
-            if rec.cell.is_some() && self.dom_record_flags(rec)? & LISTENER_REMOVED == 0 {
-                return Ok(true);
-            }
+        if self.dom_target_has_live_bucket_listener(key, type_name, None)? {
+            return Ok(true);
         }
         if let Ok(handle) = key.parse::<u64>()
             && self.dom_host_call_raw(|h| h.node_type(handle))? == NODE_TYPE_ELEMENT

@@ -659,6 +659,13 @@ fn styles_with_loader_classified(
                 .extend(extra.iter().cloned());
         }
     }
+    // When external `<link rel="stylesheet">` sheets were left inert (e.g.
+    // `OfflineView` with `NoLoader` running geometry queries on an HTTP page),
+    // suppress writes to `Document.transition_states` so this partial cascade
+    // cannot trigger spurious transitions or cancel real external-CSS
+    // animations populated by the renderer.
+    let _transition_guard =
+        (!collected.inert().is_empty()).then(|| document.suppress_transition_state_updates());
     let initial = RenderTree::build_scoped_with_options(
         document,
         &sheets,

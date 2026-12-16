@@ -11,14 +11,15 @@
 use std::time::Duration;
 
 use crate::{
-    AppKitError, Appearance, CloseReason, EventCounts, EventDisposition, RichEvent, WindowEvent,
+    AppKitError, Appearance, CloseReason, EventCounts, EventDisposition, PumpWake, RichEvent,
+    Visibility, WindowEvent, classify_window_visibility, compute_wait_duration,
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform_impl {
     use super::{
-        AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, RichEvent,
-        WindowEvent,
+        AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, PumpWake,
+        RichEvent, Visibility, WindowEvent, classify_window_visibility, compute_wait_duration,
     };
     use crate::ffi::{self, Id, NsRect, Sel};
     use crate::{
@@ -43,8 +44,11 @@ mod platform_impl {
     const WINDOW_BACKING_BUFFERED: i64 = 2;
     /// `NSApplicationActivationPolicyRegular`.
     const ACTIVATION_POLICY_REGULAR: usize = 0;
-    /// Event pump slice: each `nextEventMatchingMask:` call waits at most this
-    /// long so timeouts and close detection stay responsive.
+    /// Maximum queued `NSEvent`s drained in one burst before invoking the
+    /// schedule callback, coalescing high-rate pointer/scroll streams without
+    /// starving frame presentation.
+    const MAX_EVENT_BURST: usize = 64;
+    /// Legacy event pump slice for `run_until_closed_with_idle`.
     const PUMP_SLICE: Duration = Duration::from_millis(16);
 
     /// Owned native window state. `window` is our `alloc`/`init` (+1)
@@ -628,6 +632,30 @@ mod platform_impl {
         Ok(())
     }
 
+    fn visibility_of(window: Id) -> Result<Option<Visibility>, AppKitError> {
+        let is_visible = ffi::send_bool0(window, required_selector(c"isVisible", "isVisible")?);
+        let is_miniaturized = ffi::send_bool0(
+            window,
+            required_selector(c"isMiniaturized", "isMiniaturized")?,
+        );
+        let occlusion = ffi::send_usize0(
+            window,
+            required_selector(c"occlusionState", "occlusionState")?,
+        );
+        Ok(classify_window_visibility(
+            is_visible,
+            is_miniaturized,
+            occlusion,
+        ))
+    }
+
+    pub(crate) fn window_visibility(
+        platform: &RefCell<PlatformWindow>,
+    ) -> Result<Option<Visibility>, AppKitError> {
+        let ids = window_ids(platform)?;
+        visibility_of(ids.window)
+    }
+
     pub(crate) fn miniaturize_window(
         platform: &RefCell<PlatformWindow>,
     ) -> Result<(), AppKitError> {
@@ -635,6 +663,18 @@ mod platform_impl {
         ffi::send_void1_id(
             ids.window,
             required_selector(c"performMiniaturize:", "performMiniaturize:")?,
+            ptr::null_mut(),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn deminiaturize_window(
+        platform: &RefCell<PlatformWindow>,
+    ) -> Result<(), AppKitError> {
+        let ids = window_ids(platform)?;
+        ffi::send_void1_id(
+            ids.window,
+            required_selector(c"deminiaturize:", "deminiaturize:")?,
             ptr::null_mut(),
         );
         Ok(())
@@ -937,7 +977,8 @@ mod platform_impl {
                 | RichEvent::ScrollWheel { point, .. } => content_point_inside(*point, content),
                 RichEvent::KeyDown { .. }
                 | RichEvent::Resized { .. }
-                | RichEvent::AppearanceChanged { .. } => true,
+                | RichEvent::AppearanceChanged { .. }
+                | RichEvent::VisibilityChanged { .. } => true,
             };
             if inside {
                 disposition = handler(classified);
@@ -985,22 +1026,102 @@ mod platform_impl {
         Ok(())
     }
 
-    pub(crate) fn run_rich_platform_with(
+    fn make_wait_date(wait: Option<Duration>) -> Result<Id, AppKitError> {
+        let date_class = required_class(c"NSDate")?;
+        let until = match wait {
+            None => ffi::send_id0(
+                date_class,
+                required_selector(c"distantFuture", "distantFuture")?,
+            ),
+            Some(dur) if dur.is_zero() => ffi::send_id0(
+                date_class,
+                required_selector(c"distantPast", "distantPast")?,
+            ),
+            Some(dur) => ffi::send_id1_f64(
+                date_class,
+                required_selector(
+                    c"dateWithTimeIntervalSinceNow:",
+                    "dateWithTimeIntervalSinceNow:",
+                )?,
+                dur.as_secs_f64(),
+            ),
+        };
+        if until.is_null() {
+            return Err(AppKitError::NullReturn("NSDate wait date"));
+        }
+        Ok(until)
+    }
+
+    fn drain_rich_event_burst(
+        ids: &WindowIds,
+        first_event: Id,
+        next_event_sel: Sel,
+        date_class: Id,
+        distant_past_sel: Sel,
+        counts: &mut EventCounts,
+        handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
+    ) -> Result<usize, AppKitError> {
+        if first_event.is_null() {
+            return Ok(0);
+        }
+        let content = content_size(ids.window)?;
+        dispatch_rich_event(ids, first_event, content, counts, handler)?;
+        let mut events_drained: usize = 1;
+        let past = ffi::send_id0(date_class, distant_past_sel);
+        if !past.is_null() {
+            while events_drained < MAX_EVENT_BURST {
+                let next_event = ffi::send_id_next_event(
+                    ids.app,
+                    next_event_sel,
+                    u64::MAX,
+                    past,
+                    ffi::ns_default_run_loop_mode(),
+                    true,
+                );
+                if next_event.is_null() {
+                    break;
+                }
+                let content = content_size(ids.window)?;
+                dispatch_rich_event(ids, next_event, content, counts, handler)?;
+                events_drained += 1;
+            }
+        }
+        Ok(events_drained)
+    }
+
+    pub(crate) fn run_rich_platform_with_schedule(
         platform: &RefCell<PlatformWindow>,
         timeout: Option<Duration>,
         frames_presented: &Cell<u64>,
         handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
-        idle: &mut dyn FnMut(),
+        schedule: &mut dyn FnMut(PumpWake) -> Option<Duration>,
     ) -> Result<(CloseReason, EventCounts), AppKitError> {
         let deadline = timeout.map(|span| Instant::now() + span);
         let mut counts = EventCounts::default();
-        let mut last_appearance = appearance_of(window_ids(platform)?.window)?;
+        let initial_ids = window_ids(platform)?;
+        let mut last_appearance = appearance_of(initial_ids.window)?;
+        let mut last_visibility = visibility_of(initial_ids.window)?.unwrap_or(Visibility::Visible);
+        let mut next_wake: Option<Duration> = Some(Duration::ZERO);
+        let next_event_sel = required_selector(
+            c"nextEventMatchingMask:untilDate:inMode:dequeue:",
+            "nextEventMatchingMask:untilDate:inMode:dequeue:",
+        )?;
+        let display_if_needed_sel = required_selector(c"displayIfNeeded", "displayIfNeeded")?;
+        let distant_past_sel = required_selector(c"distantPast", "distantPast")?;
+        let date_class = required_class(c"NSDate")?;
+
         loop {
             let _pool = AutoreleasePool::new()?;
 
             let ids = window_ids(platform)?;
-            if !ffi::send_bool0(ids.window, required_selector(c"isVisible", "isVisible")?) {
+            let Some(current_visibility) = visibility_of(ids.window)? else {
                 return Ok((CloseReason::UserClosed, counts));
+            };
+            if current_visibility != last_visibility {
+                last_visibility = current_visibility;
+                let _ = handler(RichEvent::VisibilityChanged {
+                    visibility: current_visibility,
+                });
             }
             let current_appearance = appearance_of(ids.window)?;
             if current_appearance != last_appearance {
@@ -1009,65 +1130,75 @@ mod platform_impl {
                     appearance: current_appearance,
                 });
             }
-            let slice = match deadline {
+            let remaining_timeout = match deadline {
                 Some(end) => {
                     let now = Instant::now();
                     if now >= end {
                         return Ok((CloseReason::Timeout, counts));
                     }
-                    end.saturating_duration_since(now).min(PUMP_SLICE)
+                    Some(end.saturating_duration_since(now))
                 }
-                None => PUMP_SLICE,
+                None => None,
             };
-
-            let date_class = required_class(c"NSDate")?;
-            let until = ffi::send_id1_f64(
-                date_class,
-                required_selector(
-                    c"dateWithTimeIntervalSinceNow:",
-                    "dateWithTimeIntervalSinceNow:",
-                )?,
-                slice.as_secs_f64(),
-            );
-            if until.is_null() {
-                return Err(AppKitError::NullReturn(
-                    "NSDate dateWithTimeIntervalSinceNow",
-                ));
-            }
-            let event = ffi::send_id_next_event(
+            let until = make_wait_date(compute_wait_duration(next_wake, remaining_timeout))?;
+            let first_event = ffi::send_id_next_event(
                 ids.app,
-                required_selector(
-                    c"nextEventMatchingMask:untilDate:inMode:dequeue:",
-                    "nextEventMatchingMask:untilDate:inMode:dequeue:",
-                )?,
+                next_event_sel,
                 u64::MAX,
                 until,
                 ffi::ns_default_run_loop_mode(),
                 true,
             );
-
-            let content = content_size(ids.window)?;
-            if !event.is_null() {
-                dispatch_rich_event(&ids, event, content, &mut counts, handler)?;
-            }
-            ffi::send_void0(
-                ids.window,
-                required_selector(c"displayIfNeeded", "displayIfNeeded")?,
-            );
-
-            let mut resize_forward = |resized: WindowEvent| {
-                if let WindowEvent::Resized { content_pts } = resized {
-                    let _ = handler(RichEvent::Resized { content_pts });
-                }
-            };
-            poll_resize(
-                platform,
+            let events_drained = drain_rich_event_burst(
                 &ids,
+                first_event,
+                next_event_sel,
+                date_class,
+                distant_past_sel,
                 &mut counts,
-                frames_presented,
-                &mut resize_forward,
+                handler,
             )?;
-            idle();
+
+            let Some(post_event_visibility) = visibility_of(ids.window)? else {
+                return Ok((CloseReason::UserClosed, counts));
+            };
+            if post_event_visibility != last_visibility {
+                last_visibility = post_event_visibility;
+                let _ = handler(RichEvent::VisibilityChanged {
+                    visibility: post_event_visibility,
+                });
+            }
+
+            if post_event_visibility.should_paint() {
+                if events_drained > 0 {
+                    ffi::send_void0(ids.window, display_if_needed_sel);
+                }
+                let mut resize_forward = |resized: WindowEvent| {
+                    if let WindowEvent::Resized { content_pts } = resized {
+                        let _ = handler(RichEvent::Resized { content_pts });
+                    }
+                };
+                poll_resize(
+                    platform,
+                    &ids,
+                    &mut counts,
+                    frames_presented,
+                    &mut resize_forward,
+                )?;
+            }
+
+            next_wake = schedule(PumpWake {
+                visibility: post_event_visibility,
+                events_drained,
+            });
+            // Re-check close state after `schedule` so programmatic `request_close()`
+            // exits immediately instead of blocking on `[NSDate distantFuture]`.
+            if visibility_of(ids.window)?.is_none() {
+                return Ok((CloseReason::UserClosed, counts));
+            }
+            if post_event_visibility.should_paint() {
+                ffi::send_void0(ids.window, display_if_needed_sel);
+            }
         }
     }
 }
@@ -1075,8 +1206,8 @@ mod platform_impl {
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod platform_impl {
     use super::{
-        AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, RichEvent,
-        WindowEvent,
+        AppKitError, Appearance, CloseReason, Duration, EventCounts, EventDisposition, PumpWake,
+        RichEvent, Visibility, WindowEvent,
     };
     use std::cell::{Cell, RefCell};
 
@@ -1140,7 +1271,19 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
+    pub(crate) fn window_visibility(
+        _platform: &RefCell<PlatformWindow>,
+    ) -> Result<Option<Visibility>, AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
     pub(crate) fn miniaturize_window(
+        _platform: &RefCell<PlatformWindow>,
+    ) -> Result<(), AppKitError> {
+        Err(AppKitError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn deminiaturize_window(
         _platform: &RefCell<PlatformWindow>,
     ) -> Result<(), AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
@@ -1164,19 +1307,20 @@ mod platform_impl {
         Err(AppKitError::UnsupportedPlatform)
     }
 
-    pub(crate) fn run_rich_platform_with(
+    pub(crate) fn run_rich_platform_with_schedule(
         _platform: &RefCell<PlatformWindow>,
         _timeout: Option<Duration>,
         _frames_presented: &Cell<u64>,
         _handler: &mut dyn FnMut(RichEvent) -> EventDisposition,
-        _idle: &mut dyn FnMut(),
+        _schedule: &mut dyn FnMut(PumpWake) -> Option<Duration>,
     ) -> Result<(CloseReason, EventCounts), AppKitError> {
         Err(AppKitError::UnsupportedPlatform)
     }
 }
 
 pub(crate) use platform_impl::{
-    PlatformWindow, backing_scale_factor, close_window, ensure_main_thread, hide_app,
-    miniaturize_window, open_about_panel, open_platform, present_platform, run_platform_with,
-    run_rich_platform_with, set_window_title, window_appearance, window_number,
+    PlatformWindow, backing_scale_factor, close_window, deminiaturize_window, ensure_main_thread,
+    hide_app, miniaturize_window, open_about_panel, open_platform, present_platform,
+    run_platform_with, run_rich_platform_with_schedule, set_window_title, window_appearance,
+    window_number, window_visibility,
 };

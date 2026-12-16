@@ -11,13 +11,17 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ae_appkit::{
-    Appearance, ContentPoint, EventDisposition, KeyCode, Modifiers, MouseButton, RichEvent, Window,
-    classify_key_code,
+    Appearance, ContentPoint, EventDisposition, KeyCode, Modifiers, MouseButton, PumpWake,
+    RichEvent, Visibility, Window, classify_key_code,
 };
 use ae_base::NodeSlot;
 use ae_embed::sdk::HostSurface;
 use ae_raster::Image;
 use ae_shell::clipboard;
+use ae_shell::cpu_trace::{
+    CpuTraceCollector, DamageRect, DamageReport, FallbackReason, FrameRequest, RenderPath,
+    WakeReason, WindowVisibility,
+};
 use ae_shell::window_chrome::{
     CHROME_HEIGHT, ChromeHit, ChromeState, ChromeTab, ContextMenuAction, ContextMenuItem,
     ContextMenuState, FindBarState, MotionPreference, OmniboxAction, OmniboxEditState,
@@ -87,6 +91,69 @@ struct PendingNavigation {
     last_spinner_tick: Instant,
 }
 
+#[derive(Debug)]
+struct TabScheduleState {
+    pending_damage: Option<FrameRequest>,
+    dirty_while_hidden: bool,
+    settled_anim_frames: u8,
+    noop_tick_streak: u8,
+    last_tick_mutated: bool,
+    last_tick_at: Instant,
+    last_input_at: Instant,
+    had_rendered_frame: bool,
+}
+
+impl TabScheduleState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            pending_damage: None,
+            dirty_while_hidden: false,
+            settled_anim_frames: 0,
+            noop_tick_streak: 0,
+            last_tick_mutated: false,
+            last_tick_at: now,
+            last_input_at: now,
+            had_rendered_frame: false,
+        }
+    }
+
+    fn note_activity(&mut self) {
+        self.settled_anim_frames = 0;
+        self.noop_tick_streak = 0;
+        self.last_input_at = Instant::now();
+    }
+
+    fn reset_for_navigation(&mut self) {
+        let now = Instant::now();
+        self.pending_damage = None;
+        self.dirty_while_hidden = false;
+        self.settled_anim_frames = 0;
+        self.noop_tick_streak = 0;
+        self.last_tick_mutated = false;
+        self.last_tick_at = now;
+        self.last_input_at = now;
+        self.had_rendered_frame = false;
+    }
+
+    fn script_tick_interval(&self, nav_started: Instant) -> Duration {
+        if self.last_tick_mutated {
+            return Duration::from_millis(16);
+        }
+        if self.noop_tick_streak > 0 {
+            let shift = u32::from(self.noop_tick_streak.min(4));
+            return Duration::from_millis((16_u64 << shift).min(250));
+        }
+        if self.last_input_at.elapsed() < Duration::from_secs(2)
+            || nav_started.elapsed() < Duration::from_secs(3)
+        {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(500)
+        }
+    }
+}
+
 struct Tab {
     browser: InteractiveBrowser,
     url: String,
@@ -112,6 +179,7 @@ struct Tab {
     nav_started: Instant,
     subresource_cache: SharedSubresourceCache,
     viewport_renderer: ViewportRenderer,
+    schedule: TabScheduleState,
 }
 
 impl Tab {
@@ -176,6 +244,7 @@ impl Tab {
         self.invalidate_cache();
         self.viewport_renderer.invalidate();
         self.nav_started = Instant::now();
+        self.schedule.reset_for_navigation();
     }
 }
 
@@ -247,6 +316,9 @@ struct Session {
     last_anim_present: Instant,
     last_page_render_ms: u64,
     last_window_title: String,
+    visibility: WindowVisibility,
+    scheduled_wake_reason: WakeReason,
+    cpu_trace: Option<CpuTraceCollector>,
     /// Set by `Cmd+Q` / closing last tab.
     should_close: bool,
 }
@@ -375,20 +447,27 @@ impl Session {
             options.document_dir.clone_from(&tab.base_dir);
         }
         let render_started = Instant::now();
+        let had_prior_frame = tab.schedule.had_rendered_frame;
         let Tab {
             browser,
             viewport_renderer,
             ..
         } = tab;
-        let frame = Rc::new(
-            browser
-                .with_root_document(|document| {
-                    viewport_renderer.render_document_view(document, &options)
-                })
-                .map_err(|error| error.to_string())??,
-        );
-        self.last_page_render_ms =
-            u64::try_from(render_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (frame, fallback_hint) = browser
+            .with_root_document(|document| {
+                let rendered = viewport_renderer.render_document_view(document, &options)?;
+                let fallback = if viewport_renderer.last_stats().incremental {
+                    FallbackReason::None
+                } else {
+                    classify_fallback_reason(document, had_prior_frame)
+                };
+                Ok::<_, String>((Rc::new(rendered), fallback))
+            })
+            .map_err(|error| error.to_string())??;
+        let render_us = u64::try_from(render_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.last_page_render_ms = render_us / 1000;
+        let stats = self.active().viewport_renderer.last_stats();
+        self.record_page_render_trace(&frame, stats, fallback_hint, render_us);
         let entry = CachedPage {
             frame: Rc::clone(&frame),
             zoom_percent: zoom,
@@ -399,6 +478,17 @@ impl Session {
         };
         let tab_mut = self.active_mut();
         tab_mut.cached_page = Some(entry.clone());
+        let settled = had_prior_frame
+            && stats.incremental
+            && stats.dirty_rects == 0
+            && stats.dirty_pixels == 0
+            && frame.has_active_animations;
+        tab_mut.schedule.settled_anim_frames = if settled {
+            tab_mut.schedule.settled_anim_frames.saturating_add(1)
+        } else {
+            0
+        };
+        tab_mut.schedule.had_rendered_frame = true;
         if !frame.has_active_animations {
             tab_mut.scroll_frames.retain(|e| {
                 !(e.width == width
@@ -413,6 +503,50 @@ impl Session {
             tab_mut.scroll_frames.push(entry);
         }
         Ok(frame)
+    }
+
+    fn record_page_render_trace(
+        &mut self,
+        frame: &ae_shell_headless::render::LiveFrame,
+        stats: ae_shell::FrameRenderStats,
+        fallback_hint: FallbackReason,
+        render_us: u64,
+    ) {
+        let Some(trace) = &mut self.cpu_trace else {
+            return;
+        };
+        let total_px = u64::from(frame.image.width).saturating_mul(u64::from(frame.image.height));
+        let (path, pixels_rasterized) = if stats.incremental {
+            let dirty_px = u64::try_from(stats.dirty_pixels).unwrap_or(u64::MAX);
+            if stats.dirty_rects == 0 && stats.dirty_pixels == 0 {
+                (RenderPath::NoOp, 0)
+            } else {
+                (RenderPath::Incremental, dirty_px)
+            }
+        } else {
+            (RenderPath::FullFallback(fallback_hint), total_px)
+        };
+        let dirty_rects = if pixels_rasterized > 0 && !stats.incremental {
+            vec![DamageRect {
+                x: 0,
+                y: 0,
+                width: frame.image.width,
+                height: frame.image.height,
+            }]
+        } else {
+            Vec::new()
+        };
+        trace.record_render(&DamageReport {
+            path,
+            reused_scene: stats.reused_scene,
+            blitted_previous: stats.blitted_previous,
+            dirty_rects,
+            pixels_rasterized,
+            pixels_uploaded: 0,
+            render_us,
+            present_us: 0,
+            has_active_animations: frame.has_active_animations,
+        });
     }
 
     fn chrome_image(&mut self, state: &ChromeState) -> Result<Rc<Image>, String> {
@@ -440,6 +574,10 @@ impl Session {
     }
 
     fn present(&mut self, window: &mut Window) -> Result<(), String> {
+        if !self.visibility.should_paint() {
+            self.active_mut().schedule.dirty_while_hidden = true;
+            return Ok(());
+        }
         self.sync_window_title(window);
         let page_h_pts = self.page_height_pts();
         let page = match self.ensure_active_page() {
@@ -501,9 +639,19 @@ impl Session {
                 );
             }
         }
+        let present_started = Instant::now();
         window
             .present_rgba(&frame.pixels, frame.width, frame.height)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        let present_us = u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let uploaded_px = u64::from(frame.width).saturating_mul(u64::from(frame.height));
+        if let Some(trace) = &mut self.cpu_trace {
+            trace.record_present(self.visibility, uploaded_px, present_us, 1);
+        }
+        let tab_mut = self.active_mut();
+        tab_mut.schedule.dirty_while_hidden = false;
+        tab_mut.schedule.pending_damage = None;
+        Ok(())
     }
 
     fn sync_window_title(&mut self, window: &mut Window) {
@@ -530,6 +678,12 @@ impl Session {
             self.focus = InputFocus::Page;
             self.context_menu = None;
             self.status.clear();
+            let active_animated = self.tabs[index]
+                .cached_page
+                .as_ref()
+                .is_some_and(|cached| cached.frame.has_active_animations);
+            self.animated.set(active_animated);
+            self.tabs[index].schedule.note_activity();
             self.ensure_active_tab_visible();
         }
     }
@@ -686,6 +840,7 @@ impl Session {
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
             viewport_renderer: ViewportRenderer::new(),
+            schedule: TabScheduleState::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.focus = InputFocus::Omnibox;
@@ -721,6 +876,7 @@ impl Session {
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
             viewport_renderer: ViewportRenderer::new(),
+            schedule: TabScheduleState::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
@@ -783,6 +939,7 @@ impl Session {
             nav_started: Instant::now(),
             subresource_cache: SharedSubresourceCache::new(),
             viewport_renderer: ViewportRenderer::new(),
+            schedule: TabScheduleState::new(),
         });
         self.active = self.tabs.len().saturating_sub(1);
         self.ensure_active_tab_visible();
@@ -1024,6 +1181,9 @@ impl Session {
                             tab.crashed = false;
                             tab.reset_for_navigation();
                             tab.invalidate_cache();
+                            if idx != self.active {
+                                tab.schedule.dirty_while_hidden = true;
+                            }
                             self.counters.navigations = self.counters.navigations.saturating_add(1);
                         }
                         Err(err) => {
@@ -2291,6 +2451,7 @@ fn open_initial_tabs(
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                     viewport_renderer: ViewportRenderer::new(),
+                    schedule: TabScheduleState::new(),
                 });
             }
             LaunchTarget::Url(url) => {
@@ -2320,6 +2481,7 @@ fn open_initial_tabs(
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                     viewport_renderer: ViewportRenderer::new(),
+                    schedule: TabScheduleState::new(),
                 });
             }
             LaunchTarget::NewTab => {
@@ -2342,6 +2504,7 @@ fn open_initial_tabs(
                     nav_started: Instant::now(),
                     subresource_cache: SharedSubresourceCache::new(),
                     viewport_renderer: ViewportRenderer::new(),
+                    schedule: TabScheduleState::new(),
                 });
             }
         }
@@ -2432,6 +2595,9 @@ fn build_session(
         last_anim_present: Instant::now(),
         last_page_render_ms: 0,
         last_window_title: String::new(),
+        visibility: WindowVisibility::Visible,
+        scheduled_wake_reason: WakeReason::AppearanceOrResize,
+        cpu_trace: CpuTraceCollector::from_env((width, height), dpr),
         should_close: false,
     }
 }
@@ -2452,6 +2618,31 @@ impl JourneyRunner {
             wait_started: None,
             saved_scroll_y: None,
             saved_url: None,
+        }
+    }
+
+    fn next_wake_delay(&self, session: &Session) -> Option<Duration> {
+        let step = self.steps.get(self.index)?;
+        match *step {
+            JourneyStep::WaitMs(ms) => match self.wait_started {
+                Some(started) => Some(Duration::from_millis(ms).saturating_sub(started.elapsed())),
+                None => Some(Duration::ZERO),
+            },
+            JourneyStep::WaitIdle { .. } => {
+                if session.active().loading {
+                    Some(Duration::from_millis(16))
+                } else {
+                    Some(Duration::ZERO)
+                }
+            }
+            JourneyStep::WaitLoading { .. } => {
+                if session.active().loading {
+                    Some(Duration::ZERO)
+                } else {
+                    Some(Duration::from_millis(16))
+                }
+            }
+            _ => Some(Duration::ZERO),
         }
     }
 
@@ -3197,17 +3388,61 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
     let idle_scroll = Rc::clone(&pending_scroll);
     let idle_error = Rc::clone(&error);
     let idle_journey = Rc::clone(&journey);
-    let mut idle = move || {
-        let Ok(mut session) = idle_session.try_borrow_mut() else {
-            return;
-        };
-        let mut runner = idle_journey.borrow_mut();
-        if let Err(problem) = idle_tick(
-            &mut session,
+    let mut schedule = move |wake: PumpWake| -> Option<Duration> {
+        run_schedule_step(
+            wake,
+            &idle_session,
             &mut idle_handle,
             &idle_scroll,
-            runner.as_mut(),
-        ) {
+            &idle_journey,
+            &idle_error,
+        )
+    };
+
+    let pump_receipt = window
+        .run_rich_with_schedule(
+            config.timeout_ms.map(Duration::from_millis),
+            &mut handler,
+            &mut schedule,
+        )
+        .map_err(|error| error.to_string())?;
+    let pending = error.try_borrow().ok().and_then(|slot| slot.clone());
+    if let Some(problem) = pending {
+        return Err(format!("window input failed: {problem}"));
+    }
+    let mut session = session.borrow_mut();
+    flush_session_cpu_trace(&mut session, backing_scale);
+    Ok(format_receipt(&session, backing_scale, &pump_receipt))
+}
+
+fn run_schedule_step(
+    wake: PumpWake,
+    idle_session: &Rc<RefCell<Session>>,
+    idle_handle: &mut Window,
+    idle_scroll: &PendingScroll,
+    idle_journey: &Rc<RefCell<Option<JourneyRunner>>>,
+    idle_error: &Rc<RefCell<Option<String>>>,
+) -> Option<Duration> {
+    let Ok(mut session) = idle_session.try_borrow_mut() else {
+        return Some(Duration::from_millis(16));
+    };
+    session.visibility = map_visibility(wake.visibility);
+    let wake_reason = if wake.events_drained > 0 {
+        WakeReason::UserInput
+    } else {
+        session.scheduled_wake_reason
+    };
+    if let Some(trace) = &mut session.cpu_trace {
+        trace.record_wakeup(wake_reason);
+    }
+    let mut runner = idle_journey.borrow_mut();
+    match idle_tick(&mut session, idle_handle, idle_scroll, runner.as_mut()) {
+        Ok(Some((delay, next_reason))) => {
+            session.scheduled_wake_reason = next_reason;
+            Some(delay)
+        }
+        Ok(None) => None,
+        Err(problem) => {
             if let Ok(mut slot) = idle_error.try_borrow_mut()
                 && slot.is_none()
             {
@@ -3215,22 +3450,18 @@ pub(crate) fn run(config: &WindowLaunchConfig) -> Result<String, String> {
             }
             session.should_close = true;
             let _ = idle_handle.request_close();
+            None
         }
-    };
-
-    let pump_receipt = window
-        .run_rich_with_idle(
-            config.timeout_ms.map(Duration::from_millis),
-            &mut handler,
-            &mut idle,
-        )
-        .map_err(|error| error.to_string())?;
-    let pending = error.try_borrow().ok().and_then(|slot| slot.clone());
-    if let Some(problem) = pending {
-        return Err(format!("window input failed: {problem}"));
     }
-    let session = session.borrow();
-    Ok(format_receipt(&session, backing_scale, &pump_receipt))
+}
+
+fn flush_session_cpu_trace(session: &mut Session, backing_scale: f64) {
+    let final_url = session.active().url.clone();
+    let (final_w, final_h) = (session.width, session.height);
+    if let Some(trace) = &mut session.cpu_trace {
+        trace.update_context(&final_url, (final_w, final_h), backing_scale);
+        let _ = trace.flush_to_disk();
+    }
 }
 
 fn handle_rich_event(
@@ -3248,6 +3479,7 @@ fn handle_rich_event(
             click_count,
             modifiers,
         } => {
+            session.active_mut().schedule.note_activity();
             let (x, y) = ae_appkit::content_point_to_css(point, total_h);
             if session.handle_context_menu_click(x, y, handle)? {
                 return Ok(EventDisposition::Handled);
@@ -3312,31 +3544,209 @@ fn handle_rich_event(
             key_code,
             modifiers,
         } => {
+            session.active_mut().schedule.note_activity();
             session.handle_key_down(&text, &unmodified, key_code, modifiers, handle)?;
             Ok(EventDisposition::Handled)
         }
         RichEvent::Resized { content_pts } => {
+            session.active_mut().schedule.note_activity();
             let (w, h) = (pts_to_u32(content_pts.0), pts_to_u32(content_pts.1));
             session.resize(w, h, handle)?;
             Ok(EventDisposition::Handled)
         }
         RichEvent::AppearanceChanged { appearance } => {
-            if !session.theme_locked {
-                let new_theme = match appearance {
-                    Appearance::Light => ThemeMode::Light,
-                    Appearance::Dark => ThemeMode::Dark,
-                };
-                if new_theme != session.theme {
-                    session.theme = new_theme;
-                    if matches!(session.active().url.as_str(), "about:newtab" | "about:aux") {
-                        let url = session.active().url.clone();
-                        let _ = session.load_internal_page(&url);
-                    }
-                    session.present(handle)?;
-                }
-            }
+            handle_appearance_changed(session, appearance, handle)?;
             Ok(EventDisposition::Handled)
         }
+        RichEvent::VisibilityChanged { visibility } => {
+            handle_visibility_changed(session, visibility, handle)?;
+            Ok(EventDisposition::Handled)
+        }
+    }
+}
+
+fn handle_appearance_changed(
+    session: &mut Session,
+    appearance: Appearance,
+    handle: &mut Window,
+) -> Result<(), String> {
+    if session.theme_locked {
+        return Ok(());
+    }
+    let new_theme = match appearance {
+        Appearance::Light => ThemeMode::Light,
+        Appearance::Dark => ThemeMode::Dark,
+    };
+    if new_theme != session.theme {
+        session.theme = new_theme;
+        if matches!(session.active().url.as_str(), "about:newtab" | "about:aux") {
+            let url = session.active().url.clone();
+            let _ = session.load_internal_page(&url);
+        }
+        session.present(handle)?;
+    }
+    Ok(())
+}
+
+fn handle_visibility_changed(
+    session: &mut Session,
+    visibility: Visibility,
+    handle: &mut Window,
+) -> Result<(), String> {
+    let next = map_visibility(visibility);
+    let became_visible = !session.visibility.should_paint() && next.should_paint();
+    session.visibility = next;
+    if became_visible {
+        session.active_mut().schedule.note_activity();
+        let needs_restore_paint = session.active().schedule.dirty_while_hidden
+            || session.active().schedule.pending_damage.is_some();
+        if needs_restore_paint {
+            session.present(handle)?;
+        }
+    }
+    Ok(())
+}
+
+fn map_visibility(visibility: Visibility) -> WindowVisibility {
+    match visibility {
+        Visibility::Visible => WindowVisibility::Visible,
+        Visibility::Occluded => WindowVisibility::Occluded,
+        Visibility::Minimized => WindowVisibility::Minimized,
+    }
+}
+
+fn classify_fallback_reason(document: &ae_dom::Document, had_prior_frame: bool) -> FallbackReason {
+    if !had_prior_frame {
+        return FallbackReason::FirstFrame;
+    }
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if let Ok(Some(_)) = document.shadow_root(slot) {
+            return FallbackReason::ShadowDom;
+        }
+        if document.node_type(slot) == Ok(1)
+            && let Ok(tag) = document.element_local_name(slot)
+        {
+            if tag.eq_ignore_ascii_case("img") || tag.eq_ignore_ascii_case("picture") {
+                return FallbackReason::ExternalImage;
+            }
+            if tag.eq_ignore_ascii_case("canvas") {
+                return FallbackReason::Canvas;
+            }
+            if tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("object") {
+                return FallbackReason::IframeOrObject;
+            }
+            if tag.eq_ignore_ascii_case("link")
+                && document
+                    .attribute(slot, "rel")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rel| rel.to_ascii_lowercase().contains("stylesheet"))
+            {
+                return FallbackReason::ExternalStylesheet;
+            }
+            if tag.eq_ignore_ascii_case("style")
+                && let Ok(Some(first)) = document.first_child(slot)
+                && let Ok(css) = document.character_data(first)
+            {
+                let lower = css.to_ascii_lowercase();
+                if lower.contains("@font-face") {
+                    return FallbackReason::WebFont;
+                }
+                if lower.contains("@import") {
+                    return FallbackReason::ExternalStylesheet;
+                }
+                if lower.contains("url(") {
+                    return FallbackReason::ExternalImage;
+                }
+            }
+        }
+        if let Ok(mut child) = document.last_child(slot) {
+            while let Some(prev) = child {
+                stack.push(prev);
+                child = document.previous_sibling(prev).ok().flatten();
+            }
+        }
+    }
+    FallbackReason::UncertainDependency
+}
+
+fn push_wake(
+    current: &mut Option<(Duration, WakeReason)>,
+    candidate: Duration,
+    reason: WakeReason,
+) {
+    if !matches!(*current, Some((best, _)) if best <= candidate) {
+        *current = Some((candidate, reason));
+    }
+}
+
+fn animation_interval_for(session: &Session, is_network: bool) -> Duration {
+    let reduced = session.motion == MotionPreference::Reduced;
+    if reduced {
+        return Duration::from_millis(1200);
+    }
+    if session.last_page_render_ms <= 8 {
+        return Duration::from_millis(16);
+    }
+    if is_network {
+        let adaptive_ms = session
+            .last_page_render_ms
+            .saturating_mul(2)
+            .clamp(250, 2500);
+        Duration::from_millis(adaptive_ms)
+    } else {
+        let adaptive_ms = session.last_page_render_ms.saturating_mul(2).clamp(16, 500);
+        Duration::from_millis(adaptive_ms)
+    }
+}
+
+fn schedule_next_visual_wakes(
+    session: &Session,
+    is_network: bool,
+    tick_ran_callbacks: bool,
+    tick_mutated: bool,
+    next_wake: &mut Option<(Duration, WakeReason)>,
+) {
+    if session.active().loading {
+        return;
+    }
+    let anim_settled = session.active().schedule.settled_anim_frames >= 2;
+    let still_animating = !anim_settled
+        && (session.animated.get() || session.active().browser.has_active_dom_animations());
+    if still_animating {
+        let next_interval = animation_interval_for(session, is_network);
+        let remaining = next_interval.saturating_sub(session.last_anim_present.elapsed());
+        // Never emit a zero-duration animation wake: if the condition did not
+        // present on this turn, sleep the full interval instead of busy-spinning.
+        let delay = if remaining.is_zero() {
+            next_interval.max(Duration::from_millis(8))
+        } else {
+            remaining
+        };
+        push_wake(next_wake, delay, WakeReason::Animation);
+    }
+    if session.active().browser.has_script_activity() {
+        let interval = if tick_mutated {
+            animation_interval_for(session, is_network)
+        } else {
+            session
+                .active()
+                .schedule
+                .script_tick_interval(session.active().nav_started)
+        };
+        let remaining = interval.saturating_sub(session.active().schedule.last_tick_at.elapsed());
+        let delay = if remaining.is_zero() {
+            interval.max(Duration::from_millis(16))
+        } else {
+            remaining
+        };
+        let reason = if tick_ran_callbacks && tick_mutated {
+            WakeReason::Animation
+        } else {
+            WakeReason::Timer
+        };
+        push_wake(next_wake, delay, reason);
     }
 }
 
@@ -3344,64 +3754,140 @@ fn idle_tick(
     session: &mut Session,
     handle: &mut Window,
     pending_scroll: &PendingScroll,
-    journey: Option<&mut JourneyRunner>,
-) -> Result<(), String> {
+    mut journey: Option<&mut JourneyRunner>,
+) -> Result<Option<(Duration, WakeReason)>, String> {
     if session.should_close {
-        return Ok(());
+        return Ok(None);
     }
     session.poll_pending_navigation(handle)?;
-    if let Some(runner) = journey {
+    if let Some(runner) = journey.as_deref_mut() {
         runner.step(session, handle, pending_scroll)?;
         if session.should_close {
-            return Ok(());
+            return Ok(None);
         }
     }
-    let now_ms =
-        i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
-    let ticked = session.active_mut().browser.tick(now_ms).unwrap_or(false);
-    let mut spa_url_changed = false;
-    if let Some(spa_url) = session.active_mut().browser.sync_root_spa_url() {
-        session.active_mut().url = spa_url;
-        session.counters.navigations = session.counters.navigations.saturating_add(1);
-        spa_url_changed = true;
+
+    let mut next_wake: Option<(Duration, WakeReason)> = None;
+    if let Some(runner) = journey.as_deref()
+        && let Some(delay) = runner.next_wake_delay(session)
+    {
+        push_wake(&mut next_wake, delay, WakeReason::Journey);
     }
+    if session.tabs.iter().any(|tab| tab.pending_nav.is_some()) {
+        push_wake(
+            &mut next_wake,
+            Duration::from_millis(25),
+            WakeReason::Navigation,
+        );
+    }
+
     let mut scrolled = false;
     if let Some((x, y, dx, dy)) = pending_scroll.take()
         && (dx != 0.0 || dy != 0.0)
     {
         scrolled = session.active_mut().browser.scroll_at(x, y, dx, dy).is_ok();
+        if scrolled {
+            session.active_mut().schedule.note_activity();
+        }
     }
+
+    if !session.visibility.should_paint() {
+        if scrolled {
+            session.active_mut().invalidate_for_scroll();
+            session.active_mut().schedule.dirty_while_hidden = true;
+        }
+        return Ok(next_wake);
+    }
+
     let is_network =
         session.active().url.starts_with("http://") || session.active().url.starts_with("https://");
-    let reduced = session.motion == MotionPreference::Reduced;
-    let base_interval = if reduced {
-        Duration::from_millis(1200)
-    } else {
-        Duration::from_millis(500)
-    };
-    let anim_interval = if is_network {
-        let adaptive_ms = session
-            .last_page_render_ms
-            .saturating_mul(2)
-            .clamp(500, 2500);
-        base_interval.max(Duration::from_millis(adaptive_ms))
-    } else {
-        base_interval
-    };
-    let interval_elapsed = session.last_anim_present.elapsed() >= anim_interval;
-    let tick_due = ticked && (!is_network || interval_elapsed);
+    let anim_interval = animation_interval_for(session, is_network);
     let anim_due = !session.active().loading
         && session.animated.get()
-        && ((!is_network && !reduced) || interval_elapsed);
-    if tick_due || anim_due || spa_url_changed {
+        && session.active().schedule.settled_anim_frames < 2
+        && session.last_anim_present.elapsed() >= anim_interval;
+    let has_dom_anim = !session.active().loading
+        && session.active().schedule.settled_anim_frames < 2
+        && session.active().browser.has_active_dom_animations();
+    let script_due = !session.active().loading
+        && session.active().browser.has_script_activity()
+        && session.active().schedule.last_tick_at.elapsed()
+            >= session
+                .active()
+                .schedule
+                .script_tick_interval(session.active().nav_started);
+
+    let (tick_ran_callbacks, tick_mutated, spa_url_changed) =
+        if script_due || anim_due || has_dom_anim {
+            run_scheduled_browser_tick(session, anim_due || has_dom_anim)
+        } else {
+            (false, false, false)
+        };
+
+    if tick_mutated || anim_due || spa_url_changed {
+        let reason = if tick_mutated {
+            WakeReason::Timer
+        } else if spa_url_changed {
+            WakeReason::Navigation
+        } else {
+            WakeReason::Animation
+        };
+        session.active_mut().schedule.pending_damage = Some(FrameRequest {
+            reason,
+            earliest_present_after_ms: 0,
+            page_dirty: true,
+            chrome_dirty: spa_url_changed,
+            force_full_page: false,
+        });
         session.active_mut().invalidate_cache();
-        session.last_anim_present = Instant::now();
         session.present(handle)?;
+        // Stamp AFTER present() so slow frames never eat the next interval.
+        session.last_anim_present = Instant::now();
     } else if scrolled {
         session.active_mut().invalidate_for_scroll();
         session.present(handle)?;
     }
-    Ok(())
+
+    schedule_next_visual_wakes(
+        session,
+        is_network,
+        tick_ran_callbacks,
+        tick_mutated,
+        &mut next_wake,
+    );
+    Ok(next_wake)
+}
+
+fn run_scheduled_browser_tick(
+    session: &mut Session,
+    advance_animation_clock: bool,
+) -> (bool, bool, bool) {
+    let now_ms =
+        i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let outcome = session
+        .active_mut()
+        .browser
+        .tick_scheduled(now_ms, advance_animation_clock)
+        .unwrap_or_default();
+    if let Some(trace) = &mut session.cpu_trace {
+        trace.record_tick(outcome.dom_mutated);
+    }
+    let tab = session.active_mut();
+    tab.schedule.last_tick_at = Instant::now();
+    tab.schedule.last_tick_mutated = outcome.dom_mutated;
+    if outcome.dom_mutated {
+        tab.schedule.noop_tick_streak = 0;
+        tab.schedule.settled_anim_frames = 0;
+    } else if outcome.callbacks_ran {
+        tab.schedule.noop_tick_streak = tab.schedule.noop_tick_streak.saturating_add(1);
+    }
+    let mut spa_url_changed = false;
+    if let Some(spa_url) = tab.browser.sync_root_spa_url() {
+        tab.url = spa_url;
+        session.counters.navigations = session.counters.navigations.saturating_add(1);
+        spa_url_changed = true;
+    }
+    (outcome.callbacks_ran, outcome.dom_mutated, spa_url_changed)
 }
 
 fn format_receipt(

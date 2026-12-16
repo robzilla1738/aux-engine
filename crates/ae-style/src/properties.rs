@@ -927,8 +927,113 @@ fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
         // (negative durations invalid, negative delays valid).
         "transition-duration" => ae_css::transition::parse_transition_duration(trimmed).is_ok(),
         "transition-delay" => ae_css::transition::parse_transition_delay(trimmed).is_ok(),
+        // CSS Grid Layout 2 §7.3: validate `grid-template-areas` strings, cell
+        // counts, and rectangular area shapes at parse/cascade time.
+        "grid-template-areas" => validate_grid_template_areas(trimmed),
         _ => return None,
     })
+}
+
+/// Spec: CSS Grid Layout 2 §7.3 (`grid-template-areas`).
+///
+/// Accepts `none` or one or more `<string>` row templates whose longest-match
+/// tokenization yields identical non-zero cell counts and filled rectangular
+/// named areas.
+fn validate_grid_template_areas(values: &[ComponentValue]) -> bool {
+    let mut non_ws = values
+        .iter()
+        .filter(|v| !matches!(v, ComponentValue::PreservedToken(Token::Whitespace)));
+    let Some(first) = non_ws.next() else {
+        return false;
+    };
+    if let ComponentValue::PreservedToken(Token::Ident(kw)) = first {
+        return kw.eq_ignore_ascii_case("none") && non_ws.next().is_none();
+    }
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    for token in std::iter::once(first).chain(non_ws) {
+        let ComponentValue::PreservedToken(Token::String(text)) = token else {
+            return false;
+        };
+        if rows.len() >= 10_000 {
+            return false;
+        }
+        let Some(cells) = tokenize_grid_area_row(text) else {
+            return false;
+        };
+        rows.push(cells);
+    }
+    let width = rows[0].len();
+    if width == 0 || rows.iter().any(|row| row.len() != width) {
+        return false;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut bounds: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut grid: Vec<Vec<Option<usize>>> = vec![vec![None; width]; rows.len()];
+    for (r, cells) in rows.iter().enumerate() {
+        for (c, cell) in cells.iter().enumerate() {
+            let Some(name) = cell else {
+                continue;
+            };
+            let idx = if let Some(idx) = names.iter().position(|n| n == name) {
+                let b = &mut bounds[idx];
+                b.0 = b.0.min(r);
+                b.1 = b.1.max(r + 1);
+                b.2 = b.2.min(c);
+                b.3 = b.3.max(c + 1);
+                idx
+            } else {
+                names.push(name.clone());
+                bounds.push((r, r + 1, c, c + 1));
+                names.len() - 1
+            };
+            grid[r][c] = Some(idx);
+        }
+    }
+    for (idx, &(r0, r1, c0, c1)) in bounds.iter().enumerate() {
+        for row in &grid[r0..r1] {
+            if row[c0..c1].iter().any(|cell| *cell != Some(idx)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn tokenize_grid_area_row(text: &str) -> Option<Vec<Option<String>>> {
+    let mut cells = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            let _ = chars.next();
+        } else if ch == '.' {
+            while chars.peek() == Some(&'.') {
+                let _ = chars.next();
+            }
+            cells.push(None);
+        } else if ch.is_ascii_alphanumeric()
+            || ch == '-'
+            || ch == '_'
+            || (!ch.is_ascii() && !ch.is_control())
+        {
+            let mut ident = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_alphanumeric()
+                    || c == '-'
+                    || c == '_'
+                    || (!c.is_ascii() && !c.is_control())
+                {
+                    ident.push(c.to_ascii_lowercase());
+                    let _ = chars.next();
+                } else {
+                    break;
+                }
+            }
+            cells.push(Some(ident));
+        } else {
+            return None;
+        }
+    }
+    (!cells.is_empty()).then_some(cells)
 }
 
 /// Spec: CSS Containment 2 §2. Size and inline-size occupy one slot.
@@ -1955,6 +2060,36 @@ mod tests {
         assert!(!valid("flex-shrink", "-1"));
         assert!(!valid("fill-opacity", "-0.5"));
         assert!(!valid("stroke-opacity", "50%"));
+    }
+
+    #[test]
+    fn grid_template_areas_validation_accepts_adjacent_null_cells_and_rejects_invalid() {
+        for value in [
+            "none",
+            "\"stack\"",
+            "\".media\" \"title media\" \"body media\" \".media\"",
+            "\"a.b\" \"a..b\"",
+            "\"...a\" \"b...\"",
+        ] {
+            assert!(
+                valid("grid-template-areas", value),
+                "grid-template-areas: {value} must be valid"
+            );
+        }
+        for value in [
+            "\"\"",
+            "\"   \"",
+            "\"a b\" \"a\"",
+            "\"a b\" \"a a\"",
+            "\"a #\"",
+            "auto",
+            "none \"a\"",
+        ] {
+            assert!(
+                !valid("grid-template-areas", value),
+                "grid-template-areas: {value} must be invalid"
+            );
+        }
     }
 }
 

@@ -11557,6 +11557,68 @@ fn invalid_track_functions_are_unsupported() -> Result<(), String> {
 }
 
 #[test]
+fn grid_template_areas_tokenizes_adjacent_null_and_named_cells() -> Result<(), String> {
+    // Spec: CSS Grid 2 §7.3. Longest-match tokenization splits runs of `.`
+    // (null cell token) from adjacent name code points without requiring
+    // whitespace (e.g. minified `".media"`, `"a.b"`, `"...footer"`).
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("grid-template-columns", "80px 120px"),
+        ("grid-template-rows", "20px 30px 40px 20px"),
+        (
+            "grid-template-areas",
+            "\".media\" \"title media\" \"body media\" \".media\"",
+        ),
+    ]);
+    let title = styles(&[("display", "block"), ("grid-area", "title")]);
+    let body = styles(&[("display", "block"), ("grid-area", "body")]);
+    let media = styles(&[("display", "block"), ("grid-area", "media")]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&title), grid_child(&body), grid_child(&media)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let boxes = &laid.fragment_tree.root.children;
+    assert_eq!(boxes.len(), 3);
+    // `title` occupies col 1 (0..80), row 2 (20..50).
+    assert_eq!(
+        boxes[0].rect,
+        ae_layout::PhysicalRect {
+            x: 0.0,
+            y: 20.0,
+            width: 80.0,
+            height: 30.0
+        }
+    );
+    // `body` occupies col 1 (0..80), row 3 (50..90).
+    assert_eq!(
+        boxes[1].rect,
+        ae_layout::PhysicalRect {
+            x: 0.0,
+            y: 50.0,
+            width: 80.0,
+            height: 40.0
+        }
+    );
+    // `media` spans col 2 (80..200), rows 1..=4 (0..110).
+    assert_eq!(
+        boxes[2].rect,
+        ae_layout::PhysicalRect {
+            x: 80.0,
+            y: 0.0,
+            width: 120.0,
+            height: 110.0
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn invalid_named_area_templates_are_unsupported() -> Result<(), String> {
     // Spec: CSS Grid 1 §7.3. Rows must have equal cell counts and each name
     // must fill a rectangle.

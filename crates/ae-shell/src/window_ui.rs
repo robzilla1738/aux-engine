@@ -15,6 +15,10 @@ use ae_appkit::{
     RichEvent, Visibility, Window, classify_key_code,
 };
 use ae_base::NodeSlot;
+use ae_compositor::{
+    DamageKind, FrameDecision, FramePacer, MotionPreference as CompositorMotion,
+    PresentationVisibility,
+};
 use ae_embed::sdk::HostSurface;
 use ae_raster::Image;
 use ae_shell::clipboard;
@@ -101,6 +105,8 @@ struct TabScheduleState {
     last_tick_at: Instant,
     last_input_at: Instant,
     had_rendered_frame: bool,
+    pacer_origin: Instant,
+    pacer: Option<FramePacer>,
 }
 
 impl TabScheduleState {
@@ -115,7 +121,13 @@ impl TabScheduleState {
             last_tick_at: now,
             last_input_at: now,
             had_rendered_frame: false,
+            pacer_origin: now,
+            pacer: FramePacer::new(0, 60, 2).ok(),
         }
+    }
+
+    fn pacer_now_ns(&self) -> u64 {
+        u64::try_from(self.pacer_origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
     fn note_activity(&mut self) {
@@ -134,23 +146,13 @@ impl TabScheduleState {
         self.last_tick_at = now;
         self.last_input_at = now;
         self.had_rendered_frame = false;
+        self.pacer_origin = now;
+        self.pacer = FramePacer::new(0, 60, 2).ok();
     }
 
-    fn script_tick_interval(&self, nav_started: Instant) -> Duration {
-        if self.last_tick_mutated {
-            return Duration::from_millis(16);
-        }
-        if self.noop_tick_streak > 0 {
-            let shift = u32::from(self.noop_tick_streak.min(4));
-            return Duration::from_millis((16_u64 << shift).min(250));
-        }
-        if self.last_input_at.elapsed() < Duration::from_secs(2)
-            || nav_started.elapsed() < Duration::from_secs(3)
-        {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_millis(500)
-        }
+    fn noop_backoff(&self) -> Duration {
+        let shift = u32::from(self.noop_tick_streak.min(4));
+        Duration::from_millis((16_u64 << shift).min(250))
     }
 }
 
@@ -574,10 +576,14 @@ impl Session {
     }
 
     fn present(&mut self, window: &mut Window) -> Result<(), String> {
+        self.sync_tab_pacers();
         if !self.visibility.should_paint() {
             self.active_mut().schedule.dirty_while_hidden = true;
             return Ok(());
         }
+        let Some((pacer_submitted, queue_depth)) = self.begin_pacer_present() else {
+            return Ok(());
+        };
         self.sync_window_title(window);
         let page_h_pts = self.page_height_pts();
         let page = match self.ensure_active_page() {
@@ -640,18 +646,65 @@ impl Session {
             }
         }
         let present_started = Instant::now();
-        window
+        let present_res = window
             .present_rgba(&frame.pixels, frame.width, frame.height)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string());
+        if pacer_submitted && let Some(pacer) = self.active_mut().schedule.pacer.as_mut() {
+            let _ = pacer.complete_frame();
+        }
+        present_res?;
         let present_us = u64::try_from(present_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let uploaded_px = u64::from(frame.width).saturating_mul(u64::from(frame.height));
         if let Some(trace) = &mut self.cpu_trace {
-            trace.record_present(self.visibility, uploaded_px, present_us, 1);
+            trace.record_present(self.visibility, uploaded_px, present_us, queue_depth);
         }
         let tab_mut = self.active_mut();
         tab_mut.schedule.dirty_while_hidden = false;
         tab_mut.schedule.pending_damage = None;
+        let active_anim = page.has_active_animations && tab_mut.schedule.settled_anim_frames < 2;
+        if let Some(pacer) = tab_mut.schedule.pacer.as_mut() {
+            pacer.set_active_animation(active_anim, None);
+        }
         Ok(())
+    }
+
+    fn begin_pacer_present(&mut self) -> Option<(bool, u64)> {
+        let pacer_now = self.active().schedule.pacer_now_ns();
+        let Some(pacer) = self.active_mut().schedule.pacer.as_mut() else {
+            return Some((false, 1));
+        };
+        pacer.mark_damage(DamageKind::FullContent);
+        match pacer.poll_frame(pacer_now) {
+            Ok(FrameDecision::SkipHidden) => {
+                self.active_mut().schedule.dirty_while_hidden = true;
+                None
+            }
+            Ok(FrameDecision::FullFrame { .. } | FrameDecision::CompositeOnly { .. }) => {
+                Some((true, u64::from(pacer.in_flight().max(1))))
+            }
+            Ok(FrameDecision::SkipIdle | FrameDecision::DeferInFlight { .. }) | Err(_) => {
+                Some((false, 1))
+            }
+        }
+    }
+
+    fn sync_tab_pacers(&mut self) {
+        let active_idx = self.active;
+        let active_vis = map_pacer_visibility(self.visibility);
+        let motion = match self.motion {
+            MotionPreference::Reduced => CompositorMotion::Reduced,
+            MotionPreference::Full => CompositorMotion::Full,
+        };
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(pacer) = tab.schedule.pacer.as_mut() {
+                pacer.set_motion_preference(motion);
+                pacer.set_visibility(if idx == active_idx {
+                    active_vis
+                } else {
+                    PresentationVisibility::Hidden
+                });
+            }
+        }
     }
 
     fn sync_window_title(&mut self, window: &mut Window) {
@@ -3596,6 +3649,7 @@ fn handle_visibility_changed(
     let next = map_visibility(visibility);
     let became_visible = !session.visibility.should_paint() && next.should_paint();
     session.visibility = next;
+    session.sync_tab_pacers();
     if became_visible {
         session.active_mut().schedule.note_activity();
         let needs_restore_paint = session.active().schedule.dirty_while_hidden
@@ -3612,6 +3666,15 @@ fn map_visibility(visibility: Visibility) -> WindowVisibility {
         Visibility::Visible => WindowVisibility::Visible,
         Visibility::Occluded => WindowVisibility::Occluded,
         Visibility::Minimized => WindowVisibility::Minimized,
+    }
+}
+
+fn map_pacer_visibility(visibility: WindowVisibility) -> PresentationVisibility {
+    match visibility {
+        WindowVisibility::Visible => PresentationVisibility::Visible,
+        WindowVisibility::Occluded => PresentationVisibility::Occluded,
+        WindowVisibility::Minimized => PresentationVisibility::Minimized,
+        WindowVisibility::Closed => PresentationVisibility::Hidden,
     }
 }
 
@@ -3702,7 +3765,7 @@ fn animation_interval_for(session: &Session, is_network: bool) -> Duration {
 }
 
 fn schedule_next_visual_wakes(
-    session: &Session,
+    session: &mut Session,
     is_network: bool,
     tick_ran_callbacks: bool,
     tick_mutated: bool,
@@ -3716,7 +3779,21 @@ fn schedule_next_visual_wakes(
         && (session.animated.get() || session.active().browser.has_active_dom_animations());
     if still_animating {
         let next_interval = animation_interval_for(session, is_network);
-        let remaining = next_interval.saturating_sub(session.last_anim_present.elapsed());
+        let pacer_delay = session
+            .active()
+            .schedule
+            .pacer
+            .as_ref()
+            .and_then(|pacer| {
+                let now_ns = session.active().schedule.pacer_now_ns();
+                pacer
+                    .next_wake_ns(now_ns)
+                    .map(|wake_ns| Duration::from_nanos(wake_ns.saturating_sub(now_ns)))
+            })
+            .unwrap_or(next_interval);
+        let remaining = next_interval
+            .max(pacer_delay)
+            .saturating_sub(session.last_anim_present.elapsed());
         // Never emit a zero-duration animation wake: if the condition did not
         // present on this turn, sleep the full interval instead of busy-spinning.
         let delay = if remaining.is_zero() {
@@ -3726,20 +3803,26 @@ fn schedule_next_visual_wakes(
         };
         push_wake(next_wake, delay, WakeReason::Animation);
     }
-    if session.active().browser.has_script_activity() {
-        let interval = if tick_mutated {
-            animation_interval_for(session, is_network)
+    let now_ms =
+        i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    if let Some(deadline_ms) = session.active_mut().browser.next_wake_deadline_ms(now_ms) {
+        let raw_delay =
+            Duration::from_millis(u64::try_from(deadline_ms.saturating_sub(now_ms)).unwrap_or(0));
+        let delay = if !raw_delay.is_zero() {
+            raw_delay
+        } else if tick_mutated {
+            animation_interval_for(session, is_network).max(Duration::from_millis(8))
+        } else if session.active().schedule.noop_tick_streak > 0 {
+            let backoff = session.active().schedule.noop_backoff();
+            let remaining =
+                backoff.saturating_sub(session.active().schedule.last_tick_at.elapsed());
+            if remaining.is_zero() {
+                backoff
+            } else {
+                remaining
+            }
         } else {
-            session
-                .active()
-                .schedule
-                .script_tick_interval(session.active().nav_started)
-        };
-        let remaining = interval.saturating_sub(session.active().schedule.last_tick_at.elapsed());
-        let delay = if remaining.is_zero() {
-            interval.max(Duration::from_millis(16))
-        } else {
-            remaining
+            Duration::from_millis(16)
         };
         let reason = if tick_ran_callbacks && tick_mutated {
             WakeReason::Animation
@@ -3788,6 +3871,9 @@ fn idle_tick(
         scrolled = session.active_mut().browser.scroll_at(x, y, dx, dy).is_ok();
         if scrolled {
             session.active_mut().schedule.note_activity();
+            if let Some(pacer) = session.active_mut().schedule.pacer.as_mut() {
+                pacer.mark_damage(DamageKind::CompositorOnly);
+            }
         }
     }
 
@@ -3809,13 +3895,7 @@ fn idle_tick(
     let has_dom_anim = !session.active().loading
         && session.active().schedule.settled_anim_frames < 2
         && session.active().browser.has_active_dom_animations();
-    let script_due = !session.active().loading
-        && session.active().browser.has_script_activity()
-        && session.active().schedule.last_tick_at.elapsed()
-            >= session
-                .active()
-                .schedule
-                .script_tick_interval(session.active().nav_started);
+    let script_due = is_script_tick_due(session);
 
     let (tick_ran_callbacks, tick_mutated, spa_url_changed) =
         if script_due || anim_due || has_dom_anim {
@@ -3856,6 +3936,24 @@ fn idle_tick(
         &mut next_wake,
     );
     Ok(next_wake)
+}
+
+fn is_script_tick_due(session: &mut Session) -> bool {
+    if session.active().loading {
+        return false;
+    }
+    let now_ms =
+        i64::try_from(session.active().nav_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    session
+        .active_mut()
+        .browser
+        .next_wake_deadline_ms(now_ms)
+        .is_some_and(|deadline_ms| {
+            deadline_ms <= now_ms
+                && (session.active().schedule.noop_tick_streak == 0
+                    || session.active().schedule.last_tick_at.elapsed()
+                        >= session.active().schedule.noop_backoff())
+        })
 }
 
 fn run_scheduled_browser_tick(

@@ -276,6 +276,78 @@ fn tick_scheduled_separates_noop_callbacks_from_dom_mutations() -> TestResult {
 }
 
 #[test]
+fn next_wake_deadline_ms_returns_none_for_idle_hydrated_scripts_and_exact_for_timers() -> TestResult
+{
+    let hydrated_html = "<!doctype html><html><body><div id=\"card\">hello</div>\
+        <script>\
+          var io = new IntersectionObserver(function(){});\
+          var ro = new ResizeObserver(function(){});\
+          var el = document.getElementById('card');\
+          io.observe(el); ro.observe(el);\
+        </script></body></html>";
+    let mut hydrated = InteractiveBrowser::open_for_window(
+        HostSurface::Headless {
+            width: 800,
+            height: 600,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://example.invalid/hydrated-idle",
+        hydrated_html,
+        None,
+        (800, 600),
+    )
+    .map_err(|err| err.to_string())?;
+
+    if !hydrated.has_script_activity() {
+        return Err("hydrated page must report script activity".to_owned());
+    }
+    if let Some(deadline) = hydrated.next_wake_deadline_ms(50) {
+        return Err(format!(
+            "idle hydrated page with observers only must return None wake deadline, got Some({deadline})"
+        ));
+    }
+
+    let timed_html = "<!doctype html><html><body><div id=\"card\">hello</div>\
+        <script>setTimeout(function(){ document.getElementById('card').textContent = 'done'; }, 150);</script>\
+        </body></html>";
+    let mut timed = InteractiveBrowser::open_for_window(
+        HostSurface::Headless {
+            width: 800,
+            height: 600,
+        },
+        ProcessLauncher::UnixSocketWorker,
+        "https://example.invalid/timed",
+        timed_html,
+        None,
+        (800, 600),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let Some(deadline) = timed.next_wake_deadline_ms(20) else {
+        return Err("pending setTimeout(150) must return a wake deadline".to_owned());
+    };
+    if !(140..=160).contains(&deadline) {
+        return Err(format!(
+            "expected setTimeout(150) deadline near 150ms, got {deadline}ms"
+        ));
+    }
+    let fired = timed
+        .tick_scheduled(200, false)
+        .map_err(|err| err.to_string())?;
+    if !fired.callbacks_ran || !fired.dom_mutated {
+        return Err(format!(
+            "setTimeout(150) at t=200ms must fire and mutate DOM, got {fired:?}"
+        ));
+    }
+    if let Some(after) = timed.next_wake_deadline_ms(200) {
+        return Err(format!(
+            "after one-shot setTimeout fires, next_wake_deadline_ms must be None, got Some({after})"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn cpu_trace_contract_serializes_frozen_schema_and_bounds_samples() -> TestResult {
     if std::env::var_os(ae_shell::cpu_trace::CPU_TRACE_ENV).is_none()
         && CpuTraceCollector::from_env((1120, 760), 2.0).is_some()

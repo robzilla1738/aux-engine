@@ -1,0 +1,215 @@
+{
+  "schema": "aux-engine/preview-cpu-journeys@1",
+  "baselineNodeBSha": "d234bc14e96ea97393f27375b158c25908fd2c9b",
+  "viewport": {
+    "width": 1120,
+    "height": 760
+  },
+  "qualificationProtocol": {
+    "warmupSecs": 15,
+    "trialSecs": 60,
+    "trialsPerCondition": 3,
+    "sampleIntervalSecs": 1,
+    "alternatingOrder": true,
+    "soakDurationSecs": 600
+  },
+  "scenarios": [
+    {
+      "id": "static-new-tab",
+      "category": "static-idle",
+      "sourceKind": "builtin",
+      "url": "about:newtab",
+      "pointerState": "parked",
+      "expectedMotion": "static",
+      "description": "Static New Tab page with no input and no caret after settle.",
+      "gates": {
+        "maxTreeCpuPct": 1.0,
+        "maxSettledPageRenders": 0,
+        "maxSettledPresents": 0
+      }
+    },
+    {
+      "id": "settled-image-heavy-http",
+      "category": "static-idle",
+      "sourceKind": "local-fixture",
+      "route": "/static-images",
+      "pointerState": "parked",
+      "expectedMotion": "static",
+      "description": "Settled image-heavy local HTTP page (16 PNG cards, sticky header, no animations/caret).",
+      "gates": {
+        "maxTreeCpuPct": 1.0,
+        "maxSettledPageRenders": 0,
+        "maxSettledPresents": 0
+      }
+    },
+    {
+      "id": "static-unchanged-control",
+      "category": "control-static",
+      "sourceKind": "local-fixture",
+      "route": "/static-unchanged",
+      "pointerState": "parked",
+      "expectedMotion": "static",
+      "description": "Unchanged plain static page control (catches special casing).",
+      "gates": {
+        "maxTreeCpuPct": 1.0,
+        "maxSettledPageRenders": 0,
+        "maxSettledPresents": 0
+      }
+    },
+    {
+      "id": "live-withaux-home",
+      "category": "flagship-live",
+      "sourceKind": "live-url",
+      "url": "https://withaux.com",
+      "pointerState": "parked",
+      "expectedMotion": "classify-from-evidence",
+      "reportedSeparatelyFromFixture": true,
+      "description": "Live Aux homepage (https://withaux.com) at 1120x760 with pointer parked.",
+      "gates": {
+        "maxTreeCpuPctIfStatic": 1.0,
+        "maxTreeCpuPctIfActive": 10.0,
+        "minReductionVsBaselinePct": 90.0
+      }
+    },
+    {
+      "id": "reduced-aux-trigger-fixture",
+      "category": "flagship-fixture",
+      "sourceKind": "local-fixture",
+      "route": "/aux-trigger-reduced?mode=css-infinite",
+      "pointerState": "parked",
+      "expectedMotion": "classify-from-evidence",
+      "reportedSeparatelyFromLive": true,
+      "description": "Deterministic reduced local HTTP fixture reproducing the Aux homepage trigger.",
+      "gates": {
+        "maxTreeCpuPctIfStatic": 1.0,
+        "maxTreeCpuPctIfActive": 10.0,
+        "minReductionVsBaselinePct": 90.0,
+        "requireNonFrozenWhenActive": true
+      }
+    },
+    {
+      "id": "hidden-tab-behind-quiet-control",
+      "category": "hidden-tab",
+      "sourceKind": "local-fixture",
+      "route": "/css-infinite",
+      "foregroundControlRoute": "/static-unchanged",
+      "pointerState": "parked",
+      "expectedMotion": "hidden",
+      "description": "Animated page hidden in background tab behind quiet foreground control, then restored.",
+      "gates": {
+        "maxTreeCpuPct": 0.5,
+        "maxHiddenPagePaints": 0,
+        "requireImmediateRestoreFrame": true
+      }
+    },
+    {
+      "id": "minimized-window-quiet",
+      "category": "minimized-window",
+      "sourceKind": "local-fixture",
+      "route": "/css-infinite",
+      "pointerState": "parked",
+      "expectedMotion": "minimized",
+      "description": "Animated window minimized without media/background work, then restored.",
+      "gates": {
+        "maxTreeCpuPct": 0.5,
+        "maxHiddenPagePaints": 0,
+        "requireImmediateRestoreFrame": true
+      }
+    },
+    {
+      "id": "delayed-resources-and-finite-timer",
+      "category": "active-then-settle",
+      "sourceKind": "local-fixture",
+      "route": "/delayed-resources",
+      "pointerState": "parked",
+      "expectedMotion": "settle-after-arrival",
+      "description": "Delayed image (350ms), delayed CSS (300ms), and 250ms timer repaint once then settle quietly.",
+      "gates": {
+        "maxTreeCpuPct": 1.0,
+        "maxSettledPageRenders": 0,
+        "maxSettledPresents": 0
+      }
+    },
+    {
+      "id": "noop-raf-idle-check",
+      "category": "raf-control",
+      "sourceKind": "local-fixture",
+      "route": "/raf-noop",
+      "pointerState": "parked",
+      "expectedMotion": "static",
+      "description": "No-op requestAnimationFrame callback must not trigger redundant page paints.",
+      "gates": {
+        "maxTreeCpuPct": 2.0,
+        "maxSettledPageRenders": 0
+      }
+    },
+    {
+      "id": "mutating-raf-animation",
+      "category": "active-scroll-anim",
+      "sourceKind": "local-fixture",
+      "route": "/raf-mutating",
+      "pointerState": "parked",
+      "expectedMotion": "active",
+      "description": "Mutating requestAnimationFrame visibly moves box; proves animation is never frozen.",
+      "gates": {
+        "min60HzOnTimePct": 99.0,
+        "requireNonFrozenWhenActive": true
+      }
+    },
+    {
+      "id": "finite-css-animation-settles",
+      "category": "active-then-settle",
+      "sourceKind": "local-fixture",
+      "route": "/css-finite",
+      "pointerState": "parked",
+      "expectedMotion": "settle-after-arrival",
+      "description": "Finite 600ms CSS keyframe animation runs to completion, fires animationend, then settles.",
+      "gates": {
+        "maxTreeCpuPct": 1.0,
+        "maxSettledPageRenders": 0
+      }
+    },
+    {
+      "id": "infinite-css-scroll-and-sticky",
+      "category": "active-scroll-anim",
+      "sourceKind": "local-fixture",
+      "route": "/css-infinite",
+      "pointerState": "scrolling",
+      "expectedMotion": "active",
+      "description": "Visible scrolling on image-heavy page with sticky header and infinite transform/opacity CSS animation.",
+      "gates": {
+        "min60HzOnTimePct": 99.0,
+        "maxInputP95Ms": 50.0,
+        "requireNonFrozenWhenActive": true
+      }
+    },
+    {
+      "id": "caret-typing-spa-zoom-resize",
+      "category": "interactive-latency",
+      "sourceKind": "local-fixture",
+      "route": "/spa-nav",
+      "caretRoute": "/caret-input",
+      "pointerState": "active",
+      "expectedMotion": "interactive",
+      "description": "Caret, typing, SPA pushState navigation, zoom, resize, and real scrolling on image-heavy HTTP page.",
+      "gates": {
+        "min60HzOnTimePct": 99.0,
+        "maxInputP95Ms": 50.0
+      }
+    },
+    {
+      "id": "unrelated-live-rust-lang",
+      "category": "control-unrelated",
+      "sourceKind": "live-url",
+      "url": "https://www.rust-lang.org",
+      "pointerState": "parked",
+      "expectedMotion": "static",
+      "description": "Unrelated live site control to catch site-specific special casing.",
+      "gates": {
+        "maxTreeCpuPct": 1.0,
+        "maxSettledPageRenders": 0,
+        "maxSettledPresents": 0
+      }
+    }
+  ]
+}

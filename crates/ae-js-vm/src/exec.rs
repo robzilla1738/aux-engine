@@ -2499,7 +2499,7 @@ mod structured_clone;
 mod subtle_agree;
 pub(crate) mod subtle_crypto;
 pub(crate) mod text_codec;
-mod timers;
+pub(crate) mod timers;
 pub(crate) mod wasm_api;
 pub(crate) mod web_animation;
 pub(crate) mod web_platform;

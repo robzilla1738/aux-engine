@@ -2026,11 +2026,21 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `Node.prototype.isConnected` getter (WHATWG DOM §4.2.2, §4.4).
     pub(crate) fn dom_is_connected(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        let document = self.dom_document_of(handle)?;
-        let connected = self.dom_host_call(|host| host.contains(document, handle))?;
+        let connected = self.dom_host_call(|host| host.is_connected(handle))?;
         Ok(Val::bool(connected))
+    }
+
+    /// `Node.prototype.baseURI` getter (WHATWG DOM §4.4).
+    ///
+    /// Returns this node's node document's document base URL, serialized.
+    pub(crate) fn dom_base_uri(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let document = self.dom_document_of(handle)?;
+        let base = self.dom_document_base_url(document, false)?;
+        self.new_string(&base.href())
     }
 
     pub(crate) fn dom_parent_element(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

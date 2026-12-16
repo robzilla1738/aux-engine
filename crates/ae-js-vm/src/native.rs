@@ -2207,6 +2207,18 @@ pub(crate) const N_SET_TIMEOUT: u32 = 2700;
 pub(crate) const N_CLEAR_TIMEOUT: u32 = 2701;
 pub(crate) const N_SET_INTERVAL: u32 = 2702;
 pub(crate) const N_CLEAR_INTERVAL: u32 = 2703;
+/// `Window.requestIdleCallback(callback, options)` (W3C requestidlecallback §4.1).
+pub(crate) const N_REQUEST_IDLE_CALLBACK: u32 = 2704;
+/// `Window.cancelIdleCallback(handle)` (W3C requestidlecallback §4.2).
+pub(crate) const N_CANCEL_IDLE_CALLBACK: u32 = 2705;
+/// `IdleDeadline.prototype.didTimeout` (W3C requestidlecallback §5.1).
+pub(crate) const N_IDLE_DEADLINE_DID_TIMEOUT: u32 = 2706;
+/// `IdleDeadline.prototype.timeRemaining()` (W3C requestidlecallback §5.2).
+pub(crate) const N_IDLE_DEADLINE_TIME_REMAINING: u32 = 2707;
+/// `Node.prototype.baseURI` (WHATWG DOM §4.4).
+pub(crate) const N_DOM_BASE_URI: u32 = 2708;
+/// `Attr.prototype.baseURI` (WHATWG DOM §4.4).
+pub(crate) const N_DOM_ATTR_BASE_URI: u32 = 2709;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -4839,6 +4851,78 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         false,
     )?;
+    // W3C Cooperative Scheduling of Background Tasks §4–§5:
+    // `requestIdleCallback`, `cancelIdleCallback`, and `IdleDeadline`.
+    let idle_queue = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(array_proto);
+        cell
+    })?;
+    def_num(
+        scope,
+        idle_queue,
+        "next",
+        value::float_bits(1.0),
+        true,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        timers,
+        crate::exec::timers::IDLE_QUEUE_KEY,
+        idle_queue,
+        true,
+        false,
+        false,
+    )?;
+    let idle_deadline_proto = ordinary(scope)?;
+    set_proto(scope, idle_deadline_proto, object_proto)?;
+    def_accessor(
+        scope,
+        idle_deadline_proto,
+        "didTimeout",
+        N_IDLE_DEADLINE_DID_TIMEOUT,
+        function_proto,
+    )?;
+    install(
+        scope,
+        idle_deadline_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "timeRemaining",
+            id: N_IDLE_DEADLINE_TIME_REMAINING,
+            length: 0,
+        }],
+    )?;
+    def_brand(scope, idle_deadline_proto, string_proto, "IdleDeadline")?;
+    let idle_deadline_ctor = def_interface(
+        scope,
+        "IdleDeadline",
+        idle_deadline_proto,
+        function_proto,
+        None,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "IdleDeadline",
+        idle_deadline_ctor,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        timers,
+        crate::exec::timers::IDLE_PROTO_KEY,
+        idle_deadline_proto,
+        true,
+        false,
+        false,
+    )?;
     for method in [
         Method {
             name: "setTimeout",
@@ -4858,6 +4942,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         Method {
             name: "clearInterval",
             id: N_CLEAR_INTERVAL,
+            length: 1,
+        },
+        Method {
+            name: "requestIdleCallback",
+            id: N_REQUEST_IDLE_CALLBACK,
+            length: 1,
+        },
+        Method {
+            name: "cancelIdleCallback",
+            id: N_CANCEL_IDLE_CALLBACK,
             length: 1,
         },
     ] {
@@ -6287,6 +6381,8 @@ pub(crate) fn call<'gc>(
         N_DOM_NEXT_ELEMENT_SIBLING => vm.dom_next_element_sibling(this),
         N_DOM_PREVIOUS_ELEMENT_SIBLING => vm.dom_previous_element_sibling(this),
         N_DOM_IS_CONNECTED => vm.dom_is_connected(this),
+        N_DOM_BASE_URI => vm.dom_base_uri(this),
+        N_DOM_ATTR_BASE_URI => vm.dom_attr_base_uri(this),
         N_DOM_DOCTYPE_PUBLIC_ID => vm.dom_doctype_public_id(this),
         N_DOM_DOCTYPE_SYSTEM_ID => vm.dom_doctype_system_id(this),
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
@@ -6372,7 +6468,10 @@ pub(crate) fn call<'gc>(
         N_DOM_SHADOW_MODE => vm.dom_shadow_mode(this),
         N_DOM_SHADOW_SLOT_ASSIGNMENT => vm.dom_shadow_slot_assignment(this),
         N_DOM_SHADOW_INNER_HTML => vm.dom_shadow_inner_html(this),
-        N_DOM_SHADOW_INNER_HTML_SET => vm.dom_set_shadow_inner_html(this, arg(0)),
+        N_DOM_SHADOW_INNER_HTML_SET => {
+            let value = vm.dom_set_shadow_inner_html(this, arg(0))?;
+            vm.ce_after_mutation(value)
+        }
         N_DOM_SLOT => vm.dom_slot(this),
         N_DOM_SLOT_SET => vm.dom_set_slot(this, arg(0)),
         N_DOM_STYLE_SHEETS => vm.dom_style_sheets(this),
@@ -6429,9 +6528,18 @@ pub(crate) fn call<'gc>(
         N_DOM_SUBSTRING_DATA => vm.dom_substring_data(this, arg(0), arg(1), args.len()),
         N_DOM_SPLIT_TEXT => vm.dom_split_text(this, arg(0), args.len()),
         N_DOM_NORMALIZE => vm.dom_normalize(this),
-        N_DOM_BEFORE => vm.dom_before(this, args),
-        N_DOM_AFTER => vm.dom_after(this, args),
-        N_DOM_REPLACE_WITH => vm.dom_replace_with(this, args),
+        N_DOM_BEFORE => {
+            let value = vm.dom_before(this, args)?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_AFTER => {
+            let value = vm.dom_after(this, args)?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_REPLACE_WITH => {
+            let value = vm.dom_replace_with(this, args)?;
+            vm.ce_after_mutation(value)
+        }
         N_DOM_CLASS_LIST => vm.dom_class_list(this),
         N_DOM_CLASS_LIST_SET => vm.dom_set_class_list(this, arg(0)),
         N_DOM_TOKEN_LIST_LENGTH => vm.dom_token_list_length(this),
@@ -6854,6 +6962,10 @@ pub(crate) fn call<'gc>(
             args.len(),
         ),
         N_CLEAR_INTERVAL => vm.timer_clear(arg(0), args.len()),
+        N_REQUEST_IDLE_CALLBACK => vm.idle_request(arg(0), arg(1), args.len()),
+        N_CANCEL_IDLE_CALLBACK => vm.idle_cancel(arg(0), args.len()),
+        N_IDLE_DEADLINE_DID_TIMEOUT => vm.idle_deadline_did_timeout(this),
+        N_IDLE_DEADLINE_TIME_REMAINING => vm.idle_deadline_time_remaining(this),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -15040,6 +15152,7 @@ pub(crate) fn install_dom(
         ("nextElementSibling", N_DOM_NEXT_ELEMENT_SIBLING),
         ("previousElementSibling", N_DOM_PREVIOUS_ELEMENT_SIBLING),
         ("isConnected", N_DOM_IS_CONNECTED),
+        ("baseURI", N_DOM_BASE_URI),
         // WHATWG DOM §4.4: `prefix`, `namespaceURI`, `localName`, and
         // `ownerDocument` are `Node` members, so a text, comment, or document
         // wrapper finds them too; `localName`/`namespaceURI` answer `null` when
@@ -17759,6 +17872,7 @@ pub(crate) fn install_dom(
         ("lastChild", N_DOM_ATTR_NULL_SIBLING),
         ("childNodes", N_DOM_ATTR_CHILD_NODES),
         ("isConnected", N_DOM_ATTR_IS_CONNECTED),
+        ("baseURI", N_DOM_ATTR_BASE_URI),
     ] {
         def_accessor(scope, attr_proto, key, id, function_proto)?;
     }
@@ -17862,6 +17976,11 @@ pub(crate) fn install_dom(
         N_DOM_ATTR_MAP_LENGTH,
         function_proto,
     )?;
+    // Web IDL §3.7.4.10: interfaces supporting indexed properties expose
+    // `@@iterator` bound to `%Array.prototype.values%`.
+    if let Some(values) = array_values {
+        def_sym(scope, named_node_map_proto, SYM_ITERATOR, values)?;
+    }
     def_brand(scope, named_node_map_proto, string_proto, "NamedNodeMap")?;
     let named_node_map_ctor = def_interface(
         scope,

@@ -936,6 +936,28 @@ pub trait DomHost {
     /// `ParentNode.querySelectorAll`, WHATWG DOM §4.2.6. Results are in tree order.
     fn query_selector_all(&mut self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError>;
 
+    /// Whether `node` is connected (its shadow-including root is a document).
+    ///
+    /// Spec: WHATWG DOM §4.2.2 (*connected*) and §4.4 (`Node.prototype.isConnected`).
+    /// Unlike `Node.contains(document, node)`, connectivity crosses open and
+    /// closed `ShadowRoot` host boundaries.
+    fn is_connected(&mut self, node: u64) -> Result<bool, DomHostError> {
+        let mut cursor = node;
+        for _ in 0..4096 {
+            if self.node_type(cursor)? == 9 {
+                return Ok(true);
+            }
+            if let Some(parent) = self.parent(cursor)? {
+                cursor = parent;
+            } else if let Some(info) = self.shadow_root_info(cursor)? {
+                cursor = info.host;
+            } else {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
     /// Inclusive descendants of `scope` in shadow-including tree order, limited
     /// to elements. This is an engine-internal traversal used for custom element
     /// upgrade; unlike `querySelectorAll(scope, "*")` it crosses open and closed
@@ -11622,6 +11644,77 @@ mod dom_tests {
         Ok(())
     }
 
+    /// Spec: Web IDL §3.7.4.10 & WHATWG DOM §4.9 (`NamedNodeMap` `@@iterator`),
+    /// plus WHATWG DOM §4.4 (`Node.prototype.baseURI` and `Attr.prototype.baseURI`).
+    #[test]
+    fn named_node_map_iterator_and_node_attr_base_uri() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        realm.set_url_base("https://example.org/docs/index.html")?;
+        let out = eval(
+            &mut realm,
+            r"
+            var el = document.createElement('div');
+            el.setAttribute('id', 'hero');
+            el.setAttribute('data-role', 'banner');
+            document.body.appendChild(el);
+            var sameIter = NamedNodeMap.prototype[Symbol.iterator] === Array.prototype.values;
+            var spread = [...el.attributes].map(a => a.name + '=' + a.value).join(',');
+            var forOf = [];
+            for (const a of el.attributes) forOf.push(a.name);
+            var attr = el.getAttributeNode('id');
+            var detached = document.createElement('span');
+            var beforeBase = [document.baseURI, el.baseURI, attr.baseURI, detached.baseURI].join('|');
+            var baseEl = document.createElement('base');
+            baseEl.setAttribute('href', 'https://cdn.example.org/app/');
+            document.documentElement.appendChild(baseEl);
+            var afterBase = [document.baseURI, el.baseURI, attr.baseURI].join('|');
+            [sameIter, spread, forOf.join(','), beforeBase, afterBase].join('||')
+            ",
+        )?;
+        assert_eq!(
+            out,
+            "true||id=hero,data-role=banner||id,data-role||https://example.org/docs/index.html|https://example.org/docs/index.html|https://example.org/docs/index.html|https://example.org/docs/index.html||https://cdn.example.org/app/|https://cdn.example.org/app/|https://cdn.example.org/app/"
+        );
+        Ok(())
+    }
+
+    /// Moving-GC safety regression: `appendChild` returns the appended node
+    /// wrapper even when `connectedCallback` triggers minor collections inside
+    /// `ce_after_mutation`.
+    #[test]
+    fn custom_element_append_child_roots_result_across_gc_in_connected_callback()
+    -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        let out = eval(
+            &mut realm,
+            r"
+            var log = [];
+            class GcBox extends HTMLElement {
+              connectedCallback() {
+                var count = 0;
+                for (var i = 0; i < 600; i++) {
+                  var tmp = { i: i, s: 'v' + i };
+                  count += tmp.i >= 0 ? 1 : 0;
+                }
+                log.push('connected:' + this.isConnected + ':' + count);
+              }
+            }
+            customElements.define('gc-box', GcBox);
+            var el = document.createElement('gc-box');
+            var returned = document.body.appendChild(el);
+            (returned === el) + '|' + returned.isConnected + '|' + log.join(',')
+            ",
+        )?;
+        assert_eq!(out, "true|true|connected:true:600");
+        Ok(())
+    }
+
     #[test]
     fn dom_node_value_rules_match_the_interface() -> Result<(), VmError> {
         let mut realm = realm()?;
@@ -15723,6 +15816,67 @@ mod gc_native_root_tests {
         let outcome = realm.run_due_timers(50)?;
         assert_eq!(outcome.fired, 1);
         assert_eq!(realm.next_wake_deadline_ms(50.0), None);
+        Ok(())
+    }
+
+    /// Spec: W3C Cooperative Scheduling of Background Tasks §§4–6 —
+    /// `requestIdleCallback`, `cancelIdleCallback`, and `IdleDeadline`
+    /// (`didTimeout`, bounded `timeRemaining()`, ordering after due timers,
+    /// and deferring reentrant registrations to the next pump).
+    #[test]
+    fn request_idle_callback_schedules_cancels_and_reports_deadlines() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            r"
+            var log = [];
+            var ctorThrows = false;
+            try { new IdleDeadline(); } catch (e) { ctorThrows = e instanceof TypeError; }
+            var badThisThrows = false;
+            try { Object.getOwnPropertyDescriptor(IdleDeadline.prototype, 'didTimeout').get.call({}); }
+            catch (e) { badThisThrows = e instanceof TypeError; }
+            var c1 = requestIdleCallback(function (d) {
+              'use strict';
+              var r = d.timeRemaining();
+              log.push('i1:' + (this === undefined) + ':' + (d instanceof IdleDeadline) + ':' + d.didTimeout + ':' + (r > 0 && r <= 50));
+              requestIdleCallback(function (d2) {
+                log.push('reentrant:' + d2.didTimeout);
+              });
+            });
+            var c2 = requestIdleCallback(function () { log.push('cancelled'); });
+            cancelIdleCallback(c2);
+            setTimeout(function () { log.push('timer0'); }, 0);
+            ",
+        )?;
+        assert_eq!(realm.next_wake_deadline_ms(0.0), Some(0.0));
+        let first = realm.run_due_timers(0)?;
+        assert_eq!(first.errors, Vec::<String>::new());
+        assert_eq!(first.fired, 2);
+        // Reentrant idle callback must be deferred to the next pump, not fired in the first.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "ctorThrows + ',' + badThisThrows + '|' + log.join(',')"
+            )?,
+            "true,true|timer0,i1:true:true:false:true"
+        );
+        // Schedule a timed-out idle callback before advancing clock past its timeout.
+        eval(
+            &mut realm,
+            r"
+            requestIdleCallback(function (d) {
+              log.push('timedout:' + d.didTimeout + ':' + d.timeRemaining());
+            }, { timeout: 25 });
+            ",
+        )?;
+        let second = realm.run_due_timers(100)?;
+        assert_eq!(second.errors, Vec::<String>::new());
+        assert_eq!(second.fired, 2);
+        assert_eq!(
+            eval(&mut realm, "log.join(',')")?,
+            "timer0,i1:true:true:false:true,reentrant:false,timedout:true:0"
+        );
+        assert_eq!(realm.next_wake_deadline_ms(100.0), None);
         Ok(())
     }
 }

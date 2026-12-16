@@ -9,7 +9,8 @@
 use ae_embed::sdk::HostSurface;
 use ae_shell::clipboard;
 use ae_shell::window_chrome::OmniboxEditState;
-use ae_shell::{CaretMove, ClickNavigation, InteractiveBrowser, ProcessLauncher};
+use ae_shell::{CaretMove, ClickNavigation, InteractiveBrowser, ProcessLauncher, ViewportRenderer};
+use ae_shell_headless::render::RenderOptions;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -328,6 +329,115 @@ fn spa_push_state_fragment_and_back_forward_restore_scroll_and_focus() -> TestRe
     // Forward restores route-2 cleanly.
     let (_, _, _) = browser.go_forward()?;
     assert_eq!(browser.current_url(), "https://app.test/route-2");
+
+    browser.shutdown()?;
+    Ok(())
+}
+
+fn render_viewport_frame(
+    browser: &InteractiveBrowser,
+    renderer: &mut ViewportRenderer,
+    width: f64,
+    height: f64,
+) -> TestResult {
+    let mut options = RenderOptions::new(width);
+    options.viewport_height = height;
+    options.canvas_covers_viewport = true;
+    browser.with_root_document(|document| {
+        let _ = renderer.render_document_view_borrowed(document, &options)?;
+        Ok::<(), String>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn renderer_hit_test_scene_tracks_transformed_links_and_activation() -> TestResult {
+    let html = r#"<!doctype html>
+<html>
+<body style="margin:0;padding:0;font-family:sans-serif;font-size:16px;">
+  <div style="width:140px;height:40px;transform:translate(220px, 140px);">
+    <a id="moved-link" href="https://example.test/moved" style="display:block;width:140px;height:40px;line-height:40px;">Moved Link</a>
+  </div>
+</body>
+</html>"#;
+    let mut browser = open_test_browser("https://example.test/start", html)?;
+    let mut renderer = ViewportRenderer::new();
+    render_viewport_frame(&browser, &mut renderer, 960.0, 720.0)?;
+
+    // Cached HitTestScene locates the link at its CSS-transformed coordinates, not (0, 0).
+    let (vx, vy, href, _) = browser
+        .visible_link_center_with_renderer(&renderer, "Moved Link")?
+        .ok_or("missing Moved Link in painted HitTestScene")?;
+    assert_eq!(href, "https://example.test/moved");
+    assert!(
+        vx > 220.0 && vy > 140.0,
+        "expected transformed center past (220, 140), got ({vx}, {vy})"
+    );
+    assert_eq!(
+        browser.link_at_point_with_renderer(&renderer, 20.0, 20.0)?,
+        None,
+        "untransformed origin should not hit the translated link"
+    );
+    assert_eq!(
+        browser
+            .link_at_point_with_renderer(&renderer, vx, vy)?
+            .as_deref(),
+        Some("https://example.test/moved")
+    );
+
+    let hover = browser.pointer_move_with_renderer(&renderer, vx, vy, false)?;
+    assert_eq!(
+        hover.hovered_link.as_deref(),
+        Some("https://example.test/moved")
+    );
+    let _ = browser.pointer_down_with_renderer(&renderer, vx, vy, 1)?;
+    let up = browser.pointer_up_with_renderer(&renderer, vx, vy)?;
+    assert!(up.activated);
+    assert_eq!(
+        up.navigation,
+        Some(ClickNavigation::Load(
+            "https://example.test/moved".to_owned()
+        ))
+    );
+
+    browser.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn renderer_scroll_routes_nested_overflow_container_before_root_chaining() -> TestResult {
+    let html = r#"<!doctype html>
+<html>
+<body style="margin:0;padding:0;height:2000px;">
+  <div id="scroller" style="width:320px;height:160px;overflow-y:auto;">
+    <div style="height:480px;">Tall scrollable inner panel</div>
+  </div>
+</body>
+</html>"#;
+    let mut browser = open_test_browser("https://example.test/scroll", html)?;
+    let mut renderer = ViewportRenderer::new();
+    render_viewport_frame(&browser, &mut renderer, 960.0, 720.0)?;
+
+    let scroller_slot = find_element_slot_by_id(&browser, "scroller")?;
+    // First wheel event over #scroller scrolls the nested container, leaving root at 0.
+    browser.scroll_at_with_renderer(&renderer, 120.0, 80.0, 0.0, 100.0)?;
+    let inner_after_first =
+        browser.with_root_document(|doc| doc.element_scroll_offset(scroller_slot))?;
+    assert!(
+        inner_after_first.1 > 0.0,
+        "expected nested overflow container to scroll, got {inner_after_first:?}"
+    );
+    assert_eq!(browser.frame_scroll(browser.root_frame())?, (0, 0));
+
+    // Scroll nested container all the way to its bottom limit, re-render, then scroll again -> chains to root.
+    browser.scroll_at_with_renderer(&renderer, 120.0, 80.0, 0.0, 1000.0)?;
+    render_viewport_frame(&browser, &mut renderer, 960.0, 720.0)?;
+    browser.scroll_at_with_renderer(&renderer, 120.0, 80.0, 0.0, 120.0)?;
+    let (_, root_y) = browser.frame_scroll(browser.root_frame())?;
+    assert!(
+        root_y > 0,
+        "expected wheel scroll at nested bottom boundary to chain to root, got root_y={root_y}"
+    );
 
     browser.shutdown()?;
     Ok(())

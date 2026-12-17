@@ -3310,7 +3310,17 @@ impl<'gc> Interp<'gc> {
         let Some(mut fetch_host) = self.fetch_host.take() else {
             return Err("network host unavailable".to_owned());
         };
+        // Suspend cooperative JS CPU deadlines across synchronous host network
+        // I/O so TLS/HTTP RTT never falsely aborts post-fetch JS handlers.
+        let io_start = std::time::Instant::now();
         let res = fetch_host.fetch(req);
+        let io_elapsed = io_start.elapsed();
+        if let Some(deadline) = self.eval_deadline.as_mut() {
+            *deadline += io_elapsed;
+        }
+        if let Some(deadline) = self.task_deadline.as_mut() {
+            *deadline += io_elapsed;
+        }
         self.fetch_host = Some(fetch_host);
         res
     }

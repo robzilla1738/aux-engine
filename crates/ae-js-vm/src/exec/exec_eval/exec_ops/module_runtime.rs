@@ -1349,16 +1349,31 @@ impl<'gc> Interp<'gc> {
                 let Some(loader) = self.module_byte_loader.as_ref() else {
                     return Err(self.type_error("dynamic import has no module byte loader"));
                 };
-                let bytes = loader(&id).map_err(|message| self.type_error(&message))?;
+                let io_start = std::time::Instant::now();
+                let loaded = loader(&id);
+                let io_elapsed = io_start.elapsed();
+                if let Some(deadline) = self.eval_deadline.as_mut() {
+                    *deadline += io_elapsed;
+                }
+                if let Some(deadline) = self.task_deadline.as_mut() {
+                    *deadline += io_elapsed;
+                }
+                let bytes = loaded.map_err(|message| self.type_error(&message))?;
                 (String::new(), Some(bytes))
             } else {
                 let Some(loader) = self.module_loader.as_ref() else {
                     return Err(self.type_error("dynamic import has no module loader"));
                 };
-                (
-                    loader(&id).map_err(|message| self.type_error(&message))?,
-                    None,
-                )
+                let io_start = std::time::Instant::now();
+                let loaded = loader(&id);
+                let io_elapsed = io_start.elapsed();
+                if let Some(deadline) = self.eval_deadline.as_mut() {
+                    *deadline += io_elapsed;
+                }
+                if let Some(deadline) = self.task_deadline.as_mut() {
+                    *deadline += io_elapsed;
+                }
+                (loaded.map_err(|message| self.type_error(&message))?, None)
             };
             if kind == ModuleType::Json && !crate::native::json_source_is_valid(&source) {
                 return Err(self.syntax_error("invalid JSON module"));

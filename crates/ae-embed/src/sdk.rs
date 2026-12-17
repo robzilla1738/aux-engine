@@ -381,6 +381,15 @@ impl WebView {
         self.embed.set_document_view(view);
     }
 
+    /// Traverses the view's same-document `window.history` stack by `delta` and
+    /// dispatches `popstate` (WHATWG HTML §7.4.6).
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the realm cannot evaluate the traversal.
+    pub fn history_go(&mut self, delta: i32) -> Result<bool, EmbedError> {
+        self.embed.history_go(delta)
+    }
+
     /// Executes any newly connected `<script>` elements using the installed
     /// script loader (WHATWG HTML §4.12.1).
     ///
